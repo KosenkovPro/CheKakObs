@@ -34,6 +34,27 @@ pub struct PageRequest {
 }
 
 impl Source {
+    /// Local indices only. Never expand a review to excerpts on another page.
+    pub fn repeated(&self, seed: usize) -> Option<Vec<usize>> {
+        let first = self.hits.get(seed)?;
+        if !first.can_link() {
+            return None;
+        }
+        let mut indices = Vec::new();
+        let mut end = 0;
+        for (index, hit) in self.hits.iter().enumerate() {
+            if hit.can_link() && hit.spelling() == first.spelling() {
+                let span = hit.source_span();
+                if span.start < end {
+                    return None;
+                }
+                end = span.end;
+                indices.push(index);
+            }
+        }
+        (indices.len() > 1).then_some(indices)
+    }
+
     pub fn same_source(&self, other: &Self) -> bool {
         self.path == other.path
             && self.count == other.count
@@ -58,8 +79,68 @@ impl Source {
         })
     }
 }
+// Only plain hits need their full spelling for a replacement. Repeated aliases
+// share one allocation across the report, including different source files.
+type LongNames = std::collections::HashSet<std::sync::Arc<str>>;
+
+fn capture(text: &str, names: Option<&mut LongNames>) -> (String, Option<std::sync::Arc<str>>) {
+    let end = text.char_indices().nth(512).map_or(text.len(), |(i, _)| i);
+    let full = names.filter(|_| end < text.len()).map(|pool| {
+        if let Some(value) = pool.get(text) {
+            return value.clone();
+        }
+        let value = std::sync::Arc::<str>::from(text);
+        pool.insert(value.clone());
+        value
+    });
+    (text[..end].into(), full)
+}
+
+#[derive(Default)]
+struct Tables {
+    spans: Vec<Range<usize>>,
+    rows: Vec<crate::MarkdownRow>,
+}
+
+impl Tables {
+    fn parse(text: &str) -> Self {
+        if !text.contains('|') {
+            return Self::default();
+        }
+        let body = properties::body(text);
+        let offset = text.len() - body.len();
+        let spans: Vec<_> = Parser::new_ext(body, pulldown_cmark::Options::ENABLE_TABLES)
+            .into_offset_iter()
+            .filter_map(|(event, span)| {
+                matches!(event, Event::Start(Tag::Table(_)))
+                    .then_some(offset + span.start..offset + span.end)
+            })
+            .collect();
+        let rows = if spans.is_empty() {
+            vec![]
+        } else {
+            crate::markdown_rows(text)
+        };
+        Self { spans, rows }
+    }
+
+    // Some(false) is prose. Unsupported tables must not fall through to prose.
+    fn cell(&self, range: &Range<usize>) -> Option<bool> {
+        let i = self.spans.partition_point(|r| r.end <= range.start);
+        if !self.spans.get(i).is_some_and(|r| r.start < range.end) {
+            return Some(false);
+        }
+        let row = self
+            .rows
+            .get(self.rows.partition_point(|r| r.source.end < range.start))?;
+        (row.complete() && row.contains_span(range)).then_some(true)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Mention {
+    spelling: Option<std::sync::Arc<str>>,
+    cell: Option<bool>,
     canvas: Option<(CanvasMatch, usize, u32)>,
     span: Range<usize>,
     revision: blake3::Hash,
@@ -78,6 +159,48 @@ struct Edit {
     range: Range<usize>,
 }
 impl Mention {
+    fn spelling(&self) -> &str {
+        self.spelling.as_deref().unwrap_or(&self.text)
+    }
+
+    pub fn clipped(&self) -> bool {
+        self.text.len() != self.span.len()
+    }
+
+    pub fn in_table(&self) -> bool {
+        self.cell == Some(true)
+    }
+
+    pub fn can_draft_card(&self) -> bool {
+        matches!(&self.canvas, Some((CanvasMatch::Node(_), ..)))
+            && self.cell.is_some()
+            && self.spelling().len() == self.span.len()
+            && !self.spelling().contains(['|', '[', ']', '\n', '\r'])
+    }
+
+    fn markup(&self, text: String) -> String {
+        if self.in_table() {
+            crate::table_edit::escape_pipes(&text)
+        } else {
+            text
+        }
+    }
+
+    fn check_cell(&self, source: &str, range: &Range<usize>, value: &str) -> Result<()> {
+        if self.in_table() {
+            let patch = crate::table_edit::paste_live_cells(
+                source,
+                &[(range.clone(), false)],
+                crate::table_edit::CellPaste::Plain(value),
+            )?
+            .ok_or("Недоступная ячейка таблицы")?;
+            if patch.range != *range || patch.text != value {
+                return Err("Ссылка может изменить соседнюю ячейку".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Resolve clicks against the exact normalized text used for the report.
     pub fn navigation(&self) -> crate::SearchHit {
         crate::SearchHit {
@@ -125,7 +248,7 @@ fn names(n: &Note) -> Result<Regex> {
             .map_or(filename, |(stem, _)| stem)
             .to_owned(),
     ];
-    names.extend(properties::aliases(&n.text));
+    names.extend(properties::mention_aliases(&n.text).unwrap_or_default());
     names.retain(|name| !name.is_empty() && !name.contains(['\n', '\r']));
     names.sort_by_key(|s| std::cmp::Reverse(s.len()));
     if names.is_empty() || names.iter().map(String::len).sum::<usize>() > 65536 {
@@ -236,7 +359,7 @@ fn source(
     n: &Note,
     target: &Note,
     ranges: Vec<Range<usize>>,
-    plain: bool,
+    names: Option<&mut LongNames>,
     expanded: bool,
     offset: usize,
     budget: &mut usize,
@@ -254,7 +377,7 @@ fn source(
         .skip(offset)
         .take(PAGE_SIZE.min(*budget))
         .map(|r| (r, target.path.as_str(), target.rev.as_str()));
-    source.hits = excerpts(n, revision, page, plain, expanded);
+    source.hits = excerpts(n, revision, page, names, expanded);
     *budget -= source.hits.len();
     source
 }
@@ -264,25 +387,13 @@ fn excerpts<'a>(
     n: &Note,
     revision: blake3::Hash,
     ranges: impl Iterator<Item = (Range<usize>, &'a str, &'a str)>,
-    plain: bool,
+    mut names: Option<&mut LongNames>,
     expanded: bool,
 ) -> Vec<Mention> {
     let mut row = 0;
     let mut pos = 0;
     let body_start = n.text.len() - properties::body(&n.text).len();
-    let mut tables = Vec::new();
-    if plain && n.text.contains('|') {
-        for (event, span) in Parser::new_ext(
-            &n.text[body_start..],
-            pulldown_cmark::Options::ENABLE_TABLES,
-        )
-        .into_offset_iter()
-        {
-            if matches!(event, Event::Start(Tag::Table(_))) {
-                tables.push(body_start + span.start..body_start + span.end)
-            }
-        }
-    }
+    let tables = names.is_some().then(|| Tables::parse(&n.text));
     let mut hits = Vec::new();
     for (range, path, target_rev) in ranges {
         row += n.text[pos..range.start]
@@ -298,18 +409,20 @@ fn excerpts<'a>(
         let before = before[start..].rsplit(delimiter).next().unwrap();
         let after = after.chars().take(width).collect::<String>();
         let text = &n.text[range.clone()];
-        let safe = plain
-            && !tables.iter().any(|span| span.contains(&pos))
-            && text.len() <= 512
+        let cell = tables.as_ref().and_then(|t| t.cell(&range));
+        let safe = cell.is_some()
             && !text.contains(['|', '[', ']', '\n'])
             && !path.contains(['|', '[', ']', '#', '\n']);
+        let (text, spelling) = capture(text, names.as_deref_mut());
         hits.push(Mention {
+            spelling,
+            cell,
             canvas: None,
             span: range.clone(),
             revision,
             row,
             before: before.into(),
-            text: text.chars().take(512).collect(),
+            text,
             after: after.split(delimiter).next().unwrap().into(),
             edit: safe.then(|| Edit {
                 source: n.path.clone(),
@@ -323,12 +436,17 @@ fn excerpts<'a>(
     hits
 }
 impl Source {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Canvas reference collection takes the document, match context and shared result budget"
+    )]
     fn canvas_hits(
         &mut self,
         doc: &search::SearchDocument,
         anchor: &(u32, CanvasMatch, Range<usize>),
         number: usize,
         ranges: Vec<Range<usize>>,
+        mut names: Option<&mut LongNames>,
         expanded: bool,
         budget: &mut usize,
     ) {
@@ -342,19 +460,24 @@ impl Source {
         let delimiter = if expanded { "\n\n" } else { "\n" };
         let mut row = *first;
         let mut last = 0;
+        let tables =
+            (names.is_some() && limit > 0 && skip < ranges.len()).then(|| Tables::parse(text));
         for r in ranges.into_iter().skip(skip).take(limit) {
             row += text[last..r.start].bytes().filter(|&b| b == b'\n').count() as u32;
             last = r.start;
             let left = &text[..r.start];
             let at = left.char_indices().rev().nth(width).map_or(0, |(i, _)| i);
             let right = text[r.end..].chars().take(width).collect::<String>();
+            let (excerpt, spelling) = capture(&text[r.clone()], names.as_deref_mut());
             self.hits.push(Mention {
+                spelling,
+                cell: tables.as_ref().and_then(|t| t.cell(&r)),
                 canvas: Some((card.clone(), number, row - *first + 1)),
                 span: block.start + r.start..block.start + r.end,
                 revision: doc.canvas_revision.expect("canvas projection"),
                 row,
                 before: left[at..].rsplit(delimiter).next().unwrap().into(),
-                text: text[r].chars().take(512).collect(),
+                text: excerpt,
                 after: right.split(delimiter).next().unwrap().into(),
                 edit: None,
             });
@@ -413,6 +536,7 @@ impl Vault {
         let mut report = Report::default();
         let index = self.path_index();
         let mut budget = 5000;
+        let mut long_names = LongNames::new();
         let offset = request.map_or(0, |p| p.offset);
         let include_links = request.is_none_or(|p| !p.plain);
         let include_plain = request.is_none_or(|p| p.plain);
@@ -439,7 +563,7 @@ impl Vault {
                     report.skipped += 1;
                     continue;
                 };
-                if !filter(from, &n.text) {
+                if !filter.note(from, &n.text) {
                     continue;
                 }
                 let mut linked = Vec::new();
@@ -455,7 +579,7 @@ impl Vault {
                         &n,
                         &target,
                         linked,
-                        false,
+                        None,
                         options.expanded,
                         offset,
                         &mut budget,
@@ -468,7 +592,7 @@ impl Vault {
                             &n,
                             &target,
                             plain,
-                            true,
+                            Some(&mut long_names),
                             options.expanded,
                             offset,
                             &mut budget,
@@ -497,7 +621,7 @@ impl Vault {
             };
             if let Ok(board) = self.decode_board(from, &bytes) {
                 let doc = self.canvas_document(from, &board, true);
-                if !filter(from, &doc.text) {
+                if !filter.canvas(from, &doc) {
                     continue;
                 }
                 let include_plain = include_plain && !excluded.matches(from);
@@ -519,7 +643,8 @@ impl Vault {
                                 &doc,
                                 anchor,
                                 number,
-                                vec![0..span.len()],
+                                std::iter::once(0..span.len()).collect(),
+                                None,
                                 options.expanded,
                                 &mut budget,
                             );
@@ -538,6 +663,7 @@ impl Vault {
                                 anchor,
                                 number,
                                 marked,
+                                None,
                                 options.expanded,
                                 &mut budget,
                             );
@@ -547,6 +673,7 @@ impl Vault {
                                     anchor,
                                     number,
                                     plain_ranges(text, &re, blocked),
+                                    Some(&mut long_names),
                                     options.expanded,
                                     &mut budget,
                                 );
@@ -564,7 +691,7 @@ impl Vault {
                     report.skipped += 1;
                     continue;
                 };
-                if !filter(from, "") {
+                if !filter.note(from, "") {
                     continue;
                 }
                 for node in json["nodes"].as_array().into_iter().flatten() {
@@ -611,6 +738,25 @@ impl Vault {
         }
         Ok(report)
     }
+    // Hold the exact reviewed destination through source publication. The
+    // cooperating-writer claim alone cannot stop an external Windows editor.
+    pub(crate) fn pin_mention_target(
+        &self,
+        path: &str,
+        rev: &str,
+    ) -> Result<(crate::NoteLock, std::fs::File)> {
+        let target = self.checked(path)?;
+        let claim = crate::NoteLock::acquire(&target)?;
+        let file = crate::access::pinned_copy(&target)?;
+        claim.verify_file(&file)?;
+        let mut digest = self.revision_hasher(path);
+        digest.update_reader(&file).map_err(err)?;
+        if digest.finalize().to_hex().as_str() != rev {
+            return Err("Конфликт · обновите упоминания".into());
+        }
+        Ok((claim, file))
+    }
+
     pub fn link_mention(&self, hit: &Mention) -> Result<Note> {
         self.link_mention_with(hit, LinkFormat::default())
     }
@@ -620,7 +766,7 @@ impl Vault {
         let edit = hit.edit.as_ref().ok_or("Недоступная замена")?;
         if edit.source != n.path
             || edit.rev != n.rev
-            || n.text.get(edit.range.clone()) != Some(hit.text.as_str())
+            || n.text.get(edit.range.clone()) != Some(hit.spelling())
         {
             return Err("Исходный текст изменился".into());
         }
@@ -628,27 +774,174 @@ impl Vault {
     }
 
     /// Format the captured spelling for a hover preview without opening a note.
+    pub fn canvas_mention_markup(
+        &self,
+        source: &str,
+        target: &str,
+        hit: &Mention,
+        format: LinkFormat,
+    ) -> Result<String> {
+        if !self.is_board(source) || !self.contains_note(target) || !hit.can_draft_card() {
+            return Err("Недоступная замена в карточке".into());
+        }
+        self.new_link(source, target, "", Some(hit.spelling()), format)
+            .map(|value| hit.markup(value))
+    }
+
+    /// Build a text draft only. The regular Canvas editor owns review and saving.
+    pub fn canvas_mention_draft(
+        &self,
+        source: &str,
+        target: &str,
+        rev: &str,
+        hit: &Mention,
+        format: LinkFormat,
+        replacement: &str,
+    ) -> Result<(board::Board, board::CardDraft, String, Range<usize>)> {
+        let stale = "Обновите упоминания на холсте";
+        let note = self.read(target)?;
+        if note.rev != rev
+            || self.canvas_mention_markup(source, target, hit, format)? != replacement
+        {
+            return Err(stale.into());
+        }
+        let navigation = hit.navigation();
+        let (board, range) = self.board_for_hit_with_range(source, &navigation)?;
+        let range = range.ok_or(stale)?;
+        let ("text", text) = navigation
+            .canvas
+            .as_ref()
+            .and_then(|c| c.editable_field(&board))
+            .ok_or(stale)?
+        else {
+            return Err(stale.into());
+        };
+        let blocked = crate::defined_links::occurrences(text)
+            .map(|(r, ..)| r)
+            .collect();
+        if text.get(range.clone()) != Some(hit.spelling())
+            || !plain_ranges(text, &names(&note)?, blocked).contains(&range)
+        {
+            return Err(stale.into());
+        }
+        hit.check_cell(text, &range, replacement)?;
+        let mut draft = text.to_owned();
+        draft.replace_range(range.clone(), replacement);
+        let inserted = range.start..range.start + replacement.len();
+        let (_, _, raw) = crate::defined_links::occurrences(&draft)
+            .find(|(r, _, raw)| {
+                *r == inserted && self.resolve(source, raw).as_deref() == Some(target)
+            })
+            .ok_or("Не удалось проверить новую ссылку на холсте")?;
+        let Some(CanvasMatch::Node(id)) = navigation.canvas else {
+            return Err(stale.into());
+        };
+        let mut card = board.card_draft(source, &id).ok_or(stale)?;
+        card.bind_mention(target, rev, crate::references::address(raw));
+        let start = range.start - text[..range.start].matches("\r\n").count();
+        Ok((
+            board,
+            card,
+            draft.replace("\r\n", "\n"),
+            start..start + replacement.len(),
+        ))
+    }
+
     pub fn mention_markup(&self, hit: &Mention, format: LinkFormat) -> Result<String> {
         let edit = hit.edit.as_ref().ok_or("Недоступная замена")?;
-        self.new_link(&edit.source, &edit.target, "", Some(&hit.text), format)
+        self.new_link(&edit.source, &edit.target, "", Some(hit.spelling()), format)
+            .map(|value| hit.markup(value))
     }
     pub fn link_mention_with(&self, hit: &Mention, format: LinkFormat) -> Result<Note> {
-        let e = hit.edit.as_ref().ok_or("Недоступная замена")?;
+        self.link_mentions_with(std::slice::from_ref(hit), format)
+    }
+
+    /// Apply one reviewed group in a single source revision and history entry.
+    pub fn link_mentions_with(&self, hits: &[Mention], format: LinkFormat) -> Result<Note> {
+        let first = hits.first().ok_or("Нет упоминаний")?;
+        let e = first.edit.as_ref().ok_or("Недоступная замена")?;
         let mut n = self.read(&e.source)?;
-        if n.rev != e.rev || self.changed(&e.target, &e.target_rev) {
+        let (claim, _target_file) = self.pin_mention_target(&e.target, &e.target_rev)?;
+        if n.rev != e.rev {
             return Err("Конфликт · обновите упоминания".into());
         }
-        let wiki = self.mention_preview(&n, hit, format)?;
-        n.text.replace_range(e.range.clone(), &wiki);
-        if !graph::inline_links(&n.text).any(|(r, _, raw)| {
-            r.start == e.range.start
-                && r.len() == wiki.len()
-                && self.resolve(&n.path, raw).as_deref() == Some(&e.target)
-        }) {
-            return Err("Не удалось проверить новую ссылку".into());
+        let mut ranges = Vec::with_capacity(hits.len());
+        let mut replacements = [None, None];
+        let mut expected = std::collections::BTreeSet::new();
+        let mut output = String::new();
+        let mut previous = 0;
+        let mut budget = 16 * 1024 * 1024usize;
+        for hit in hits {
+            let item = hit.edit.as_ref().ok_or("Недоступная замена")?;
+            if item.source != e.source
+                || item.rev != e.rev
+                || item.target != e.target
+                || item.target_rev != e.target_rev
+                || item.range.start < previous
+                || hit.spelling() != first.spelling()
+                || n.text.get(item.range.clone()) != Some(hit.spelling())
+            {
+                return Err("Состав группы упоминаний изменился".into());
+            }
+            let slot = &mut replacements[hit.in_table() as usize];
+            if slot.is_none() {
+                *slot = Some(self.mention_preview(&n, hit, format)?);
+            }
+            let value: &str = slot.as_deref().unwrap();
+            budget = budget
+                .checked_sub(value.len())
+                .ok_or("Ссылки превышают 16 МиБ")?;
+            output.push_str(&n.text[previous..item.range.start]);
+            let start = output.len();
+            output.push_str(value);
+            expected.insert((start, output.len()));
+            ranges.push((item.range.clone(), false));
+            previous = item.range.end;
+        }
+        output.push_str(&n.text[previous..]);
+        if hits.len() == 1 {
+            first.check_cell(
+                &n.text,
+                &e.range,
+                replacements[first.in_table() as usize].as_deref().unwrap(),
+            )?;
+        } else if replacements[1].is_some() {
+            let values = hits
+                .iter()
+                .map(|h| replacements[h.in_table() as usize].as_deref().unwrap())
+                .collect::<Vec<_>>();
+            let patch = crate::table_edit::paste_live_cells(
+                &n.text,
+                &ranges,
+                crate::table_edit::CellPaste::Fragments(&values),
+            )?
+            .ok_or("Обновите таблицу")?;
+            let mut checked = n.text.clone();
+            checked.replace_range(patch.range, &patch.text);
+            if checked != output {
+                return Err("Проверьте границы ячеек".into());
+            }
+        }
+        n.text = output;
+        let mut addresses = std::collections::BTreeSet::new();
+        for (r, _, raw) in crate::defined_links::occurrences(&n.text) {
+            if expected.remove(&(r.start, r.end)) {
+                addresses.insert(crate::references::address(raw).to_owned());
+            }
+        }
+        if !expected.is_empty() {
+            return Err("Не удалось проверить новые ссылки".into());
         }
         n.rev = self.save_checked(&n.path, &e.rev, |_| {
-            if self.changed(&e.target, &e.target_rev) {
+            let fresh = self.rescan(&[])?;
+            let current = fresh.as_ref().unwrap_or(self);
+            claim.verify(&current.checked(&e.target)?)?;
+            if current.changed(&e.target, &e.target_rev)
+                || addresses.iter().any(|address| {
+                    current.resolve(&n.path, address).as_ref() != Some(&e.target)
+                        || current.attachment_target(&n.path, address).is_some()
+                })
+            {
                 return Err("Конфликт · цель изменена".into());
             }
             n.encoded(&n.text)

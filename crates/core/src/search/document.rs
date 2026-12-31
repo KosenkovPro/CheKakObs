@@ -38,6 +38,121 @@ impl From<String> for SearchDocument {
     }
 }
 impl Vault {
+    /// Reconstruct the same normalized source as the vault search, including
+    /// the separators between searchable Canvas fields. Never slice raw JSON.
+    pub fn with_checked_match<T>(
+        &self,
+        path: &str,
+        hit: &Hit,
+        consume: impl FnOnce(&str) -> T,
+    ) -> Option<T> {
+        self.with_checked_document(path, hit, |_, matched| consume(matched))
+    }
+
+    /// The entire match must belong to one addressable heading. In particular
+    /// a match before the first heading must never fall back to a file link.
+    pub fn checked_section_link(
+        &self,
+        path: &str,
+        hit: &Hit,
+        markdown: bool,
+    ) -> Option<Result<String>> {
+        self.checked_address(path, hit, false, |mark, body| {
+            self.clipboard_fragment(mark, body, markdown)
+        })
+    }
+
+    pub fn checked_match_uri(&self, path: &str, hit: &Hit, block: bool) -> Option<Result<String>> {
+        self.checked_address(path, hit, block, |mark, body| {
+            self.note_fragment_uri(mark, body)
+        })
+    }
+
+    fn checked_address(
+        &self,
+        path: &str,
+        hit: &Hit,
+        block: bool,
+        render: impl FnOnce(&crate::Bookmark, &str) -> Result<String>,
+    ) -> Option<Result<String>> {
+        self.checked_match_rows(path, hit, |body, row, last| {
+            let mark = crate::Bookmark::covering_rows(path, body, row, last, block)?;
+            render(&mark, body)
+        })
+    }
+
+    /// Reuse an existing block marker without creating IDs or changing files.
+    pub fn checked_block_link(
+        &self,
+        path: &str,
+        hit: &Hit,
+        markdown: bool,
+    ) -> Option<Result<String>> {
+        self.checked_address(path, hit, true, |mark, body| {
+            self.clipboard_fragment(mark, body, markdown)
+        })
+    }
+
+    fn checked_match_rows<T>(
+        &self,
+        path: &str,
+        hit: &Hit,
+        consume: impl FnOnce(&str, usize, usize) -> T,
+    ) -> Option<T> {
+        if !self.contains_note(path) || hit.canvas.is_some() {
+            return None;
+        }
+        self.with_checked_document(path, hit, |body, matched| {
+            let row = body[..hit.span.start]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            let last = row
+                + matched
+                    .strip_suffix('\n')
+                    .unwrap_or(matched)
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+            consume(body, row, last)
+        })
+    }
+
+    fn with_checked_document<T>(
+        &self,
+        path: &str,
+        hit: &Hit,
+        consume: impl FnOnce(&str, &str) -> T,
+    ) -> Option<T> {
+        if hit.span.is_empty() || !(self.contains_note(path) || self.is_board(path)) {
+            return None;
+        }
+        let doc = self.search_document(path, false)?;
+        if let Some(revision) = doc.canvas_revision {
+            if hit.revision != revision || doc.target(hit.row) != hit.canvas.as_ref() {
+                return None;
+            }
+            // Mentions store offsets in the original projection. Search spans refer
+            // to normalized text, but both carry an exact raw Canvas range.
+            let range = hit.canvas_raw_span.clone()?;
+            let slice = doc.text.get(range.clone())?;
+            if slice.is_empty() || slice.contains('\0') {
+                return None;
+            }
+            let matched = if range.start == 0 {
+                search_body(slice)
+            } else if slice.contains("\r\n") {
+                slice.replace("\r\n", "\n").into()
+            } else {
+                slice.into()
+            };
+            return Some(consume(&doc.text, &matched));
+        }
+        let body = search_body(&doc.text);
+        let matched = body.get(hit.selection_in(&body)?)?;
+        (!matched.contains('\0')).then(|| consume(&body, matched))
+    }
+
     pub fn search_attachment(&self, path: &str) -> Result<PathBuf> {
         if self.assets.contains(path) || self.other_files.contains(path) {
             let file = self.root.join(path);
@@ -171,6 +286,31 @@ impl Vault {
     }
 }
 impl SearchDocument {
+    // Anchors use original byte offsets for editing. Query evaluation sees
+    // normalized LF and no leading BOM. Walk CRLF pairs once across all fields.
+    pub(super) fn normalized_fields(&self) -> Vec<std::ops::Range<usize>> {
+        if self.anchors.len() < 2 {
+            return Vec::new();
+        }
+        let mut shift = if self.text.starts_with('\u{feff}') {
+            3
+        } else {
+            0
+        };
+        let mut pairs = self.text.match_indices("\r\n").peekable();
+        let mut offset = |raw: usize| {
+            while pairs.peek().is_some_and(|(at, _)| *at < raw) {
+                pairs.next();
+                shift += 1;
+            }
+            raw.saturating_sub(shift)
+        };
+        self.anchors
+            .iter()
+            .map(|(_, _, r)| offset(r.start)..offset(r.end))
+            .collect()
+    }
+
     pub(super) fn target(&self, row: u32) -> Option<&CanvasMatch> {
         let i = self.anchors.partition_point(|(start, ..)| *start <= row);
         i.checked_sub(1).map(|k| &self.anchors[k].1)

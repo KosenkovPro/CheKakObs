@@ -31,6 +31,17 @@ pub(in crate::bases) struct Panel {
     error: Option<String>,
 }
 
+impl Panel {
+    pub(in crate::bases) fn has_draft(&self) -> bool {
+        self.draft.is_some()
+            || self.layout.is_some()
+            || self.filters.is_some()
+            || self.width.is_some()
+            || self.view_draft.is_some()
+            || self.review.is_some()
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ViewForm {
     New(Option<&'static str>),
@@ -322,6 +333,49 @@ impl Desk {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
+    pub(in crate::bases) fn preview_embedded_move(
+        &mut self,
+        at: Location,
+        generation: &Weak<()>,
+        order: Vec<String>,
+        from: usize,
+        to: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.embedded_settings(at, generation, None, w, cx);
+        for action in [Action::OpenLayout(false), Action::ReviewLayout] {
+            let Some(panel) = self
+                .panel_mut(at, generation)
+                .and_then(|v| v.summary.as_mut())
+                .filter(|p| p.at == at && p.error.is_none())
+            else {
+                return;
+            };
+            if matches!(action, Action::ReviewLayout) {
+                let Some(layout) = panel.layout.as_mut() else {
+                    return;
+                };
+                let keys = &mut layout.columns.order;
+                if *keys != order || from >= keys.len() || to >= keys.len() {
+                    return;
+                }
+                let key = keys.remove(from);
+                keys.insert(to, key);
+            }
+            let stage = Arc::downgrade(&panel.stage);
+            self.summary_action(at, generation, &stage, action, w, cx);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(in crate::bases) fn finish_embedded_width(
         &mut self,
         at: Location,
@@ -910,7 +964,10 @@ impl Desk {
                                     if let Some(links) = links {
                                         report.push_str("\n\n");
                                         report.push_str(&links.summary_in(lang));
-                                        report.push_str(lang.text("\nСсылки не будут переписаны.", "\nLinks will stay unchanged."));
+                                        report.push_str(lang.text(
+                                            "\nСсылки не будут переписаны.",
+                                            "\nLinks will stay unchanged.",
+                                        ));
                                     }
                                     if let Some(path) = sample.as_ref().and_then(|s| s.image()) {
                                         let mut paths = vec![path.to_owned()];

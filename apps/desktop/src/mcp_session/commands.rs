@@ -13,6 +13,11 @@ pub(crate) fn resolve_command(
     view: hotkeys::CommandView,
     available: impl Fn(&Cmd) -> bool,
 ) -> Result<Cmd, &'static str> {
+    if args.get("ribbonToken").is_some()
+        && (args.get("view").is_some() || args.get("workspaceToken").is_some())
+    {
+        return Err("Ribbon buttons belong to the main window. Omit view and workspaceToken");
+    }
     let id = args["id"].as_str().ok_or("Missing command ID")?;
     let cmd = if let Some(c) = hotkeys::COMMANDS.iter().find(|c| c.id == id) {
         if args.get("workspaceToken").is_some() {
@@ -60,25 +65,22 @@ pub(crate) fn command_page(
             .filter(&available)
             .collect::<Vec<_>>()
     } else {
-        hotkeys::palette_rows(
-            prefs,
-            lang,
-            include.then_some(&desk.layouts),
-            view,
-            raw,
-            |cmd| !matches!(cmd, Cmd::Extension(..)) && available(cmd),
-        )
+        hotkeys::palette_rows(prefs, lang, &desk.layouts, include, view, raw, |cmd| {
+            !matches!(cmd, Cmd::Extension(..)) && available(cmd)
+        })
         .into_iter()
         .map(|(_, cmd)| cmd)
         .collect()
     };
+    let conflicts = hotkeys::conflicts(prefs, &desk.layouts);
     let entries = rows.iter().skip(offset).take(limit).map(|cmd| {
         if let Cmd::LoadLayout(name) = cmd {
             let id = hotkeys::layout_command_id(&desk.layouts,name);
             let keys = desk.layouts.shortcuts.get(name).map(Vec::as_slice).unwrap_or_default();
-            return json!({"id":id, "workspaceName":name, "workspaceToken":workspace_token(desk,name),
+            return json!({"id":id, "module":cmd.owner_module(prefs).map(|m|m.setting()), "workspaceName":name, "workspaceToken":workspace_token(desk,name),
                 "title":format!("{} «{name}»",lang.text("Раскладка · Открыть","Open workspace")),
                 "keys":keys,"displayKeys":hotkeys::display_keys(keys),
+                "conflictKeys":keys.iter().filter(|k|conflicts.contains(k.as_str())).collect::<Vec<_>>(),
                 "pinIndex":prefs.pinned_commands.iter().position(|key|key==&id),
                 "recentIndex":prefs.recent_commands.iter().position(|key|key==&id),
                 "customized":desk.layouts.shortcuts.contains_key(name)});
@@ -87,9 +89,15 @@ pub(crate) fn command_page(
         let keys = c.keys(prefs);
         let mut item = json!({"id":c.id,"title":c.view_title(lang, view),"keys":keys,
             "displayKeys":hotkeys::display_keys(&keys),
+            "conflictKeys":keys.iter().copied().filter(|k|conflicts.contains(k)).collect::<Vec<_>>(),
             "pinIndex":prefs.pinned_commands.iter().position(|id| id == c.id),
             "recentIndex":prefs.recent_commands.iter().position(|id| id == c.id),
             "customized":prefs.hotkeys.contains_key(c.id)});
+        item["module"] = json!(cmd.owner_module(prefs).map(|m|m.setting()));
+        item["importIds"] = json!(hotkeys::import::import_ids(c.id));
+        if matches!(cmd, Cmd::Store) {
+            item["externalUrl"] = json!(crate::STORE_URL);
+        }
         if let Some(action) = view.next(c.id) {
             item["nextAction"] = json!(action);
         }

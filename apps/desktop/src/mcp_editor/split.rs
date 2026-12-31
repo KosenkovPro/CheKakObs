@@ -12,10 +12,30 @@ pub(super) enum BufferView {
         editor: EntityId,
         linked: bool,
         active_origin: bool,
+        opposite_corner: bool,
+        selection_epoch: u64,
     },
 }
 
 impl Desk {
+    pub(super) fn table_media_for(
+        &self,
+        tab: &Tab,
+        editor: &Entity<EditorState>,
+        target: Option<PaneTarget>,
+    ) -> Option<std::rc::Rc<live_media::Media>> {
+        if let Some(pane) = target
+            .and_then(|p| p.pane(self))
+            .filter(|p| p.mirror == *editor)
+        {
+            Some(pane.live.1.clone())
+        } else if editor != &tab.e {
+            self.mirror_for(editor).and_then(|link| link.table_media())
+        } else {
+            Some(tab.live.1.clone())
+        }
+    }
+
     pub(crate) fn split_edit_available(&self, tab: &Tab, cx: &App) -> bool {
         !self.mcp_dialog_open()
             && !self.jump_busy(cx)
@@ -30,6 +50,10 @@ impl Desk {
                 .is_some_and(|p| p.contains(tab.e.entity_id()))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep layout inputs separate from the state of the rendered view"
+    )]
     pub(super) fn activation_options(
         &self,
         reply: &mut Value,
@@ -53,8 +77,16 @@ impl Desk {
                 tab.live.in_cell(state),
                 callouts.is_some(),
                 self.history_pairs(tab, cx),
+                &self.workspace,
             )
-            .map(|(title, ids)| json!({"title":title,"ids":ids}))
+            .map(|(title, ids)| {
+                let ids = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !matches!(*id, "undo-selection" | "redo-selection"))
+                    .collect::<Vec<_>>();
+                json!({"title":title,"ids":ids})
+            })
             .collect();
             reply["activationMenu"] = Value::Array(menu);
             reply["callouts"] = json!(callouts);
@@ -67,6 +99,10 @@ impl Desk {
             && !self.v.changed(&tab.n.path, &tab.n.rev)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     fn prepare_activation(
         &self,
         target: PaneTarget,
@@ -92,6 +128,7 @@ impl Desk {
                             | "cut"
                             | "clear"
                             | "paste"
+                            | "pasteText"
                             | "pasteHtml"
                             | "moveRow"
                             | "moveColumn"
@@ -120,12 +157,19 @@ impl Desk {
         )?;
         if name == "desktop_editor_command" {
             let state = editor.read(cx);
+            if matches!(
+                args["id"].as_str(),
+                Some("undo-selection" | "redo-selection")
+            ) {
+                return Err("Selection history belongs to this view. Omit activate");
+            }
             if !editor_menu::groups(
                 self.appearance.language,
                 state,
                 tab.live.in_cell(state),
                 editor_menu::callouts(state).is_some(),
                 self.history_pairs(tab, cx),
+                &self.workspace,
             )
             .any(|(_, ids)| ids.iter().any(|id| args["id"] == *id))
             {
@@ -138,7 +182,15 @@ impl Desk {
             after: BufferView::After {
                 editor: editor.entity_id(),
                 linked: transfer,
+                selection_epoch: editor.read(cx).selection_epoch(),
                 active_origin: target == PaneTarget::Active,
+                opposite_corner: name == "desktop_table_control"
+                    && self
+                        .table_media_for(tab, editor, Some(target))
+                        .is_some_and(|media| {
+                            let state = editor.read(cx);
+                            media.table_anchor.right(state) != state.is_selection_reversed()
+                        }),
             },
         })
     }
@@ -232,6 +284,10 @@ impl Desk {
 
     // edit_linked borrows the owner through the main window. Neither the
     // popout nor Desk can be held across the other entity's update.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn edit_window_link(
         owner: &WeakEntity<Desk>,
         id: EntityId,

@@ -2,7 +2,7 @@ use super::*;
 use vault::board::Geometry;
 
 impl Desk {
-    fn end_nudge(&mut self, review: bool, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn end_nudge(&mut self, review: bool, w: &mut Window, cx: &mut Context<Self>) {
         let Some(v) = self.board.as_mut().filter(|v| v.nudge_preview().is_some()) else {
             return;
         };

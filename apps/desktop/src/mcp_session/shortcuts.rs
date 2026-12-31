@@ -1,32 +1,55 @@
 use super::*;
 use hotkeys::{Binding, Change};
 
-fn describe(binding: &Binding, title: String, keys: &[&str], custom: bool) -> Value {
-    let (kind, id, defaults) = match binding {
-        Binding::Command(cmd) => ("command", cmd.id, cmd.defaults),
-        Binding::Layout(name) => ("layout", name.as_str(), &[][..]),
+fn describe(d: &Desk, binding: &Binding, title: String, keys: &[&str], custom: bool) -> Value {
+    let (kind, id) = binding.identity();
+    let defaults = if let Binding::Command(c) = binding {
+        c.defaults
+    } else {
+        &[][..]
     };
-    let token = digest_hex(&json!([kind, id, keys, custom, defaults]).to_string());
-    json!({"kind":kind,"id":id,"title":title,"keys":keys,"displayKeys":keys.iter().map(|key|hotkeys::display_chord(key)).collect::<Vec<_>>(),"custom":custom,"defaults":defaults,"token":token})
+    let Some(token) = binding.token(&d.workspace, keys, custom) else {
+        return Value::Null;
+    };
+    let module = binding.module(&d.workspace);
+    let review =
+        hotkeys::ResetReview::for_binding(binding, &d.workspace, &d.layouts, d.appearance.language);
+    let import_ids = if let Binding::Command(c) = binding {
+        hotkeys::import::import_ids(c.id)
+    } else {
+        Vec::new()
+    };
+    json!({"kind":kind,"id":id,"importIds":import_ids,"title":title,
+        "editable":binding.editable(&d.workspace),"resetReview":review.as_ref().map(hotkeys::ResetReview::snapshot),
+        "module":module.map(|m|m.setting()),"moduleDisabled":module.is_some_and(|m|!m.active(&d.workspace)),"keys":keys,"displayKeys":keys.iter().map(|key|hotkeys::display_chord(key)).collect::<Vec<_>>(),"custom":custom,"defaults":defaults,
+        "displayDefaults":defaults.iter().map(|key|hotkeys::display_chord(key)).collect::<Vec<_>>(),"token":token})
 }
 
 pub(super) fn page(d: &Desk, args: &Value, offset: usize, limit: usize) -> Reply {
-    let query = args["filter"].as_str().unwrap_or("").to_lowercase();
+    let query = args["filter"].as_str().unwrap_or("").trim().to_lowercase();
+    let conflicts = hotkeys::conflicts(&d.workspace, &d.layouts);
     let matches = hotkeys::shortcut_rows(&d.layouts, &d.workspace, d.appearance.language)
-        .filter(|(_, _, keys, custom)| {
-            let category = match args["category"].as_str() {
-                Some("assigned") => !keys.is_empty(),
-                Some("unassigned") => keys.is_empty(),
-                Some("custom") => *custom,
-                _ => true,
-            };
-            category && args["chord"].as_str().is_none_or(|key| keys.contains(&key))
+        .filter(|(binding, _, keys, custom)| {
+            hotkeys::shortcut_in_scope(
+                binding
+                    .module(&d.workspace)
+                    .is_some_and(|m| !m.active(&d.workspace)),
+                args["category"].as_str().unwrap_or("all"),
+                args["chord"].as_str(),
+                keys,
+                *custom,
+                &conflicts,
+            )
         })
         .filter(|(binding, title, keys, _)| {
-            query.is_empty()
-                || title.to_lowercase().contains(&query)
-                || matches!(binding,Binding::Command(cmd) if cmd.id.to_lowercase().contains(&query) || cmd.title_in(d.appearance.language.other()).to_lowercase().contains(&query))
-                || keys.iter().any(|key| key.to_lowercase().contains(&query))
+            hotkeys::shortcut_matches(
+                &d.workspace,
+                binding,
+                title,
+                keys,
+                d.appearance.language,
+                &query,
+            )
         })
         .collect::<Vec<_>>();
     let total = matches.len();
@@ -38,13 +61,26 @@ pub(super) fn page(d: &Desk, args: &Value, offset: usize, limit: usize) -> Reply
             .into_iter()
             .skip(offset)
             .take(limit)
-            .map(|(binding, title, keys, custom)| describe(&binding, title, &keys, custom)),
+            .map(|(binding, title, keys, custom)| {
+                let mut row = describe(d, &binding, title, &keys, custom);
+                if row.is_object() {
+                    row["conflictKeys"] = json!(
+                        keys.iter()
+                            .copied()
+                            .filter(|key| conflicts.contains(key))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                row
+            }),
     )?;
     let chord_info = args["chord"].as_str().map(|key| {
         let state = hotkeys::usage(&d.workspace, &d.layouts, key);
         json!({"key":key,"display":hotkeys::display_chord(key),"state":state})
     });
-    Ok(json!({"items":items,"total":total,"nextOffset":next,"chordInfo":chord_info}))
+    Ok(
+        json!({"items":items,"total":total,"nextOffset":next,"chordInfo":chord_info,"conflictCount":conflicts.len()}),
+    )
 }
 
 pub(super) fn apply(d: &mut Desk, args: &Value, cx: &mut Context<Desk>) -> Reply {
@@ -56,16 +92,33 @@ pub(super) fn apply(d: &mut Desk, args: &Value, cx: &mut Context<Desk>) -> Reply
         return Err("Resolve the current dialog or pending operation first");
     }
     let transfer = args["operation"] == "transfer";
+    let reassign = args["operation"] == "resetTransfer";
+    if reassign {
+        if args["reviewed"] != true
+            || !args["resetToken"].is_string()
+            || args.get("chord").is_some()
+        {
+            return Err(
+                "Review the default hotkeys and all owners, then supply resetToken and reviewed=true without chord",
+            );
+        }
+    } else if args.get("resetToken").is_some() || args.get("reviewed").is_some() {
+        return Err("Supply resetToken and reviewed only for resetTransfer");
+    }
+    let token = args["token"].as_str().ok_or("Expected binding token")?;
     if transfer != args.get("sourceToken").is_some() {
         return Err("Supply sourceToken only for transfer");
     }
     let (binding, change) = {
         let (binding, _, keys, _) =
             hotkeys::shortcut_rows(&d.layouts, &d.workspace, d.appearance.language)
-                .find(|(binding, title, keys, custom)| {
-                    describe(binding, title.clone(), keys, *custom)["token"] == args["token"]
+                .find(|(binding, _, keys, custom)| {
+                    binding.token(&d.workspace, keys, *custom).as_deref() == Some(token)
                 })
                 .ok_or("Unknown or changed binding. Read desktop_shortcuts again.")?;
+        if !binding.editable(&d.workspace) {
+            return Err("Enable Workspaces before changing its hotkeys");
+        }
         let change = match (args["operation"].as_str(), args["chord"].as_str()) {
             (Some("add" | "transfer"), Some(text)) => {
                 Change::Add(hotkeys::parse_chord(text).ok_or(
@@ -74,23 +127,26 @@ pub(super) fn apply(d: &mut Desk, args: &Value, cx: &mut Context<Desk>) -> Reply
             }
             (Some("remove"), Some(text)) if keys.contains(&text) => Change::Remove(text.into()),
             (Some("remove"), Some(_)) => return Err("Chord not assigned"),
-            (Some("reset"), None) => Change::Reset,
+            (Some("reset" | "resetTransfer"), None) if args.get("chord").is_none() => Change::Reset,
             _ => return Err("Specify chord only for add, transfer or remove"),
         };
         (binding, change)
     };
-    if transfer {
+    if reassign {
+        d.reassign_defaults(
+            &binding,
+            args["resetToken"].as_str().unwrap_or_default(),
+            cx,
+        )
+        .map_err(|_| "Reset rejected. Refresh desktop_shortcuts and review the current owners.")?;
+    } else if transfer {
         let Change::Add(chord) = change else {
             return Err("Specify chord");
         };
         let plan = d.shortcut_transfer(&binding, &chord).ok_or(
-            "Transfer requires a single different owner of the same kind and an assignable chord",
+            "Transfer requires a single different owner in the same settings file and an assignable chord",
         )?;
-        let source = hotkeys::shortcut_rows(&d.layouts, &d.workspace, d.appearance.language)
-            .find(|(b, _, _, _)| b == &plan.source)
-            .map(|(b, t, k, c)| describe(&b, t, &k, c))
-            .ok_or("Shortcut owner unavailable")?;
-        if source["token"] != args["sourceToken"] {
+        if plan.source_token != args["sourceToken"] || plan.target_token != args["token"] {
             return Err("Shortcut owner changed. Refresh desktop_shortcuts.");
         }
         d.transfer_shortcut(&plan, cx)
@@ -104,7 +160,7 @@ pub(super) fn apply(d: &mut Desk, args: &Value, cx: &mut Context<Desk>) -> Reply
         hotkeys::shortcut_rows(&d.layouts, &d.workspace, d.appearance.language)
             .find(|(b, _, _, _)| b == &binding)
             .ok_or("Binding no longer visible. Refresh desktop_shortcuts.")?;
-    Ok(describe(&binding, title, &keys, custom))
+    Ok(describe(d, &binding, title, &keys, custom))
 }
 
 pub(super) fn import(
@@ -132,7 +188,45 @@ pub(super) fn import(
     } else {
         None
     };
-    let plan = hotkeys::import::Plan::build(d, source, merge, only.as_ref())?;
+    let mut mappings = std::collections::BTreeMap::new();
+    if let Some(raw) = args.get("mappings") {
+        let pairs = raw
+            .as_array()
+            .filter(|v| v.len() <= 512)
+            .ok_or("Expected up to 512 mappings")?;
+        for entry in pairs {
+            if entry.as_object().is_none_or(|obj| obj.len() != 2) {
+                return Err("Expected sourceId and command");
+            }
+            let id = entry["sourceId"].as_str().ok_or("Expected sourceId")?;
+            let command = entry["command"].as_str().ok_or("Expected command")?;
+            if mappings.insert(id.to_owned(), command.to_owned()).is_some() {
+                return Err("Duplicate mapping");
+            }
+        }
+    }
+    let mut omitted = std::collections::BTreeMap::new();
+    if let Some(raw) = args.get("omit") {
+        for entry in raw
+            .as_array()
+            .filter(|v| v.len() <= 2048)
+            .ok_or("Expected up to 2048 omissions")?
+        {
+            if entry.as_object().is_none_or(|obj| obj.len() != 2) {
+                return Err("Expected sourceId and chord");
+            }
+            let id = entry["sourceId"].as_str().ok_or("Expected sourceId")?;
+            let chord = entry["chord"].as_str().ok_or("Expected chord")?;
+            if !omitted
+                .entry(id.to_owned())
+                .or_insert_with(std::collections::BTreeSet::new)
+                .insert(chord.to_owned())
+            {
+                return Err("Duplicate shortcut omission");
+            }
+        }
+    }
+    let plan = hotkeys::import::Plan::mapped(d, source, merge, only.as_ref(), &mappings, &omitted)?;
     if name == "desktop_import_shortcuts" {
         if args["reviewed"] != true || args["token"] != plan.token {
             return Err("Review the current desktop_preview_shortcuts plan first");
@@ -149,21 +243,12 @@ pub(super) fn import(
     {
         return Err("Refresh the shortcut preview");
     }
-    let rows=plan.rows.iter().skip(offset).take(limit).map(|r|{
-        let conflicts=r.conflicts.iter().map(|c|{
-            let (kind,id)=match &c.owner{
-                Binding::Command(cmd)=>("command",cmd.id),
-                Binding::Layout(name)=>("layout",name.as_str()),
-            };
-            json!({"chord":c.chord,"kind":kind,"id":id,"proposed":c.proposed})
-        }).collect::<Vec<_>>();
-        let supported=matches!(r.status,"change"|"unchanged"|"conflict"|"excluded");
-        json!({
-            "sourceId":r.source,"command":r.command.map(|c|c.id),"title":r.command.map(|c|c.title_in(d.appearance.language)),
-            "selectable":supported,"selected":plan.selected.contains(&r.source),"conflicts":conflicts,
-            "status":r.status,"before":r.before,"after":supported.then_some(&r.after)
-        })
-    });
+    let rows = plan
+        .rows
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|r| plan.describe_row(r, d));
     let (items, next) = record_page(args, offset, total, rows)?;
     Ok(
         json!({"token":plan.token,"changes":plan.count(),"mode":if merge{"merge"}else{"replace"},"selectedCount":plan.selected.len(),"conflictCount":plan.conflict_count(),"clearedCount":plan.cleared_count(),"total":total,"nextOffset":next,"items":items}),

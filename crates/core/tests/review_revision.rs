@@ -37,3 +37,66 @@ fn review_rechecks_returned_path_before_rescan_without_granting_write_access() {
         previous = current;
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn external_update_waits_for_the_writer_before_installing_a_revision() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let name = "External.md";
+    let path = tmp.path().join(name);
+    fs::write(&path, "original").unwrap();
+    let v = Vault::open(tmp.path()).unwrap();
+    let original = v.read(name).unwrap();
+    let mut writer = fs::File::create(&path).unwrap();
+    writer.write_all(b"part").unwrap();
+    assert!(v.read_if_changed(name, &original.rev).is_err());
+    let (stamp, pending) = v.review_source(name);
+    assert!(stamp.is_err() && pending.is_err());
+    assert!(!v.review_is_current(name, None, &stamp));
+    writer.write_all(b" two\r\n").unwrap();
+    drop(writer);
+    let next = v.read_if_changed(name, &original.rev).unwrap().unwrap();
+    assert_eq!(next.text, "part two\n");
+    assert_eq!(v.review_revision(name).unwrap(), next.rev);
+    assert!(v.read_if_changed(name, &next.rev).unwrap().is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn reconnect_rejects_live_writers_and_pins_the_destination_until_adoption() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = "Before.md";
+    let new = "After.md";
+    let source = tmp.path().join(old);
+    let target = tmp.path().join(new);
+    let raw = "\u{feff}original\r\n";
+    fs::write(&source, raw).unwrap();
+    let before = Vault::open(tmp.path()).unwrap();
+    let base = before.read(old).unwrap();
+    fs::rename(&source, &target).unwrap();
+    let v = before.rescan(&[old.into()]).unwrap().unwrap();
+    let revision = v.review_revision(new).unwrap();
+    let writer = fs::File::options().write(true).open(&target).unwrap();
+    assert!(v.reconnect_candidates(&base, None, 1, || false).is_empty());
+    assert!(!v.review_is_current(old, Some(new), &Ok(revision.clone())));
+    for dirty in [false, true] {
+        assert!(v.hold_reconnect(&base, new, &revision, dirty).is_err());
+    }
+    drop(writer);
+    assert_eq!(
+        v.reconnect_candidates(&base, None, 1, || false),
+        vec![(new.to_owned(), revision.clone())]
+    );
+    for dirty in [false, true] {
+        let (note, pin) = v.hold_reconnect(&base, new, &revision, dirty).unwrap();
+        assert_eq!(note.path, new);
+        assert_eq!(note.encoded(&note.text).unwrap(), raw);
+        assert!(fs::File::options().write(true).open(&target).is_err());
+        assert!(fs::rename(&target, &source).is_err());
+        drop(pin);
+    }
+    fs::write(&source, raw).unwrap();
+    assert!(v.hold_reconnect(&base, new, &revision, true).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), raw);
+}

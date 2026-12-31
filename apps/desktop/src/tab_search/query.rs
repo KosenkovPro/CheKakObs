@@ -91,6 +91,7 @@ pub(crate) struct TabQuery {
     types: BTreeSet<&'static str>,
     group: Option<usize>,
     window: Option<usize>,
+    file: Option<String>,
     folder: Option<String>,
     text: String,
 }
@@ -120,6 +121,9 @@ impl TabQuery {
                 .filter(|n| *n > 0)
             {
                 query.window = Some(number);
+            } else if let Some((file, tail)) = vault::quick::file_prefix(input) {
+                query.file = Some(file);
+                rest = tail;
             } else if let Some((folder, tail)) = vault::quick::folder_prefix(input) {
                 query.folder = Some(folder);
                 rest = tail;
@@ -154,6 +158,10 @@ impl TabQuery {
             .iter()
             .zip(states)
             .any(|(required, actual)| *required && !actual)
+            || self
+                .file
+                .as_deref()
+                .is_some_and(|path| hit.document_path() != Some(path))
             || self.group.is_some_and(|n| Some(n) != hit.group_number)
             || self.window.is_some_and(|n| Some(n) != hit.window_number)
             || !self.types.is_empty() && !self.types.contains(hit.document_type())
@@ -189,8 +197,36 @@ impl TabQuery {
         if let Some(folder) = &self.folder {
             query.push_str(&vault::quick::folder_filter(folder));
         }
+        if let Some(file) = &self.file {
+            query.push_str(&format!("file:\"{}\" ", file.replace('"', "\"\"")));
+        }
         query.push_str(&self.text);
         query
+    }
+
+    pub(crate) fn can_filter_file(path: &str) -> bool {
+        // file:"…" plus a space, with each embedded quote doubled.
+        if path.is_empty() || path.starts_with('/') || path.ends_with('/') {
+            return false;
+        }
+        let mut length = 8;
+        for ch in path.chars() {
+            length += 1 + usize::from(ch == '"');
+            if length > 4096 || ch == '\\' || ch.is_control() {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn exact_file(path: &str) -> Option<String> {
+        Self::can_filter_file(path).then(|| {
+            Self {
+                file: Some(path.to_owned()),
+                ..Self::default()
+            }
+            .render()
+        })
     }
 
     fn for_window(&self, n: usize) -> Self {
@@ -208,6 +244,7 @@ impl TabQuery {
 
     pub(super) fn in_folder_of(&self, hit: &Hit) -> Option<String> {
         let mut next = self.clone();
+        next.file = None;
         next.folder = Some(hit.containing_folder()?.to_owned());
         let query = next.render();
         (query.chars().count() <= 4096).then_some(query)
@@ -222,7 +259,8 @@ impl TabQuery {
         selected: Option<&Hit>,
     ) -> Vec<(String, bool, String)> {
         let mut buttons = Vec::new();
-        if self.folder.is_some()
+        if self.file.is_some()
+            || self.folder.is_some()
             || self.window.is_some()
             || self.group.is_some()
             || self.flags.iter().any(|flag| *flag)
@@ -259,6 +297,26 @@ impl TabQuery {
                 active,
                 next.render(),
             ));
+        }
+        if let Some(file) = &self.file {
+            let mut next = self.clone();
+            next.file = None;
+            buttons.push((
+                format!("{} /{file} ×", lang.text("Файл", "File")),
+                true,
+                next.render(),
+            ));
+        } else if let Some(path) = selected.and_then(Hit::document_path) {
+            let mut next = self.clone();
+            next.file = Some(path.to_owned());
+            let query = next.render();
+            if query.chars().count() <= 4096 && Self::can_filter_file(path) {
+                buttons.push((
+                    lang.text("Только этот файл", "Only this file").into(),
+                    false,
+                    query,
+                ));
+            }
         }
         if self.folder.is_some() {
             let mut next = self.clone();
@@ -318,5 +376,42 @@ impl TabQuery {
             ));
         }
         buttons
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grid::PaneTarget;
+
+    #[test]
+    fn file_filter_matches_only_exact_path_and_its_linked_views() {
+        let path = "Мой \"план\"/Ёлка.md";
+        let query = TabQuery::exact_file(path).unwrap();
+        let filter = TabQuery::parse(&query).normalized();
+        assert_eq!(filter.render(), query);
+        let place = Place::Main(PaneTarget::Active);
+        let note = |file: &str| Hit::new(place, Pick::Note(file.into()), file, "Main");
+        assert!(filter.matches(&note(path)));
+        assert!(!filter.matches(&note("Копия/Ёлка.md")));
+        assert!(!filter.matches(&note("Мой \"план\"/Елка.md")));
+        let mut linked = Hit::new(place, Pick::Blank(1), path, "Linked");
+        assert!(!filter.matches(&linked));
+        linked.linked_path = Some(path.to_owned());
+        let only_linked = TabQuery::parse(&format!("is:linked {query}"));
+        assert!(only_linked.matches(&linked));
+        assert!(!only_linked.matches(&note(path)));
+        assert!(TabQuery::exact_file("bad\nname.md").is_none());
+        assert_eq!(
+            TabQuery::exact_file(&"ё".repeat(4088))
+                .unwrap()
+                .chars()
+                .count(),
+            4096
+        );
+        assert!(!TabQuery::can_filter_file(&format!(
+            "{}\"",
+            "ё".repeat(4087)
+        )));
     }
 }

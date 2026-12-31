@@ -7,6 +7,41 @@ const RAW: &str = r#"{"custom":{"text":"A\r\nB","x":[true,null,1.00]},
 "edges":[{"id":"e","fromNode":"a","toNode":"b","future":1e5}]}"#;
 
 #[test]
+fn paste_counts_copied_fields_and_keeps_raw_json_until_reviewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(PATH);
+    fs::write(&file, RAW).unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let board = v.board(PATH).unwrap();
+    let member = format!(r#""plugin"  : [1.00, "{}"]"#, "📝".repeat(1500));
+    let clip = format!(
+        r#"{{"nodes":[{{"id":"src","type":"text","text":"x","x":0,"y":0,"width":200,"height":120,{member}}}],"edges":[]}}"#
+    );
+    let plan = v
+        .plan_canvas_paste(PATH, board.file_revision(), &clip, 600, 400)
+        .unwrap();
+    assert_eq!(plan.preserved_fields(), 3);
+    assert_eq!(plan.copied_fields(), 1);
+    assert_eq!(plan.removed_fields(), 0);
+    let mut copy = String::new();
+    for page in 0..plan.field_pages() {
+        for (index, action, start, part, more) in plan.field_page(page) {
+            if action == "copied" {
+                assert_eq!(index, 3);
+                assert_eq!(start, copy.len());
+                copy.push_str(part);
+                assert_eq!(more, copy.len() < plan.fields()[index].len());
+            }
+        }
+    }
+    assert!(copy.ends_with(&member));
+    assert!(v.apply_card(&plan, false).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), RAW);
+    v.apply_card(&plan, true).unwrap();
+    assert!(fs::read_to_string(&file).unwrap().contains(&member));
+}
+
+#[test]
 fn edit_one_token_with_bom_crlf_and_unknown_fields() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(PATH);
@@ -375,6 +410,9 @@ fn deletion_removes_incident_edges_once_and_keeps_unrelated_bytes() {
     let plan = v.plan_remove_object(&remove).unwrap();
     assert_eq!(plan.token().matches("edges[").count(), 4);
     assert_eq!(plan.fields().len(), 9);
+    assert_eq!(plan.removed_fields(), 5);
+    assert_eq!(plan.preserved_fields(), 4);
+    assert_eq!(plan.copied_fields(), 0);
     assert!(v.apply_card(&plan, false).is_err());
     fs::write(&file, format!("{raw} ")).unwrap();
     assert!(v.apply_card(&plan, true).is_err());

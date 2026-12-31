@@ -1,4 +1,5 @@
 use super::Vars;
+use color::{AlphaColor, ColorSpaceTag, DynamicColor, HueDirection, Srgb};
 
 type Result<T> = std::result::Result<T, &'static str>;
 const INVALID: &str = "unsupportedColor";
@@ -12,9 +13,9 @@ pub(super) fn expanded(key: &str, vars: &Vars) -> Result<String> {
     Ok(expanded)
 }
 
-pub(super) fn resolve(key: &str, vars: &Vars) -> Result<u32> {
+pub(super) fn resolve(key: &str, vars: &Vars, dark: bool) -> Result<u32> {
     let expanded = expanded(key, vars)?;
-    let color = parse(expanded.trim(), 0).or_else(|error| {
+    let color = parse(expanded.trim(), 0, dark).or_else(|error| {
         if key == "--callout-color" || super::callouts::allowed(key) {
             channels(expanded.trim(), false)
         } else {
@@ -27,7 +28,7 @@ pub(super) fn resolve(key: &str, vars: &Vars) -> Result<u32> {
 }
 
 // Delimiters inside a nested function belong to that function.
-fn split(s: &str, delimiter: char) -> Option<(&str, &str)> {
+pub(super) fn split(s: &str, delimiter: char) -> Option<(&str, &str)> {
     let mut level = 0usize;
     for (i, c) in s.char_indices() {
         if level == 0 && c == delimiter {
@@ -163,7 +164,7 @@ fn channels(body: &str, hsl: bool) -> Result<Color> {
     Ok([component(0.), component(8.), component(4.), a])
 }
 
-fn stop(text: &str, depth: usize) -> Result<(Color, Option<f64>)> {
+fn stop(text: &str, depth: usize, dark: bool) -> Result<(Color, Option<f64>)> {
     let text = text.trim();
     if let Some(weighted) = text.strip_suffix('%') {
         let (color, p) = weighted.rsplit_once(char::is_whitespace).ok_or(INVALID)?;
@@ -171,20 +172,61 @@ fn stop(text: &str, depth: usize) -> Result<(Color, Option<f64>)> {
         if !(0. ..=1.).contains(&w) {
             return Err(INVALID);
         }
-        Ok((parse(color.trim(), depth)?, Some(w)))
+        Ok((parse(color.trim(), depth, dark)?, Some(w)))
     } else {
-        Ok((parse(text, depth)?, None))
+        Ok((parse(text, depth, dark)?, None))
     }
 }
 
-fn mix(body: &str, depth: usize) -> Result<Color> {
-    let (space, stops) = split(body, ',').ok_or(INVALID)?;
-    if !space.split_ascii_whitespace().eq(["in", "srgb"]) {
+// Keep wide-gamut components until the final conversion to the stored
+// eight-bit palette. Reject overflow instead of silently turning it black.
+fn srgb(value: DynamicColor) -> Result<Color> {
+    let mut rgba = value.to_alpha_color::<Srgb>().components.map(f64::from);
+    if !rgba.iter().all(|v| v.is_finite()) {
         return Err(INVALID);
     }
+    rgba[3] = rgba[3].clamp(0., 1.);
+    Ok(rgba)
+}
+
+fn interpolation(space: &str) -> Result<(ColorSpaceTag, HueDirection)> {
+    let lower = space.to_ascii_lowercase();
+    let mut parts = lower.split_ascii_whitespace();
+    if parts.next() != Some("in") {
+        return Err(INVALID);
+    }
+    let tag = match parts.next().ok_or(INVALID)? {
+        "hsl" => ColorSpaceTag::Hsl,
+        "hwb" => ColorSpaceTag::Hwb,
+        name => name.parse().map_err(|_| INVALID)?,
+    };
+    let Some(method) = parts.next() else {
+        return Ok((tag, HueDirection::Shorter));
+    };
+    if !matches!(
+        tag,
+        ColorSpaceTag::Hsl | ColorSpaceTag::Hwb | ColorSpaceTag::Oklch | ColorSpaceTag::Lch
+    ) || parts.next() != Some("hue")
+        || parts.next().is_some()
+    {
+        return Err(INVALID);
+    }
+    let direction = match method {
+        "shorter" => HueDirection::Shorter,
+        "longer" => HueDirection::Longer,
+        "increasing" => HueDirection::Increasing,
+        "decreasing" => HueDirection::Decreasing,
+        _ => return Err(INVALID),
+    };
+    Ok((tag, direction))
+}
+
+fn mix(body: &str, depth: usize, dark: bool) -> Result<Color> {
+    let (space, stops) = split(body, ',').ok_or(INVALID)?;
+    let (space, direction) = interpolation(space)?;
     let (first, second) = split(stops, ',').ok_or(INVALID)?;
-    let (a, p) = stop(first, depth)?;
-    let (b, q) = stop(second, depth)?;
+    let (a, p) = stop(first, depth, dark)?;
+    let (b, q) = stop(second, depth, dark)?;
     let p = p.unwrap_or_else(|| 1. - q.unwrap_or(0.5));
     let q = q.unwrap_or(1. - p);
     if p + q == 0. {
@@ -194,16 +236,28 @@ fn mix(body: &str, depth: usize) -> Result<Color> {
     if x + y == 0. {
         return Ok([0.; 4]);
     }
+    if space != ColorSpaceTag::Srgb {
+        let dynamic =
+            |v: Color| DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new(v.map(|n| n as f32)));
+        let interpolated = dynamic(a)
+            .interpolate(dynamic(b), space, direction)
+            .eval((q / (p + q)) as f32);
+        let mut result = srgb(interpolated)?;
+        result[3] = (x + y) / (p + q).max(1.);
+        return Ok(result);
+    }
     let blend = |i: usize| (x * a[i] + y * b[i]) / (x + y);
     Ok([blend(0), blend(1), blend(2), (x + y) / (p + q).max(1.)])
 }
 
-pub(super) fn literal(text: &str) -> Option<u32> {
-    let c = parse(text, 0).ok()?;
-    Some(u32::from_be_bytes(c.map(|v| (v.clamp(0., 1.) * 255.).round() as u8)))
+pub(super) fn literal(text: &str, dark: bool) -> Option<u32> {
+    let color = parse(text, 0, dark).ok()?;
+    Some(u32::from_be_bytes(
+        color.map(|c| (c.clamp(0., 1.) * 255.).round() as u8),
+    ))
 }
 
-fn parse(text: &str, depth: usize) -> Result<Color> {
+fn parse(text: &str, depth: usize, dark: bool) -> Result<Color> {
     if depth > 16 {
         return Err(LIMIT);
     }
@@ -215,7 +269,17 @@ fn parse(text: &str, depth: usize) -> Result<Color> {
         return match name.to_ascii_lowercase().as_str() {
             "rgb" | "rgba" => channels(body, false),
             "hsl" | "hsla" => channels(body, true),
-            "color-mix" => mix(body, depth + 1),
+            "color-mix" => mix(body, depth + 1, dark),
+            "light-dark" => {
+                let (day, night) = split(body, ',').ok_or(INVALID)?;
+                // Both arguments must be valid colors even if only one is used.
+                let a = parse(day.trim(), depth + 1, dark)?;
+                let b = parse(night.trim(), depth + 1, dark)?;
+                Ok(if dark { b } else { a })
+            }
+            "oklab" | "oklch" | "lab" | "lch" | "hwb" | "color" => {
+                srgb(color::parse_color(text).map_err(|_| INVALID)?)
+            }
             _ => Err(INVALID),
         };
     }

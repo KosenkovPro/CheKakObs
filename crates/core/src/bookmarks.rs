@@ -34,6 +34,7 @@ impl TryFrom<GraphState> for GraphBookmark {
         }
         state.active = true;
         state.tab_pinned = false;
+        state.panel_open = None;
         let key = serde_json::to_string(&state).map_err(err)?;
         Ok(Self {
             state: Box::new(state),
@@ -141,6 +142,79 @@ fn heading_row(text: &str, trail: &[String], occurrence: usize) -> Option<u32> {
 }
 
 impl Bookmark {
+    pub fn display_label(&self, lang: UiLanguage) -> String {
+        match self {
+            Bookmark::Link(url) => format!("↗  {url}"),
+            Bookmark::Graph(g) => {
+                let state = g.state();
+                let query = state.options.query.trim();
+                let name = if query.is_empty() {
+                    lang.text("Все заметки", "All notes")
+                } else {
+                    query
+                };
+                format!(
+                    "{} · {name} · {:.0}%",
+                    lang.text("Граф", "Graph"),
+                    state.zoom * 100.
+                )
+            }
+            Bookmark::Folder(path) => format!("▸  {path}"),
+            Bookmark::Search {
+                term,
+                case_sensitive,
+            } => format!("⌕  {}{term}", if *case_sensitive { "Aa · " } else { "" }),
+            Bookmark::Heading {
+                path,
+                trail,
+                occurrence,
+            } => format!(
+                "{}  # {}{}",
+                path.strip_suffix(".md").unwrap_or(path),
+                trail.join(" › "),
+                if *occurrence == 0 {
+                    String::new()
+                } else {
+                    format!(" ({})", occurrence.saturating_add(1))
+                }
+            ),
+            Bookmark::Block { path, id } => {
+                format!("{}  {id}", path.strip_suffix(".md").unwrap_or(path))
+            }
+        }
+    }
+
+    /// Both endpoints are inclusive, zero-based Markdown source rows.
+    pub fn covering_rows(
+        path: &str,
+        body: &str,
+        first: usize,
+        last: usize,
+        block: bool,
+    ) -> Result<Self> {
+        if first > last {
+            return Err("Недопустимый диапазон строк".into());
+        }
+        if block {
+            return Self::marked_block(path, body, first, last).ok_or_else(|| {
+                "Для выбранных строк нет блока с уникальным идентификатором ^id".into()
+            });
+        }
+        let headings = crate::outline(body);
+        let index = headings.partition_point(|h| h.row <= first);
+        // A selection spanning siblings belongs to their nearest common parent.
+        let heading = headings[..index]
+            .iter()
+            .rev()
+            .find(|h| last < h.end)
+            .ok_or("Нет общего раздела для выбранных строк")?;
+        let mark = Self::heading(path, body, heading.row)?;
+        if mark.row(body)? as usize != heading.row {
+            return Err("Неоднозначная ссылка на раздел".into());
+        }
+        Ok(mark)
+    }
+
     /// Reuse an existing block identifier without editing the note. A marker
     /// on a separate line must resolve back to the clicked source range.
     pub fn reading_target(path: &str, text: &str, row: u32) -> Result<Self> {
@@ -151,20 +225,28 @@ impl Bookmark {
             return Err("Строка находится в свойствах".into());
         }
         let line = row as usize;
-        // An item marker wins over a separate marker for the enclosing list.
-        if let Some(target) = references::block_targets(text, None)
-            .into_iter()
-            .filter(|t| t.marker == line || t.rows.contains(&line))
-            .min_by_key(|t| (t.marker != line, t.rows.len()))
-        {
-            return Ok(Self::Block {
-                path: path.to_owned(),
-                id: target.id.to_owned(),
-            });
+        if let Some(mark) = Self::marked_block(path, text, line, line) {
+            return Ok(mark);
         }
         Self::heading(path, text, row as usize)
             .map_err(|_| "У блока нет идентификатора и выше нет заголовка".to_owned())
     }
+    /// Inclusive source rows. An item wins over a containing list when it
+    /// covers the entire selection. A separate marker can itself be a hit.
+    pub(crate) fn marked_block(path: &str, text: &str, first: usize, last: usize) -> Option<Self> {
+        references::block_targets(text, None)
+            .into_iter()
+            .filter(|t| {
+                (first == last && first == t.marker)
+                    || (t.rows.contains(&first) && (t.rows.contains(&last) || last == t.marker))
+            })
+            .min_by_key(|t| (t.marker != first, t.rows.len()))
+            .map(|target| Self::Block {
+                path: path.to_owned(),
+                id: target.id.to_owned(),
+            })
+    }
+
     pub fn heading(path: &str, text: &str, row: usize) -> Result<Self> {
         let mut counts = std::collections::BTreeMap::new();
         let mut found = None;
@@ -284,6 +366,7 @@ mod tests {
     #[test]
     fn graph_and_link_bookmarks_are_validated() {
         let mut state = GraphState {
+            panel_open: None,
             tab_pinned: false,
             follow_note: false,
             follow_editor: None,
@@ -299,6 +382,7 @@ mod tests {
             zoom: 1.75,
             pan: [-14.5, 50.],
             arrows: true,
+            highlight: Default::default(),
             radius: 1.,
             thickness: 2.,
             fade: 1.,
@@ -310,6 +394,13 @@ mod tests {
             serde_json::from_value::<Bookmark>(json.clone()).unwrap(),
             mark
         );
+        assert!(json["Graph"].get("highlight").is_none());
+        let mut directed = state.clone();
+        directed.highlight = crate::GraphHighlight::Incoming;
+        let directed = Bookmark::Graph(directed.try_into().unwrap());
+        let saved = serde_json::to_value(&directed).unwrap();
+        assert_eq!(saved["Graph"]["highlight"], "incoming");
+        assert_eq!(serde_json::from_value::<Bookmark>(saved).unwrap(), directed);
         json["Graph"]["zoom"] = serde_json::json!(-1);
         assert!(serde_json::from_value::<Bookmark>(json).is_err());
         state.options.local = Some("Заметка.md".into());

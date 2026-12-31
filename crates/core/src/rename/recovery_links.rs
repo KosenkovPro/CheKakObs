@@ -40,6 +40,8 @@ impl Vault {
             batch: Default::default(),
             tree: None,
             edits: vec![],
+            dependencies: Default::default(),
+            matches: vec![],
             warnings: vec![],
             details: vec![],
         };
@@ -47,15 +49,23 @@ impl Vault {
         // the middle of a line) keeps the disk spelling. Unchanged common
         // lines use the original directory only on explicit request.
         let mut next = 0;
-        let (output, _) = self.rewrite_selected_links(self, &source, &mut plan, true, |line| {
-            if cancelled() {
-                return false;
-            }
-            while disk.get(next).is_some_and(|r| r.end <= line.start) {
-                next += 1;
-            }
-            disk.get(next).is_none_or(|r| r.start >= line.end)
-        });
+        let names = (Names::new(self, Some(&plan)), Names::new(self, None));
+        let (output, _) = self.rewrite_selected_links(
+            self,
+            &source,
+            &mut plan,
+            &names,
+            LinkMode::Recovery,
+            |line| {
+                if cancelled() {
+                    return false;
+                }
+                while disk.get(next).is_some_and(|r| r.end <= line.start) {
+                    next += 1;
+                }
+                disk.get(next).is_none_or(|r| r.start >= line.end)
+            },
+        );
         if cancelled() {
             return None;
         }

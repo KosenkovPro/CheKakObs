@@ -12,6 +12,7 @@ pub(crate) struct Snapshot {
     pub group_label: Option<String>,
     pub summaries: std::collections::BTreeMap<usize, Vec<String>>,
     covers: covers::Covers,
+    pub random_sample: Option<String>,
     pub presentation: &'static str,
     pub total: usize,
     pub skipped: usize,
@@ -23,9 +24,19 @@ pub(crate) struct Snapshot {
 
 use vault::bases::CellLink;
 
+pub(super) fn cell_destination(link: &CellLink) -> Destination {
+    if link.web {
+        Destination::Web {
+            url: link.path.clone(),
+            agent: false,
+        }
+    } else {
+        Destination::Resolved(link.path.clone(), link.fragment.clone())
+    }
+}
+
 fn destination(link: &CellLink) -> Option<Destination> {
-    link.available
-        .then(|| Destination::Resolved(link.path.clone(), link.fragment.clone()))
+    link.available.then(|| cell_destination(link))
 }
 
 pub(super) struct Item {
@@ -33,9 +44,14 @@ pub(super) struct Item {
     pub path: String,
     pub cells: Vec<String>,
     pub group: Option<String>,
+    pub group_icons: Vec<vault::bases::CellIcon>,
+    pub group_html: Vec<vault::bases::HtmlRun>,
+    pub html: std::collections::BTreeMap<usize, Vec<vault::bases::HtmlRun>>,
     pub range: Option<std::ops::Range<usize>>,
     pub available: bool,
     pub cover: Option<Cover>,
+    pub images: std::collections::BTreeMap<usize, Vec<String>>,
+    pub icons: std::collections::BTreeMap<usize, Vec<vault::bases::CellIcon>>,
 }
 
 impl Item {
@@ -63,7 +79,9 @@ impl Item {
 
 impl Desk {
     pub(crate) fn previewable_file(&self, path: &str) -> bool {
-        self.v.can_preview(path) || (self.workspace.bases && self.v.is_base(path))
+        self.v.can_preview(path)
+            || (self.workspace.bases && self.v.is_base(path))
+            || (self.workspace.canvas && self.v.is_board(path))
     }
 
     pub(super) fn base_request(
@@ -233,7 +251,29 @@ impl Desk {
                         .truncate()
                         .text_color(self.muted_text())
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("{key} · {value} ({})", range.len())),
+                        .child(
+                            if item.group_icons.is_empty() && item.group_html.is_empty() {
+                                div()
+                                    .truncate()
+                                    .child(format!("{key} · {value} ({})", range.len()))
+                            } else {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .child(format!("{key} · "))
+                                    .child(
+                                        self.formula_strip(
+                                            value,
+                                            &item.group_icons,
+                                            &item.group_html,
+                                            self.muted_text(),
+                                            15.,
+                                        )
+                                        .id(("preview-group-icons", i)),
+                                    )
+                                    .child(format!(" ({})", range.len()))
+                            },
+                        ),
                 );
                 if let Some(values) = base.summaries.get(&range.start) {
                     grid = grid.child(summary(values));
@@ -259,6 +299,17 @@ impl Desk {
                         })
                 });
             let value_cell = |column: usize, value: &str, cell: Div| {
+                let icons = item
+                    .icons
+                    .get(&column)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let runs = item
+                    .html
+                    .get(&column)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let decorated = !icons.is_empty() || !runs.is_empty();
                 let cell = cell
                     .id(("base-preview-cell", column))
                     .min_h(px(22.))
@@ -282,7 +333,18 @@ impl Desk {
                             div()
                                 .id(("preview-base-link", n))
                                 .truncate()
-                                .child(label)
+                                .when(link.web, |d| {
+                                    d.flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(div().flex_none().child("↗"))
+                                })
+                                .child(if decorated && links.len() == 1 {
+                                    self.formula_strip(value, icons, runs, self.accent(), 15.)
+                                        .into_any_element()
+                                } else {
+                                    div().truncate().child(label).into_any_element()
+                                })
                                 .when(target.is_some(), |d| {
                                     d.role(Role::Button)
                                         .aria_label(path.clone())
@@ -308,7 +370,13 @@ impl Desk {
                         nav.copy_button(i, column, cell, self.muted_text(), lang)
                     };
                 }
-                let cell = cell.child(div().truncate().child(value.to_owned()));
+                let cell = if let Some(paths) = item.images.get(&column) {
+                    cell.child(base.image_strip(paths))
+                } else if decorated {
+                    cell.child(self.formula_strip(value, icons, runs, self.normal_text(), 15.))
+                } else {
+                    cell.child(div().truncate().child(value.to_owned()))
+                };
                 if value.trim().is_empty() {
                     cell
                 } else {
@@ -533,6 +601,24 @@ impl Content {
             if let Some(Cover::Image(p)) = &row.cover {
                 bytes += p.len();
             }
+            bytes += std::mem::size_of_val(row.group_icons.as_slice());
+            bytes += std::mem::size_of_val(row.group_html.as_slice());
+            bytes += row
+                .html_cells
+                .values()
+                .map(|runs| 64 + std::mem::size_of_val(runs.as_slice()))
+                .sum::<usize>();
+            bytes += row
+                .icon_cells
+                .values()
+                .map(|icons| 64 + std::mem::size_of_val(icons.as_slice()))
+                .sum::<usize>();
+            bytes += row
+                .image_cells
+                .values()
+                .flatten()
+                .map(|p| p.len() + 32)
+                .sum::<usize>();
             bytes += row
                 .link_cells
                 .values()
@@ -567,7 +653,12 @@ impl Content {
                 path: row.path,
                 cells: row.cells,
                 links: row.link_cells,
+                images: row.image_cells,
+                icons: row.icon_cells,
                 group: row.group,
+                group_icons: row.group_icons,
+                group_html: row.group_html,
+                html: row.html_cells,
                 range,
                 cover: row.cover,
                 available,
@@ -582,11 +673,13 @@ impl Content {
             lines: Vec::new(),
             picture: None,
             pages: pages::Pages::base(rows.len(), omitted || rows.len() < total),
+            canvas: None,
             base: Some(Snapshot {
                 revision,
                 index,
                 name,
                 presentation,
+                random_sample: table.random_sample,
                 style: table.presentation,
                 widths: table.widths,
                 group_label: table.group_label,

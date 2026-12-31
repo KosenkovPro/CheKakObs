@@ -1,5 +1,6 @@
 //! Plan the header and body as one editor replacement. Offsets refer to
 //! normalized UTF-8 editor text. The vault writer handles BOM and line endings.
+mod variables;
 use super::{Journal, Vault, check_insertion};
 use crate::{
     FormatEdit, Result,
@@ -9,6 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
+pub(super) use variables::expand_header;
 
 pub struct TemplateInsertion {
     pub path: String,
@@ -356,6 +358,9 @@ impl Vault {
         if src.is_empty() || !text.lines().next().is_some_and(|s| s.trim_end() == "---") {
             check_insertion(src, first, &text)?;
             plan.edit = splice(src, selections, &order, None, &text)?;
+            // Keep the expansion at the time of review, including date and time.
+            // edit.text may also contain unrelated text between multiple carets.
+            plan.body = text;
             return Ok(plan);
         }
         let incoming = header(&text)?.ok_or("Проверьте YAML шаблона")?;

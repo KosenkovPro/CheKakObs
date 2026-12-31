@@ -51,8 +51,13 @@ impl ScrollStep {
 
     pub(super) fn describe(scroll: &Viewport, layouts: &Layouts) -> serde_json::Value {
         serde_json::json!({"y":-f32::from(scroll.offset().y),
-            "maxY":f32::from(scroll.max_offset().y),
-            "height":f32::from(scroll.bounds().size.height),"position":scroll.reading_position(layouts)})
+        "maxY":f32::from(scroll.max_offset().y),
+        "height":f32::from(scroll.bounds().size.height),"position":scroll.reading_position(layouts),
+        "sourceTop":scroll.sync_anchor().and_then(|(byte, fraction)| {
+            let text = scroll.painted_source()?;
+            Some(serde_json::json!({"byte":byte,"fraction":fraction,
+                "line":text.byte_to_line_idx(byte, ropey::LineType::LF)+1}))
+        })})
     }
 
     pub(super) fn apply(self, scroll: &Viewport) -> Result<(), &'static str> {

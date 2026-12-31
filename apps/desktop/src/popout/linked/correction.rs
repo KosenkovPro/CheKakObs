@@ -57,8 +57,6 @@ impl Correction {
             Box::new(input::LearnSpelling),
         )
     }
-
-
 }
 
 impl Choice {

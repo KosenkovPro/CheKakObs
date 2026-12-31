@@ -58,6 +58,7 @@ pub(super) fn apply(
             }
         } else {
             match action {
+                ReverseLines => rows.reverse(),
                 SortLinesAsc => rows.sort_by_cached_key(|line| line.to_lowercase()),
                 SortLinesDesc => {
                     rows.sort_by_cached_key(|line| std::cmp::Reverse(line.to_lowercase()))

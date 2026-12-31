@@ -87,6 +87,7 @@ impl Panel {
                 .item(self.selected)
                 .map(|(p, h)| search_panel::Anchor::new(p, h));
         }
+        let old_row = self.groups.choices.get(self.selected).copied();
         self.groups.build(results);
         if !self.waiting {
             self.selected = self
@@ -94,6 +95,9 @@ impl Panel {
                 .as_ref()
                 .and_then(|a| a.locate(results, |path| self.groups.closed(path)))
                 .unwrap_or(0);
+            if self.anchor.is_some() && self.groups.choices.get(self.selected).copied() != old_row {
+                self.groups.reveal(self.selected);
+            }
         }
     }
 }
@@ -104,7 +108,7 @@ impl Popout {
         i: usize,
         hover: Rgba,
         accent: Rgba,
-        marker: Rgba,
+        style: search_panel::Style,
         cx: &Context<Self>,
     ) -> AnyElement {
         let s = &self.search;
@@ -118,12 +122,74 @@ impl Popout {
         let header = row.line.is_none();
         let chosen = !s.waiting && choice == s.selected && s.groups.choices.get(choice) == Some(&i);
         let stamp = Arc::downgrade(&s.groups.stamp);
+        let menu_stamp = stamp.clone();
+        let popup = cx.weak_entity();
+        let source = self
+            .desk
+            .read_with(cx, |d, _| d.result_source(&g.path))
+            .unwrap_or_default();
+        let menu = |button| {
+            search_panel::result_menu(
+                button,
+                lang,
+                source,
+                g.path.clone(),
+                row.line.and_then(|n| g.lines.get(n)),
+                move |action: search_panel::ResultAction, w, cx| {
+                    let _ = popup.update(cx, |p, cx| {
+                        let s = &p.search;
+                        if !s.visible
+                            || s.waiting
+                            || s.turning_group().is_some()
+                            || s.input.read(cx).is_composing()
+                            || !menu_stamp.ptr_eq(&Arc::downgrade(&s.groups.stamp))
+                            || s.input.read(cx).value().trim() != s.last_query
+                        {
+                            return;
+                        }
+                        let Some((path, hit)) = s.item(choice) else {
+                            return;
+                        };
+                        let hit = hit.as_ref().filter(|_| !header);
+                        if let search_panel::ResultAction::Checked(part) = action {
+                            if let Some(hit) = hit {
+                                let origin = crate::preview::SearchSource::Results(
+                                    menu_stamp.clone(),
+                                    Some(w.window_handle()),
+                                );
+                                let _ = p.desk.update(cx, |d, cx| {
+                                    d.copy_search_match(
+                                        path,
+                                        hit.clone(),
+                                        origin,
+                                        s.input.clone(),
+                                        part,
+                                        cx,
+                                    )
+                                });
+                            }
+                            return;
+                        }
+                        if matches!(action, search_panel::ResultAction::Copy(_)) {
+                            let _ = p.desk.update(cx, |d, _| d.search_panel.match_copy = None);
+                        }
+                        let Ok(v) = p.desk.read_with(cx, |d, _| d.v.clone()) else {
+                            return;
+                        };
+                        if let Some(open) = action.dispatch(&v, &path, hit, cx) {
+                            p.open_search_item(choice, open, header, w, cx);
+                        }
+                    });
+                },
+            )
+        };
         let fold = stamp.clone();
         let preview = stamp.clone();
         let preview_path = g.path.clone();
         let preview_row = row.line.and_then(|n| g.lines.get(n)).map(|hit| hit.row);
         let button = div()
             .id(("search-open", i))
+            .map(|b| self.with_search_drag(b, Some(&g.path), cx))
             .role(Role::Button)
             .flex_1()
             .min_w_0()
@@ -159,21 +225,18 @@ impl Popout {
                     )
                 }
             }));
-        let mut line = div().flex().w_full().min_w_0().items_center();
+        let mut line = div()
+            .flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .bg(style.background);
         if let Some(hit) = row.line.and_then(|n| g.lines.get(n)) {
-            let range = hit.before.len()..hit.before.len() + hit.matched.len();
-            let text = format!("{}{}{}", hit.before, hit.matched, hit.after);
-            let styled = StyledText::new(text).with_highlights([(
-                range,
-                HighlightStyle {
-                    background_color: Some(marker.into()),
-                    ..Default::default()
-                },
-            )]);
+            let styled = style.excerpt(hit);
             return line
                 .pl_2()
                 .child(div().text_color(accent).child(format!("{}", hit.row + 1)))
-                .child(button.child(styled))
+                .child(menu(button.child(styled)))
                 .into_any_element();
         }
         let path = g.path.clone();
@@ -218,11 +281,12 @@ impl Popout {
                     &g.path,
                     &g.path_matches,
                     None,
-                    marker,
+                    style.marker,
                 ))
                 .tooltip(move |w, cx| {
                     gpui_component::tooltip::Tooltip::new(full.clone()).build(w, cx)
-                }),
+                })
+                .map(menu),
         )
         .when(
             !closed && !s.pending && (g.more_lines || g.line_offset > 0),

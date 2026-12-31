@@ -52,15 +52,13 @@ impl Payload {
         let text = if let Some((bom, body)) = bytes.split_at_checked(2)
             && matches!(bom, [0xff, 0xfe] | [0xfe, 0xff])
         {
-            if !body.len().is_multiple_of(2) {
+            let (pairs, []) = body.as_chunks::<2>() else {
                 return None;
-            }
-            let units = body.chunks_exact(2).map(|p| {
-                if bom[0] == 0xff {
-                    u16::from_le_bytes([p[0], p[1]])
-                } else {
-                    u16::from_be_bytes([p[0], p[1]])
-                }
+            };
+            let units = pairs.iter().copied().map(if bom[0] == 0xff {
+                u16::from_le_bytes
+            } else {
+                u16::from_be_bytes
             });
             char::decode_utf16(units)
                 .collect::<Result<String, _>>()

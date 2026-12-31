@@ -1,7 +1,11 @@
 mod access;
+mod file_paths;
+mod new_vault;
+pub use new_vault::{VaultFolder, VaultParent};
 mod note_lock;
 use note_lock::{Claims, NoteLock, take_claim};
 mod attachments;
+pub use attachments::{AttachmentSources, PreparedAttachments};
 mod audio;
 pub mod comparison;
 mod media_tracks;
@@ -19,7 +23,10 @@ pub mod bases;
 pub mod board;
 mod callouts;
 mod counts;
-pub use callouts::{kind as callout_kind, Callout, CalloutContext, callout_context, callout_icon, edit_callouts, wrap_callout};
+pub use callouts::{
+    Callout, CalloutContext, callout_context, callout_icon, edit_callouts, kind as callout_kind,
+    wrap_callout,
+};
 mod trash;
 pub use counts::Counts;
 pub use trash::Deleted;
@@ -29,49 +36,75 @@ mod pdf;
 mod pdf_outline;
 pub use pdf_outline::{PdfSection, pdf_outline, pdf_page_count};
 mod pdf_text;
-pub use pdf::{PdfAnnotation, PdfGeometry, PdfLink, PdfRegion, PdfTarget, PdfTextSelection};
+pub use pdf::{
+    PdfAnnotation, PdfGeometry, PdfLink, PdfListPosition, PdfRegion, PdfSidebarState, PdfTarget,
+    PdfTextSelection,
+};
 pub use pdf_text::{PdfHit, PdfSearch, PdfText, pdf_matches, pdf_text, pdf_text_page};
+mod attachment_usage;
+mod file_link;
 mod paste_picture;
 mod pictures;
-mod file_link;
+pub use attachment_usage::{AttachmentSource, AttachmentUsage};
 pub use file_link::{FileKind, FileTarget};
 pub use paste_picture::PreparedPicture;
 mod bookmarks;
 mod mark_order;
-pub use mark_order::{MarkChange, MarkItem, MarkRow, mark_parent};
-mod preferences;
-pub mod shortcut_import;
+pub use mark_order::{BookmarkImport, ImportMark, MarkChange, MarkItem, MarkRow, mark_parent};
 pub mod editor_import;
-pub mod theme_colors;
 pub mod journal_import;
+mod preferences;
+pub mod ribbon_import;
+pub mod shortcut_import;
+pub mod sidebar_import;
+pub mod theme_colors;
 pub use bookmarks::{Bookmark, GraphBookmark};
 pub use pictures::{LocalMedia, Picture};
 pub mod properties;
 pub mod tags;
 mod templates;
 pub use layout::{
-    PageState,
-    DetachedReading, ReadingFolds, EditorFolds, BaseState, BlankWindow, BoardState, EmptySlots, FileView, GraphState, GraphWindowState, GroupGrid, Layout, LinkedSizes,
-    Layouts, MainPanel, MainSearch, MediaWindowState, OutgoingPosition, OutlineFilter, OutlineState, PdfState,
-    Placement, QuickTab, ReadingSearch, RightTab, Split, View, Visit, WindowBacklinks, WindowOutline, WindowPanel,
-    WindowSearch, WindowTags,
+    BaseState, BlankWindow, BoardSelection, BoardState, BookmarkPosition, CatalogPosition,
+    DetachedReading, DocumentFooter, EditorFolds, EmptySlots, FileView, FilteredTags,
+    GraphHighlight, GraphState, GraphWindowState, GroupGrid, Layout, LayoutRibbon, Layouts,
+    LinkedSizes, MainPanel, MainSearch, MediaWindowState, OutgoingPosition, OutlineFilter,
+    OutlineState, PageState, PdfState, Placement, QuickTab, ReadingFolds, ReadingSearch,
+    RibbonPosition, RightTab, SearchViewport, SidebarAnchor, SidebarPositions, SidebarTabs, Split,
+    StripPosition, SuggestionPosition, TagPosition, TreePosition, View, Visit, WindowBacklinks,
+    WindowNavigation, WindowOutline, WindowPanel, WindowSearch, WindowTags,
 };
-pub use templates::{DateLocale, Journal, TemplateInsertion, check_body_position, check_insertion};
+pub use templates::{
+    DailyMonth, DateLocale, Journal, TemplateInsertion, check_body_position, check_insertion,
+    note_body_start, note_body_start_chars,
+};
 mod defined_links;
 mod formatting;
+mod text_case;
+pub use text_case::{TextCase, change_case};
 mod occurrences;
-pub use occurrences::{Occurrence, select_occurrences, word_at};
+pub use occurrences::{BracketIndex, Occurrence, cut_selections, select_occurrences, word_at};
 mod link_edit;
 mod web_links;
 pub use defined_links::{definition_use_count, reference_embeds};
-pub use link_edit::{ImageSize, LinkEdit, cursor_link, edit_link, paste_note_text, web_destination};
+pub use link_edit::{
+    ImageSize, InlineToken, LinkEdit, cursor_link, edit_link, paste_clipboard_text,
+    paste_fragments, paste_note_text, web_destination,
+};
 mod delimiters;
-pub use delimiters::{code_language, insert_math, insert_mermaid, insert_base_block, base_markdown, insert_query, query_markdown, toggle_code_blocks, toggle_comments};
+pub use delimiters::{
+    base_markdown, code_language, comment_ranges, insert_base_block, insert_math, insert_mermaid,
+    insert_query, project as project_comments, query_markdown, toggle_code_blocks, toggle_comments,
+};
+mod indentation;
 mod lines;
+pub use indentation::{IndentAction, indent_lines};
 mod list_edit;
+pub use list_edit::tasks::{TaskAction, TaskSummary, edit_tasks, task_summary};
 mod indent_folds;
 pub use indent_folds::{IndentRow, indent_rows};
-pub use list_edit::{LineAction, ListKey, copy_lines, list_edit, list_key_edit, paste_lines, reorder_lines};
+pub use list_edit::{
+    LineAction, ListKey, copy_lines, list_edit, list_key_edit, paste_lines, reorder_lines,
+};
 pub mod extensions;
 pub mod launch;
 pub mod pair;
@@ -90,32 +123,43 @@ pub use formatting::{FormatEdit, toggle_format};
 pub use markup::Format;
 mod live;
 mod live_code;
-pub use live_code::{CodeSection, EditorCode, code_sections, selected_code_sections, source_code_blocks};
 pub use live::{
-    list_bullet,
-    LiveFold, LiveListItem, editor_with_lists, LiveStyle, cursor_tag, live_embeds, live_model, live_editor_model, live_projection, live_properties, live_yaml_end,
-    horizontal_rules, live_spans, source_editor_model, source_navigation,
+    InlineDestination, InlineIndex, InlineJump, LiveFold, LiveListItem, LiveStyle, cursor_tag,
+    editor_with_lists, horizontal_rules, indexed_editor_model, list_bullet, live_editor_model,
+    live_embeds, live_model, live_projection, live_properties, live_spans, live_yaml_end,
+    source_editor_model, source_navigation,
+};
+pub use live_code::{
+    CodeSection, EditorCode, code_sections, query_source_range, selected_code_sections,
+    source_code_blocks,
 };
 mod figures;
 pub use figures::{Figure, FigureKind, FigureSpan, figures};
 mod markdown_rows;
 mod table_edit;
 pub use table_edit::{
-    CellSelection, TableAction, TableCopy, append_tsv_cell, copy_cells, copy_table_part, edit_table, in_cell,
-    is_cell_rectangle, paste_cell_text, rectangle_origin, replace_cells, selected_cells,
-    table_from_tsv, table_selection, table_selection_bounds,
+    CellArrow, CellPaste, CellSelection, CellTextMode, TableAction, TableClipboard, TableCopy,
+    active_cell_range, append_tsv_cell, copy_cells, copy_table_html, copy_table_part,
+    copy_table_text, edit_table, edit_table_at_corner, extend_cell_selection, in_cell,
+    is_cell_rectangle, paste_cell_text, paste_live_cells, paste_transposed, reading_cells_html,
+    rectangle_origin, repeat_cells, replace_cells, selected_cells, step_cell_selection,
+    table_from_tsv, table_highlight_ranges, table_rectangle_bounds, table_selection,
+    table_selection_bounds, typed_table_pipe, typed_table_text, visit_tsv_cell,
 };
 mod preview;
 pub use markdown_rows::{
-    ColumnAlignment, MarkdownRow, ReadingRow, adjacent_cell, adjacent_cell_range, cell_content, markdown_rows,
-    table_spans,
+    ColumnAlignment, MarkdownRow, ReadingRow, adjacent_cell, adjacent_cell_range, cell_content,
+    markdown_rows, table_spans, vertical_cell_ranges,
 };
 mod reading;
 mod reading_layout;
 pub use preview::{Excerpt, PreviewTarget};
 pub use reading_layout::{ListMarker, ReadingLayout};
 mod footnotes;
-pub use footnotes::{Footnote, footnotes, insert_footnote};
+pub use footnotes::{
+    Footnote, convert_footnote, define_footnote, footnote_index, footnote_labels, footnotes,
+    insert_footnote,
+};
 mod link_format;
 pub mod mentions;
 mod recovery;
@@ -127,38 +171,52 @@ pub mod block_links;
 mod sections;
 pub mod suggest;
 pub use sections::{
-    SectionAction, SectionMove, SectionOrder, SectionReorder, edit_section, edit_section_with_order,
-    outline_digest, plan_section_move,
+    SectionAction, SectionMove, SectionOrder, SectionReorder, edit_section,
+    edit_section_with_order, outline_digest, plan_section_move,
 };
 mod composer;
 mod rename;
 mod undo_plan;
-pub use undo_plan::{UndoPlan, UndoFile, UndoState};
 pub use composer::{ComposeRequest, Composition, PlacementMode, Replacement};
+pub use undo_plan::{UndoFile, UndoPlan, UndoState};
 mod exclusions;
 mod index;
 mod tree_order;
-pub use tree_order::{TreeDates, TreeOrder};
+pub use tree_order::{FolderScope, TreeDates, TreeOrder};
 mod reader;
 mod search;
 pub use exclusions::Exclusions;
-pub use index::{QueryWatch, SearchIndex, SearchStats};
-pub use preferences::{Folding, Appearance, CanvasOptions, DefaultView, Destination, PropertyDisplay, UiLanguage, Workspace};
-pub use reader::{BodyEditor, VaultReader};
+pub use index::{PanelQuery, QueryWatch, SearchIndex, SearchStats};
+pub use preferences::{
+    Appearance, CanvasOptions, DefaultView, Destination, Folding, PropertyDisplay, UiLanguage,
+    Workspace,
+};
+pub use reader::{
+    BaseCatalog, BodyEditor, DailyCreation, FileMove, JournalCreation, LocalInventory, MoveReview,
+    NoteCapture, NoteHistory, PropertyEdit, PropertyOperation, RecycleNote, VaultReader,
+};
 pub use reading::{
-    CodeHeader, CodeLine, Inline, LiveAsset, LiveCard, LiveCode, LiveLink, LiveMarker, LiveMarkerKind, LiveNotes, LiveRow, MediaEmbed,
-    ReadingBuffers, ReadingLine, ReadingOrigin, ReadingPage, ReadingSeed, ReadingSources, Task,
-    visit_tasks,
+    CodeHeader, CodeLine, Inline, LiveAsset, LiveCard, LiveCode, LiveLink, LiveMarker,
+    LiveMarkerKind, LiveNotes, LiveRow, MediaEmbed, ReadingBuffers, ReadingLine, ReadingOrigin,
+    ReadingPage, ReadingSeed, ReadingSources, Task, visit_tasks,
 };
 pub use recovery::{
-    Draft, HistoryQuery, RecoveryCatalog, RecoveryListing, RecoveryPreview, RecoveryVersion,
-    Snapshot, SnapshotDay, SnapshotPreview,
+    Draft, DraftComparison, DraftDiskState, DraftReport, ExternalBase, ExternalRefresh,
+    HistoryQuery, ParkedNoteGuard, PinnedDraft, RecoveryCatalog, RecoveryListing, RecoveryPreview,
+    RecoveryVersion, Snapshot, SnapshotDay, SnapshotPreview, StagingKind,
 };
-pub use references::{SectionFold, section_folds, Backlink, BlockMarker, block_markers, Heading, Outgoing, FragmentResolution, resolve_fragment, fragment_row, heading_fragment_parts, link_label, outgoing, outline};
-pub use rename::{LinkPolicy, RecoveryLinks, RenamePlan, relocated};
+pub use references::{
+    Backlink, BlockMarker, FragmentResolution, Heading, Outgoing, SectionFold, block_markers,
+    fragment_row, heading_fragment_parts, link_label, outgoing, outline, resolve_fragment,
+    section_folds,
+};
+pub use rename::{
+    DocumentLink, LinkPolicy, MoveBlock, MoveConflict, RecoveryLinks, RenameFailure, RenamePlan,
+    TreeCopyPlan, relocated,
+};
 pub use search::{
-    CanvasMatch, Group as SearchGroup, Hit as SearchHit, NoteQuery, Results, SearchCopy, SearchOrder,
-    SearchPosition, SearchPreferences, SearchRequest, selected_query,
+    CanvasMatch, Group as SearchGroup, Hit as SearchHit, NoteQuery, Results, SearchCopy,
+    SearchOperator, SearchOrder, SearchPosition, SearchPreferences, SearchRequest, selected_query,
 };
 use serde::Serialize;
 use std::{
@@ -180,12 +238,17 @@ enum DocumentKind {
 }
 #[derive(Default, Clone)]
 pub struct Vault {
+    // A standalone CLI query has no rights to follow hard links, including
+    // when it reopens a dependency after indexing.
+    restricted_inputs: bool,
+    // Captured at initial indexing, never part of the visible file tree.
+    staging_candidates: std::sync::Arc<[String]>,
     folders: BTreeSet<String>,
     root: PathBuf,
-    paths: BTreeSet<String>,
-    canvases: BTreeSet<String>,
+    paths: file_paths::IndexedPaths,
+    canvases: file_paths::IndexedPaths,
     bases: BTreeSet<String>,
-    assets: BTreeSet<String>,
+    assets: file_paths::IndexedPaths,
     other_files: BTreeSet<String>,
     missing: BTreeSet<String>,
 }
@@ -201,6 +264,9 @@ pub struct Note {
     crlf: bool,
 }
 impl Note {
+    pub fn same_format(&self, other: &Self) -> bool {
+        (self.bom, self.crlf) == (other.bom, other.crlf)
+    }
     pub fn format_label(&self) -> &'static str {
         match (self.bom, self.crlf) {
             (true, true) => "UTF-8 BOM · CRLF",
@@ -317,8 +383,7 @@ impl Vault {
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_interruptible(root, || Ok(()))
     }
-    fn open_interruptible(root: &Path, check: impl Fn() -> Result<()>) -> Result<Self> {
-        check()?;
+    fn canonical_vault_root(root: &Path) -> Result<PathBuf> {
         let root = root.canonicalize().map_err(err)?;
         if !root.is_dir()
             || root
@@ -327,14 +392,36 @@ impl Vault {
         {
             return Err("Недоступная папка".into());
         }
+        Ok(root)
+    }
+    fn open_interruptible(root: &Path, check: impl Fn() -> Result<()>) -> Result<Self> {
+        check()?;
+        let root = Self::canonical_vault_root(root)?;
         let mut paths = BTreeSet::new();
         let mut folders = BTreeSet::new();
         let mut canvases = BTreeSet::new();
         let mut assets = BTreeSet::new();
         let mut other_files = BTreeSet::new();
+        let mut staging_candidates = Vec::new();
         for entry in walkdir::WalkDir::new(&root).into_iter().filter_entry(|e| {
-            e.depth() == 0
-                || (!e.file_name().to_string_lossy().starts_with('.') && !e.path_is_symlink())
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.path_is_symlink() {
+                return false;
+            }
+            let name = e.file_name().to_string_lossy();
+            if !name.starts_with('.') {
+                return true;
+            }
+            if e.file_type().is_dir()
+                && StagingKind::from_path(&name).is_some()
+                && let Ok(relative) = e.path().strip_prefix(&root)
+                && let Some(s) = relative.to_str()
+            {
+                staging_candidates.push(s.replace('\\', "/"));
+            }
+            false
         }) {
             check()?;
             let e = entry.map_err(err)?;
@@ -392,12 +479,14 @@ impl Vault {
             .cloned()
             .collect();
         Ok(Self {
+            restricted_inputs: false,
+            staging_candidates: staging_candidates.into(),
             bases,
             folders,
             root,
-            paths,
-            canvases,
-            assets,
+            paths: paths.into(),
+            canvases: canvases.into(),
+            assets: assets.into(),
             other_files,
             missing: Default::default(),
         })
@@ -408,6 +497,17 @@ impl Vault {
             && self.assets == other.assets
             && self.other_files == other.other_files
     }
+    /// A transaction can remove an open source while another window still
+    /// accepts input. Carry over draft/review access, never ordinary writes.
+    pub fn retain_missing_editor(&mut self, previous: &Self, path: &str) {
+        if self.root == previous.root
+            && !self.paths.contains(path)
+            && (previous.paths.contains(path) || previous.missing.contains(path))
+        {
+            self.missing.insert(path.to_owned());
+        }
+    }
+
     // Only keep recovery rights for missing files that were already open.
     pub fn rescan(&self, open: &[String]) -> Result<Option<Self>> {
         if self.root.as_os_str().is_empty() {
@@ -420,6 +520,9 @@ impl Vault {
         if next.folders == self.folders && self.same_files(&next) {
             return Ok(None);
         }
+        // A writer scoped to checked CLI inputs must keep that restriction after
+        // a move changes the index, including during automatic rollback.
+        next.restricted_inputs = self.restricted_inputs;
         next.missing = open
             .iter()
             .filter(|p| {
@@ -428,13 +531,6 @@ impl Vault {
             .cloned()
             .collect();
         Ok(Some(next))
-    }
-    pub fn duplicate(&mut self, path: &str, rev: &str) -> Result<String> {
-        let raw = fs::read_to_string(self.checked(path)?).map_err(err)?;
-        if self.revision(path, raw.as_bytes()) != rev {
-            return Err("Заметка изменилась".into());
-        }
-        self.copy_as_new(path, &raw)
     }
     fn checked(&self, path: &str) -> Result<PathBuf> {
         if self.paths.contains(path) {
@@ -461,21 +557,32 @@ impl Vault {
             return vec![];
         };
         let raw = crate::references::path_part(link);
-        let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
-        if raw.is_empty() || decoded.contains('/') || raw.contains('/') {
+        if raw.is_empty() || crate::references::qualified(raw, &first) {
             return vec![first];
         }
         let mut paths = vec![first.clone()];
-        let name = first.rsplit('/').next();
+        let name = first.rsplit('/').next().unwrap();
         paths.extend(
             self.paths
+                .candidates(name)
                 .iter()
-                .filter(|p| **p != first && p.rsplit('/').next() == name)
-                .cloned(),
+                .filter(|p| p.as_ref() != first.as_str())
+                .map(ToString::to_string),
         );
         paths
     }
     pub fn resolve(&self, from: &str, link: &str) -> Option<String> {
+        self.resolve_with(from, link, |name| {
+            self.paths.index().short(name).map(str::to_owned)
+        })
+    }
+
+    fn resolve_with(
+        &self,
+        from: &str,
+        link: &str,
+        short: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
         if link.starts_with('#') && self.paths.contains(from) {
             return Some(from.into());
         }
@@ -484,7 +591,7 @@ impl Vault {
             return None;
         }
         // Literal percent sequences in wiki names may also identify real files.
-        self.resolve_path(from, target).or_else(|| {
+        self.resolve_path(from, target, &short).or_else(|| {
             if !target.contains('%') {
                 return None;
             }
@@ -494,10 +601,15 @@ impl Vault {
             if decoded == target {
                 return None;
             }
-            self.resolve_path(from, &decoded)
+            self.resolve_path(from, &decoded, &short)
         })
     }
-    fn resolve_path(&self, from: &str, raw: &str) -> Option<String> {
+    fn resolve_path(
+        &self,
+        from: &str,
+        raw: &str,
+        short: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
         let name = if raw.to_lowercase().ends_with(".md") {
             raw.to_owned()
         } else {
@@ -515,17 +627,17 @@ impl Vault {
             }
         }
         let local = dir.join("/");
-        if self.paths.contains(&local) {
-            return Some(local);
-        }
-        if self.paths.contains(&name) {
-            return Some(name);
+        if let Some(path) = self
+            .paths
+            .lookup(&local)
+            .or_else(|| self.paths.lookup(&name))
+        {
+            return Some(path);
         }
         if name.contains('/') {
             return None;
         }
-        let suffix = format!("/{name}");
-        self.paths.iter().find(|p| p.ends_with(&suffix)).cloned()
+        short(&name)
     }
     pub fn search(&self, q: &str, offset: usize) -> Vec<String> {
         if q.is_empty() {
@@ -540,7 +652,7 @@ impl Vault {
     /// Decode exactly the bytes whose revision was compared, including BOM
     /// and line endings. A metadata match alone never certifies a clean note.
     pub fn read_if_changed(&self, path: &str, rev: &str) -> Result<Option<Note>> {
-        let bytes = fs::read(self.checked(path)?).map_err(err)?;
+        let bytes = access::external_bytes(&self.checked(path)?)?;
         let current = self.revision(path, &bytes);
         if current == rev {
             return Ok(None);
@@ -548,29 +660,41 @@ impl Vault {
         let raw = std::str::from_utf8(&bytes).map_err(err)?;
         Self::decode_note(path, raw, current).map(Some)
     }
+    /// Read only the indexed note. Stream the original bytes so background
+    /// probes never allocate a second complete copy of a large document.
+    pub fn indexed_revision(&self, path: &str) -> Result<String> {
+        let file = self.open_move_input(&self.checked(path)?)?;
+        let mut digest = self.revision_hasher(path);
+        digest.update_reader(file).map_err(err)?;
+        Ok(digest.finalize().to_hex().to_string())
+    }
     pub fn changed(&self, path: &str, rev: &str) -> bool {
-        self.checked(path)
-            .and_then(|p| fs::read(p).map_err(err))
-            .ok()
-            .is_none_or(|b| self.revision(path, &b) != rev)
+        self.indexed_revision(path).as_deref() != Ok(rev)
     }
     // An open note may have reappeared since the last rescan. Only conflict
     // comparison can probe this path. Ordinary reads and writes stay indexed.
-    fn review_bytes(&self, path: &str) -> Result<Vec<u8>> {
-        let file = if self.missing.contains(path) {
-            self.canonical_file(path)?
+    fn review_path(&self, path: &str) -> Result<PathBuf> {
+        if self.missing.contains(path) {
+            self.canonical_file(path)
         } else {
-            self.checked(path)?
-        };
-        fs::read(file).map_err(err)
+            self.checked(path)
+        }
     }
     pub fn review_revision(&self, path: &str) -> Result<String> {
-        self.review_bytes(path)
-            .map(|bytes| self.revision(path, &bytes))
+        self.pinned_review_revision(path).map(|(rev, _)| rev)
+    }
+    fn pinned_review_revision(&self, path: &str) -> Result<(String, fs::File)> {
+        let input = access::external_input(&self.review_path(path)?)?;
+        let mut digest = self.revision_hasher(path);
+        digest.update_reader(&input).map_err(err)?;
+        Ok((digest.finalize().to_hex().to_string(), input))
     }
     /// Fingerprint the same bytes we decode, including unsupported formats.
     pub fn review_source(&self, path: &str) -> (Result<String>, Result<Note>) {
-        let bytes = match self.review_bytes(path) {
+        let bytes = match self
+            .review_path(path)
+            .and_then(|p| access::external_bytes(&p))
+        {
             Ok(bytes) => bytes,
             Err(e) => return (Err(e.clone()), Err(e)),
         };
@@ -581,7 +705,7 @@ impl Vault {
         (Ok(rev), note)
     }
     pub fn read(&self, path: &str) -> Result<Note> {
-        let raw = fs::read_to_string(self.checked(path)?).map_err(err)?;
+        let raw = self.read_indexed_text(self.checked(path)?)?;
         Self::decode_note(path, &raw, self.revision(path, raw.as_bytes()))
     }
     fn decode_note(path: &str, raw: &str, rev: String) -> Result<Note> {
@@ -692,6 +816,18 @@ impl Vault {
         kind: DocumentKind,
         prepare: impl FnOnce(&str) -> Result<String>,
     ) -> Result<String> {
+        self.write_document_guarded(path, rev, claim, kind, prepare, |_| Ok(()))
+    }
+
+    fn write_document_guarded(
+        &self,
+        path: &str,
+        rev: &str,
+        claim: Option<&mut NoteLock>,
+        kind: DocumentKind,
+        prepare: impl FnOnce(&str) -> Result<String>,
+        before_publish: impl FnOnce(&fs::File) -> Result<()>,
+    ) -> Result<String> {
         let structured = kind != DocumentKind::Note;
         let (section, extension, limit) = match kind {
             DocumentKind::Note => ("history", "md", 0),
@@ -701,7 +837,8 @@ impl Vault {
             }
         };
         let resolve = || {
-            if (matches!(kind, DocumentKind::Base | DocumentKind::RestoreBase) && self.is_base(path))
+            if (matches!(kind, DocumentKind::Base | DocumentKind::RestoreBase)
+                && self.is_base(path))
                 || (matches!(kind, DocumentKind::Canvas | DocumentKind::RestoreCanvas)
                     && self.is_board(path))
             {
@@ -729,7 +866,7 @@ impl Vault {
         };
         let read = || -> Result<String> {
             if !structured {
-                return fs::read_to_string(&p).map_err(err);
+                return self.read_indexed_text(p.clone());
             }
             let mut s = String::new();
             std::io::Read::read_to_string(
@@ -751,7 +888,7 @@ impl Vault {
         if old == data {
             return Ok(rev.into());
         }
-        let original = access::writable(&p)?;
+        let original = access::final_input(&p)?;
         let permissions = original.metadata().map_err(err)?.permissions();
         let mut tmp = tempfile::NamedTempFile::new_in(p.parent().unwrap())
             .map_err(|e| storage_error(NOTE, e))?;
@@ -760,48 +897,55 @@ impl Vault {
         write_data(tmp.as_file_mut(), data.as_bytes()).map_err(|e| storage_error(NOTE, e))?;
         tmp.as_file().set_permissions(permissions).map_err(err)?;
         sync_data(tmp.as_file()).map_err(|e| storage_error(NOTE, e))?;
-        if fs::read(tmp.path()).map_err(err)? != data.as_bytes() {
+        if !access::matches_bytes(&tmp.reopen().map_err(err)?, data.as_bytes())? {
             return Err("Ошибка записи".into());
         }
-        if matches!(kind, DocumentKind::RestoreCanvas | DocumentKind::RestoreBase) || self.snapshots_enabled() {
-            let mut copy = tempfile::Builder::new()
-                .prefix(&format!("{rev}-"))
-                .suffix(".part")
-                .tempfile_in(&history)
-                .map_err(|e| storage_error(HISTORY, e))?;
-            write_data(copy.as_file_mut(), old.as_bytes())
-                .and_then(|_| sync_data(copy.as_file()))
-                .map_err(|e| storage_error(HISTORY, e))?;
-            if fs::read(copy.path()).map_err(err)? != old.as_bytes() {
-                return Err("Ошибка записи истории".into());
-            }
-            let snapshot = copy.path().with_extension(extension);
-            copy.persist_noclobber(snapshot)
-                .map_err(|e| storage_error(HISTORY, e.error))?;
+        let _snapshot = if matches!(
+            kind,
+            DocumentKind::RestoreCanvas | DocumentKind::RestoreBase
+        ) || self.snapshots_enabled()
+        {
+            let saved = recovery::publish_snapshot(&history, rev, extension, old.as_bytes())?;
             if !structured {
                 // A missing search hint must never prevent an otherwise safe save.
                 let _ = self.index_history_path(path);
             }
-        }
-        let changed = if structured {
-            resolve()? != p || read()? != old
+            Some(saved)
         } else {
-            self.changed(path, rev)
+            None
         };
-        if changed {
-            return Err(conflict());
-        }
-        access::compatible(&access::writable(&p)?, tmp.as_file())?;
         #[cfg(test)]
         trash::interrupt("before-save");
         // Keep both identities claimed across replacement. Batch operations
         // must continue protecting the new file until their journal is complete.
-        let replacement = claim
-            .as_ref()
-            .map(|_| NoteLock::acquire(tmp.path()))
-            .transpose()?;
-        note_lock.verify(&p)?;
-        tmp.persist(p).map_err(|e| storage_error(NOTE, e.error))?;
+        if resolve()? != p {
+            return Err(conflict());
+        }
+        before_publish(tmp.as_file())?;
+        #[cfg(windows)]
+        let replacement = Some(access::replace(
+            &p,
+            tmp,
+            note_lock,
+            |f| access::matches_bytes(f, old.as_bytes()),
+            |f| access::matches_bytes(f, data.as_bytes()),
+        )?);
+        #[cfg(not(windows))]
+        let replacement = {
+            let replacement = claim
+                .as_ref()
+                .map(|_| NoteLock::acquire(tmp.path()))
+                .transpose()?;
+            let input = access::final_input(&p)?;
+            if !access::matches_bytes(&input, old.as_bytes())? {
+                return Err(conflict());
+            }
+            access::compatible(&input, tmp.as_file())?;
+            note_lock.verify(&p)?;
+            drop(input);
+            tmp.persist(p).map_err(|e| storage_error(NOTE, e.error))?;
+            replacement
+        };
         if let (Some(slot), Some(next)) = (claim, replacement) {
             *slot = next;
         }
@@ -877,6 +1021,10 @@ impl Vault {
     ) -> Vec<String> {
         self.quick_except(q, offset, limit, kinds, excluded, None, cancelled)
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Search pagination, filters and source context are independent inputs to this query"
+    )]
     pub fn quick_except(
         &self,
         q: &str,
@@ -940,20 +1088,26 @@ impl Vault {
         Ok(())
     }
 
+    fn note_folder<'a>(rule: &'a str, current: Option<&'a str>) -> Option<&'a str> {
+        match rule {
+            "/" => None,
+            "./" => current
+                .and_then(|path| path.rsplit_once('/'))
+                .map(|(dir, _)| dir),
+            other => Some(other),
+        }
+    }
+
     fn new_note_prefix(&self, rule: &str, current: Option<&str>) -> Result<String> {
-        let folder = match rule {
-            "/" => return Ok(String::new()),
-            "./" => match current.and_then(|p| p.rsplit_once('/')) {
-                Some((parent, _)) => parent,
-                None => return Ok(String::new()),
-            },
-            other => other,
+        let Some(folder) = Self::note_folder(rule, current) else {
+            return Ok(String::new());
         };
         self.check_new_note_folder(folder)?;
         Ok(format!("{folder}/"))
     }
 
-    pub fn new_note_path(&self, name: &str, rule: &str, current: Option<&str>) -> Result<String> {
+    /// Derive the same vault-relative name as the creation picker without IO.
+    pub fn note_destination(name: &str, rule: &str, current: Option<&str>) -> Result<String> {
         let name = name.trim().replace('\\', "/");
         if name.is_empty() || name.ends_with('/') {
             return Err("Введите название заметки".into());
@@ -961,13 +1115,37 @@ impl Vault {
         let mut path = if name.contains('/') {
             name.strip_prefix("./").unwrap_or(&name).to_owned()
         } else {
-            format!("{}{name}", self.new_note_prefix(rule, current)?)
+            let folder = Self::note_folder(rule, current).unwrap_or_default();
+            if folder.is_empty() {
+                name
+            } else {
+                format!("{folder}/{name}")
+            }
         };
         if !path.to_ascii_lowercase().ends_with(".md") {
             path.push_str(".md");
         }
+        Ok(path)
+    }
+
+    pub fn new_note_path(&self, name: &str, rule: &str, current: Option<&str>) -> Result<String> {
+        let path = Self::note_destination(name, rule, current)?;
+        if !name.contains(['/', '\\']) {
+            self.new_note_prefix(rule, current)?;
+        }
         self.destination(&path)?;
         Ok(path)
+    }
+
+    /// Creation-only check. URI capture also uses new_note_path for existing notes.
+    pub fn available_note_path(
+        &self,
+        name: &str,
+        rule: &str,
+        current: Option<&str>,
+    ) -> Result<String> {
+        let path = self.new_note_path(name, rule, current)?;
+        self.available_document_path(path)
     }
 
     pub fn untitled(&mut self) -> Result<String> {
@@ -985,7 +1163,7 @@ impl Vault {
             } else {
                 format!("{prefix}Без названия {n}.md")
             };
-            if !self.root.join(&path).try_exists().map_err(err)? {
+            if !self.paths.contains(&path) && self.recovery_name_free(&path)? {
                 self.create(&path, "")?;
                 return Ok(path);
             }
@@ -1038,6 +1216,11 @@ impl Vault {
                 .any(|(i, _)| i + 1 < path.len() && collapsed.contains(&path[..=i]))
         })
     }
+    /// Immediate file children only. Folder rows never imply selection of a subtree.
+    pub fn folder_files(&self, folder: &str, notes_only: bool) -> BTreeSet<String> {
+        self.explorer_folder_files(folder, notes_only, false)
+    }
+
     pub fn visible_file(&self, path: &str, collapsed: &BTreeSet<String>) -> bool {
         (self.paths.contains(path) || self.assets.contains(path) || self.canvases.contains(path))
             && !path
@@ -1071,14 +1254,16 @@ impl Vault {
             .map(str::to_string)
             .collect()
     }
-    pub fn create_folder(&mut self, folder: &str) -> Result<()> {
-        self.validate_note_path(&format!("{folder}/note.md"))?;
-        let path = self.root.join(folder);
-        let parent = path.parent().ok_or("Нет родительской папки")?;
-        if !parent.starts_with(&self.root) || parent.canonicalize().map_err(err)? != parent {
-            return Err("Недоступная родительская папка".into());
+    pub fn new_folder_path(&self, folder: &str) -> Result<String> {
+        if folder.is_empty() || folder.ends_with('/') {
+            return Err("Введите название папки".into());
         }
-        fs::create_dir(path).map_err(err)?;
+        self.available_document_path(folder.to_owned())
+    }
+
+    pub fn create_folder(&mut self, folder: &str) -> Result<()> {
+        let folder = self.new_folder_path(folder)?;
+        fs::create_dir(self.root.join(&folder)).map_err(err)?;
         self.index_folders(&format!("{folder}/"));
         Ok(())
     }

@@ -7,6 +7,21 @@ pub struct Deleted {
     pub modified: SystemTime,
     source: PathBuf,
     rev: String,
+    #[cfg(windows)]
+    key: [u64; 3],
+}
+
+impl Deleted {
+    fn verify_source(&self, file: &fs::File) -> Result<()> {
+        #[cfg(windows)]
+        if NoteLock::file_key(file)? != self.key {
+            return Err("Запись корзины была заменена. Обновите список".into());
+        }
+        if file.metadata().and_then(|m| m.modified()).map_err(err)? != self.modified {
+            return Err("Запись корзины изменилась. Обновите список".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, serde::Deserialize)]
@@ -20,17 +35,22 @@ impl Vault {
     fn bin(&self) -> Result<PathBuf> {
         self.state_dir("trash", &self.root)
     }
+    #[cfg(not(windows))]
     fn record(&self, source: &Path) -> Result<Record> {
+        self.pinned_record(source).map(|(record, _)| record)
+    }
+    fn pinned_record(&self, source: &Path) -> Result<(Record, fs::File)> {
         if source.parent() != Some(&self.bin()?)
             || !source.symlink_metadata().map_err(err)?.is_file()
         {
             return Err("Недоступная запись корзины".into());
         }
-        let r: Record = serde_json::from_slice(&fs::read(source).map_err(err)?).map_err(err)?;
+        let (bytes, file) = access::read_pinned(source, u64::MAX)?;
+        let r: Record = serde_json::from_slice(&bytes).map_err(err)?;
         if self.revision(&r.path, r.raw.as_bytes()) != r.rev {
             return Err("Повреждённая запись корзины".into());
         }
-        Ok(r)
+        Ok((r, file))
     }
     pub fn deleted(&self) -> Result<Vec<Deleted>> {
         self.list_deleted(|| false)
@@ -57,16 +77,23 @@ impl Vault {
             if source.extension().is_none_or(|s| s != "json") {
                 continue;
             }
-            let Ok(r) = self.record(&source) else {
+            let Ok((r, file)) = self.pinned_record(&source) else {
                 skipped += 1;
                 continue;
             };
-            let modified = match item.metadata().and_then(|m| m.modified()) {
+            #[cfg(windows)]
+            let Ok(key) = NoteLock::file_key(&file) else {
+                skipped += 1;
+                continue;
+            };
+            let modified = match file.metadata().and_then(|m| m.modified()) {
                 Ok(time) => time,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(err(e)),
             };
             rows.push(Deleted {
+                #[cfg(windows)]
+                key,
                 path: r.path,
                 rev: r.rev,
                 modified,
@@ -86,19 +113,13 @@ impl Vault {
             skipped,
         })
     }
-    pub fn trash(&mut self, path: &str, rev: &str) -> Result<()> {
-        let lock = NoteLock::acquire(&self.checked(path)?)?;
-        self.trash_claimed(path, rev, lock)
+    pub(crate) fn archive_remote_note(&self, path: &str, raw: String) -> Result<fs::File> {
+        self.validate_note_path(path)?;
+        let rev = self.revision(path, raw.as_bytes());
+        Self::decode_note(path, &raw, rev.clone())?;
+        self.write_bin_record(path, &rev, raw)
     }
-    pub(super) fn trash_claimed(&mut self, path: &str, rev: &str, lock: NoteLock) -> Result<()> {
-        let _guard = Self::writer(&self.history_dir(path)?)?;
-        let p = self.checked(path)?;
-        lock.verify(&p)?;
-        if self.destination(path)? != p || self.read(path)?.rev != rev {
-            return Err("Заметка изменилась".into());
-        }
-        access::preflight(&p, &p)?;
-        let raw = fs::read_to_string(&p).map_err(err)?;
+    fn write_bin_record(&self, path: &str, rev: &str, raw: String) -> Result<fs::File> {
         let dir = self.bin()?;
         fs::create_dir_all(&dir).map_err(err)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(err)?;
@@ -112,78 +133,150 @@ impl Vault {
         sync_file(tmp.as_file())?;
         let source = tmp.path().with_extension("json");
         tmp.persist_noclobber(&source).map_err(err)?;
-        if self.record(&source)?.rev != rev || self.changed(path, rev) {
+        let copy = access::pinned_copy(&source)?;
+        if self.bin()? != dir || !access::matches_bytes(&copy, &payload)? {
+            return Err("Не удалось подтвердить копию в корзине".into());
+        }
+        Ok(copy)
+    }
+    pub fn trash(&mut self, path: &str, rev: &str) -> Result<()> {
+        self.trash_guarded(path, rev, |_| Ok(()))
+    }
+    pub(super) fn trash_guarded(
+        &mut self,
+        path: &str,
+        rev: &str,
+        verify: impl FnOnce(&Vault) -> Result<()>,
+    ) -> Result<()> {
+        let lock = NoteLock::acquire(&self.checked(path)?)?;
+        self.trash_claimed_guarded(path, rev, lock, verify)
+    }
+    pub(super) fn trash_claimed(&mut self, path: &str, rev: &str, lock: NoteLock) -> Result<()> {
+        self.trash_claimed_guarded(path, rev, lock, |_| Ok(()))
+    }
+    pub(super) fn trash_claimed_guarded(
+        &mut self,
+        path: &str,
+        rev: &str,
+        lock: NoteLock,
+        verify: impl FnOnce(&Vault) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = Self::writer(&self.history_dir(path)?)?;
+        let p = self.checked(path)?;
+        lock.verify(&p)?;
+        if self.destination(path)? != p {
+            return Err("Заметка изменилась".into());
+        }
+        // Validate the exact bytes that go into the bin. A second read could
+        // otherwise publish a record mixing one revision with another body.
+        let limit = if self.restricted_inputs {
+            crate::reader::LIMIT
+        } else {
+            u64::MAX
+        };
+        let (bytes, source) = access::read_pinned(&p, limit)?;
+        lock.verify_file(&source)?;
+        let raw = String::from_utf8(bytes).map_err(err)?;
+        drop(source);
+        let actual = self.revision(path, raw.as_bytes());
+        if actual != rev {
+            return Err("Заметка изменилась".into());
+        }
+        Self::decode_note(path, &raw, actual)?;
+        access::preflight(&p, &p)?;
+        let _archive = self.write_bin_record(path, rev, raw)?;
+        if self.changed(path, rev) {
             return Err("Заметка изменилась".into());
         }
         #[cfg(test)]
         interrupt("before-trash");
-        self.detach_locked(path, rev, lock)
+        self.detach_guarded(path, rev, lock, verify)
     }
     pub(super) fn detach_locked(&mut self, path: &str, rev: &str, lock: NoteLock) -> Result<()> {
+        self.detach_guarded(path, rev, lock, |_| Ok(()))
+    }
+    fn detach_guarded(
+        &mut self,
+        path: &str,
+        rev: &str,
+        lock: NoteLock,
+        verify: impl FnOnce(&Vault) -> Result<()>,
+    ) -> Result<()> {
         let p = self.checked(path)?;
         if self.changed(path, rev) || p.metadata().map_err(err)?.permissions().readonly() {
             return Err(format!("Нельзя переместить · {path}"));
         }
-        access::writable(&p)?;
-        // Never unlink the original name after checking it. Isolate the moved file
-        // and keep unexpected bytes even if a different writer recreates the note.
-        lock.verify(&p)?;
         let stage = tempfile::Builder::new()
             .prefix(".ck-trash-")
+            .rand_bytes(16)
             .tempdir_in(p.parent().unwrap())
             .map_err(err)?
             .keep();
-        let moved = stage.join("note.md");
-        if let Err(e) = fs::rename(&p, &moved) {
-            let _ = fs::remove_dir(stage);
-            return Err(err(e));
-        }
-        drop(lock);
-        #[cfg(test)]
-        interrupt("after-trash");
-        if !moved.symlink_metadata().is_ok_and(|m| m.is_file())
-            || !fs::read(&moved).is_ok_and(|data| self.revision(path, &data) == rev)
-        {
-            if fs::hard_link(&moved, &p).is_ok() {
-                let _ = fs::remove_file(&moved);
-                let _ = fs::remove_dir(stage);
+        let moved = stage.join(p.file_name().ok_or("Нет имени заметки")?);
+        let result = access::staged_remove(&p, &moved, Some(&lock), |mut file| {
+            #[cfg(test)]
+            interrupt("after-trash");
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut data).map_err(err)?;
+            if self.revision(path, &data) != rev {
                 return Err("Удаление отменено · файл изменился".into());
             }
-            return Err(format!("Внешняя версия сохранена в {}", moved.display()));
-        }
-        let _ = fs::remove_file(moved);
+            verify(self)
+        });
         let _ = fs::remove_dir(stage);
+        result?;
         if !p.try_exists().unwrap_or(true) {
             self.paths.remove(path);
         }
         Ok(())
     }
-    pub(super) fn deleted_bytes(&self, item: &Deleted) -> Result<String> {
-        let r = self.record(&item.source)?;
+    pub(super) fn pinned_deleted_bytes(&self, item: &Deleted) -> Result<(String, fs::File)> {
+        let (r, file) = self.pinned_record(&item.source)?;
+        item.verify_source(&file)?;
         if item.rev != r.rev || item.path != r.path {
             return Err("Запись изменилась".into());
         }
-        Ok(r.raw)
+        Ok((r.raw, file))
     }
     pub fn undelete(&mut self, item: &Deleted) -> Result<String> {
         self.undelete_prepared(item).map(|(path, _)| path)
     }
     pub fn undelete_prepared(&mut self, item: &Deleted) -> Result<(String, Option<Note>)> {
+        self.undelete_report(item).map(|(note, _)| note)
+    }
+    /// Cleanup is best effort. A published note and an unconfirmed cleanup
+    /// must never be reported as a failed creation that invites a retry.
+    pub fn undelete_report(&mut self, item: &Deleted) -> Result<((String, Option<Note>), bool)> {
+        self.undelete_report_to(item, false, None)
+    }
+
+    pub(crate) fn undelete_report_to(
+        &mut self,
+        item: &Deleted,
+        force_copy: bool,
+        exact: Option<&str>,
+    ) -> Result<((String, Option<Note>), bool)> {
         let bin = self.bin()?;
         if item.source.parent() != Some(&bin) {
             return Err("Недоступная запись корзины".into());
         }
         let _guard = Self::writer(&bin)?;
-        let r = self.record(&item.source)?;
+        let (r, source) = self.pinned_record(&item.source)?;
+        item.verify_source(&source)?;
         if item.rev != r.rev || item.path != r.path {
             return Err("Запись изменилась".into());
         }
-        let dest = self.destination(&r.path)?;
-        let name = if dest.try_exists().map_err(err)? {
-            self.free_copy(&r.path, &r.raw)?
-        } else {
-            self.create(&r.path, &r.raw)?;
+        let name = if let Some(path) = exact {
+            // An explicit choice must never silently become a numbered copy.
+            self.validate_recovery_copy(path)?;
+            self.require_recovery_name(path)?;
+            self.create_recovery_checked(path, &r.raw, |_| item.verify_source(&source))?;
+            path.to_owned()
+        } else if !force_copy && self.recovery_name_free(&r.path)? {
+            self.create_recovery_checked(&r.path, &r.raw, |_| Ok(()))?;
             r.path.clone()
+        } else {
+            self.free_copy(&r.path, &r.raw)?
         };
         let restored = self.checked(&name)?;
         if self.changed(&name, &self.revision(&name, r.raw.as_bytes())) {
@@ -191,9 +284,32 @@ impl Vault {
                 "Файл «{name}» изменился при восстановлении. Запись оставлена в корзине."
             ));
         }
-        // Never unlink the public record by its old name after publishing the
-        // note. The isolated file remains discoverable if cleanup is interrupted.
-        if self.deleted_bytes(item).is_ok_and(|raw| raw == r.raw)
+        // Release the read guard only after publication. Deletion obtains a
+        // new exclusive handle and verifies the record again before removal.
+        drop(source);
+        // Hold both identities through cleanup. If a reader blocks deletion
+        // or the record is not byte-for-byte our format, retain it in the bin.
+        #[cfg(windows)]
+        let removed = if let Ok(copy) = access::pinned_copy(&restored)
+            && matches!(access::matches_bytes(&copy, r.raw.as_bytes()), Ok(true))
+            && let Ok(payload) = serde_json::to_vec(&r)
+        {
+            access::remove_verified(&item.source, |source| {
+                item.verify_source(source)?;
+                if !access::matches_bytes(source, &payload)? {
+                    return Err("Запись корзины изменилась".into());
+                }
+                Ok(())
+            })
+            .is_ok()
+        } else {
+            false
+        };
+        // On other platforms isolate the public record before cleanup.
+        #[cfg(not(windows))]
+        let removed = if self
+            .pinned_deleted_bytes(item)
+            .is_ok_and(|(raw, _)| raw == r.raw)
             && let Ok(tmp) = tempfile::Builder::new()
                 .prefix("restored-")
                 .suffix(".json")
@@ -206,13 +322,18 @@ impl Vault {
                     moved.path == r.path && moved.rev == r.rev && moved.raw == r.raw
                 }) && fs::read(&restored).is_ok_and(|bytes| bytes == r.raw.as_bytes())
                 {
-                    let _ = fs::remove_file(stage);
+                    fs::remove_file(stage).is_ok()
+                } else {
+                    false
                 }
             } else {
                 let _ = fs::remove_file(stage);
+                false
             }
-        }
-        Ok(self.prepare_recovered_note(name, &r.raw))
+        } else {
+            false
+        };
+        Ok((self.prepare_recovered_note(name, &r.raw), removed))
     }
 }
 
@@ -236,6 +357,90 @@ mod tests {
         let rev = v.read(PATH).unwrap().rev;
         (dir, v, rev)
     }
+    #[test]
+    fn restore_keeps_numbered_choice_if_checkpoint_is_cleared_after_preview() {
+        let (dir, mut v, rev) = fixture();
+        let mut slot = None;
+        v.checkpoint(PATH, "unsaved", &mut slot).unwrap();
+        v.trash(PATH, &rev).unwrap();
+        let item = v.deleted().unwrap().pop().unwrap();
+        let preview = v.preview_recovery(&item.clone().into()).unwrap();
+        assert!(preview.trash_copy_required());
+        slot.unwrap().clear().unwrap();
+        assert!(v.recovery_name_free(PATH).unwrap());
+        let ((name, _), removed) = v.undelete_preview_report(&item, &preview).unwrap();
+        assert!(removed);
+        assert_ne!(name, PATH);
+        assert!(!dir.path().join(PATH).exists());
+        assert_eq!(fs::read(dir.path().join(name)).unwrap(), BASE.as_bytes());
+    }
+
+    #[test]
+    fn legacy_checkpoint_blocks_explicit_and_automatic_copy_names() {
+        let (dir, mut v, rev) = fixture();
+        v.trash(PATH, &rev).unwrap();
+        let item = v.deleted().unwrap().pop().unwrap();
+        let preview = v.preview_recovery(&item.clone().into()).unwrap();
+        let first = "Планы/А — копия 1.md";
+        let archive = v.recovery_dir("history", &v.root.join(first)).unwrap();
+        fs::create_dir_all(&archive).unwrap();
+        fs::write(archive.join("draft-1.md"), "unsaved").unwrap();
+        assert!(v.recover_note_copy_as(&preview, first).is_err());
+        assert_eq!(v.free_copy(PATH, BASE).unwrap(), "Планы/А — копия 2.md");
+        assert!(!dir.path().join(first).exists());
+        assert_eq!(
+            fs::read_to_string(archive.join("draft-1.md")).unwrap(),
+            "unsaved"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_reserves_alternate_case_on_windows() {
+        let (_dir, mut v, rev) = fixture();
+        let mut slot = None;
+        v.checkpoint(PATH, "unsaved", &mut slot).unwrap();
+        v.trash(PATH, &rev).unwrap();
+        assert!(!v.recovery_name_free("Планы/а.md").unwrap());
+        slot.unwrap().clear().unwrap();
+        assert!(v.recovery_name_free("Планы/а.md").unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_writer_prevents_save_and_trash_until_released() {
+        let (dir, mut v, rev) = fixture();
+        let file = dir.path().join(PATH);
+        let writer = fs::File::options().write(true).open(&file).unwrap();
+        assert!(v.save(PATH, &rev, "edited").is_err());
+        assert!(v.trash(PATH, &rev).is_err());
+        assert_eq!(fs::read(&file).unwrap(), BASE.as_bytes());
+        assert!(v.deleted().unwrap().is_empty());
+        drop(writer);
+        let updated = v.save(PATH, &rev, "edited").unwrap();
+        v.trash(PATH, &updated).unwrap();
+        assert!(!file.exists());
+        assert_eq!(v.deleted().unwrap().len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_stream_is_not_lost_by_save_or_trash() {
+        let (dir, mut v, rev) = fixture();
+        let file = dir.path().join(PATH);
+        let mut stream = file.as_os_str().to_owned();
+        stream.push(":ckobs-test");
+        let extra = Path::new(&stream);
+        // Synthetic NTFS fixture. Never touch the download marker or user files.
+        fs::write(extra, b"private metadata").unwrap();
+        assert_eq!(v.read(PATH).unwrap().rev, rev);
+        assert!(v.save(PATH, &rev, "edited").unwrap_err().contains("поток"));
+        assert!(v.trash(PATH, &rev).unwrap_err().contains("поток"));
+        assert_eq!(fs::read(extra).unwrap(), b"private metadata");
+        assert_eq!(fs::read(file).unwrap(), BASE.as_bytes());
+        assert!(v.deleted().unwrap().is_empty());
+    }
+
     #[test]
     fn rescan_keeps_recovery_without_resurrecting_files() {
         let (dir, mut v, rev) = fixture();

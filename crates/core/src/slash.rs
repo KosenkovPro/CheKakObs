@@ -35,13 +35,19 @@ fn prose_position(mut text: std::borrow::Cow<'_, str>, at: usize) -> bool {
 /// even between adjacent backticks. For sorted selections use one parse and
 /// reject the entire batch if any selected text intersects a literal span.
 pub fn markdown_pair_positions(source: String, ranges: &[std::ops::Range<usize>]) -> bool {
-    if let [r] = ranges && r.is_empty() {
+    if let [r] = ranges
+        && r.is_empty()
+    {
         return r.start == r.end && prose_position(std::borrow::Cow::Owned(source), r.start);
     }
     let text = source.as_str();
-    let Some(first) = ranges.first() else { return false };
+    let Some(first) = ranges.first() else {
+        return false;
+    };
     if crate::templates::check_body_position(text, first.start).is_err()
-        || ranges.iter().any(|r| r.is_empty() || text.get(r.clone()).is_none())
+        || ranges
+            .iter()
+            .any(|r| r.is_empty() || text.get(r.clone()).is_none())
         || ranges.windows(2).any(|p| p[0].end > p[1].start)
     {
         return false;

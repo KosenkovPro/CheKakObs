@@ -1,9 +1,11 @@
+type NoteHighlights = (Arc<vault::LiveNotes>, Vec<(usize, usize)>, u64);
+
 use super::*;
+use crate::reading::colors;
 use gpui_component::input::{Rope, TextDecoration};
 use ropey::{LineType, extra::esoterica::ropes_are_instances};
 use std::{cell::RefCell, ops::Range, rc::Rc};
 use vault::{Format, LiveStyle};
-use crate::reading::colors;
 
 #[path = "live_folds.rs"]
 mod folds;
@@ -12,19 +14,28 @@ pub(crate) use folds::IndentInfo;
 mod linked_styles;
 #[path = "mirror_cards.rs"]
 mod mirror_cards;
-pub(crate) use mirror_cards::MirrorCards;
 pub(super) use linked_styles::{LinkedForm, LinkedSource, LinkedStyles};
-#[path = "hover_regions.rs"]
-pub(crate) mod hover_regions;
+pub(crate) use mirror_cards::MirrorCards;
+pub(crate) use mirror_cards::WindowRequest as MirrorWindowRequest;
+#[path = "bracket_layer.rs"]
+mod bracket_layer;
+#[path = "live_callouts.rs"]
+pub(super) mod callouts;
 #[path = "table_grips.rs"]
 pub(super) mod grips;
+#[path = "hover_regions.rs"]
+pub(crate) mod hover_regions;
 #[path = "live_pdf.rs"]
 pub(super) mod pdfs;
 #[path = "live_video.rs"]
 pub(super) mod video;
-#[path = "live_callouts.rs"]
-pub(super) mod callouts;
+use bracket_layer::BracketLayer;
+#[path = "selection_matches.rs"]
+pub(crate) mod selection_matches;
+use selection_matches::MatchLayer;
+
 struct Snapshot {
+    brackets: Option<vault::BracketIndex>,
     panels: Arc<[callouts::Panel]>,
     digest: [u8; 32],
     waiting_folds: folds::DeferredFolds,
@@ -47,6 +58,7 @@ struct Snapshot {
     source: Rope,
     media: live_media::Sources,
     spans: Spans,
+    inline_index: vault::InlineIndex,
     items: Vec<vault::LiveListItem>,
     list_rows: Arc<[usize]>,
     indents: Arc<[(Range<usize>, usize)]>,
@@ -57,14 +69,21 @@ struct Snapshot {
 impl Snapshot {
     fn preview_ranges(&self, media: &live_media::Media) -> Vec<gpui_component::input::FoldRange> {
         use gpui_component::input::FoldRange;
-        let mut ranges: Vec<_> = media.blocks.borrow().iter()
+        let mut ranges: Vec<_> = media
+            .blocks
+            .borrow()
+            .iter()
             .filter(|b| b.first < b.last)
             .map(|b| FoldRange::new(b.first, b.last + 1))
             .collect();
         // Keep every title line. Only the underline is hidden, and only
         // while all cursors and selections are outside the whole heading.
         for (span, row) in &self.setext {
-            if !self.active.iter().any(|a| a.start < span.end && span.start < a.end) {
+            if !self
+                .active
+                .iter()
+                .any(|a| a.start < span.end && span.start < a.end)
+            {
                 ranges.push(FoldRange::new(row - 1, row + 1));
             }
         }
@@ -85,7 +104,12 @@ impl Snapshot {
                 .take_while(|(p, _)| p.start < r.end)
                 .all(|(p, _)| r.start <= p.start && p.end <= r.end)
     }
-    fn update_rules(&self, inline_media: &live_media::Media, elements: &projection::Parts, light: bool) {
+    fn update_rules(
+        &self,
+        inline_media: &live_media::Media,
+        elements: &projection::Parts,
+        light: bool,
+    ) {
         // Only project a divider when its entire marker survived the
         // active-line, media and visible-window filters above.
         let mut rules = inline_media.rules.borrow_mut();
@@ -98,7 +122,7 @@ impl Snapshot {
             if matches!(glyph, Some('☐' | '☑' | '\u{2003}')) {
                 if *glyph == Some('\u{2003}') {
                     let from = range.start.saturating_sub(1);
-                    let at = self.spans.partition_point(|(r,_)|r.start < from);
+                    let at = self.spans.partition_point(|(r, _)| r.start < from);
                     if let Some((_,LiveStyle::Callout{row,kind,identifier,..})) = self.spans[at..].iter()
                         .take_while(|(r,_)|r.start<=range.start)
                         .find(|(r,style)| r.end==range.end && matches!(style,
@@ -112,7 +136,8 @@ impl Snapshot {
                     }
                 }
                 let first = self.spans.partition_point(|(r, _)| r.start < range.start);
-                if let Some((_, LiveStyle::Task(done))) = self.spans[first..].iter()
+                if let Some((_, LiveStyle::Task(done))) = self.spans[first..]
+                    .iter()
                     .take_while(|(r, _)| r.start == range.start)
                     .find(|(r, kind)| r == range && matches!(kind, LiveStyle::Task(_)))
                 {
@@ -129,7 +154,9 @@ impl Snapshot {
                 continue;
             }
             let first = self.spans.partition_point(|(r, _)| r.start < range.start);
-            if self.spans[first..].iter().take_while(|(r, _)| r.start == range.start)
+            if self.spans[first..]
+                .iter()
+                .take_while(|(r, _)| r.start == range.start)
                 .any(|(r, kind)| r == range && matches!(kind, LiveStyle::HorizontalRule))
             {
                 let row = self.source.byte_to_line_idx(range.start, LineType::LF);
@@ -143,7 +170,12 @@ impl Snapshot {
         }
     }
 
-    fn style_task_labels(&self, media: &live_media::Media, styles: &mut Vec<TextDecoration>, light: bool) {
+    fn style_task_labels(
+        &self,
+        media: &live_media::Media,
+        styles: &mut Vec<TextDecoration>,
+        light: bool,
+    ) {
         let tasks = media.tasks.borrow();
         if !tasks.iter().any(|t| t.done) {
             return;
@@ -155,18 +187,31 @@ impl Snapshot {
         let mut labels = Vec::new();
         for task in tasks.iter().filter(|t| t.done) {
             let from = task.marker + 3;
-            let to = self.source.line_to_byte_idx(task.row + 1, LineType::LF).min(self.source.len());
+            let to = self
+                .source
+                .line_to_byte_idx(task.row + 1, LineType::LF)
+                .min(self.source.len());
             if from < to {
                 let mut end = to;
                 for suffix in ["\n", "\r"] {
-                    if end > from && self.source.try_slice(end - 1..end).is_ok_and(|s| s == suffix) {
+                    if end > from
+                        && self
+                            .source
+                            .try_slice(end - 1..end)
+                            .is_ok_and(|s| s == suffix)
+                    {
                         end -= 1;
                     }
                 }
                 if from < end {
-                    labels.push(TextDecoration::new(from..end, HighlightStyle {
-                        color: Some(color.into()), strikethrough, ..Default::default()
-                    }));
+                    labels.push(TextDecoration::new(
+                        from..end,
+                        HighlightStyle {
+                            color: Some(color.into()),
+                            strikethrough,
+                            ..Default::default()
+                        },
+                    ));
                 }
             }
         }
@@ -177,10 +222,20 @@ impl Snapshot {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     fn install_elements(
-        &self, media: &live_media::Media, mut elements: projection::Parts,
-        window: &Range<usize>, active: Option<&[Range<usize>]>, light: bool, font: u8,
-        state: &mut EditorState, cx: &mut Context<EditorState>,
+        &self,
+        media: &live_media::Media,
+        mut elements: projection::Parts,
+        window: &Range<usize>,
+        active: Option<&[Range<usize>]>,
+        light: bool,
+        font: u8,
+        state: &mut EditorState,
+        cx: &mut Context<EditorState>,
     ) {
         let style = colors::tasks(light);
         let mut markers = media.markers.borrow_mut();
@@ -192,26 +247,44 @@ impl Snapshot {
             let from = self.spans.partition_point(|(r, _)| r.start < window.start);
             let inline = media.inline.borrow();
             let blocks = media.blocks.borrow();
-            for (r, kind) in self.spans[from..].iter().take_while(|(r, _)| r.start < window.end) {
+            for (r, kind) in self.spans[from..]
+                .iter()
+                .take_while(|(r, _)| r.start < window.end)
+            {
                 if !matches!(kind, LiveStyle::Bullet(_) | LiveStyle::OrderedMarker)
                     || active.iter().any(|a| a.start < r.end && r.start < a.end)
-                    || inline.get(inline.partition_point(|i| i.range.end <= r.start))
+                    || inline
+                        .get(inline.partition_point(|i| i.range.end <= r.start))
                         .is_some_and(|i| i.range.start < r.end)
-                    || blocks.get(blocks.partition_point(|b| b.header.end <= r.start))
-                        .is_some_and(|b| b.header.start < r.end) {
+                    || blocks
+                        .get(blocks.partition_point(|b| b.header.end <= r.start))
+                        .is_some_and(|b| b.header.start < r.end)
+                {
                     continue;
                 }
                 let index = elements.partition_point(|(p, _)| p.end <= r.start);
                 let overlap = elements.get(index).filter(|(p, _)| p.start < r.end);
                 let (text, dot) = match kind {
-                    LiveStyle::Bullet(ch) if overlap.is_some_and(|(p,g)| p == r && *g == Some(*ch)) => {
-                        let Some(dot) = reading::lists::bullet(style, font as f32) else { continue };
+                    LiveStyle::Bullet(ch)
+                        if overlap.is_some_and(|(p, g)| p == r && *g == Some(*ch)) =>
+                    {
+                        let Some(dot) = reading::lists::bullet(style, font as f32) else {
+                            continue;
+                        };
                         (SharedString::from(" "), Some(dot))
                     }
                     LiveStyle::OrderedMarker if overlap.is_none() => {
-                        let Some(numbering) = style.numbering else { continue };
-                        let Some(n) = self.items.binary_search_by_key(&r.start, |i| i.marker.start)
-                            .ok().and_then(|i| self.items[i].ordinal) else { continue };
+                        let Some(numbering) = style.numbering else {
+                            continue;
+                        };
+                        let Some(n) = self
+                            .items
+                            .binary_search_by_key(&r.start, |i| i.marker.start)
+                            .ok()
+                            .and_then(|i| self.items[i].ordinal)
+                        else {
+                            continue;
+                        };
                         let label = numbering.label(n);
                         (label.into(), None)
                     }
@@ -220,16 +293,30 @@ impl Snapshot {
                 let row = self.source.byte_to_line_idx(r.start, LineType::LF);
                 let marker = projection::ListLabel {
                     // A color-only update may reuse the previously shaped row.
-                    projected: previous.binary_search_by_key(&r.start, |m| m.range.start)
-                        .ok().is_some_and(|i| previous[i].range == *r && previous[i].text == text
-                            && previous[i].projected.get()).into(),
-                    range: r.clone(), row, text, dot, light,
+                    projected: previous
+                        .binary_search_by_key(&r.start, |m| m.range.start)
+                        .ok()
+                        .is_some_and(|i| {
+                            previous[i].range == *r
+                                && previous[i].text == text
+                                && previous[i].projected.get()
+                        })
+                        .into(),
+                    range: r.clone(),
+                    row,
+                    text,
+                    dot,
+                    light,
                     folded: state.display_map().is_folded_at(row),
                 };
                 labels.push((r.clone(), marker.text.clone(), marker.width()));
                 markers.push(marker);
             }
-            elements.retain(|(r, _)| markers.binary_search_by_key(&r.start, |m| m.range.start).is_err());
+            elements.retain(|(r, _)| {
+                markers
+                    .binary_search_by_key(&r.start, |m| m.range.start)
+                    .is_err()
+            });
         }
         drop(markers);
         state.set_projected_labels(elements, labels, cx);
@@ -269,6 +356,45 @@ pub(super) struct Index(
     Rc<RefCell<Option<(u64, vault::EditorFolds)>>>,
 );
 impl Index {
+    pub(super) fn with_brackets<T>(
+        &self,
+        editor: &EditorState,
+        action: impl FnOnce(&vault::BracketIndex) -> Option<T>,
+    ) -> Option<T> {
+        let model = self.0.borrow();
+        if let Some(snapshot) = model
+            .as_ref()
+            .filter(|s| ropes_are_instances(&s.source, editor.text()))
+        {
+            return action(snapshot.brackets.as_ref()?);
+        }
+        // A command can arrive before the first background Markdown pass.
+        // Never reuse another revision or parse a large document on the UI thread.
+        if editor.text().len() > 128 * 1024 {
+            return None;
+        }
+        action(&vault::BracketIndex::build(&editor.value())?)
+    }
+
+    pub(super) fn inline_destination(
+        &self,
+        writer: &EditorState,
+        field: &EditorState,
+        action: vault::InlineJump,
+    ) -> vault::Result<vault::InlineDestination> {
+        let selections = field.selections();
+        // Mirrors have their own Rope. linked_input has checked that its
+        // text equals the writer's committed version, with no pending IME.
+        if let Some(snapshot) = self.0.borrow().as_ref()
+            && ropes_are_instances(&snapshot.source, writer.text())
+            && (std::ptr::eq(writer, field) || writer.text() == field.text())
+        {
+            return snapshot.inline_index.destination(action, &selections);
+        }
+        // The asynchronous snapshot may still refer to the preceding edit.
+        action.destination(&field.value(), &selections)
+    }
+
     #[cfg(all(test, windows))]
     pub(super) fn card_text_contains(&self, text: &str) -> bool {
         self.0
@@ -317,38 +443,26 @@ impl Index {
         // While the asynchronous projection catches up, avoid parsing a large
         // note for Enter in prose. A one-column header can lack its own pipe.
         let text = editor.text();
-        let row = text.byte_to_line_idx(at, LineType::LF);
-        let start = text.line_to_byte_idx(row, LineType::LF);
-        let tail = text.slice(start..);
-        let mut lines = tail.chars();
-        if !lines
-            .by_ref()
-            .take_while(|c| *c != '\n')
-            .take(8193)
-            .any(|c| c == '|')
-            && !lines
-                .take_while(|c| *c != '\n')
-                .take(8193)
-                .any(|c| c == '|')
-        {
+        if !possible_table_cell(text, at) {
             return false;
         }
         vault::in_cell(&vault::markdown_rows(&editor.value()), at)
     }
-    pub(super) fn next_cell(
-        &self,
-        rope: &Rope,
-        selection: Range<usize>,
-        back: bool,
-    ) -> Option<live_table::Step> {
+    pub(super) fn next_cell(&self, state: &EditorState, back: bool) -> Option<live_table::Step> {
+        let rope = state.text();
         let current = self.0.borrow();
         if let Some(s) = current
             .as_ref()
             .filter(|s| ropes_are_instances(rope, &s.source))
         {
-            return live_table::next(rope, &s.tables, selection, back);
+            return live_table::editor_next(state, &s.tables, &self.1, back);
         }
-        live_table::next(rope, &vault::markdown_rows(&rope.to_string()), selection, back)
+        live_table::editor_next(
+            state,
+            &vault::markdown_rows(&rope.to_string()),
+            &self.1,
+            back,
+        )
     }
     // When the two views show the same note, the editor owning the undo
     // stack stays in place. Move the fold choices with the physical panes.
@@ -381,6 +495,31 @@ mod card_menu;
 pub(super) use card_menu::CardCommand;
 
 impl Surface<'_> {
+    pub(super) fn move_table_selection(
+        &self,
+        key: live_table::CellKey,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if self.reading {
+            return false;
+        }
+        let target = {
+            let state = self.e.read(cx);
+            let current = self.live.0.borrow();
+            let Some(snapshot) = current
+                .as_ref()
+                .filter(|s| s.projected && ropes_are_instances(state.text(), &s.source))
+            else {
+                return false;
+            };
+            live_table::cell_target(state, &snapshot.tables, key, &self.live.1, w, cx)
+        };
+        let Some(target) = target else { return false };
+        live_table::select_target(self.e, target, &self.live.1, w, cx);
+        true
+    }
+
     fn press_block(&self, ev: &MouseDownEvent, cx: &App) -> bool {
         let media = &self.live.1;
         media.pressed.set(None);
@@ -422,7 +561,11 @@ impl Surface<'_> {
         }
         true
     }
-    pub(super) fn visit_figures(&self, include_cards: bool, add: &mut impl FnMut(&vault::Figure, bool)) {
+    pub(super) fn visit_figures(
+        &self,
+        include_cards: bool,
+        add: &mut impl FnMut(&vault::Figure, bool),
+    ) {
         if let Some(s) = self.live.0.borrow().as_ref() {
             let editing = |range: &Range<usize>| {
                 s.active
@@ -435,7 +578,11 @@ impl Surface<'_> {
             if include_cards && let Some(notes) = &s.media.notes {
                 for card in &notes.cards {
                     let hidden = editing(&card.range);
-                    for (_, asset) in card.page_rows(s.media.card_page(card)).iter().flat_map(|r| &r.assets) {
+                    for (_, asset) in card
+                        .page_rows(s.media.card_page(card))
+                        .iter()
+                        .flat_map(|r| &r.assets)
+                    {
                         if let vault::LiveAsset::Formula(f) = asset {
                             add(f, hidden)
                         }
@@ -478,6 +625,163 @@ impl Surface<'_> {
     }
 }
 impl Desk {
+    pub(crate) fn note_live(&self, tab: &Tab) -> bool {
+        tab.live_override.unwrap_or(self.workspace.live)
+    }
+
+    pub(crate) fn active_live(&self) -> bool {
+        self.tabs
+            .get(self.active)
+            .is_some_and(|t| self.note_live(t))
+    }
+
+    pub(crate) fn live_for(&self, id: EntityId) -> bool {
+        if let Some(t) = self.tabs.get(self.active).filter(|t| t.e.entity_id() == id) {
+            return self.note_live(t);
+        }
+        if let Some(t) = self.link_source(id) {
+            return self.note_live(t);
+        }
+        if let Some(pane) = self
+            .split
+            .iter()
+            .chain(self.grid.branches.iter().map(|(_, p)| p))
+            .find(|p| p.mirror.entity_id() == id)
+        {
+            return pane.live_override().unwrap_or(self.workspace.live);
+        }
+        self.visible_mirrors()
+            .find(|l| l.editor().is_some_and(|e| e.entity_id() == id))
+            .and_then(|l| self.link_source(l.source))
+            .map_or(self.workspace.live, |t| self.note_live(t))
+    }
+
+    pub(crate) fn live_in_host(&self, host: bases::Host) -> bool {
+        match host {
+            bases::Host::Pane(p) => self.live_in_pane(p),
+            bases::Host::Window(id) => self.live_for(id),
+        }
+    }
+
+    pub(crate) fn live_in_pane(&self, pane: PaneTarget) -> bool {
+        if let Some(link) = self.pane_link(pane) {
+            return self.live_for(link.source);
+        }
+        if pane == PaneTarget::Active {
+            return self.active_live();
+        }
+        pane.pane(self)
+            .is_some_and(|p| p.live_override().unwrap_or(self.workspace.live))
+    }
+
+    // A regular split owns its projection even while a different group
+    // owns the writable buffer. Keep its choice on the group's saved view.
+    pub(crate) fn change_split_mode(
+        &mut self,
+        target: PaneTarget,
+        path: &str,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let stale = "Split note changed or unavailable";
+        let tab = self.tabs.iter().find(|t| t.n.path == path).ok_or(stale)?;
+        if tab.opening
+            || tab.conflict.is_some()
+            || tab.e.read(cx).is_composing()
+            || self.review.is_some()
+            || self.move_progress.is_some()
+        {
+            return Err(stale);
+        }
+        let next = (live != self.workspace.live).then_some(live);
+        if self.live_in_pane(target) != live && !self.guard_pane_base(target, cx) {
+            return Err("Finish the embedded Base edit first");
+        }
+        let pane = target.pane_mut(self).ok_or(stale)?;
+        if pane.state.selected != path
+            || pane.file.is_some()
+            || pane.state.empty_tabs.contains(&true)
+            || pane.mirror.read(cx).is_composing()
+            || pane.reader_find.as_ref().is_some_and(|q| q.composing(cx))
+        {
+            return Err(stale);
+        }
+        let view = pane
+            .state
+            .other
+            .iter_mut()
+            .find(|v| v.path == path)
+            .ok_or(stale)?;
+        if view.live_override != next {
+            view.live_override = next;
+            pane.mirror.update(cx, |_, cx| cx.notify());
+            self.dismiss_hover(cx);
+            cx.notify();
+        }
+        Ok(())
+    }
+
+    // A writer also supplies the projection for its linked read-only tabs.
+    // Keep overrides with the editor through renames and window transfers.
+    pub(crate) fn change_note_mode(
+        &mut self,
+        id: EntityId,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let tab = self.link_source(id).ok_or("Заметка закрыта")?;
+        let next = (live != self.workspace.live).then_some(live);
+        if tab.live_override == next {
+            return Ok(());
+        }
+        if self.note_live(tab) != live && self.pending_live_base(id) {
+            return Err(self
+                .appearance
+                .language
+                .text(
+                    "Завершите или отмените правку встроенной базы перед сменой режима",
+                    "Finish or cancel the embedded Base edit before changing mode",
+                )
+                .into());
+        }
+        if tab.opening
+            || tab.conflict.is_some()
+            || tab.e.read(cx).is_composing()
+            || self
+                .visible_mirrors()
+                .any(|l| l.source == id && l.editor().is_some_and(|e| e.read(cx).is_composing()))
+        {
+            return Err(self
+                .appearance
+                .language
+                .text(
+                    "Завершите ввод и разрешите конфликт заметки",
+                    "Finish input and resolve the note conflict",
+                )
+                .into());
+        }
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.e.entity_id() == id)
+            .or_else(|| self.linked_sources.get_mut(&id))
+            .ok_or("Заметка закрыта")?;
+        tab.live_override = next;
+        tab.e.update(cx, |_, cx| cx.notify());
+        if !live
+            && self
+                .live_task_origin
+                .as_ref()
+                .is_some_and(|(owner, _)| *owner == id)
+        {
+            self.live_task_origin = None;
+            self.task_trail = Default::default();
+        }
+        self.dismiss_hover(cx);
+        cx.notify();
+        Ok(())
+    }
+
     pub(super) fn live_views(&self) -> impl Iterator<Item = Surface<'_>> {
         let main = self
             .tabs
@@ -554,12 +858,21 @@ impl Desk {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         body.on_hover(cx.listener(move |s, over: &bool, _, cx| {
-            if !*over { s.hover_list(id, None, cx); }
-        })).capture_key_down(cx.listener(move |s, ev: &KeyDownEvent, w, cx| {
+            if !*over {
+                s.hover_list(id, None, cx);
+            }
+        }))
+        .capture_key_down(cx.listener(move |s, ev: &KeyDownEvent, w, cx| {
+            if let Some(key) = live_table::cell_key(ev)
+                && s.live_for(id)
+                && s.live_views()
+                    .any(|view| view.e.entity_id() == id && view.move_table_selection(key, w, cx))
+            {
+                return;
+            }
             if CardCommand::shortcut(ev)
-                && s.live_views().any(|view| {
-                    view.e.entity_id() == id && view.keyboard_card_menu(s, ev, w, cx)
-                })
+                && s.live_views()
+                    .any(|view| view.e.entity_id() == id && view.keyboard_card_menu(s, ev, w, cx))
             {
                 cx.stop_propagation();
                 w.prevent_default();
@@ -582,7 +895,7 @@ impl Desk {
                 !t.reading
                     && t.e.entity_id() == id
                     && (t.card_menu(s, ev, w, cx)
-                        || (s.workspace.live && t.press_media(&s.v, ev, cx))
+                        || (s.live_for(id) && t.press_media(&s.v, ev, cx))
                         || (!t.e.read(cx).is_composing() && t.live.1.press_picture(ev))
                         || t.press_block(ev, cx)
                         || t.press_fold(ev, cx)
@@ -620,11 +933,23 @@ impl Desk {
             if let Some(((path, link), other, source)) = picture {
                 cx.stop_propagation();
                 w.prevent_default();
-                if s.workspace.live && s.zoom.is_none() && s.pictures.board_image(&path).is_some() {
-                    if let Some(cmd)=link {
-                        if (other==PaneTarget::Active || other.focus(s,w,cx))
-                            && s.tabs.get(s.active).is_some_and(|t|t.n.path==source && !t.opening && t.conflict.is_none()) {
-                            s.action(cmd,w,cx);
+                if s.live_for(id) && s.zoom.is_none() && s.pictures.board_image(&path).is_some() {
+                    if let Some(cmd) = link {
+                        if (other == PaneTarget::Active || other.focus(s, w, cx))
+                            && s.tabs.get(s.active).is_some_and(|t| {
+                                t.n.path == source && !t.opening && t.conflict.is_none()
+                            })
+                        {
+                            s.action(cmd, w, cx);
+                        }
+                    } else if s.v.is_board(&path) {
+                        if s.workspace.canvas && s.workspace.page_preview {
+                            let _ = s.preview_visit(
+                                vault::PreviewTarget::File(path, None),
+                                None,
+                                w,
+                                cx,
+                            );
                         }
                     } else {
                         s.show_note_picture(path, other, w, cx);
@@ -653,6 +978,10 @@ impl Desk {
             }
         }))
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(super) fn fold_card_block(
         &self,
         id: EntityId,
@@ -661,7 +990,7 @@ impl Desk {
         index: usize,
         row: usize,
         collapsed: bool,
-        nested:bool,
+        nested: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
         let view = self
@@ -676,7 +1005,7 @@ impl Desk {
         let s = data
             .as_mut()
             .filter(|s| {
-                self.workspace.live
+                self.live_for(view.e.entity_id())
                     && !s.media.rebuild
                     && !e.is_composing()
                     && ropes_are_instances(&s.source, e.text())
@@ -690,7 +1019,7 @@ impl Desk {
             .ok_or("Choose a foldable block or callout")?;
         if before != collapsed || nested {
             let next = page
-                .fold_block(index, row, collapsed,nested)
+                .fold_block(index, row, collapsed, nested)
                 .ok_or("Block unavailable")?;
             s.media.set_notes(Arc::new(next));
             drop(data);
@@ -699,6 +1028,10 @@ impl Desk {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(super) fn turn_card_page(
         &self,
         id: EntityId,
@@ -716,7 +1049,10 @@ impl Desk {
             })
             .ok_or("Focus the note first")?;
         let card = page.cards.get(index).ok_or("Card unavailable")?;
-        if !self.workspace.live || to >= card.page_count() || view.e.read(cx).is_composing() {
+        if !self.live_for(view.e.entity_id())
+            || to >= card.page_count()
+            || view.e.read(cx).is_composing()
+        {
             return Err("Card page unavailable");
         }
         {
@@ -746,7 +1082,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.workspace.live
+        if !self.live_for(view_id)
             || self.review.is_some()
             || self.move_progress.is_some()
             || self.graph.is_some()
@@ -760,7 +1096,8 @@ impl Desk {
             nested,
         } = &action
         {
-            let _ = self.fold_card_block(view_id, None, &page, *card, *row, *collapsed,*nested, cx);
+            let _ =
+                self.fold_card_block(view_id, None, &page, *card, *row, *collapsed, *nested, cx);
             return;
         }
         // Paging only changes this surface. Do not move focus to a mirrored editor.
@@ -817,7 +1154,7 @@ impl Desk {
             return;
         }
         if let live_cards::Action::Link(from, _, _) = &action
-            && !self.current_link_origin(&view.path, from, &page.sources, cx)
+            && !self.current_link_origin(view.path, from, &page.sources, cx)
         {
             self.status = "Источник ссылки изменился. Обновите просмотр".into();
             cx.notify();
@@ -849,7 +1186,18 @@ impl Desk {
             let cmd = match action {
                 live_cards::Action::Page { .. } | live_cards::Action::Fold { .. } => return,
                 live_cards::Action::Picture(path) => {
-                    self.show_picture(Some(path), w, cx);
+                    if self.v.is_board(&path) {
+                        if self.workspace.canvas && self.workspace.page_preview {
+                            let _ = self.preview_visit(
+                                vault::PreviewTarget::File(path, None),
+                                None,
+                                w,
+                                cx,
+                            );
+                        }
+                    } else {
+                        self.show_picture(Some(path), w, cx);
+                    }
                     return;
                 }
                 live_cards::Action::Marker(marker, toggle) => {
@@ -902,7 +1250,7 @@ impl Desk {
     }
 
     pub(super) fn live_task_key(&self, redo: bool, w: &Window, cx: &App) -> bool {
-        if !self.workspace.live || self.graph.is_some() || self.special_view() || self.preview() {
+        if !self.active_live() || self.graph.is_some() || self.special_view() || self.preview() {
             return false;
         }
         let Some((id, source)) = &self.live_task_origin else {
@@ -922,19 +1270,24 @@ impl Desk {
             && self.task_trail.next(*id, redo).is_some()
     }
     pub(super) fn invalidate_live_source(&self, path: &str) {
-        for view in self.card_sources().filter(|v| v.path != path)
-        {
+        self.invalidate_live_sources(std::iter::once(path));
+    }
+
+    pub(super) fn invalidate_live_sources<'a>(&self, paths: impl Iterator<Item = &'a str> + Clone) {
+        for view in self.card_sources() {
             let mut current = view.live.0.borrow_mut();
             let Some(snapshot) = current.as_mut() else {
                 continue;
             };
             let media = &mut snapshot.media;
-            if media.checking
-                || media
-                    .notes
-                    .as_ref()
-                    .is_some_and(|notes| notes.sources.contains(path))
-            {
+            if paths.clone().any(|path| {
+                view.path != path
+                    && (media.checking
+                        || media
+                            .notes
+                            .as_ref()
+                            .is_some_and(|notes| notes.sources.contains(path)))
+            }) {
                 // Keep the last painted card until the new snapshot is ready.
                 if media.checking {
                     Arc::make_mut(&mut media.embeds);
@@ -945,10 +1298,10 @@ impl Desk {
         }
     }
     pub(super) fn poll_live_notes(&self, refresh: bool, cx: &mut Context<Self>) {
-        if !self.workspace.live {
-            return;
-        }
-        for view in self.card_sources() {
+        for view in self
+            .card_sources()
+            .filter(|v| self.live_for(v.e.entity_id()))
+        {
             self.poll_surface(view, refresh, cx);
         }
     }
@@ -963,10 +1316,11 @@ impl Desk {
         if media.checking
             || media.embeds.is_empty()
             || (!media.rebuild
-                && media
-                    .notes
-                    .as_ref()
-                    .is_some_and(|n| n.sources.strict_line_breaks == strict && n.sources.folding == folding && (!refresh || n.sources.is_empty())))
+                && media.notes.as_ref().is_some_and(|n| {
+                    n.sources.strict_line_breaks == strict
+                        && n.sources.folding == folding
+                        && (!refresh || n.sources.is_empty())
+                }))
         {
             return;
         }
@@ -987,19 +1341,19 @@ impl Desk {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    if old
-                        .as_ref()
-                        .is_some_and(|n| n.sources.strict_line_breaks == strict && n.sources.folding == folding && !n.sources.changed_with_buffers(&vault, &buffers))
-                    {
+                    if old.as_ref().is_some_and(|n| {
+                        n.sources.strict_line_breaks == strict
+                            && n.sources.folding == folding
+                            && !n.sources.changed_with_buffers(&vault, &buffers)
+                    }) {
                         return None;
                     }
-                    let mut notes = vault.live_notes_with_buffers(
-                        &path, source.to_string(), &input, &buffers,
-                    );
+                    let mut notes =
+                        vault.live_notes_with_buffers(&path, source.to_string(), &input, &buffers);
                     if let Some(previous) = old.as_ref() {
                         notes.restore_folds(previous);
                     }
-                    syntax::prepare(notes.cards.iter().flat_map(|card|card.code_blocks()));
+                    syntax::prepare(notes.cards.iter().flat_map(|card| card.code_blocks()));
                     Some(Arc::new(notes))
                 })
                 .await;
@@ -1013,7 +1367,9 @@ impl Desk {
                     return;
                 };
                 s.media.checking = false;
-                if strict != desk.workspace.strict_line_breaks || folding != desk.workspace.folding() {
+                if strict != desk.workspace.strict_line_breaks
+                    || folding != desk.workspace.folding()
+                {
                     s.media.rebuild = true;
                     cx.notify();
                     return;
@@ -1067,15 +1423,25 @@ impl Desk {
             }
         }
         if self.workspace.search_enabled {
-            for d in s.media.queries.iter().take(vault::bases::LiveQuery::MAX_BLOCKS) {
+            for d in s
+                .media
+                .queries
+                .iter()
+                .take(vault::bases::LiveQuery::MAX_BLOCKS)
+            {
                 add(d.first, d.last, &d.header, &d.range);
             }
         }
     }
 
-    fn layout_visuals(&self, s: &Snapshot, active: &[Range<usize>],
-        blocks: &mut Vec<live_media::Block>, inline: &mut Vec<live_media::InlineImage>,
-        tiles: &mut Vec<live_media::Tile>) {
+    fn layout_visuals(
+        &self,
+        s: &Snapshot,
+        active: &[Range<usize>],
+        blocks: &mut Vec<live_media::Block>,
+        inline: &mut Vec<live_media::InlineImage>,
+        tiles: &mut Vec<live_media::Tile>,
+    ) {
         for f in &s.media.figures {
             if !active
                 .iter()
@@ -1118,7 +1484,8 @@ impl Desk {
             }
         }
         for (line, r, p) in &s.media.pictures {
-            if !active.iter().any(|a| a.start < r.end && r.start < a.end)
+            if (self.workspace.canvas || !self.v.is_board(&p.path))
+                && !active.iter().any(|a| a.start < r.end && r.start < a.end)
                 && let Some(tile) = live_media::Tile::new(*line, p, &self.pictures)
             {
                 if s.media.standalone.contains(&r.start) {
@@ -1138,7 +1505,7 @@ impl Desk {
                         ));
                         continue;
                     }
-                    if tile.width <= 240. && tile.height <= 240. {
+                    if self.v.is_board(&p.path) || (tile.width <= 240. && tile.height <= 240.) {
                         inline.push(live_media::InlineImage::fit_box(
                             r.clone(),
                             tile,
@@ -1159,7 +1526,9 @@ impl Desk {
             link.sync_visuals(self, host, cx);
             if let Some(cards) = link.cards() {
                 if self.sync_player_slots(&cards.media, host, cx) {
-                    cards.editor.update(cx, |field, cx| field.refresh_spacers(cx));
+                    cards
+                        .editor
+                        .update(cx, |field, cx| field.refresh_spacers(cx));
                 }
                 cards.sync(self, link, cx);
             }
@@ -1170,7 +1539,7 @@ impl Desk {
             let mut tiles = vec![];
             let mut cards = vec![];
             let mut bases = vec![];
-            if self.workspace.live
+            if self.live_for(t.e.entity_id())
                 && !t.reading
                 && let Some(s) = t.live.0.borrow().as_ref()
             {
@@ -1199,7 +1568,11 @@ impl Desk {
             t.live.1.bases.replace(bases);
             if changed {
                 let blocks = t.live.1.blocks.borrow();
-                let ranges = t.live.0.borrow().as_ref()
+                let ranges = t
+                    .live
+                    .0
+                    .borrow()
+                    .as_ref()
                     .filter(|s| ropes_are_instances(&s.source, t.e.read(cx).text()))
                     .map(|s| s.preview_ranges(&t.live.1))
                     .unwrap_or_default();
@@ -1213,13 +1586,25 @@ impl Desk {
                     .chain(blocks.iter().map(|b| (b.header.clone(), px(4.))))
                     .collect();
                 t.e.update(cx, |e, cx| {
-                    if let Some(s) = t.live.0.borrow().as_ref()
+                    if let Some(s) = t
+                        .live
+                        .0
+                        .borrow()
+                        .as_ref()
                         .filter(|s| ropes_are_instances(&s.source, e.text()))
                     {
                         let elements = s.elements(&t.live.1);
                         s.update_rules(&t.live.1, &elements, self.appearance.light);
-                        s.install_elements(&t.live.1, elements, &s.window, s.projected.then_some(&s.active),
-                            self.appearance.light, self.appearance.font, e, cx);
+                        s.install_elements(
+                            &t.live.1,
+                            elements,
+                            &s.window,
+                            s.projected.then_some(&s.active),
+                            self.appearance.light,
+                            self.appearance.font,
+                            e,
+                            cx,
+                        );
                     }
                     e.refresh_spacers(cx);
                     e.set_preview_blocks(ranges, cx);
@@ -1229,18 +1614,30 @@ impl Desk {
             let footer = if t.reading || child.is_some() {
                 None
             } else {
-                self.document_owner(t.path).map(|id| {
+                self.document_owner(t.path).and_then(|id| {
+                    let height = self
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.e.entity_id() == id)?
+                        .footer
+                        .as_ref()?
+                        .footer_height;
                     let map = t.e.read(cx).display_map();
                     let last = map.buffer_line_count().saturating_sub(1);
                     let row = map.display_row_to_buffer_line(map.buffer_line_to_display_row(last));
-                    (row, cx.entity().downgrade(), id)
+                    Some((row, cx.entity().downgrade(), id, height))
                 })
             };
-            let key = |(row, _, owner): &(usize, WeakEntity<Desk>, EntityId)| (*row, *owner);
+            let key = |(row, _, owner, height): &(usize, WeakEntity<Desk>, EntityId, u16)| {
+                (*row, *owner, *height)
+            };
             let footer_changed =
                 t.live.1.footer.borrow().as_ref().map(key) != footer.as_ref().map(key);
             t.live.1.footer.replace(footer);
-            let host = child.map_or(live_media::PlayerHost::Pane(t.target), live_media::PlayerHost::Window);
+            let host = child.map_or(
+                live_media::PlayerHost::Pane(t.target),
+                live_media::PlayerHost::Window,
+            );
             let player_changed = self.sync_player_slots(&t.live.1, host, cx);
             tiles.sort_by_key(|t| t.line);
             if footer_changed
@@ -1266,8 +1663,9 @@ fn decorate(
     window: &Range<usize>,
     active: &[Range<usize>],
     light: bool,
+    em: f32,
 ) -> Vec<TextDecoration> {
-    markdown_styles(spans, window, Some(active), light)
+    markdown_styles(spans, window, Some(active), light, em)
 }
 
 fn markdown_styles(
@@ -1275,7 +1673,9 @@ fn markdown_styles(
     window: &Range<usize>,
     preview: Option<&[Range<usize>]>,
     light: bool,
+    em: f32,
 ) -> Vec<TextDecoration> {
+    let theme = colors::tasks(light);
     spans
         .iter()
         .take_while(|(r, _)| r.start < window.end)
@@ -1284,28 +1684,51 @@ fn markdown_styles(
                 return None;
             }
             // Source views never replace Markdown with interactive controls.
-            if preview.is_none() && matches!(kind, LiveStyle::Callout { .. }
-                | LiveStyle::Bullet(_) | LiveStyle::OrderedMarker | LiveStyle::TableRule(_) | LiveStyle::TableHeader
-                | LiveStyle::Task(_) | LiveStyle::Footnote { .. }) {
+            if preview.is_none()
+                && matches!(
+                    kind,
+                    LiveStyle::Callout { .. }
+                        | LiveStyle::Bullet(_)
+                        | LiveStyle::OrderedMarker
+                        | LiveStyle::TableRule(_)
+                        | LiveStyle::TableHeader
+                        | LiveStyle::Task(_)
+                        | LiveStyle::Footnote { .. }
+                )
+            {
                 return None;
             }
             if !matches!(
                 kind,
-                LiveStyle::Task(_) | LiveStyle::Link(_) | LiveStyle::Tag(_) | LiveStyle::Comment
-                    | LiveStyle::Heading(_) | LiveStyle::Inline(_)
-            ) && preview.is_some_and(|active| active.iter().any(|a| a.start < r.end && r.start < a.end))
+                LiveStyle::Task(_)
+                    | LiveStyle::Link(_)
+                    | LiveStyle::Tag(_)
+                    | LiveStyle::Comment
+                    | LiveStyle::Heading(_)
+                    | LiveStyle::Inline(_)
+            ) && preview
+                .is_some_and(|active| active.iter().any(|a| a.start < r.end && r.start < a.end))
             {
                 return None;
             }
             let mut style = HighlightStyle::default();
             match kind {
                 LiveStyle::Tag(_) => {
-                    let color = colors::color(light,"--tag-color",rgb(if light { 0x6034a0 } else { 0xc4a7ff }));
+                    let color = colors::color(
+                        light,
+                        "--tag-color",
+                        rgb(if light { 0x6034a0 } else { 0xc4a7ff }),
+                    );
                     style.color = Some(color.into());
-                    style.background_color = Some(colors::color(light,"--tag-background",Rgba { a: 0.14, ..color }).into());
+                    style.background_color = Some(
+                        colors::color(light, "--tag-background", Rgba { a: 0.14, ..color }).into(),
+                    );
                 }
                 LiveStyle::Link(target) => {
-                    style.color = Some(colors::link(light,target,rgb(if light { 0x6034a0 } else { 0xc4a7ff })).into());
+                    style.color = Some(
+                        colors::link(light, target, rgb(if light { 0x6034a0 } else { 0xc4a7ff }))
+                            .into(),
+                    );
                     style.underline = Some(UnderlineStyle {
                         thickness: px(1.),
                         color: None,
@@ -1317,7 +1740,9 @@ fn markdown_styles(
                     style.color = Some(rgb(if light { 0x6034a0 } else { 0xc4a7ff }).into());
                 }
                 LiveStyle::Task(done) => {
-                    if preview.is_some_and(|active| !active.iter().any(|a| a.start < r.end && r.start < a.end)) {
+                    if preview.is_some_and(|active| {
+                        !active.iter().any(|a| a.start < r.end && r.start < a.end)
+                    }) {
                         return None;
                     }
                     style.font_weight = Some(FontWeight::BOLD);
@@ -1331,7 +1756,9 @@ fn markdown_styles(
                         .into(),
                     );
                 }
-                LiveStyle::Callout { kind, identifier, .. } => {
+                LiveStyle::Callout {
+                    kind, identifier, ..
+                } => {
                     let color = reading::callout_color(kind, identifier, light);
                     style.color = Some(color.into());
                     style.font_weight = Some(FontWeight::SEMIBOLD);
@@ -1352,33 +1779,58 @@ fn markdown_styles(
                     style.color = Some(colors::color(light, "--text-muted", muted).into());
                 }
                 LiveStyle::Heading(level) => {
-                    style.font_weight = Some(FontWeight::BOLD);
-                    style.color = Some(colors::heading(light,*level,rgb(if light { 0x6541ad } else { 0xb59af5 })).into());
+                    style.font_weight = Some(
+                        theme
+                            .heading_weight(*level)
+                            .map(FontWeight)
+                            .unwrap_or(FontWeight::BOLD),
+                    );
+                    style.font_style = theme.heading_italic(*level).map(|italic| {
+                        if italic {
+                            FontStyle::Italic
+                        } else {
+                            FontStyle::Normal
+                        }
+                    });
+                    style.color = Some(
+                        colors::heading(
+                            light,
+                            *level,
+                            rgb(if light { 0x6541ad } else { 0xb59af5 }),
+                        )
+                        .into(),
+                    );
                 }
                 LiveStyle::TableHeader => {
                     style.font_weight = Some(FontWeight::BOLD);
-                    style.color = Some(colors::color(light,"--table-header-color",
-                        colors::color(light, "--table-text-color", rgb(if light { 0x6541ad } else { 0xb59af5 }))).into());
+                    style.color = Some(
+                        colors::color(
+                            light,
+                            "--table-header-color",
+                            colors::color(
+                                light,
+                                "--table-text-color",
+                                rgb(if light { 0x6541ad } else { 0xb59af5 }),
+                            ),
+                        )
+                        .into(),
+                    );
                 }
                 LiveStyle::Inline(f) => {
-                    style=reading::format_style(*f,light);
-                    if *f==Format::Code && colors::get(light,"--code-background").is_none(){
-                        style.background_color=Some(rgb(if light { 0xeae5fa } else { 0x413755 }).into());
+                    style = reading::format_style(*f, light);
+                    if *f == Format::Code && colors::get(light, "--code-background").is_none() {
+                        style.background_color =
+                            Some(rgb(if light { 0xeae5fa } else { 0x413755 }).into());
                     }
                 }
             }
-            let mut decoration = TextDecoration::new(
-                r.start.max(window.start)..r.end.min(window.end),
-                style,
-            );
+            let mut decoration =
+                TextDecoration::new(r.start.max(window.start)..r.end.min(window.end), style);
             if matches!(kind, LiveStyle::Inline(Format::Code)) {
                 decoration.font_family = Some(crate::fonts::mono().into());
             }
             if let LiveStyle::Heading(level) = kind {
-                // Rows in the editor have uniform height. Preserve the reading
-                // hierarchy with a smaller step to leave space for descenders.
-                let scale = reading::lists::heading_scale(*level);
-                decoration.line_scale = Some((100. + (scale - 1.) * 48.).round() as u8);
+                decoration.line_scale = Some(reading::lists::editor_scale(theme, *level, em));
             }
             Some(decoration)
         })
@@ -1417,9 +1869,35 @@ fn lines(text: &Rope, r: Range<usize>) -> Range<usize> {
 pub(super) fn analysis_delay(bytes: usize) -> Option<std::time::Duration> {
     (bytes >= 64 * 1024).then(|| std::time::Duration::from_millis(100))
 }
+// A one-column header may not contain a pipe itself. Its delimiter
+// must contain one. Bound preflight work while projection is pending.
+fn possible_table_cell(text: &Rope, at: usize) -> bool {
+    let row = text.byte_to_line_idx(at, LineType::LF);
+    let start = text.line_to_byte_idx(row, LineType::LF);
+    let tail = text.slice(start..);
+    let mut chars = tail.chars();
+    for _ in 0..2 {
+        if chars
+            .by_ref()
+            .take_while(|&c| c != '\n')
+            .take(8193)
+            .any(|c| c == '|')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Context<Desk>) -> Index {
     crate::spelling::attach(editor, cx);
-    let index = Index(Rc::new(RefCell::new(None)), Rc::default(), Rc::default(), RefCell::default(), Rc::default());
+    let index = Index(
+        Rc::new(RefCell::new(None)),
+        Rc::default(),
+        Rc::default(),
+        RefCell::default(),
+        Rc::default(),
+    );
     let projection = index.0.clone();
     let media = index.1.clone();
     let live_input = Rc::new(std::cell::Cell::new(enabled));
@@ -1427,14 +1905,52 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
     let layer = editor.update(cx, |state, cx| {
         let document = Rc::downgrade(&index.0);
         state.set_fold_click(move |editor, row, nested, cx| {
-            let Some(document) = document.upgrade() else { return };
+            let Some(document) = document.upgrade() else {
+                return;
+            };
             let data = document.borrow();
-            let yaml = data.as_ref()
+            let yaml = data
+                .as_ref()
                 .filter(|s| ropes_are_instances(editor.text(), &s.source))
                 .and_then(Snapshot::yaml_end);
             let close = !editor.display_map().is_folded_at(row);
             crate::folding::set_current(editor, row, close, nested, yaml, cx);
         });
+        let selection_source = Rc::downgrade(&index.0);
+        state.set_selection_fragments(move |text, selected, visible| {
+            let model = selection_source.upgrade()?;
+            let snapshot = model.try_borrow().ok()?;
+            let current = snapshot
+                .as_ref()
+                .filter(|s| s.projected && ropes_are_instances(text, &s.source))?;
+            grips::highlight(text, &current.tables, &selected, visible)
+        });
+        let pipe_live = live_input.clone();
+        let tables = Rc::downgrade(&index.0);
+        state.set_pipe_input(move |text, edits| {
+            if !pipe_live.get() {
+                return true;
+            }
+            let cached = tables.upgrade().and_then(|document| {
+                document
+                    .borrow()
+                    .as_ref()
+                    .filter(|s| s.projected && ropes_are_instances(&s.source, text))
+                    .map(|s| s.tables.clone())
+            });
+            if let Some(rows) = cached {
+                return live_table::typed_pipes(text, &rows, edits);
+            }
+            if !edits
+                .iter()
+                .any(|(r, _)| !r.is_empty() || possible_table_cell(text, r.start))
+            {
+                return true;
+            }
+            let rows = vault::markdown_rows(&text.to_string());
+            live_table::typed_pipes(text, &rows, edits)
+        });
+        let typing_source = Rc::downgrade(&index.0);
         state.set_typing_target(move |text, range| {
             if !input_enabled.get()
                 || !text
@@ -1443,6 +1959,14 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                     .any(|c| matches!(c, '|' | '\n'))
             {
                 return None;
+            }
+            if let Some(model) = typing_source.upgrade()
+                && let Ok(snapshot) = model.try_borrow()
+                && let Some(current) = snapshot.as_ref()
+                && current.projected
+                && ropes_are_instances(text, &current.source)
+            {
+                return grips::typing_origin(text, &current.tables, &range);
             }
             vault::rectangle_origin(&text.to_string(), range)
         });
@@ -1475,14 +1999,7 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                     if !p.active.iter().any(|r| r.start <= start && start < r.end) {
                         let blocks = media.blocks.borrow();
                         if let Ok(i) = blocks.binary_search_by_key(&start, |b| b.header.start) {
-                            projection::project(
-                                &[(blocks[i].header.clone(), Some(' '))],
-                                &[],
-                                None,
-                                start,
-                                line,
-                                w,
-                            );
+                            projection::project_block(&blocks[i].header, &p.parts, line, w);
                         } else {
                             projection::project_lists(
                                 &p.parts,
@@ -1497,7 +2014,15 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                     }
                     if let Some(width) = media.width() {
                         let mut changed = false;
-                        live_table::align(&p.tables, &p.aligned, &mut changed, start, line, width, w);
+                        live_table::align(
+                            &p.tables,
+                            &p.aligned,
+                            &mut changed,
+                            start,
+                            line,
+                            width,
+                            w,
+                        );
                         // A later row may have changed the widths of earlier rows.
                         if changed && !scheduled.replace(true) {
                             let editor = refresh.clone();
@@ -1514,7 +2039,11 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
         );
         state.create_decorations_collection(vec![], cx)
     });
-    let code_layer = editor.update(cx, |state, cx| state.create_decorations_collection(vec![], cx));
+    let code_layer = editor.update(cx, |state, cx| {
+        state.create_decorations_collection(vec![], cx)
+    });
+    let mut matches = MatchLayer::new(editor, cx);
+    let mut brackets = BracketLayer::new(editor, cx);
     let mut last_code = None;
     let mut snapshot: Option<Rope> = None;
     let mut projected = false;
@@ -1531,6 +2060,8 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
     let mut last = None;
     let mut job = None;
     cx.observe(editor, move |desk, e, cx| {
+        e.update(cx, |state, _| state.record_selection_step());
+        matches.refresh(&e, desk.appearance.light, cx);
         let state = e.read(cx);
         for pane in desk
             .split
@@ -1545,7 +2076,7 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
             desk.live_task_origin = None;
             desk.task_trail = Default::default();
         }
-        let live = desk.workspace.live;
+        let live = desk.live_for(e.entity_id());
         let folding = desk.workspace.folding();
         live_input.set(live);
         let mode = desk.workspace.live_property_display();
@@ -1566,6 +2097,7 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
             return;
         }
         if state.is_composing() {
+            brackets.clear(cx);
             if snapshot.take().is_some() {
                 drop(job.take());
                 if let Some(old) = cache.borrow_mut().take() {
@@ -1586,7 +2118,8 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
             return;
         }
         let text = state.text();
-        if projected != live || last_folding != Some(folding)
+        if projected != live
+            || last_folding != Some(folding)
             || last_property_title != Some(property_title)
             || mode_changed
             || snapshot
@@ -1601,6 +2134,7 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
             if mode_changed {
                 choices.borrow_mut().retain(|(name, _), _| name != "---");
             }
+            brackets.clear(cx);
             snapshot = Some(source.clone());
             last = None;
             last_code = None;
@@ -1631,11 +2165,31 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                     cx.background_executor().timer(delay).await;
                 }
                 let input = source.clone();
-                let (spans, parts, media, folds, sections, suppressed, tables, samples, properties_label, setext, code, digest, panels, items, indents, list_rows) = cx
+                let (
+                    spans,
+                    parts,
+                    media,
+                    folds,
+                    sections,
+                    suppressed,
+                    tables,
+                    samples,
+                    properties_label,
+                    setext,
+                    code,
+                    digest,
+                    panels,
+                    items,
+                    indents,
+                    list_rows,
+                    inline_index,
+                    brackets,
+                ) = cx
                     .background_executor()
                     .spawn(async move {
                         let src = input.to_string();
-                        let (mut spans, mut ranges, code, items) = vault::editor_with_lists(&src, live);
+                        let (mut spans, mut ranges, code, items, inline_index) =
+                            vault::indexed_editor_model(&src, live);
                         let tables = if live {
                             vault::table_spans(&src, &mut spans)
                         } else {
@@ -1646,7 +2200,9 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                         } else {
                             vec![]
                         };
-                        if live {callouts::reserve_icons(&spans,&mut parts);}
+                        if live {
+                            callouts::reserve_icons(&spans, &mut parts);
+                        }
                         let media = if live {
                             live_media::Sources::parse(&src, &spans)
                         } else {
@@ -1654,48 +2210,81 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                         };
                         let properties = match (live, mode) {
                             (true, vault::PropertyDisplay::Visible) => vault::live_properties(&src),
-                            (true, vault::PropertyDisplay::Hidden) => vault::live_yaml_end(&src).map(|at| (at, 0)),
+                            (true, vault::PropertyDisplay::Hidden) => {
+                                vault::live_yaml_end(&src).map(|at| (at, 0))
+                            }
                             _ => None,
                         };
-                        let properties_label =
-                            if let Some((at, count)) = properties {
-                                ranges.insert(
-                                    0,
-                                    vault::LiveFold {
-                                        row: 0,
-                                        end: src[..at].lines().count(),
-                                        marker: 0,
-                                        closed: true,
-                                    },
-                                );
-                                parts.insert(0, (0..3, Some('⚙')));
-                                Some(if mode == vault::PropertyDisplay::Hidden {
-                                    String::new()
-                                } else {
-                                    format!("  {property_title} · {count}")
-                                })
+                        let properties_label = if let Some((at, count)) = properties {
+                            ranges.insert(
+                                0,
+                                vault::LiveFold {
+                                    row: 0,
+                                    end: src[..at].lines().count(),
+                                    marker: 0,
+                                    closed: true,
+                                },
+                            );
+                            parts.insert(0, (0..3, Some('⚙')));
+                            Some(if mode == vault::PropertyDisplay::Hidden {
+                                String::new()
                             } else {
-                                None
-                            };
+                                format!("  {property_title} · {count}")
+                            })
+                        } else {
+                            None
+                        };
                         let mut folds = folds::split_markers(&src, ranges, &mut parts);
-                        let (mut leaves, list_rows) = folds::append_lists(&mut folds, &input, &src, &items);
+                        let (mut leaves, list_rows) =
+                            folds::append_lists(&mut folds, &input, &src, &items);
                         let sections = folds::append_sections(&mut folds, &input, &src, live);
-                        folds::append_plain(&mut folds, &input, &src, folding.tab_size, &mut leaves);
+                        folds::append_plain(
+                            &mut folds,
+                            &input,
+                            &src,
+                            folding.tab_size,
+                            &mut leaves,
+                        );
                         let suppressed = folds::apply_preferences(&mut folds, folding, leaves);
                         let samples = live_table::samples(&src, &tables, &parts);
-                        let setext = spans.iter().filter_map(|(marker, style)| {
-                            let LiveStyle::SetextUnderline { title_start } = style else { return None };
-                            let row = input.byte_to_line_idx(marker.start, LineType::LF);
-                            (row > 0).then_some((*title_start..marker.end, row))
-                        }).collect();
+                        let setext = spans
+                            .iter()
+                            .filter_map(|(marker, style)| {
+                                let LiveStyle::SetextUnderline { title_start } = style else {
+                                    return None;
+                                };
+                                let row = input.byte_to_line_idx(marker.start, LineType::LF);
+                                (row > 0).then_some((*title_start..marker.end, row))
+                            })
+                            .collect();
                         let panels = callouts::index(&spans);
                         let indents = projection::list_indents(&src, &items);
-                        (spans, parts, media, folds, sections, suppressed, tables, samples, properties_label, setext, Arc::new(code), vault::outline_digest(&src), panels, items, indents, list_rows)
+                        (
+                            spans,
+                            parts,
+                            media,
+                            folds,
+                            sections,
+                            suppressed,
+                            tables,
+                            samples,
+                            properties_label,
+                            setext,
+                            Arc::new(code),
+                            vault::outline_digest(&src),
+                            panels,
+                            items,
+                            indents,
+                            list_rows,
+                            inline_index,
+                            vault::BracketIndex::build(&src),
+                        )
                     })
                     .await;
                 let _ = weak.update(cx, |s, cx| {
                     if ropes_are_instances(s.text(), &source) {
                         let mut parsed = Snapshot {
+                            brackets,
                             panels,
                             items,
                             indents,
@@ -1721,6 +2310,7 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                             source,
                             media,
                             spans,
+                            inline_index,
                             parts,
                             active: vec![],
                             press: None,
@@ -1730,14 +2320,22 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                         cx.notify();
                     }
                 });
-                if code.iter().any(|b| b.code.as_ref().is_some_and(|c| syntax::grammar(c).is_some())) {
+                if code.iter().any(|b| {
+                    b.code
+                        .as_ref()
+                        .is_some_and(|c| syntax::grammar(c).is_some())
+                }) {
                     // Show plain monospaced text immediately. A newer edit cancels
                     // this timer and only the matching snapshot accepts the palette.
-                    cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(150))
+                        .await;
                     let blocks = code.clone();
-                    cx.background_executor().spawn(async move {
-                        syntax::prepare(blocks.iter().filter_map(|b| b.code.as_ref()));
-                    }).await;
+                    cx.background_executor()
+                        .spawn(async move {
+                            syntax::prepare(blocks.iter().filter_map(|b| b.code.as_ref()));
+                        })
+                        .await;
                     let _ = weak.update(cx, |s, cx| {
                         if let Some(snapshot) = result.borrow_mut().as_mut()
                             && Arc::ptr_eq(&snapshot.code, &code)
@@ -1768,13 +2366,22 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
         let style = colors::tasks(desk.appearance.light);
         let em = desk.appearance.font as f32;
         e.update(cx, |editor, cx| {
-            editor.set_list_indents(current.indents.clone(), style.editor_step(live, em).map(px), cx);
-            editor.set_list_spacing(current.list_rows.clone(), px(reading::lists::spacing(style, em)), cx);
+            editor.set_list_indents(
+                current.indents.clone(),
+                style.editor_step(live, em).map(px),
+                cx,
+            );
+            editor.set_list_spacing(
+                current.list_rows.clone(),
+                px(reading::lists::spacing(style, em)),
+                cx,
+            );
         });
         let state = e.read(cx);
         if current.waiting_folds.needs_sync(state) {
             e.update(cx, |editor, cx| current.waiting_folds.apply(editor, cx));
         }
+        brackets.refresh(current, &e, desk.appearance.light, cx);
         let state = e.read(cx);
         let text = state.text();
         if !current.code.is_empty() || (!live && !current.spans.is_empty()) {
@@ -1783,12 +2390,22 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
             } else {
                 nearby_lines(text, state.visible_row_range(), &current.code_window)
             };
-            let key = (window, desk.appearance.light, colors::version(), crate::fonts::mono(), current.code_ready);
+            let key = (
+                window,
+                desk.appearance.light,
+                colors::version(),
+                crate::fonts::mono(),
+                current.code_ready,
+                desk.appearance.font,
+            );
             if last_code.as_ref() != Some(&key) {
                 if !live {
-                    layer.set(markdown_styles(&current.spans, &key.0, None, key.1), cx);
+                    layer.set(markdown_styles(&current.spans, &key.0, None, key.1, em), cx);
                 }
-                code_layer.set(syntax::editor::decorations(&current.code, &key.0, key.1, key.4), cx);
+                code_layer.set(
+                    syntax::editor::decorations(&current.code, &key.0, key.1, key.4),
+                    cx,
+                );
                 current.code_window.clone_from(&key.0);
                 last_code = Some(key);
             }
@@ -1796,7 +2413,9 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
         if !live {
             let state = e.read(cx);
             if current.missing_ranges(state) {
-                e.update(cx, |editor, cx| current.install(editor, &mut choices.borrow_mut(), cx));
+                e.update(cx, |editor, cx| {
+                    current.install(editor, &mut choices.borrow_mut(), cx)
+                });
             } else {
                 current.sync_arrows(state, &mut choices.borrow_mut());
             }
@@ -1864,15 +2483,27 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
             .map(|(r, _)| lines(text, r))
             .collect();
         let sel = state.selected_range();
-        let endpoints =
-            (!sel.is_empty() && !current.tables.is_empty() && active.len() == 1).then_some(sel);
+        let endpoints = (!sel.is_empty()
+            && !current.tables.is_empty()
+            && active.len() == 1
+            && !state.is_composing())
+        .then_some(sel);
         let visible = (!current.media.pdfs.is_empty())
             .then(|| state.visible_row_range())
             .flatten();
         let scroll_pdf = pdf_viewport != visible;
         pdf_viewport = visible;
         let window = live_window(text, state.visible_row_range(), &current.window);
-        let key = (active, desk.appearance.light, endpoints, window, colors::version(), crate::fonts::mono(), current.hovered_list, desk.appearance.font);
+        let key = (
+            active,
+            desk.appearance.light,
+            endpoints,
+            window,
+            colors::version(),
+            crate::fonts::mono(),
+            current.hovered_list,
+            desk.appearance.font,
+        );
         let arrows = current.sync_arrows(state, &mut choices.borrow_mut());
         if mode == vault::PropertyDisplay::Visible
             && !inline_media.property_collapsed.get()
@@ -1880,17 +2511,15 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
             && state.display_map().is_folded_at(0)
             && (desk.tabs.iter().any(|t| t.e == e)
                 || desk.live_views().any(|v| !v.reading && *v.e == e))
+            && let Some(height) = current.form_height()
+            && inline_media.property_rows.replace(height) != height
         {
-            if let Some(height) = current.form_height()
-                && inline_media.property_rows.replace(height) != height
-            {
-                current.parts[0].1 = Some('▾');
-                drop(cache);
-                last = None;
-                e.update(cx, |editor, cx| editor.refresh_spacers(cx));
-                cx.notify();
-                return;
-            }
+            current.parts[0].1 = Some('▾');
+            drop(cache);
+            last = None;
+            e.update(cx, |editor, cx| editor.refresh_spacers(cx));
+            cx.notify();
+            return;
         }
         if arrows || last.as_ref() != Some(&key) {
             // Removing the final embed also needs a parent render to drop its
@@ -1907,19 +2536,31 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
             {
                 cx.notify();
             }
-            let update_titles = !current.setext.is_empty() && (last.is_none() || current.active != key.0);
+            let update_titles =
+                !current.setext.is_empty() && (last.is_none() || current.active != key.0);
             current.active.clone_from(&key.0);
             current.window.clone_from(&key.3);
             let elements = current.elements(&inline_media);
             current.update_rules(&inline_media, &elements, key.1);
-            inline_media.panels.set(&current.panels, &current.source, key.1);
+            inline_media
+                .panels
+                .set(&current.panels, &current.source, key.1);
             e.update(cx, |state, cx| {
-                current.install_elements(&inline_media, elements, &key.3, Some(&key.0), key.1, key.7, state, cx);
+                current.install_elements(
+                    &inline_media,
+                    elements,
+                    &key.3,
+                    Some(&key.0),
+                    key.1,
+                    key.7,
+                    state,
+                    cx,
+                );
                 if update_titles {
                     state.set_preview_blocks(current.preview_ranges(&inline_media), cx);
                 }
             });
-            let mut styles = decorate(&current.spans, &key.3, &key.0, key.1);
+            let mut styles = decorate(&current.spans, &key.3, &key.0, key.1, em);
             current.style_lists(&mut styles, key.1);
             current.style_task_labels(&inline_media, &mut styles, key.1);
             let size = current.style_table_cells(&mut styles, &key.3, key.2.as_ref(), key.1);
@@ -1951,12 +2592,20 @@ pub(super) enum Hit {
     Task(usize),
 }
 
-fn inline_marker_hit(style: &LiveStyle, start: usize, active: &[Range<usize>], projected: bool, m: Modifiers) -> Option<Hit> {
+fn inline_marker_hit(
+    style: &LiveStyle,
+    start: usize,
+    active: &[Range<usize>],
+    projected: bool,
+    m: Modifiers,
+) -> Option<Hit> {
     let follow = m.control || m.platform;
     match style {
         LiveStyle::Tag(name) if projected => Some(Hit::Tag(name.clone(), follow)),
         LiveStyle::Tag(name) if follow && !m.alt => Some(Hit::Tag(name.clone(), m.shift)),
-        LiveStyle::Footnote { body, .. } if follow || !active.iter().any(|a| a.contains(&start)) => {
+        LiveStyle::Footnote { body, .. }
+            if follow || !active.iter().any(|a| a.contains(&start)) =>
+        {
             Some(Hit::Footnote(start, body.clone()))
         }
         _ => None,
@@ -1965,44 +2614,66 @@ fn inline_marker_hit(style: &LiveStyle, start: usize, active: &[Range<usize>], p
 
 impl Surface<'_> {
     pub(crate) fn each_list_item(
-        &self, cx: &App, mut emit: impl FnMut(usize, &vault::LiveListItem, Option<usize>),
+        &self,
+        cx: &App,
+        mut emit: impl FnMut(usize, &vault::LiveListItem, Option<usize>),
     ) -> Result<(), &'static str> {
         let data = self.live.0.borrow();
-        let s = data.as_ref()
+        let s = data
+            .as_ref()
             .filter(|s| ropes_are_instances(&s.source, self.e.read(cx).text()))
             .ok_or("Wait for editor lists to refresh")?;
         let mut prefixes = s.indents.iter().peekable();
         for item in &s.items {
-            while prefixes.next_if(|(r, _)| r.end < item.marker.start).is_some() {}
-            let levels = prefixes.peek().filter(|(r, _)| r.end == item.marker.start)
+            while prefixes
+                .next_if(|(r, _)| r.end < item.marker.start)
+                .is_some()
+            {}
+            let levels = prefixes
+                .peek()
+                .filter(|(r, _)| r.end == item.marker.start)
                 .map(|(_, levels)| *levels);
-            emit(s.source.byte_to_line_idx(item.marker.start, LineType::LF), item, levels);
+            emit(
+                s.source.byte_to_line_idx(item.marker.start, LineType::LF),
+                item,
+                levels,
+            );
         }
         Ok(())
     }
 
     pub(crate) fn each_inline_span(
-        &self, cx: &App,
+        &self,
+        cx: &App,
         mut emit: impl FnMut(usize, Range<usize>, &LiveStyle),
     ) -> Result<(), &'static str> {
         let data = self.live.0.borrow();
-        let s = data.as_ref()
+        let s = data
+            .as_ref()
             .filter(|s| ropes_are_instances(&s.source, self.e.read(cx).text()))
             .ok_or("Wait for editor links to refresh")?;
         for (range, style) in &s.spans {
-            if matches!(style, LiveStyle::Link(_) | LiveStyle::Tag(_) | LiveStyle::Footnote{..} | LiveStyle::Task(_) | LiveStyle::HorizontalRule) {
+            if matches!(
+                style,
+                LiveStyle::Link(_)
+                    | LiveStyle::Tag(_)
+                    | LiveStyle::Footnote { .. }
+                    | LiveStyle::Task(_)
+                    | LiveStyle::HorizontalRule
+            ) {
                 let row = s.source.byte_to_line_idx(range.start, LineType::LF);
                 emit(row, range.clone(), style);
             }
         }
         Ok(())
     }
-
 }
 
 impl Tab {
     pub(crate) fn each_inline_span(
-        &self, cx: &App, emit: impl FnMut(usize, Range<usize>, &LiveStyle),
+        &self,
+        cx: &App,
+        emit: impl FnMut(usize, Range<usize>, &LiveStyle),
     ) -> Result<(), &'static str> {
         self.surface().each_inline_span(cx, emit)
     }
@@ -2016,22 +2687,34 @@ impl Tab {
     }
 
     pub(crate) fn visible_base_defs_for(
-        &self, limit: usize, mirror: Option<&Entity<EditorState>>, cx: &App,
+        &self,
+        limit: usize,
+        mirror: Option<&Entity<EditorState>>,
+        cx: &App,
     ) -> Result<std::collections::BTreeMap<usize, vault::bases::Embed>, &'static str> {
         self.surface().base_defs(limit, mirror, cx)
     }
 }
 
 impl Surface<'_> {
-    fn base_defs(&self, limit: usize, mirror: Option<&Entity<EditorState>>, cx: &App)
-        -> Result<std::collections::BTreeMap<usize, vault::bases::Embed>, &'static str> {
+    fn base_defs(
+        &self,
+        limit: usize,
+        mirror: Option<&Entity<EditorState>>,
+        cx: &App,
+    ) -> Result<std::collections::BTreeMap<usize, vault::bases::Embed>, &'static str> {
         let data = self.live.0.borrow();
-        let s = data.as_ref()
+        let s = data
+            .as_ref()
             .filter(|s| ropes_are_instances(self.e.read(cx).text(), &s.source))
             .ok_or("Wait for Live Preview")?;
         let own = mirror.map(|field| {
             let state = field.read(cx);
-            state.selections().into_iter().map(|(r, _)| lines(state.text(), r)).collect::<Vec<_>>()
+            state
+                .selections()
+                .into_iter()
+                .map(|(r, _)| lines(state.text(), r))
+                .collect::<Vec<_>>()
         });
         let active = own.as_deref().unwrap_or(&s.active);
         Ok(s.media
@@ -2039,7 +2722,8 @@ impl Surface<'_> {
             .iter()
             .take(limit)
             .filter(|b| {
-                !active.iter()
+                !active
+                    .iter()
                     .any(|a| a.start < b.range.end && b.range.start < a.end)
             })
             .map(|d| (d.first, d.bind(self.path)))
@@ -2067,21 +2751,29 @@ impl Tab {
     pub(super) fn live_press(&self, ev: &MouseDownEvent, cx: &App) {
         self.surface().press_inline(ev, cx)
     }
-    pub(super) fn hover_link(&self, ev: &MouseMoveEvent, cx: &App) -> Option<(vault::PreviewTarget,Option<preview::CardAnchor>)> {
+    pub(super) fn hover_link(
+        &self,
+        ev: &MouseMoveEvent,
+        cx: &App,
+    ) -> Option<(vault::PreviewTarget, Option<preview::CardAnchor>)> {
         self.surface().hover_link(ev, cx)
     }
 }
 impl Surface<'_> {
-    fn hover_link(&self, ev: &MouseMoveEvent, cx: &App) -> Option<(vault::PreviewTarget,Option<preview::CardAnchor>)> {
+    fn hover_link(
+        &self,
+        ev: &MouseMoveEvent,
+        cx: &App,
+    ) -> Option<(vault::PreviewTarget, Option<preview::CardAnchor>)> {
         if !ev.modifiers.control && !ev.modifiers.platform {
             return None;
         }
         let index = self.live.0.borrow();
-        if let Some((target,anchor))=self.live.1.cards.link_at(ev.position) {
-            return Some((target,Some(anchor)))
+        if let Some((target, anchor)) = self.live.1.cards.link_at(ev.position) {
+            return Some((target, Some(anchor)));
         }
         match self.target_at(index.as_ref()?, ev.position, ev.modifiers, cx)? {
-            Hit::Link(Cmd::Link(from, l)) => Some((vault::PreviewTarget::Link(from, l),None)),
+            Hit::Link(Cmd::Link(from, l)) => Some((vault::PreviewTarget::Link(from, l), None)),
             _ => None,
         }
     }
@@ -2210,7 +2902,11 @@ impl Surface<'_> {
             }
             let action = match style {
                 LiveStyle::Tag(_) | LiveStyle::Footnote { .. } => {
-                    let Some(hit) = inline_marker_hit(style,r.start,&current.active,current.projected,m) else { continue };
+                    let Some(hit) =
+                        inline_marker_hit(style, r.start, &current.active, current.projected, m)
+                    else {
+                        continue;
+                    };
                     hit
                 }
                 LiveStyle::Task(_) if !follow => Hit::Task(r.start + 1),
@@ -2266,7 +2962,7 @@ impl Desk {
         anchor: &preview::CardAnchor,
         cx: &App,
     ) -> bool {
-        self.workspace.live
+        self.live_for(id)
             && self.media_views().any(|(owner, view)| {
                 owner == window
                     && !view.reading
@@ -2287,10 +2983,14 @@ impl Desk {
         &self,
         page: &std::sync::Weak<vault::ReadingSources>,
     ) -> Option<Entity<EditorState>> {
-        self.live_views().find(|view| {
-            view.reading && self.generation(view.target)
-                .is_some_and(|g| page.ptr_eq(&Arc::downgrade(g)))
-        }).map(|view| view.e.clone())
+        self.live_views()
+            .find(|view| {
+                view.reading
+                    && self
+                        .generation(view.target)
+                        .is_some_and(|g| page.ptr_eq(&Arc::downgrade(g)))
+            })
+            .map(|view| view.e.clone())
     }
     pub(super) fn has_live_editor(&self, id: EntityId) -> bool {
         self.live_views()
@@ -2330,7 +3030,7 @@ impl Desk {
             || self.graph.is_some()
             || t.e.read(cx).is_composing()
             || t.e.read(cx).text() != view.e.read(cx).text()
-            || (!self.workspace.live && !matches!(hit, Hit::Link(_) | Hit::Tag(..)))
+            || (!self.live_for(id) && !matches!(hit, Hit::Link(_) | Hit::Tag(..)))
         {
             return;
         }
@@ -2405,15 +3105,30 @@ impl Tab {
 
 impl Snapshot {
     fn card_visible(&self, card: &vault::LiveCard) -> bool {
-        !self.active.iter().any(|a| a.start < card.range.end && card.range.start < a.end)
+        !self
+            .active
+            .iter()
+            .any(|a| a.start < card.range.end && card.range.start < a.end)
     }
     fn query_mask(&self, mirror: Option<&EditorState>) -> u64 {
-        let own = mirror.map(|field| field.selections().into_iter()
-            .map(|(r, _)| lines(field.text(), r)).collect::<Vec<_>>());
+        let own = mirror.map(|field| {
+            field
+                .selections()
+                .into_iter()
+                .map(|(r, _)| lines(field.text(), r))
+                .collect::<Vec<_>>()
+        });
         let active = own.as_deref().unwrap_or(&self.active);
         let mut mask = 0u64;
-        for (i, q) in self.media.queries.iter().enumerate().take(vault::bases::LiveQuery::MAX_BLOCKS) {
-            if !active.iter()
+        for (i, q) in self
+            .media
+            .queries
+            .iter()
+            .enumerate()
+            .take(vault::bases::LiveQuery::MAX_BLOCKS)
+        {
+            if !active
+                .iter()
                 .any(|a| a.start < q.range.end && q.range.start < a.end)
             {
                 mask |= 1 << i;
@@ -2424,9 +3139,15 @@ impl Snapshot {
 }
 
 impl Desk {
-    pub(crate) fn current_base_defs(&self, host: bases::Host, limit: usize, cx: &App)
-        -> Result<std::collections::BTreeMap<usize, vault::bases::Embed>, &'static str> {
-        let (surface, mirror) = self.block_surface(host, cx).ok_or("Wait for Live Preview")?;
+    pub(crate) fn current_base_defs(
+        &self,
+        host: bases::Host,
+        limit: usize,
+        cx: &App,
+    ) -> Result<std::collections::BTreeMap<usize, vault::bases::Embed>, &'static str> {
+        let (surface, mirror) = self
+            .block_surface(host, cx)
+            .ok_or("Wait for Live Preview")?;
         surface.base_defs(limit, mirror.as_ref(), cx)
     }
 
@@ -2435,18 +3156,30 @@ impl Desk {
         host: bases::Host,
         cx: &App,
     ) -> Result<(Arc<Vec<vault::bases::LiveQuery>>, u64), &'static str> {
-        let (surface, mirror) = self.block_surface(host, cx).ok_or("Wait for Live Preview")?;
+        let (surface, mirror) = self
+            .block_surface(host, cx)
+            .ok_or("Wait for Live Preview")?;
         let data = surface.live.0.borrow();
-        let s = data.as_ref()
+        let s = data
+            .as_ref()
             .filter(|s| ropes_are_instances(&s.source, surface.e.read(cx).text()))
             .ok_or("Wait for Live Preview")?;
-        Ok((s.media.queries.clone(), s.query_mask(mirror.as_ref().map(|e| e.read(cx)))))
+        Ok((
+            s.media.queries.clone(),
+            s.query_mask(mirror.as_ref().map(|e| e.read(cx))),
+        ))
     }
 }
 
 impl Desk {
-    pub(crate) fn linked_block_host(&self, host: bases::Host, cx: &App) -> Option<(&Tab, Entity<EditorState>)> {
-        if !self.workspace.live || (matches!(host, bases::Host::Pane(PaneTarget::Active)) && self.graph.is_some()) {
+    pub(crate) fn linked_block_host(
+        &self,
+        host: bases::Host,
+        cx: &App,
+    ) -> Option<(&Tab, Entity<EditorState>)> {
+        if !self.live_in_host(host)
+            || (matches!(host, bases::Host::Pane(PaneTarget::Active)) && self.graph.is_some())
+        {
             return None;
         }
         let link = match host {
@@ -2457,16 +3190,27 @@ impl Desk {
             }
         };
         let tab = self.link_source(link.source)?;
-        if link.inline_preview(cx) != Some(true) { return None; }
+        if link.inline_preview(cx) != Some(true) {
+            return None;
+        }
         if let bases::Host::Window(id) = host
-            && !self.window_blocks.get(&id)?.linked_live_in(tab, cx) { return None; }
+            && !self.window_blocks.get(&id)?.linked_live_in(tab, cx)
+        {
+            return None;
+        }
         let (_, editor) = self.linked_input(link, cx).ok()?;
         Some((tab, editor))
     }
 
-    fn render_block_surface(&self, host: bases::Host, cx: &App) -> Option<(Surface<'_>, Option<Entity<EditorState>>)> {
+    fn render_block_surface(
+        &self,
+        host: bases::Host,
+        cx: &App,
+    ) -> Option<(Surface<'_>, Option<Entity<EditorState>>)> {
         // Avoid comparing two full editor buffers on each render of a plain mirror.
-        if let bases::Host::Pane(pane) = host && let Some(link) = self.pane_link(pane) {
+        if let bases::Host::Pane(pane) = host
+            && let Some(link) = self.pane_link(pane)
+        {
             let tab = self.link_source(link.source)?;
             let index = tab.live.0.borrow();
             let snapshot = index.as_ref()?;
@@ -2477,7 +3221,11 @@ impl Desk {
         self.block_surface(host, cx)
     }
 
-    fn block_surface(&self, host: bases::Host, cx: &App) -> Option<(Surface<'_>, Option<Entity<EditorState>>)> {
+    pub(crate) fn block_surface(
+        &self,
+        host: bases::Host,
+        cx: &App,
+    ) -> Option<(Surface<'_>, Option<Entity<EditorState>>)> {
         if let Some((tab, editor)) = self.linked_block_host(host, cx) {
             return Some((tab.surface(), Some(editor)));
         }
@@ -2494,7 +3242,7 @@ impl Desk {
 
     pub(crate) fn sync_live_queries(&mut self, host: bases::Host, cx: &App) -> bool {
         let input = self.render_block_surface(host, cx).and_then(|(t, mirror)| {
-            if !self.workspace.live || !self.workspace.search_enabled {
+            if !self.live_for(t.e.entity_id()) || !self.workspace.search_enabled {
                 return None;
             }
             let current = t.live.0.borrow();
@@ -2528,8 +3276,9 @@ impl Desk {
     }
 
     pub(crate) fn sync_live_bases(&mut self, pane: PaneTarget, cx: &App) -> bool {
-        let host = self.render_block_surface(bases::Host::Pane(pane), cx)
-            .filter(|_| self.workspace.live && self.workspace.bases)
+        let host = self
+            .render_block_surface(bases::Host::Pane(pane), cx)
+            .filter(|(t, _)| self.live_for(t.e.entity_id()) && self.workspace.bases)
             .map(|(t, _)| (t.path.to_owned(), t.live.0.clone(), t.e.clone()));
         let epoch = self.window_epoch.clone();
         let Some(slots) = self.reader_bases_mut(pane) else {
@@ -2561,7 +3310,10 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> bool {
         if let Some(link) = self.pane_link(pane).cloned() {
-            return pane.focus(self, w, cx) && self.selected_link(false).is_some_and(|l| Rc::ptr_eq(l, &link));
+            return pane.focus(self, w, cx)
+                && self
+                    .selected_link(false)
+                    .is_some_and(|l| Rc::ptr_eq(l, &link));
         }
         if pane == PaneTarget::Active || pane.pane(self).is_some_and(|p| p.state.reading) {
             return self.focus_reader(pane, w, cx);
@@ -2582,7 +3334,7 @@ impl Desk {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         use bases::Host;
-        if !self.workspace.live {
+        if !self.live_in_host(host) {
             return None;
         }
         let (t, mirror) = self.block_surface(host, cx)?;
@@ -2627,7 +3379,9 @@ impl Desk {
         if field.selections().into_iter().any(|(r, _)| {
             let a = lines(field.text(), r);
             a.start < range.end && range.start < a.end
-        }) { return None; }
+        }) {
+            return None;
+        }
         let source = field.text().clone();
         let tint = self.selected();
         let edit = div()
@@ -2645,8 +3399,17 @@ impl Desk {
                     return;
                 }
                 if linked {
-                    if !desk.linked_block_host(host, cx).is_some_and(|(_, e)| e == editor) { return; }
-                    if let Host::Pane(pane) = host && !desk.focus_base_host(pane, w, cx) { return; }
+                    if !desk
+                        .linked_block_host(host, cx)
+                        .is_some_and(|(_, e)| e == editor)
+                    {
+                        return;
+                    }
+                    if let Host::Pane(pane) = host
+                        && !desk.focus_base_host(pane, w, cx)
+                    {
+                        return;
+                    }
                     editor.update(cx, |e, cx| {
                         e.focus(w, cx);
                         e.set_selected_range(at..at, cx);
@@ -2710,67 +3473,6 @@ impl Desk {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Rope, decorate, lines};
-    #[test]
-    fn large_note_window_moves_by_complete_lines() {
-        let line = "## Тест🧭\n";
-        let src = line.repeat(40000);
-        let text = Rope::from_str(&src);
-        let first = super::live_window(&text, None, &(0..0));
-        assert_eq!(first, 0..65 * line.len());
-        assert_eq!(super::live_window(&text, Some(3..30), &first), first);
-        let last = super::live_window(&text, Some(39980..40001), &first);
-        assert_eq!(last, 39916 * line.len()..src.len());
-        let src = "**я**\n**т**";
-        let spans = vault::live_spans(src);
-        let bounds = 7..src.len();
-        let out = decorate(&spans, &bounds, &[], false);
-        assert_eq!(out.len(), 3);
-        assert_eq!(&src[out[1].range.clone()], "т");
-    }
-    #[test]
-    fn active_callout_line_reveals_its_source_only() {
-        let src = "Ж\n> [!tip] Заголовок\n> Текст";
-        let text = Rope::from_str(src);
-        let spans = vault::live_spans(src);
-        let active = lines(&text, 5..5);
-        for light in [true, false] {
-            let shown = decorate(&spans, &(0..src.len()), &[0..0, active.clone()], light);
-            assert_eq!(shown.len(), 1);
-            assert_eq!(shown[0].range.start, src.rfind('>').unwrap());
-            let all = decorate(&spans, &(0..src.len()), &[], light);
-            assert_eq!(all.len(), 3);
-            assert_eq!(all[0].style.color, shown[0].style.color);
-            assert!(all[1].style.background_color.is_some());
-        }
-    }
-    #[test]
-    fn reveal_selected_lines_only() {
-        let src = "**A**\n==в==\n`z`";
-        let text = Rope::from_str(src);
-        let s = vault::live_spans(src);
-        let d = decorate(&s, &(0..src.len()), &[lines(&text, 6..src.len())], false);
-        assert_eq!(d.len(), 5);
-        assert_eq!(&src[d[1].range.clone()], "A");
-        assert_eq!(d[0].style.fade_out, Some(1.));
-        assert_eq!(&src[d[3].range.clone()], "в");
-        assert!(d[3].style.background_color.is_some());
-        assert_eq!(&src[d[4].range.clone()], "z");
-        assert!(d[4].font_family.is_some());
-        let first = decorate(&s, &(0..src.len()), &[lines(&text, 0..0)], true);
-        assert_eq!(first.len(), 7);
-        assert_eq!(&src[first[0].range.clone()], "A");
-        assert!(first[0].style.font_weight.is_some());
-        let (raw, _) = vault::source_editor_model(src);
-        let source = super::markdown_styles(&raw, &(0..src.len()), None, true);
-        assert_eq!(source.len(), 9);
-        assert!(source.iter().all(|d| d.style.fade_out.is_none()));
-        assert!(source[7].font_family.is_some());
-    }
-}
-
 pub(super) enum WindowPress {
     Media,
     Picture,
@@ -2791,7 +3493,7 @@ impl Surface<'_> {
     pub(super) fn visible_note_cards(
         &self,
         cx: &App,
-    ) -> Result<Option<(Arc<vault::LiveNotes>, Vec<(usize, usize)>, u64)>, &'static str> {
+    ) -> Result<Option<NoteHighlights>, &'static str> {
         let data = self.live.0.borrow();
         let s = data
             .as_ref()
@@ -2808,17 +3510,18 @@ impl Surface<'_> {
             .cards
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| s.card_visible(c).then(|| (i, s.media.card_page(c))))
+            .filter(|&(_, c)| s.card_visible(c))
+            .map(|(i, c)| (i, s.media.card_page(c)))
             .collect();
         Ok(Some((page.clone(), visible, s.media.notes_generation)))
     }
-
 }
 
 impl Tab {
     pub(super) fn visible_note_cards(
-        &self, cx: &App,
-    ) -> Result<Option<(Arc<vault::LiveNotes>, Vec<(usize, usize)>, u64)>, &'static str> {
+        &self,
+        cx: &App,
+    ) -> Result<Option<NoteHighlights>, &'static str> {
         self.surface().visible_note_cards(cx)
     }
 
@@ -2897,7 +3600,7 @@ impl Tab {
                 let (path, link) = self.live.1.release_image(ev)?;
                 let current = self.live.0.borrow();
                 ropes_are_instances(self.e.read(cx).text(), &current.as_ref()?.source)
-                    .then(||link.map_or(WindowHit::Picture(path),WindowHit::PictureLink))
+                    .then(|| link.map_or(WindowHit::Picture(path), WindowHit::PictureLink))
             }
             WindowPress::Card => {
                 let (page, action) = self.live.1.cards.release(ev)?;
@@ -2919,5 +3622,72 @@ impl Tab {
                 Some(WindowHit::Card(page, action))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rope, decorate, lines};
+    #[test]
+    fn large_note_window_moves_by_complete_lines() {
+        let line = "## Тест🧭\n";
+        let src = line.repeat(40000);
+        let text = Rope::from_str(&src);
+        let first = super::live_window(&text, None, &(0..0));
+        assert_eq!(first, 0..65 * line.len());
+        assert_eq!(super::live_window(&text, Some(3..30), &first), first);
+        let last = super::live_window(&text, Some(39980..40001), &first);
+        assert_eq!(last, 39916 * line.len()..src.len());
+        let src = "**я**\n**т**";
+        let spans = vault::live_spans(src);
+        let bounds = 7..src.len();
+        let out = decorate(&spans, &bounds, &[], false, 16.);
+        assert_eq!(out.len(), 3);
+        assert_eq!(&src[out[1].range.clone()], "т");
+    }
+    #[test]
+    fn active_callout_line_reveals_its_source_only() {
+        let src = "Ж\n> [!tip] Заголовок\n> Текст";
+        let text = Rope::from_str(src);
+        let spans = vault::live_spans(src);
+        let active = lines(&text, 5..5);
+        for light in [true, false] {
+            let shown = decorate(&spans, &(0..src.len()), &[0..0, active.clone()], light, 16.);
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].range.start, src.rfind('>').unwrap());
+            let all = decorate(&spans, &(0..src.len()), &[], light, 16.);
+            assert_eq!(all.len(), 3);
+            assert_eq!(all[0].style.color, shown[0].style.color);
+            assert!(all[1].style.background_color.is_some());
+        }
+    }
+    #[test]
+    fn reveal_selected_lines_only() {
+        let src = "**A**\n==в==\n`z`";
+        let text = Rope::from_str(src);
+        let s = vault::live_spans(src);
+        let d = decorate(
+            &s,
+            &(0..src.len()),
+            &[lines(&text, 6..src.len())],
+            false,
+            16.,
+        );
+        assert_eq!(d.len(), 5);
+        assert_eq!(&src[d[1].range.clone()], "A");
+        assert_eq!(d[0].style.fade_out, Some(1.));
+        assert_eq!(&src[d[3].range.clone()], "в");
+        assert!(d[3].style.background_color.is_some());
+        assert_eq!(&src[d[4].range.clone()], "z");
+        assert!(d[4].font_family.is_some());
+        let first = decorate(&s, &(0..src.len()), &[lines(&text, 0..0)], true, 16.);
+        assert_eq!(first.len(), 7);
+        assert_eq!(&src[first[0].range.clone()], "A");
+        assert!(first[0].style.font_weight.is_some());
+        let (raw, _) = vault::source_editor_model(src);
+        let source = super::markdown_styles(&raw, &(0..src.len()), None, true, 16.);
+        assert_eq!(source.len(), 9);
+        assert!(source.iter().all(|d| d.style.fade_out.is_none()));
+        assert!(source[7].font_family.is_some());
     }
 }

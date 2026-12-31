@@ -2,11 +2,14 @@
 mod highlight;
 pub use highlight::Match;
 mod scope;
-pub use scope::{SWITCHER_TYPES, SwitcherQuery, folder_filter, folder_prefix, in_folder, switcher_type};
 use super::{
     Exclusions, Vault,
     index::{Scan, Stamp},
     properties,
+};
+pub use scope::{
+    SWITCHER_TYPES, SwitcherQuery, file_prefix, folder_filter, folder_prefix, in_folder,
+    switcher_type,
 };
 use std::{
     collections::HashMap,
@@ -18,6 +21,7 @@ use std::{
 
 #[derive(Default, Clone)]
 pub struct Index {
+    other_files: bool,
     cache: Arc<Mutex<Cache>>,
     watch: Option<Arc<AliasWatch>>,
     drafts: HashMap<String, Vec<String>>,
@@ -73,6 +77,8 @@ pub struct Hit {
     pub path: String,
     pub alias: Option<String>,
     pub recent: bool,
+    /// The saved search rules moved this result below ordinary matches.
+    pub excluded: bool,
     pub matched: Option<Match>,
 }
 
@@ -83,10 +89,20 @@ fn rank(text: &str, q: &str) -> Option<(u8, usize)> {
     rank_marked(text, q, |_| {})
 }
 
-fn rank_marked(text: &str, q: &str, mut mark: impl FnMut(std::ops::Range<usize>)) -> Option<(u8, usize)> {
+fn rank_marked(
+    text: &str,
+    q: &str,
+    mut mark: impl FnMut(std::ops::Range<usize>),
+) -> Option<(u8, usize)> {
     if let Some(i) = text.find(q) {
         mark(i..i + q.len());
-        return Some(if text == q { (0, 0) } else if i == 0 { (1, text.len()) } else { (2, i) });
+        return Some(if text == q {
+            (0, 0)
+        } else if i == 0 {
+            (1, text.len())
+        } else {
+            (2, i)
+        });
     }
     let mut at = 0;
     let mut cost = 0;
@@ -114,13 +130,34 @@ pub fn destinations(
     limit: usize,
     cancel: impl Fn() -> bool,
 ) -> Vec<Hit> {
+    let excluded = source
+        .ends_with('/')
+        .then(|| source.to_owned())
+        .into_iter()
+        .collect();
+    destinations_excluding(v, &excluded, query, offset, limit, cancel)
+}
+
+/// Exclude selected folders and their subtrees before ranking or paging.
+pub fn destinations_excluding(
+    v: &Vault,
+    excluded: &std::collections::BTreeSet<String>,
+    query: &str,
+    offset: usize,
+    limit: usize,
+    cancel: impl Fn() -> bool,
+) -> Vec<Hit> {
     let query = fold(query.trim());
     let root_only = query == "/";
     let q = query.trim_matches('/');
     let mut ranked = Vec::new();
     if q.is_empty() {
         ranked.push(((0, 0, 0), ""));
-    } else if let Some((r, c)) = rank("корень хранилища", q) {
+    } else if let Some((r, c)) = rank("корень хранилища", q)
+        .into_iter()
+        .chain(rank("vault root", q))
+        .min()
+    {
         ranked.push(((r, 1, c), ""));
     }
     if !root_only {
@@ -128,7 +165,11 @@ pub fn destinations(
             if cancel() {
                 return vec![];
             }
-            if source.ends_with('/') && folder.starts_with(source) {
+            if !excluded.is_empty()
+                && folder
+                    .match_indices('/')
+                    .any(|(i, _)| excluded.contains(&folder[..=i]))
+            {
                 continue;
             }
             if q.is_empty() {
@@ -161,6 +202,7 @@ pub fn destinations(
             path: path.to_owned(),
             alias: None,
             recent: false,
+            excluded: false,
             matched: None,
         })
         .collect()
@@ -207,6 +249,28 @@ pub(super) fn aliases(v: &Vault, path: &str) -> Vec<String> {
         .map(properties::aliases)
         .unwrap_or_default()
 }
+/// Rank an existing list without scanning the vault or reading aliases.
+/// Keep the caller's order when two paths have the same score.
+pub fn ranked_paths<'a>(paths: &'a [String], query: &str) -> Vec<&'a str> {
+    let q = fold(query.trim());
+    if q.is_empty() {
+        return paths.iter().map(String::as_str).collect();
+    }
+    let mut ranked = paths
+        .iter()
+        .enumerate()
+        .filter_map(|(i, path)| name_score(path, &q).map(|score| (score, i)))
+        .collect::<Vec<_>>();
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, i)| paths[i].as_str()).collect()
+}
+
+/// Reconstruct highlights only for displayed rows, using original UTF-8 bytes.
+pub fn path_match(path: &str, query: &str) -> Option<Match> {
+    let q = fold(query.trim());
+    Match::capture(path, None, &q, name_score(path, &q)?)
+}
+
 type Score = (u8, u8, usize);
 fn name_score(p: &str, q: &str) -> Option<Score> {
     if q.is_empty() {
@@ -323,7 +387,8 @@ impl<'a> Matches<'a, '_> {
             .iter()
             .skip(offset)
             .take(self.request.limit)
-            .map(|((_, score, order, path), alias)| Hit {
+            .map(|((excluded, score, order, path), alias)| Hit {
+                excluded: *excluded,
                 matched: Match::capture(path, alias.as_deref(), self.query, *score),
                 path: (*path).into(),
                 alias: alias.clone(),
@@ -333,8 +398,14 @@ impl<'a> Matches<'a, '_> {
     }
 }
 impl Index {
+    pub fn with_other_files(mut self, enabled: bool) -> Self {
+        self.other_files = enabled;
+        self
+    }
+
     pub fn watching(&self, watch: Arc<AliasWatch>) -> Self {
         Self {
+            other_files: self.other_files,
             cache: self.cache.clone(),
             watch: Some(watch),
             drafts: Default::default(),
@@ -371,7 +442,7 @@ impl Index {
         cancel: impl Fn() -> bool + Sync,
         partial: impl FnMut(Vec<Hit>),
     ) -> Vec<Hit> {
-        self.search(v, r, with_aliases, false, None, None, cancel, partial)
+        self.search(v, r, with_aliases, false, None, None, None, cancel, partial)
             .1
     }
     /// The last slot is a lookahead for the next page. During a refresh only,
@@ -385,16 +456,55 @@ impl Index {
         partial: impl FnMut(Vec<Hit>),
     ) -> (usize, Vec<Hit>) {
         let scope = SwitcherQuery::parse(r.query);
-        self.search(v, r, true, false, anchor, Some(&scope), cancel, partial)
+        self.search(
+            v,
+            r,
+            true,
+            false,
+            anchor,
+            Some(&scope),
+            None,
+            cancel,
+            partial,
+        )
     }
+    /// Exclude the source before ranking both paths and aliases. Filtering a
+    /// finished page would leave a hole and could hide the next-page marker.
+    pub fn composition_page(
+        &self,
+        v: &Vault,
+        r: &Request<'_>,
+        source: &str,
+        anchor: Option<&str>,
+        cancel: impl Fn() -> bool + Sync,
+    ) -> (usize, Vec<Hit>) {
+        let scope = SwitcherQuery::parse(r.query);
+        self.search(
+            v,
+            r,
+            true,
+            true,
+            anchor,
+            Some(&scope),
+            Some(source),
+            cancel,
+            |_| {},
+        )
+    }
+
     pub fn find_notes(
         &self,
         v: &Vault,
         r: &Request<'_>,
         cancel: impl Fn() -> bool + Sync,
     ) -> Vec<Hit> {
-        self.search(v, r, true, true, None, None, cancel, |_| {}).1
+        self.search(v, r, true, true, None, None, None, cancel, |_| {})
+            .1
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Search pagination, filters and source context are independent inputs to this query"
+    )]
     fn search<'v>(
         &self,
         v: &'v Vault,
@@ -403,6 +513,7 @@ impl Index {
         notes_only: bool,
         anchor: Option<&str>,
         scope: Option<&SwitcherQuery>,
+        omit: Option<&str>,
         cancel: impl Fn() -> bool + Sync,
         mut partial: impl FnMut(Vec<Hit>),
     ) -> (usize, Vec<Hit>) {
@@ -431,13 +542,18 @@ impl Index {
                 v.assets
                     .iter()
                     .take_while(|_| !notes_only && r.attachments)
-                    .filter(|p| Vault::indexed_media_kind(p).is_some()),
+                    .filter(|p| Vault::media_extension(p).is_some()),
             )
+            .chain(v.other_files.iter().take_while(|_| {
+                self.other_files && r.attachments && !notes_only && scope.is_some()
+            }))
         {
             if cancel() {
                 return (r.offset, vec![]);
             }
-            if scope.is_some_and(|s| !s.accepts(p)) { continue; }
+            if omit == Some(p.as_str()) || scope.is_some_and(|s| !s.accepts(p)) {
+                continue;
+            }
             if let Some(score) = name_score(p, &q) {
                 hits.insert(p, score, None)
             }
@@ -469,13 +585,17 @@ impl Index {
             if cancel() {
                 return (r.offset, vec![]);
             }
-            let include = scope.is_none_or(|s| s.accepts(path));
-            if !include && baseline.is_none() { continue; }
+            let include = omit != Some(path.as_str()) && scope.is_none_or(|s| s.accepts(path));
+            if !include && baseline.is_none() {
+                continue;
+            }
             let stamp = scan.stamp(&v.root, path);
             if let Some(b) = &mut baseline {
                 b.stamps.push(stamp);
             }
-            if !include { continue; }
+            if !include {
+                continue;
+            }
             if let Some(values) = self.drafts.get(path) {
                 changed |= hits.aliases(path, &q, values);
                 continue;
@@ -609,12 +729,15 @@ mod tests {
         assert_eq!(notes[0].path, "Обзор.md");
         assert!(all[1].recent);
         assert_eq!(all.last().unwrap().path, "Вид.base");
+        assert!(all.last().unwrap().excluded);
+        assert!(all[..all.len() - 1].iter().all(|hit| !hit.excluded));
         r.limit = 2;
         for i in 0..4 {
             r.offset = i * 2;
             let hits = run(&r);
             assert_eq!(hits[0].path, all[r.offset].path);
             assert_eq!(hits[1].path, all[r.offset + 1].path);
+            assert_eq!(hits[1].excluded, all[r.offset + 1].excluded);
         }
         r.offset = 0;
         r.limit = 20;

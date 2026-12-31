@@ -7,6 +7,7 @@ enum Pick {
     Merge(bool),
     All(bool),
     Row(usize, bool),
+    Key(usize, usize, bool),
 }
 
 impl Preferences {
@@ -58,11 +59,27 @@ impl Preferences {
         }
         let mut merge = plan.merge;
         let mut selected = plan.selected.clone();
-        let mut all = false;
         match action {
+            Pick::Key(i, j, value) => {
+                let Some(chord) = plan.rows.get(i).and_then(|r| r.accepted.get(j)).cloned() else {
+                    return;
+                };
+                if plan.select_key(d, source, i, &chord, value).is_err() {
+                    self.error = self
+                        .language
+                        .text(
+                            "Оставьте хотя бы одно сочетание или снимите выбор с команды.",
+                            "Keep at least one shortcut or deselect the command.",
+                        )
+                        .into();
+                } else {
+                    self.error.clear();
+                }
+                cx.notify();
+                return;
+            }
             Pick::Merge(value) => merge = value,
-            Pick::All(true) => all = true,
-            Pick::All(false) => selected.clear(),
+            Pick::All(value) => selected = plan.bulk_selection(value),
             Pick::Row(i, value) => {
                 let Some(row) = plan.rows.get(i) else { return };
                 if value {
@@ -72,11 +89,52 @@ impl Preferences {
                 }
             }
         }
-        if let Ok(next) = Plan::build(d, source, merge, (!all).then_some(&selected)) {
+        if let Ok(next) = Plan::mapped(
+            d,
+            source,
+            merge,
+            Some(&selected),
+            &plan.mappings,
+            &plan.omitted,
+        ) {
             *plan = next;
             self.error.clear();
             cx.notify();
         }
+    }
+
+    fn map_import(
+        &mut self,
+        expected: &str,
+        index: usize,
+        target: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mapping_query.read(cx).is_composing() {
+            return;
+        }
+        let Some((source, plan)) = &mut self.shortcut_import else {
+            return;
+        };
+        if plan.token != expected || (target.is_some() && plan.picker != Some(index)) {
+            return;
+        }
+        let Some(desk) = self.desk.upgrade() else {
+            return;
+        };
+        if plan.assign(desk.read(cx), source, index, target).is_err() {
+            self.error = self
+                .language
+                .text(
+                    "Проверьте соответствие и откройте импорт заново.",
+                    "Check the mapping and reopen the import.",
+                )
+                .into();
+        } else {
+            self.error.clear();
+        }
+        self.body_scroll.set_offset(Point::default());
+        cx.notify();
     }
 
     pub(super) fn import_review(&self, bg: Rgba, muted: Rgba, cx: &Context<Self>) -> Div {
@@ -84,6 +142,103 @@ impl Preferences {
         let Some((_, plan)) = &self.shortcut_import else {
             return div();
         };
+        let desk = self.desk.upgrade();
+        let disabled = |cmd: hotkeys::Command| {
+            let module = cmd
+                .action()
+                .disabled_module(&desk.as_ref()?.read(cx).workspace)?;
+            Some(format!(
+                "{} · {}",
+                lang.text("Модуль выключен", "Module disabled"),
+                module.title(lang)
+            ))
+        };
+        if let Some(index) = plan.picker
+            && let Some(row) = plan.rows.get(index)
+        {
+            let query = self.mapping_query.read(cx).value().trim().to_lowercase();
+            let occupied = plan
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != index)
+                .filter_map(|(_, r)| r.command.map(|cmd| cmd.id))
+                .collect::<std::collections::BTreeSet<_>>();
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .id("map-back")
+                        .cursor_pointer()
+                        .text_color(muted)
+                        .child(lang.text("‹ К импорту", "‹ Back to import"))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if s.mapping_query.read(cx).is_composing() {
+                                return;
+                            }
+                            if let Some((_, plan)) = &mut s.shortcut_import {
+                                plan.picker = None;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(row.source.clone())
+                .child(lang.text(
+                    "Выберите встроенную команду. Уже сопоставленные команды скрыты.",
+                    "Choose a built-in command. Commands already in the import are hidden.",
+                ))
+                .child(Input::new(&self.mapping_query).cleanable(true));
+            let mut matched = 0;
+            for (i, &cmd) in hotkeys::COMMANDS.iter().enumerate() {
+                if occupied.contains(cmd.id) {
+                    continue;
+                }
+                let text = format!(
+                    "{} {} {}",
+                    cmd.id,
+                    cmd.title_in(vault::UiLanguage::Ru),
+                    cmd.title_in(vault::UiLanguage::En)
+                )
+                .to_lowercase();
+                if !query.split_whitespace().all(|word| text.contains(word)) {
+                    continue;
+                }
+                matched += 1;
+                if matched > 50 {
+                    break;
+                }
+                let token = plan.token.clone();
+                list = list.child(
+                    div()
+                        .id(("map-command", i))
+                        .cursor_pointer()
+                        .rounded_md()
+                        .py_1()
+                        .px_2()
+                        .hover(move |d| d.bg(bg))
+                        .child(cmd.title_in(lang))
+                        .child(div().text_xs().text_color(muted).child(cmd.id))
+                        .when_some(disabled(cmd), |d, label| {
+                            d.child(div().text_xs().text_color(muted).child(label))
+                        })
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.map_import(&token, index, Some(cmd.id), cx)
+                        })),
+                );
+            }
+            if matched == 0 {
+                list = list.child(lang.text("Нет совпадений", "No matches"));
+            }
+            if matched > 50 {
+                list = list.child(lang.text(
+                    "Показано 50 команд. Уточните поиск.",
+                    "Showing 50 commands. Refine the search.",
+                ));
+            }
+            return list;
+        }
         let count = plan.count();
         let cancel = |id| {
             div()
@@ -95,16 +250,24 @@ impl Preferences {
                 .bg(bg)
                 .child(lang.text("Отмена", "Cancel"))
                 .on_click(cx.listener(|s, _, _, cx| {
-                    s.shortcut_import = None;
-                    s.error.clear();
-                    s.body_scroll.set_offset(Point::default());
+                    s.cancel_review("hotkeys");
                     cx.notify();
                 }))
         };
         let token = plan.token.clone();
         let mut controls = div().flex().flex_wrap().gap_2().items_center();
         for (i, (value, label)) in [
-            (true, lang.text("Выбрать все", "Select all")),
+            (
+                true,
+                if plan.rows.iter().any(|r| r.partial()) {
+                    lang.text(
+                        "Выбрать полностью поддерживаемые",
+                        "Select fully supported rows",
+                    )
+                } else {
+                    lang.text("Выбрать все", "Select all")
+                },
+            ),
             (false, lang.text("Снять выбор", "Deselect all")),
         ]
         .into_iter()
@@ -178,6 +341,12 @@ impl Preferences {
         };
         for (i, r) in plan.rows.iter().enumerate() {
             let label = match r.status {
+                "partial" => format!(
+                    "{} · {} → {}",
+                    lang.text("Выберите для добавления", "Select to add"),
+                    keys(&r.before),
+                    keys(&r.after)
+                ),
                 "excluded" => format!(
                     "{} · {}",
                     lang.text("Исключено", "Excluded"),
@@ -185,6 +354,14 @@ impl Preferences {
                 ),
                 "change" => format!("{} → {}", keys(&r.before), keys(&r.after)),
                 "unchanged" => lang.text("Без изменений", "Unchanged").to_owned(),
+                "aliasConflict" => format!(
+                    "{} · {}",
+                    lang.text(
+                        "Оставьте один вариант команды",
+                        "Select one binding set for this command"
+                    ),
+                    keys(&r.after)
+                ),
                 "conflict" => format!(
                     "{} · {}",
                     lang.text("Пропуск, конфликт", "Skipped, conflict"),
@@ -208,7 +385,7 @@ impl Preferences {
             };
             let mut row = div().py_2().border_b_1().border_color(bg);
             if let Some(cmd) = r.command {
-                if matches!(r.status, "change" | "excluded" | "unchanged" | "conflict") {
+                if r.selectable() {
                     let expected = plan.token.clone();
                     row = row.child(
                         Checkbox::new(("shortcut-pick", i))
@@ -221,11 +398,116 @@ impl Preferences {
                 } else {
                     row = row.child(div().child(cmd.title_in(lang)))
                 }
+                if let Some(label) = disabled(cmd) {
+                    row = row.child(div().text_xs().text_color(muted).child(label));
+                }
+            }
+            if plan.can_map(r) {
+                let manual = plan.mappings.contains_key(&r.source);
+                let token = plan.token.clone();
+                let mut options = div().flex().items_center().gap_2().child(
+                    div()
+                        .id(("pick-map", i))
+                        .cursor_pointer()
+                        .rounded_md()
+                        .px_2()
+                        .py_1()
+                        .bg(bg)
+                        .child(if manual {
+                            lang.text("Сменить команду", "Change command")
+                        } else {
+                            lang.text("Выбрать аналог…", "Choose command…")
+                        })
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            let Some((_, plan)) = &mut s.shortcut_import else {
+                                return;
+                            };
+                            if plan.token != token {
+                                return;
+                            }
+                            plan.picker = Some(i);
+                            s.mapping_query.update(cx, |field, cx| {
+                                field.set_value("", w, cx);
+                                field.focus(w, cx);
+                            });
+                            s.body_scroll.set_offset(Point::default());
+                            cx.notify();
+                        })),
+                );
+                if manual {
+                    let token = plan.token.clone();
+                    options = options.child(
+                        div()
+                            .id(("clear-map", i))
+                            .cursor_pointer()
+                            .child(lang.text("Снять соответствие", "Remove mapping"))
+                            .on_click(
+                                cx.listener(move |s, _, _, cx| s.map_import(&token, i, None, cx)),
+                            ),
+                    );
+                } else if !r.partial() {
+                    options = options.child(keys(&r.accepted));
+                }
+                row = row.child(options);
+            }
+            if r.partial() {
+                row = row.child(div().text_sm().child(format!(
+                    "{} · {}",
+                    lang.text(
+                        "Можно добавить, сохранив текущие сочетания",
+                        "Can add while keeping current hotkeys"
+                    ),
+                    keys(&r.accepted)
+                )));
+            }
+            if r.selectable() && r.accepted.len() > 1 {
+                let omitted = plan.omitted.get(&r.source);
+                let mut choices = div().flex().flex_wrap().gap_2();
+                for (j, key) in r.accepted.iter().enumerate() {
+                    let expected = plan.token.clone();
+                    choices = choices.child(
+                        Checkbox::new(("shortcut-key", i * 16 + j))
+                            .label(hotkeys::display_keys(std::slice::from_ref(key)))
+                            .checked(!omitted.is_some_and(|set| set.contains(key)))
+                            .on_click(cx.listener(move |s, value: &bool, _, cx| {
+                                s.revise_import(&expected, Pick::Key(i, j, *value), cx)
+                            })),
+                    );
+                }
+                row = row.child(choices);
+                if omitted.is_some() && !plan.merge && !r.partial() {
+                    row = row.child(div().text_xs().text_color(muted).child(lang.text(
+                        "Выбрана часть сочетаний. Текущие назначения сохранятся.",
+                        "Only some shortcuts are included. Current bindings will be kept.",
+                    )));
+                }
+            }
+            for problem in &r.problems {
+                let reason = match problem.reason {
+                    "reserved" => lang.text("Сочетание зарезервировано", "Reserved shortcut"),
+                    "duplicateModifier" => lang.text("Повтор модификатора", "Duplicate modifier"),
+                    "unsupportedModifier" => {
+                        lang.text("Неизвестный модификатор", "Unsupported modifier")
+                    }
+                    "tooMany" => lang.text("Максимум 16 сочетаний", "At most 16 shortcuts"),
+                    "invalidEntry" => lang.text("Неверный формат записи", "Invalid entry"),
+                    _ => lang.text(
+                        "Клавиша или комбинация не поддерживается",
+                        "Unsupported key or combination",
+                    ),
+                };
+                let detail = match problem.index {
+                    Some(i) if problem.input.is_empty() => format!("№{} · {reason}", i + 1),
+                    Some(i) => format!("№{} · {} · {reason}", i + 1, problem.input),
+                    None => reason.to_owned(),
+                };
+                row = row.child(div().text_sm().child(detail));
             }
             let mut owners = std::collections::BTreeMap::new();
             for conflict in &r.conflicts {
                 let owner = match &conflict.owner {
                     hotkeys::Binding::Command(c) => c.title_in(lang).to_owned(),
+                    hotkeys::Binding::Package(id) => id.clone(),
                     hotkeys::Binding::Layout(name) => {
                         format!("{} «{name}»", lang.text("Раскладка", "Workspace"))
                     }

@@ -2,9 +2,21 @@ use super::*;
 use std::collections::HashMap;
 
 pub(super) const PAGE: usize = 4;
-pub(super) struct Connections(Vec<Vec<(usize, usize)>>);
+pub(super) struct Connections {
+    rows: Vec<Vec<(usize, usize)>>,
+    // The reverse edge in the filtered layout. Store index + 1 so zero means absent.
+    reverse: Vec<usize>,
+}
 
 impl Connections {
+    pub(super) fn has_links(&self, index: usize) -> bool {
+        self.rows.get(index).is_some_and(|links| !links.is_empty())
+    }
+
+    pub(super) fn reverse(&self, edge: usize) -> Option<usize> {
+        self.reverse.get(edge)?.checked_sub(1)
+    }
+
     // Match the exact directed edges retained by local depth and visibility filters.
     pub(super) fn build(
         index: &Index,
@@ -12,15 +24,23 @@ impl Connections {
         cancel: impl Fn() -> bool,
     ) -> vault::Result<Self> {
         let mut rows = vec![vec![]; layout.nodes.len()];
+        let mut reverse = vec![0; layout.edges.len()];
         if layout.edges.is_empty() {
-            return Ok(Self(rows));
+            return Ok(Self { rows, reverse });
         }
-        let mut visible = HashMap::with_capacity(layout.edges.len());
+        let mut visible: HashMap<_, usize> = HashMap::with_capacity(layout.edges.len());
         for (i, &(a, b, _)) in layout.edges.iter().enumerate() {
             if i % 4096 == 0 && cancel() {
                 return Err("Graph cancelled".into());
             }
-            visible.insert((layout.nodes[a].id, layout.nodes[b].id), i);
+            let (from, to) = (layout.nodes[a].id, layout.nodes[b].id);
+            if from != to
+                && let Some(&j) = visible.get(&(to, from))
+            {
+                reverse[i] = j + 1;
+                reverse[j] = i + 1;
+            }
+            visible.insert((from, to), i);
         }
         for (source, link) in index.links.iter().enumerate() {
             if source % 4096 == 0 && cancel() {
@@ -32,7 +52,7 @@ impl Connections {
                 rows[b].push((edge, source));
             }
         }
-        Ok(Self(rows))
+        Ok(Self { rows, reverse })
     }
 }
 
@@ -57,7 +77,14 @@ impl Source {
             Self::Card(id, revision, location)
                 if desk.workspace.canvas && desk.v.is_board(&path) =>
             {
-                desk.reveal_graph_card(path, id, revision, location, w, cx)
+                desk.reveal_saved_object(
+                    path,
+                    vault::CanvasMatch::Node(id),
+                    revision,
+                    location,
+                    w,
+                    cx,
+                )
             }
             _ => return Err("Source unavailable. Check the Canvas module or refresh the graph."),
         }
@@ -68,7 +95,7 @@ impl Source {
 impl Graph {
     pub(super) fn connections(&self) -> &[(usize, usize)] {
         self.focused
-            .and_then(|i| self.applied.as_ref()?.connections.0.get(i))
+            .and_then(|i| self.applied.as_ref()?.connections.rows.get(i))
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
@@ -159,25 +186,36 @@ impl Desk {
             ));
         }
         list = list.child(header);
-        for pos in offset..end {
-            let (edge, source) = rows[pos];
+        for (pos, &(edge, source)) in rows.iter().enumerate().take(end).skip(offset) {
             let (a, b, _) = g.layout.edges[edge];
             let outgoing = a == focus;
             let other = if outgoing { b } else { a };
             let link = &index.links[source];
             let path = &index.nodes[g.layout.nodes[other].id].path;
-            let title = format!("{} {}", if outgoing { "→" } else { "←" }, path);
-            let detail = format!(
+            let reverse = g.applied.as_ref()?.connections.reverse(edge);
+            let direction = if outgoing { "→" } else { "←" };
+            let mut title = format!("{direction} {path}");
+            let mut detail = format!(
                 "{} → {} · {}",
                 index.nodes[link.from].path, index.nodes[link.to].path, link.raw
             );
+            if let Some(other_edge) = reverse {
+                let count = g.layout.edges[other_edge].2;
+                title = format!("{direction} · ↔ {path}");
+                detail.push_str(&format!(
+                    " · {} {count}",
+                    lang.text("Ссылок в обратную сторону", "Reverse links")
+                ));
+            }
+            let emphasized = g.highlight != vault::GraphHighlight::Both
+                && g.highlight.includes(g.highlight_center(), a, b);
             let job = Arc::downgrade(&g.cancel);
             let check = move |g: &Graph, cx: &App| {
                 g.focused == Some(focus)
                     && g.link_offset == start
                     && job.ptr_eq(&Arc::downgrade(&g.cancel))
                     && !g.busy(cx)
-                    && g.frame >= g.layout.frames.len()
+                    && !g.playing()
             };
             let select = check.clone();
             let mut line = div().flex().items_center().gap_1().min_w_0().child(
@@ -185,6 +223,7 @@ impl Desk {
                     .id(("graph-neighbor", pos))
                     .role(Role::Button)
                     .aria_label(detail.clone())
+                    .when(emphasized, |d| d.text_color(self.accent()))
                     .flex_1()
                     .min_w_0()
                     .truncate()

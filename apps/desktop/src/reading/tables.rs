@@ -23,6 +23,46 @@ struct Tracks {
     widths: Rc<[f32]>,
 }
 
+/// Cell ranges are byte offsets in the entire rendered row. A hard break
+/// resets GPUI's glyph offsets, while soft wraps are decided after measuring.
+pub(crate) fn measure_row(
+    system: &gpui::WindowTextSystem,
+    text: &str,
+    font: Pixels,
+    runs: &[TextRun],
+    table: &vault::ReadingRow,
+    padding: Pixels,
+    desired: &mut [Pixels],
+) {
+    if !text.contains('\n') {
+        let layout = system.layout_line(text, font, runs, None);
+        for (cell, need) in table.cells.iter().zip(desired) {
+            let width = layout.x_for_index(cell.end) - layout.x_for_index(cell.start);
+            *need = (*need).max(width + padding);
+        }
+        return;
+    }
+    let Ok(lines) = system.shape_text(text.to_owned().into(), font, runs, None, None) else {
+        return;
+    };
+    let mut offset = 0;
+    for line in lines {
+        let end = offset + line.len();
+        let first = table.cells.partition_point(|cell| cell.end <= offset);
+        for (cell, need) in table.cells.iter().zip(desired.iter_mut()).skip(first) {
+            if cell.start >= end {
+                break;
+            }
+            let start = cell.start.saturating_sub(offset);
+            let stop = cell.end.min(end) - offset;
+            let layout = &line.unwrapped_layout;
+            let width = layout.x_for_index(stop) - layout.x_for_index(start);
+            *need = (*need).max(width + padding);
+        }
+        offset = end + 1;
+    }
+}
+
 impl Cache {
     pub(crate) fn columns(
         &self,
@@ -36,7 +76,10 @@ impl Cache {
         let family = crate::fonts::note(desk.appearance.mono);
         let code_family = crate::fonts::mono();
         let mut entries = self.entries.borrow_mut();
-        if let Some(columns) = entries.get(&i).filter(|c| c.font == font && c.family == family && c.code_family == code_family) {
+        if let Some(columns) = entries
+            .get(&i)
+            .filter(|c| c.font == font && c.family == family && c.code_family == code_family)
+        {
             return columns.clone();
         }
         let same = |line: &vault::ReadingLine| {
@@ -51,8 +94,10 @@ impl Cache {
         let mut end = first;
         let mut desired = vec![font * 3.5; table.cells.len()];
         let system = gpui::WindowTextSystem::new(cx.text_system().clone());
-        let mut base = TextStyle::default();
-        base.font_family = family.into();
+        let mut base = TextStyle {
+            font_family: family.into(),
+            ..TextStyle::default()
+        };
         for line in lines[first..].iter().take_while(|line| same(line)) {
             end += 1;
             let current = line.table.as_ref().unwrap();
@@ -81,11 +126,15 @@ impl Cache {
                 runs.push(base.to_run(line.text.len() - at));
             }
             inline_code::apply(&mut runs, &line.formats, line.text.len());
-            let layout = system.layout_line(line.text.as_str(), font, &runs, None);
-            for (cell, need) in current.cells.iter().zip(&mut desired) {
-                let width = layout.x_for_index(cell.end) - layout.x_for_index(cell.start);
-                *need = (*need).max(width + px(20.));
-            }
+            measure_row(
+                &system,
+                &line.text,
+                font,
+                &runs,
+                current,
+                px(20.),
+                &mut desired,
+            );
         }
         let mut columns = Columns {
             font,

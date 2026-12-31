@@ -3,13 +3,14 @@ use crate::mcp_session::{digest_hex, record_page};
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 
-const FILTERS: [(&str, Filter); 7] = [
+const FILTERS: [(&str, Filter); 8] = [
     ("all", Filter::All),
     ("new", Filter::New),
     ("changed", Filter::Changed),
     ("unchanged", Filter::Unchanged),
     ("removed", Filter::Removed),
     ("selected", Filter::Selected),
+    ("linked", Filter::Linked),
     ("blocked", Filter::Blocked),
 ];
 
@@ -30,6 +31,7 @@ impl Desk {
         let limit = a["limit"].as_u64().unwrap_or(25) as usize;
         let query = p.input.read(cx).value().to_string();
         let composing = p.input.read(cx).is_composing()
+            || p.network.as_ref().is_some_and(|f| f.composing(cx))
             || p.site
                 .as_ref()
                 .is_some_and(|s| s.title.read(cx).is_composing());
@@ -49,6 +51,8 @@ impl Desk {
         );
         let mode = if p.busy {
             "pending"
+        } else if p.network.is_some() {
+            "network"
         } else if edition.is_some() {
             "review"
         } else if plan.is_none() {
@@ -65,8 +69,13 @@ impl Desk {
             "files"
         };
         let mut rows = Vec::new();
+        let mut sources = Sources::new();
         let mut pending = 0;
-        let mut actions = vec!["close"];
+        let mut actions = if p.busy && p.network.is_some() {
+            Vec::new()
+        } else {
+            vec!["close"]
+        };
         let mut text = None;
         let mut summary = Value::Null;
         let part = a["part"].as_str().unwrap_or("state");
@@ -75,9 +84,29 @@ impl Desk {
         }
         let mut selection = String::new();
         if let Some(plan) = plan.filter(|_| !p.busy) {
-            if let Some(e) = edition {
+            if let (Some(form), Some(e)) = (&p.network, edition) {
+                rows = e
+                    .sources()
+                    .map(|path| {
+                        (
+                            path,
+                            if path.to_ascii_lowercase().ends_with(".md") {
+                                "note"
+                            } else {
+                                "image"
+                            },
+                            Some(true),
+                        )
+                    })
+                    .collect();
+                summary = json!({"files":e.files(),"bytes":e.bytes(),"serverState":form.review.as_ref().map(|r|r.status()),"published":form.done,"manualConfirmation":true});
+                if form.done.is_none() {
+                    actions.push("back");
+                }
+            } else if let Some(e) = edition {
                 let current = e.strict_line_breaks() == self.workspace.strict_line_breaks;
-                summary = json!({"files":e.files(),"bytes":e.bytes(),"hidden":e.hidden,"added":e.added,
+                summary = json!({"files":e.files(),"bytes":e.bytes(),"hidden":e.hidden,"tagCount":e.tag_count,"added":e.added,
+                    "htmlBlake3":e.html_digest(),"htmlChanged":e.html_changed,"previousOutput":e.previous_output,
                     "changed":e.changed,"removed":e.removed.len(),"strictLineBreaks":e.strict_line_breaks(),
                     "matchesSetting":current,"visual":visual,"separatePreview":visual && !cfg!(windows),"printable":printable && current,"showChanges":p.changes});
                 if !visual {
@@ -106,6 +135,9 @@ impl Desk {
                 }
                 if p.note.is_none() {
                     actions.extend(["back", "changes"]);
+                    if current {
+                        actions.push("publishDialog");
+                    }
                 }
                 if !visual {
                     actions.push("visual");
@@ -116,6 +148,18 @@ impl Desk {
                 }
                 if printable && current {
                     actions.push("printDialog");
+                    if cfg!(windows) && p.note.is_some() {
+                        summary["pdf"] = p.pdf.describe();
+                        actions.extend([
+                            "savePdfDialog",
+                            "pdfPaper",
+                            "pdfLandscape",
+                            "pdfMarginMm",
+                            "pdfScalePercent",
+                            "pdfBackgrounds",
+                            "pdfReset",
+                        ]);
+                    }
                 }
             } else if p.note.is_some() {
                 actions.push("review");
@@ -144,11 +188,12 @@ impl Desk {
                         "autoHome",
                         "outline",
                         "backlinks",
+                        "tags",
                         "applySite",
                         "cancelSite",
                     ]);
                 } else {
-                    rows = p.visible_rows(plan, &q).0;
+                    (rows, _, sources) = p.visible_rows(plan, &q, self.appearance.language);
                     actions.push("review");
                     if p.exceptions {
                         actions.extend(["files", "select", "deselect", "dismissExceptions"]);
@@ -172,7 +217,11 @@ impl Desk {
                 }
             }
         }
-        let start = p.offset.min(rows.len().saturating_sub(1) / 100 * 100);
+        let start = p
+            .network
+            .as_ref()
+            .map_or(p.offset, |f| f.offset)
+            .min(rows.len().saturating_sub(1) / 100 * 100);
         let shown = &rows[start..(start + 100).min(rows.len())];
         if start > 0 {
             actions.push("previousPage");
@@ -185,6 +234,7 @@ impl Desk {
                 format!("{:?}", p.input.entity_id()),
                 mode,
                 p.review_version,
+                self.appearance.language.key(),
                 p.note,
                 filter,
                 query,
@@ -223,10 +273,15 @@ impl Desk {
                 let rule=(mode=="folders").then(||match plan.and_then(|p|p.folder_rule_value(path)){
                     Some(true)=>"include",Some(false)=>"exclude",None=>"auto"
                 });
-                json!({"path":path,"status":status,"selected":selected,"excludedFolder":exception,"approved":approved,"rule":rule})
+                let mut item = json!({"path":path,"status":status,"selected":selected,"excludedFolder":exception,"approved":approved,"rule":rule});
+                if let Some(paths) = sources.get(path) {
+                    item["linkedFrom"] = json!(paths[0]);
+                    item["sourceCount"] = json!(paths.len());
+                }
+                item
             }))?;
             return Ok(
-                json!({"mode":mode,"token":token,"busy":p.busy || composing,"error":p.error,"note":p.note,
+                json!({"mode":mode,"output":if p.network.is_some() {"httpsHtml"} else {"localHtml"},"networkPublish":p.network.is_some(),"token":token,"busy":p.busy || composing,"error":p.error,"note":p.note,
                 "site":options,"filter":filter,"query":query,"pendingApprovals":pending,"edition":summary,
                 "actions":actions,"page":start/100+1,"total":rows.len(),"pageSize":shown.len(),"pages":rows.len().div_ceil(100),"items":items,"nextOffset":next}),
             );
@@ -237,8 +292,14 @@ impl Desk {
         }
         if matches!(op, "select" | "deselect" | "approve" | "cycle" | "home")
             != a.get("path").is_some()
-            || matches!(op, "filter" | "title") != a.get("value").is_some()
-            || matches!(op, "outline" | "backlinks") != a.get("enabled").is_some()
+            || matches!(
+                op,
+                "filter" | "title" | "pdfPaper" | "pdfMarginMm" | "pdfScalePercent"
+            ) != a.get("value").is_some()
+            || matches!(
+                op,
+                "outline" | "backlinks" | "tags" | "pdfLandscape" | "pdfBackgrounds"
+            ) != a.get("enabled").is_some()
             || (a.get("category").is_some() && !(op == "filter" && mode == "files"))
         {
             return Err("Missing or unexpected publication argument");
@@ -272,8 +333,23 @@ impl Desk {
         let p = self.publish.as_mut().unwrap();
         match op {
             "close" => self.close_publish(w, cx),
+            "publishDialog" => self.open_publication_network(w, cx),
+            "back" if mode == "network" => self.leave_network(w, cx),
+            "nextPage" if mode == "network" => p.network.as_mut().unwrap().offset = start + 100,
+            "previousPage" if mode == "network" => {
+                p.network.as_mut().unwrap().offset = start.saturating_sub(100)
+            }
             "review" => self.review_publish(cx),
-            "saveDialog" => self.prompt_publish_file(w, cx),
+            "saveDialog" => self.prompt_publish_file(false, w, cx),
+            "savePdfDialog" => self.prompt_publish_file(true, w, cx),
+            "pdfReset" => {
+                p.pdf = PdfSettings::default();
+                p.error.clear();
+            }
+            "pdfPaper" | "pdfLandscape" | "pdfMarginMm" | "pdfScalePercent" | "pdfBackgrounds" => {
+                p.pdf.set(op, value, a["enabled"].as_bool())?;
+                p.error.clear();
+            }
             "back" | "changes" | "text" => {
                 {
                     p.visual = None;
@@ -318,7 +394,7 @@ impl Desk {
                 p.input
                     .update(cx, |field, cx| field.set_value(value.to_owned(), w, cx));
             }
-            "title" | "home" | "autoHome" | "outline" | "backlinks" => {
+            "title" | "home" | "autoHome" | "outline" | "backlinks" | "tags" => {
                 let form = p.site.as_mut().ok_or("Open site settings")?;
                 match op {
                     "title" => form
@@ -326,6 +402,7 @@ impl Desk {
                         .update(cx, |field, cx| field.set_value(value.to_owned(), w, cx)),
                     "home" => form.options.home = Some(path.to_owned()),
                     "autoHome" => form.options.home = None,
+                    "tags" => form.options.hide_tags = a["enabled"] != true,
                     "outline" => form.options.hide_outline = a["enabled"] != true,
                     _ => form.options.hide_backlinks = a["enabled"] != true,
                 }

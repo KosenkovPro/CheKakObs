@@ -109,7 +109,10 @@ impl Caption {
             c.path.clone()
         };
         if c.base_view().is_some() {
-            detail = format!("{} · {detail}", lang.text("Представление базы", "Base view"));
+            detail = format!(
+                "{} · {detail}",
+                lang.text("Представление базы", "Base view")
+            );
         }
         if c.needs_id() {
             detail = format!(
@@ -117,8 +120,27 @@ impl Caption {
                 lang.text("Добавить ID блока", "Add block ID")
             );
         }
+        if let Some(rows) = &c.target_rows {
+            let first = rows.start + 1;
+            let lines = if first == rows.end {
+                first.to_string()
+            } else {
+                format!("{first}–{}", rows.end)
+            };
+            detail = format!("{} {lines} · {detail}", lang.text("Стр.", "Ln"));
+        }
         let term = q.search_term().to_lowercase();
-        let title_marks = picker::literal_ranges(&c.label, &term);
+        let title_marks = if c.target_rows.is_some()
+            && c.link
+                .split_once('#')
+                .is_some_and(|(_, part)| part.starts_with('^'))
+        {
+            vault::suggest::block_hit(&c.label, &vault::suggest::block_query(&term))
+                .into_iter()
+                .collect()
+        } else {
+            picker::literal_ranges(&c.label, &term)
+        };
         let mut detail_marks = vec![];
         if c.tag_count.is_none() && !q.searches_fragments() {
             let prefix = detail.len() - c.path.len();

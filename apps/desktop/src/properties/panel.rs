@@ -100,7 +100,7 @@ impl Desk {
         Some((t, editor))
     }
     pub(crate) fn sync_properties(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let keep = self.workspace.live
+        let keep = self.active_live()
             && self.workspace.properties
             && self.tabs.get(self.active).is_some_and(|t| {
                 t.live.1.property_rows.get() > 0
@@ -142,7 +142,11 @@ impl Desk {
         if panel.input.is_none() {
             let input = cx.new(|cx| {
                 InputState::new(w, cx)
-                    .placeholder(self.appearance.language.text("Найти свойство или значение", "Find property or value"))
+                    .placeholder(
+                        self.appearance
+                            .language
+                            .text("Найти свойство или значение", "Find property or value"),
+                    )
                     .default_value(self.sidebar.saved.properties.clone())
             });
             cx.subscribe(
@@ -271,13 +275,38 @@ impl Desk {
         let revision = s.revision.clone();
         let path = s.path.clone();
         match event {
+            Event::Navigate(route) => {
+                if t.conflict.is_some() || !route.available(self, &path) {
+                    return;
+                }
+                match route {
+                    rows::Navigation::Tag {
+                        name,
+                        toggle,
+                        exact,
+                    } => self.select_panel_tag(&name, toggle, exact, w, cx),
+                    rows::Navigation::Web(url) => self.action(Cmd::Link(path, url), w, cx),
+                    rows::Navigation::Link(link, modifiers) => {
+                        self.action(Cmd::property_link(path, link, modifiers), w, cx)
+                    }
+                    rows::Navigation::Query(query) => self.search_property_query(query, w, cx),
+                }
+            }
+            Event::Inspect(request) => {
+                let intent = s
+                    .fields
+                    .as_deref()
+                    .and_then(|fs| fs.as_ref().ok())
+                    .and_then(|fs| request.resolve(fs));
+                let _ = self.inspect_panel_property(intent, None, w, cx);
+            }
             Event::Page(i, to) => {
                 let s = self.sidebar.properties.current.as_mut().unwrap();
                 s.cursor.select(None);
                 s.expanded = Some((i, to));
                 cx.notify();
             }
-            Event::Edit(key, op) => {
+            Event::Edit(key, op, check) => {
                 if editor.entity_id() != owner
                     || !editor.read(cx).is_editable()
                     || t.conflict.is_some()
@@ -300,7 +329,13 @@ impl Desk {
                     self.action(Cmd::AddPanelProperty(owner), w, cx);
                 } else {
                     let revision = self.tabs[self.active].n.rev.clone();
-                    self.action(Cmd::Property(key, op, path, revision), w, cx);
+                    let cmd = match (op, check) {
+                        (Op::Value(item), Some(on)) => {
+                            Cmd::CheckProperty(key, item, on, path, revision)
+                        }
+                        _ => Cmd::Property(key, op, path, revision),
+                    };
+                    self.action(cmd, w, cx);
                 }
             }
             Event::Source(row, duplicate) => {
@@ -442,14 +477,22 @@ impl Desk {
         let mut header = div().flex().flex_col().gap_1().px_2();
         let mut body = div().flex().flex_col().gap_1();
         let (Some(q), Some(s)) = (&panel.input, &panel.current) else {
-            return (header, body.child(lang.text("Загрузка…", "Loading…")), ScrollHandle::new());
+            return (
+                header,
+                body.child(lang.text("Загрузка…", "Loading…")),
+                ScrollHandle::new(),
+            );
         };
         header = header.child(Input::new(q));
         let Some(fields) = s.fields.as_ref().filter(|_| {
             self.property_source()
                 .is_some_and(|(t, e)| s.matches(t, &e, cx))
         }) else {
-            return (header, body.child(lang.text("Обновление…", "Updating…")), s.scroll.clone());
+            return (
+                header,
+                body.child(lang.text("Обновление…", "Updating…")),
+                s.scroll.clone(),
+            );
         };
         let writable = s.owner == s.editor
             && t.conflict.is_none()
@@ -457,8 +500,11 @@ impl Desk {
             && !t.e.read(cx).is_composing();
         let query = q.read(cx).value().trim().to_lowercase();
         let token = s.token.clone();
+        let position = (s.start, s.limit, s.expanded);
+        let filter = q.read(cx).value();
         let (controls, rows, total) = self.render_properties(
             fields,
+            &s.path,
             writable.then_some((s.owner, &s.text)),
             true,
             &s.cursor,
@@ -467,7 +513,22 @@ impl Desk {
             &query,
             s.limit,
             s.expanded,
-            move |d, event, w, cx| d.panel_property_event(&token, event, w, cx),
+            move |d, event, w, cx| {
+                let panel = &d.sidebar.properties;
+                if d.mcp_dialog_open()
+                    || !panel
+                        .input
+                        .as_ref()
+                        .is_some_and(|q| q.read(cx).value() == filter)
+                    || !panel
+                        .current
+                        .as_ref()
+                        .is_some_and(|s| (s.start, s.limit, s.expanded) == position)
+                {
+                    return;
+                }
+                d.panel_property_event(&token, event, w, cx);
+            },
             cx,
         );
         if s.start > 0 {
@@ -580,7 +641,14 @@ impl Desk {
             cursor: Some(&s.cursor),
             data: Data::Properties(fields, &ids, writable),
         };
-        let effect = session.dispatch(panel, self.appearance.language, name, a, w, cx)?;
+        let effect = session.dispatch(panel, self, name, a, w, cx)?;
+        if matches!(effect, Effect::Property(Event::Navigate(_))) && t.conflict.is_some() {
+            return Err("Resolve the property source conflict before navigating");
+        }
+        if let Effect::Property(Event::Inspect(request)) = effect {
+            let intent = request.resolve(fields);
+            return self.inspect_panel_property(intent, None, w, cx);
+        }
         let s = self.sidebar.properties.current.as_mut().ok_or(WAIT)?;
         match effect {
             Effect::Done(reply) => {

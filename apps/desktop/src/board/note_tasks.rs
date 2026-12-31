@@ -122,7 +122,6 @@ impl Desk {
         let next = self
             .apply_canvas_note_task(task, w, cx)
             .ok_or("Note changed or busy. Save pending edits and refresh tasksFor")?;
-        self.poll_board_sources(Some(&next.path), cx);
         Ok(
             json!({"applied":true,"notePath":next.path,"noteRevision":next.file_revision(),"line":change.line,"checked":next.done,"revision":change.revision}),
         )

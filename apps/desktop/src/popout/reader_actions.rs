@@ -71,34 +71,111 @@ impl Popout {
         pic: &vault::Picture,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if d.v.is_board(&pic.path) {
+            if !d.workspace.canvas {
+                return div().text_sm().child(pic.path.clone()).into_any_element();
+            }
+            let Some((id, r)) = self
+                .id
+                .and_then(|id| self.readers.get(&id).map(|r| (id, r)))
+            else {
+                return div().into_any_element();
+            };
+            let origin = links::Origin::Reading(id, Arc::downgrade(&r.sources));
+            let from = pic.link.as_ref().map(|(from, _)| from.clone());
+            let path = pic.path.clone();
+            return d
+                .canvas_embed_card(at, pic)
+                .on_click(cx.listener(move |p, e: &ClickEvent, w, cx| {
+                    cx.stop_propagation();
+                    let h = w.window_handle();
+                    let Ok(Some(preview)) = p.desk.read_with(cx, |d, cx| {
+                        (d.workspace.canvas
+                            && d.v.is_board(&path)
+                            && origin.current(p, d, h, from.as_ref()?, cx))
+                        .then_some(d.workspace.page_preview && e.modifiers().alt)
+                    }) else {
+                        return;
+                    };
+                    if preview {
+                        let _ = p.desk.update(cx, |d, cx| {
+                            d.preview_visit(
+                                vault::PreviewTarget::File(path.clone(), None),
+                                Some(h),
+                                w,
+                                cx,
+                            )
+                        });
+                    } else {
+                        p.route_from(Cmd::Open(path.clone()), None, None, w, cx);
+                    }
+                }))
+                .into_any_element();
+        }
         let path = pic.path.clone();
         let link = pic.link.clone();
-        let displayed = self.id.and_then(|id|self.readers.get(&id).map(|r|(id,Arc::downgrade(&r.sources))));
+        let displayed = self.id.and_then(|id| {
+            self.readers
+                .get(&id)
+                .map(|r| (id, Arc::downgrade(&r.sources)))
+        });
         let hover = displayed.clone();
-        let hint = d.appearance.language.text("Alt + щелчок · открыть изображение", "Alt + click to open image");
+        let hint = d.appearance.language.text(
+            "Alt + щелчок · открыть изображение",
+            "Alt + click to open image",
+        );
         div()
             .id(SharedString::from(format!("reader-picture-{i}-{at}")))
             .max_w_full()
             .cursor_pointer()
             .child(d.pictures.view(pic))
-            .when_some(link.clone(), |el,(from,target)|el
-                .tooltip(move|w,cx|gpui_component::tooltip::Tooltip::new(hint).build(w,cx))
-                .on_mouse_move(cx.listener(move|p,e:&MouseMoveEvent,w,cx|{
-                    let Some((id,page))=&hover else {return};
-                    let Some(reader)=p.readers.get(id).filter(|r|p.id==Some(*id) && page.ptr_eq(&Arc::downgrade(&r.sources))) else {return};
-                    let h=w.window_handle();
-                    let _=p.desk.update(cx,|s,cx|{
-                        if let Some(t)=s.window_tab(h).filter(|t|t.e.entity_id()==*id && reader.current_for(t,cx)){
-                            s.reader_link_preview(t.e.clone(),Some(h),page.clone(),&from,&target,e,cx);
-                        }
-                    });
-                })))
-            .on_click(cx.listener(move |p, e:&ClickEvent, w, cx| {
+            .when_some(link.clone(), |el, (from, target)| {
+                el.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint).build(w, cx))
+                    .on_mouse_move(cx.listener(move |p, e: &MouseMoveEvent, w, cx| {
+                        let Some((id, page)) = &hover else { return };
+                        let Some(reader) = p.readers.get(id).filter(|r| {
+                            p.id == Some(*id) && page.ptr_eq(&Arc::downgrade(&r.sources))
+                        }) else {
+                            return;
+                        };
+                        let h = w.window_handle();
+                        let _ = p.desk.update(cx, |s, cx| {
+                            if let Some(t) = s
+                                .window_tab(h)
+                                .filter(|t| t.e.entity_id() == *id && reader.current_for(t, cx))
+                            {
+                                s.reader_link_preview(
+                                    t.e.clone(),
+                                    Some(h),
+                                    page.clone(),
+                                    &from,
+                                    &target,
+                                    e,
+                                    cx,
+                                );
+                            }
+                        });
+                    }))
+            })
+            .on_click(cx.listener(move |p, e: &ClickEvent, w, cx| {
                 cx.stop_propagation();
-                let Some((id,page))=&displayed else {return};
-                if p.id!=Some(*id) || !p.readers.get(id).is_some_and(|r|page.ptr_eq(&Arc::downgrade(&r.sources))) {return}
-                if let Some(cmd)=reading::linked_picture_cmd(&link,e.modifiers()) {
-                    p.route_from(cmd,Some(links::Origin::Reading(*id,page.clone())),None,w,cx);
+                let Some((id, page)) = &displayed else { return };
+                if p.id != Some(*id)
+                    || !p
+                        .readers
+                        .get(id)
+                        .is_some_and(|r| page.ptr_eq(&Arc::downgrade(&r.sources)))
+                {
+                    return;
+                }
+                if let Some(cmd) = reading::linked_picture_cmd(&link, e.modifiers()) {
+                    p.route_from(
+                        cmd,
+                        Some(links::Origin::Reading(*id, page.clone())),
+                        None,
+                        w,
+                        cx,
+                    );
                 } else {
                     p.enlarge_picture(path.clone(), w, cx);
                 }

@@ -9,6 +9,11 @@ pub(super) const ACTIONS: &[(&str, &str, &str)] = &[
         "Copy heading link",
     ),
     (
+        "copyUri",
+        "Копировать URI раздела CheKakObs",
+        "Copy CheKakObs section URI",
+    ),
+    (
         "copyEmbed",
         "Копировать ссылку для встраивания",
         "Copy embed link",
@@ -19,11 +24,50 @@ pub(super) const ACTIONS: &[(&str, &str, &str)] = &[
         "Copy section with subsections",
     ),
     (
+        "copyBody",
+        "Копировать содержимое без заголовка",
+        "Copy contents without heading",
+    ),
+    (
+        "copyOutline",
+        "Копировать список заголовков",
+        "Copy heading list",
+    ),
+    (
+        "copyToc",
+        "Копировать оглавление со ссылками",
+        "Copy linked table of contents",
+    ),
+    (
         "selectSection",
         "Выделить раздел с подразделами",
         "Select section with subsections",
     ),
-    ("selectBody", "Выделить содержимое без заголовка", "Select contents without heading"),
+    (
+        "selectBody",
+        "Выделить содержимое без заголовка",
+        "Select contents without heading",
+    ),
+    (
+        "extractSection",
+        "Извлечь раздел в заметку…",
+        "Extract section into note…",
+    ),
+    (
+        "extractBody",
+        "Извлечь содержимое без заголовка…",
+        "Extract contents without heading…",
+    ),
+    (
+        "renameHeading",
+        "Переименовать заголовок и обновить ссылки…",
+        "Rename heading and update links…",
+    ),
+    (
+        "renameHeadingLocal",
+        "Переименовать из буфера со ссылками в этой заметке",
+        "Rename from clipboard with links in this note",
+    ),
     ("moveUp", "Переместить раздел выше", "Move section up"),
     ("moveDown", "Переместить раздел ниже", "Move section down"),
     ("promote", "Повысить уровень раздела", "Promote section"),
@@ -34,6 +78,16 @@ pub(super) const ACTIONS: &[(&str, &str, &str)] = &[
         "Remove heading formatting",
     ),
 ];
+
+pub(super) fn available(
+    editable: bool,
+    composer: bool,
+) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    ACTIONS.iter().copied().filter(move |(op, _, _)| {
+        (op.starts_with("copy") || editable)
+            && (composer || !(op.starts_with("extract") || *op == "renameHeading"))
+    })
+}
 
 #[derive(Clone)]
 pub(crate) struct Target {
@@ -112,11 +166,8 @@ impl Target {
         cx: &App,
     ) -> PopupMenu {
         let editable = self.editable(d, w, cx);
-        for &(op, ru, en) in ACTIONS {
+        for (op, ru, en) in available(editable, d.workspace.composer) {
             let label = d.appearance.language.text(ru, en);
-            if !op.starts_with("copy") && !editable {
-                continue;
-            }
             let target = self.clone();
             let desk = desk.clone();
             menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
@@ -222,6 +273,46 @@ impl Target {
         Ok(true)
     }
 
+    pub(super) fn document(
+        &self,
+        d: &Desk,
+        query: &str,
+        linked: bool,
+        w: &Window,
+        cx: &App,
+    ) -> vault::Result<String> {
+        let (t, _, tree) = self.source(d, w, cx).ok_or("Оглавление изменилось")?;
+        d.v.clipboard_outline(
+            &t.n.path,
+            &tree.headings,
+            None,
+            query,
+            linked.then_some(d.workspace.links.markdown),
+        )
+    }
+
+    pub(super) fn copy_document(
+        &self,
+        d: &mut Desk,
+        query: &str,
+        linked: bool,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> vault::Result<()> {
+        if d.jump_busy(cx) || d.mcp_dialog_open() || cx.has_active_drag() {
+            return Err("Завершите текущую операцию".into());
+        }
+        let value = self.document(d, query, linked, w, cx)?;
+        cx.write_to_clipboard(ClipboardItem::new_string(value));
+        d.status = d
+            .appearance
+            .language
+            .text("Оглавление скопировано", "Outline copied")
+            .into();
+        cx.notify();
+        Ok(())
+    }
+
     pub(super) fn extract(
         &self,
         d: &Desk,
@@ -237,11 +328,17 @@ impl Target {
             .map_err(|_| "Заголовок не найден")?;
         let heading = &tree.headings[i];
         let value = match op {
-            "copyLink" | "copyEmbed" => {
+            "copyLink" | "copyEmbed" | "copyUri" => {
                 let text = text.to_string();
                 let mark = vault::Bookmark::heading(&t.n.path, &text, row)?;
                 if mark.row(&text)? as usize != row {
                     return Err("Ссылка ведёт к другому заголовку".into());
+                }
+                if op == "copyUri" {
+                    if t.opening || t.conflict.is_some() || t.e.read(cx).is_composing() {
+                        return Err("Завершите ввод и проверьте состояние заметки".into());
+                    }
+                    return d.v.saved_fragment_uri(&mark, &text);
                 }
                 let link =
                     d.v.clipboard_fragment(&mark, &text, d.workspace.links.markdown)?;
@@ -251,13 +348,33 @@ impl Target {
                     link
                 }
             }
-            "copySection" => {
-                let start = text.line_to_byte_idx(row, ropey::LineType::LF);
+            "copyOutline" | "copyToc" => d.v.clipboard_outline(
+                &t.n.path,
+                &tree.headings,
+                Some(i),
+                "",
+                (op == "copyToc").then_some(d.workspace.links.markdown),
+            )?,
+            "copyBody" | "copySection" => {
+                let first = if op == "copyBody" {
+                    heading.underline.unwrap_or(row) + 1
+                } else {
+                    row
+                };
+                if first >= heading.end
+                    || first > text.byte_to_line_idx(text.len(), ropey::LineType::LF)
+                {
+                    return Err("В разделе нет текста после заголовка".into());
+                }
+                let start = text.line_to_byte_idx(first, ropey::LineType::LF);
                 let end = if heading.end > text.byte_to_line_idx(text.len(), ropey::LineType::LF) {
                     text.len()
                 } else {
                     text.line_to_byte_idx(heading.end, ropey::LineType::LF)
                 };
+                if start >= end {
+                    return Err("В разделе нет текста после заголовка".into());
+                }
                 text.slice(start..end).to_string()
             }
             _ => return Err("Неизвестный формат раздела".into()),
@@ -291,6 +408,35 @@ impl Target {
                     )
                     .into());
             }
+            if matches!(op, "extractSection" | "extractBody" | "renameHeading") {
+                if !d.workspace.composer {
+                    return Err(d
+                        .appearance
+                        .language
+                        .text("Включите компоновщик заметок", "Enable Note Composer")
+                        .into());
+                }
+                let action = if op == "extractBody" {
+                    SectionAction::SelectBody
+                } else {
+                    SectionAction::Select
+                };
+                let title = tree
+                    .headings
+                    .iter()
+                    .find(|h| h.row == row)
+                    .ok_or("Заголовок не найден")?
+                    .title
+                    .clone();
+                let rename = (op == "renameHeading").then_some(row);
+                if rename.is_none() {
+                    d.outline_section(self.owner, row, action, w, cx)?;
+                }
+                return d.compose_outline(self.owner, self.window, title, rename, w, cx);
+            }
+            if op == "renameHeadingLocal" {
+                return d.rename_outline_heading(self.owner, row, None, w, cx);
+            }
             if op == "clearHeading" {
                 return d.format_outline_heading(
                     self.owner,
@@ -316,5 +462,84 @@ impl Target {
         d.status = d.appearance.language.text("Скопировано", "Copied").into();
         cx.notify();
         Ok(())
+    }
+}
+
+impl Desk {
+    pub(crate) fn outline_copy_menu(
+        &self,
+        owner: EntityId,
+        token: Arc<()>,
+        window: Option<AnyWindowHandle>,
+        input: &Entity<InputState>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        use gpui_component::{
+            button::{Button, ButtonVariants},
+            menu::DropdownMenu,
+        };
+        let lang = self.appearance.language;
+        let desk = cx.weak_entity();
+        let target = Target {
+            owner,
+            token,
+            window,
+        };
+        let input = input.clone();
+        Button::new("outline-copy-menu")
+            .ghost()
+            .label("⋯")
+            .tooltip(lang.text("Копировать структуру заметки", "Copy note outline"))
+            .dropdown_menu(move |mut menu, _, cx| {
+                let query = input.read(cx).value().trim().to_lowercase();
+                for (filtered, linked, ru, en) in [
+                    (false, false, "Все заголовки", "All headings"),
+                    (
+                        false,
+                        true,
+                        "Всё оглавление со ссылками",
+                        "Full linked table of contents",
+                    ),
+                    (
+                        true,
+                        false,
+                        "Совпадения с родителями",
+                        "Matches with parents",
+                    ),
+                    (
+                        true,
+                        true,
+                        "Совпадения с родителями и ссылками",
+                        "Linked matches with parents",
+                    ),
+                ] {
+                    if filtered && query.is_empty() {
+                        continue;
+                    }
+                    let target = target.clone();
+                    let desk = desk.clone();
+                    let input = input.clone();
+                    let query = query.clone();
+                    menu = menu.item(PopupMenuItem::new(lang.text(ru, en)).on_click(
+                        move |_, w, cx| {
+                            let _ = desk.update(cx, |d, cx| {
+                                if input.read(cx).is_composing()
+                                    || (filtered
+                                        && input.read(cx).value().trim().to_lowercase() != query)
+                                {
+                                    return;
+                                }
+                                let query = if filtered { query.as_str() } else { "" };
+                                if let Err(message) = target.copy_document(d, query, linked, w, cx)
+                                {
+                                    d.status = message;
+                                    cx.notify();
+                                }
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
     }
 }

@@ -6,14 +6,24 @@ fn fold(s: &str) -> String {
     s.to_lowercase().replace('ё', "е")
 }
 
-pub(super) struct Query(Vec<String>);
+mod rows;
+pub(super) use rows::{Field, Issue, RowQuery, column_prefix};
+
+#[derive(Default)]
+pub(super) struct Query {
+    words: Vec<String>,
+    shared: std::sync::Arc<[String]>,
+}
 
 impl Query {
     pub(super) fn new(text: &str) -> Self {
         let mut words: Vec<_> = fold(text).split_whitespace().map(str::to_owned).collect();
         words.sort_unstable();
         words.dedup();
-        Self(words)
+        Self {
+            words,
+            ..Default::default()
+        }
     }
 
     pub(super) fn views(&self, doc: &Document) -> Vec<usize> {
@@ -21,33 +31,14 @@ impl Query {
             .iter()
             .enumerate()
             .filter_map(|(i, name)| {
-                if self.0.is_empty() {
+                if self.words.is_empty() {
                     return Some(i);
                 }
                 let name = fold(name);
-                self.0.iter().all(|word| name.contains(word)).then_some(i)
-            })
-            .collect()
-    }
-
-    pub(super) fn rows(&self, doc: &Document) -> Vec<usize> {
-        let Ok(table) = &doc.table else {
-            return Vec::new();
-        };
-        if self.0.is_empty() {
-            return (0..table.rows.len()).collect();
-        }
-        table
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| {
-                let mut fields = fold(&row.path);
-                for text in row.group.iter().chain(&row.cells) {
-                    fields.push('\n');
-                    fields.push_str(&fold(text));
-                }
-                self.0.iter().all(|word| fields.contains(word)).then_some(i)
+                self.words
+                    .iter()
+                    .all(|word| name.contains(word))
+                    .then_some(i)
             })
             .collect()
     }
@@ -55,27 +46,46 @@ impl Query {
     // Keep the first occurrence of each term. Lowercasing can expand a
     // character (e.g. İ), so folded offsets cannot index the source directly.
     pub(super) fn spans(&self, text: &str) -> Vec<Range<usize>> {
-        if self.0.is_empty() || text.is_empty() {
+        self.ranges(text, false)
+    }
+
+    pub(super) fn occurrences(&self, text: &str) -> Vec<Range<usize>> {
+        self.ranges(text, true)
+    }
+
+    fn ranges(&self, text: &str, repeated: bool) -> Vec<Range<usize>> {
+        if (self.words.is_empty() && self.shared.is_empty()) || text.is_empty() {
             return vec![];
         }
         let folded = fold(text);
-        let mut hits: Vec<_> = self
-            .0
+        // Merge ordered streams as we go. Overlapping terms do not require a
+        // separate allocation for every occurrence of every query word.
+        use std::{cmp::Reverse, collections::BinaryHeap};
+        let terms = self
+            .words
             .iter()
-            .filter_map(|word| {
-                let start = folded.find(word)?;
-                Some(start..start + word.len())
-            })
-            .collect();
-        hits.sort_unstable_by_key(|r| r.start);
+            .chain(self.shared.iter())
+            .filter(|s| !s.is_empty());
+        let mut streams = terms
+            .map(|word| folded.match_indices(word.as_str()))
+            .collect::<Vec<_>>();
+        let mut pending = BinaryHeap::new();
+        for (i, stream) in streams.iter_mut().enumerate() {
+            if let Some((at, word)) = stream.next() {
+                pending.push(Reverse((at, at + word.len(), i)));
+            }
+        }
         let mut merged: Vec<Range<usize>> = Vec::new();
-        for hit in hits {
+        while let Some(Reverse((start, end, i))) = pending.pop() {
+            if repeated && let Some((at, word)) = streams[i].next() {
+                pending.push(Reverse((at, at + word.len(), i)));
+            }
             if let Some(last) = merged.last_mut()
-                && hit.start < last.end
+                && start < last.end
             {
-                last.end = last.end.max(hit.end);
+                last.end = last.end.max(end);
             } else {
-                merged.push(hit);
+                merged.push(start..end);
             }
         }
         if merged.is_empty() || text.is_ascii() {
@@ -112,38 +122,27 @@ impl Query {
     }
 
     pub(super) fn matches_field(&self, value: &str) -> bool {
-        if self.0.is_empty() || value.is_empty() {
+        if (self.words.is_empty() && self.shared.is_empty()) || value.is_empty() {
             return false;
         }
         let text = fold(value);
-        self.0.iter().any(|term| text.contains(term))
-    }
-
-    pub(super) fn row_hits(&self, row: &Row) -> Vec<serde_json::Value> {
-        if self.0.is_empty() {
-            return vec![];
-        }
-        let fields = std::iter::once(("path", None, &row.path))
-            .chain(row.group.iter().map(|g| ("group", None, g)))
-            .chain(
-                row.cells
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| ("cell", Some(i), c)),
-            );
-        fields
-            .flat_map(|(field, column, text)| {
-                self.spans(text).into_iter().map(move |r| {
-                    serde_json::json!({"field":field,"column":column,"start":r.start,"end":r.end})
-                })
-            })
-            .take(65)
-            .collect()
+        self.words
+            .iter()
+            .chain(self.shared.iter())
+            .any(|term| text.contains(term))
     }
 
     pub(super) fn label(&self, text: &str, color: Rgba) -> StyledText {
-        let spans = self.spans(text);
-        let focus = spans.first().map_or(0, |r| r.start);
+        Self::marked_label(text, color, self.spans(text), 0)
+    }
+
+    pub(super) fn marked_label(
+        text: &str,
+        color: Rgba,
+        spans: Vec<Range<usize>>,
+        active: usize,
+    ) -> StyledText {
+        let focus = spans.get(active).map_or(0, |r| r.start);
         let left = text[..focus]
             .char_indices()
             .rev()
@@ -157,23 +156,35 @@ impl Query {
             .map_or(text.len(), |(i, _)| left + i);
         let mut shown = format!(
             "{prefix}{}",
-            &text[left..right].replace(['\r', '\n', '\t'], " ")
+            text[left..right].replace(['\r', '\n', '\t'], " ")
         );
         if right < text.len() {
             shown.push('…')
         }
         StyledText::new(shown).with_highlights(
-            spans.into_iter().take_while(|r| r.start < right).map(|r| {
-                let start = r.start - left + prefix.len();
-                let end = r.end.min(right) - left + prefix.len();
-                (
-                    start..end,
-                    HighlightStyle {
-                        background_color: Some(color.into()),
-                        ..Default::default()
-                    },
-                )
-            }),
+            spans
+                .into_iter()
+                .enumerate()
+                .skip_while(|(_, r)| r.end <= left)
+                .take_while(|(_, r)| r.start < right)
+                .map(|(i, r)| {
+                    let start = r.start.max(left) - left + prefix.len();
+                    let end = r.end.min(right) - left + prefix.len();
+                    (
+                        start..end,
+                        HighlightStyle {
+                            background_color: Some(
+                                if i == active {
+                                    color
+                                } else {
+                                    color.opacity(0.55)
+                                }
+                                .into(),
+                            ),
+                            ..Default::default()
+                        },
+                    )
+                }),
         )
     }
 }

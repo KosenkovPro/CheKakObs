@@ -13,7 +13,38 @@ const MAX_INPUT: usize = 1 << 20;
 pub(crate) const LIFETIME: Duration = Duration::from_secs(300);
 
 #[derive(Default, Clone)]
-pub struct SearchIndex(Arc<Mutex<State>>);
+pub struct SearchIndex(
+    Arc<Mutex<State>>,
+    Arc<Mutex<Vec<std::sync::Weak<PanelQuery>>>>,
+    Arc<Writes>,
+);
+
+// A search holds State for its whole scan. Writers only touch this short
+// queue, so an autosave never has to wait for an unrelated search to finish.
+#[derive(Default)]
+struct Writes {
+    pending: Mutex<PendingWrites>,
+    epoch: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct PendingWrites {
+    reset: bool,
+    paths: BTreeSet<String>,
+    // Unlike the mask queue, this history survives unrelated searches.
+    // A worker snapshots it briefly to check each panel's own candidates.
+    panels: Arc<PanelChanges>,
+}
+
+#[derive(Default, Clone)]
+struct PanelChanges {
+    reset_at: u64,
+    latest: HashMap<Arc<str>, u64>,
+}
+
+mod panels;
+pub use panels::PanelQuery;
+use panels::PanelWatch;
 #[derive(Default, Clone, Copy, Debug)]
 pub struct SearchStats {
     pub reads: usize,
@@ -94,13 +125,14 @@ impl Scan {
             }
             self.folders.insert(parent.to_owned(), files);
         }
-        self.folders.get_mut(parent)?.remove(name)
+        self.folders.get(parent)?.get(name).copied()
     }
 }
 /// A reading page may use several disjoint path filters. Watch the whole
 /// immutable path set, independently of the most recent indexed search.
 pub struct QueryWatch {
     stamps: Vec<Option<Stamp>>,
+    excluded: Vec<bool>,
     created: Instant,
 }
 impl QueryWatch {
@@ -108,16 +140,35 @@ impl QueryWatch {
         self.stamps.get(i).copied().flatten()
     }
     pub fn capture(v: &Vault, cancel: impl Fn() -> bool) -> Option<Self> {
+        Self::capture_excluding(v, &Exclusions::default(), cancel)
+    }
+
+    pub(crate) fn capture_excluding(
+        v: &Vault,
+        rules: &Exclusions,
+        cancel: impl Fn() -> bool,
+    ) -> Option<Self> {
         let mut scan = Scan::default();
-        let mut stamps = Vec::with_capacity(v.paths.len());
+        let mut stamps = Vec::with_capacity(v.paths.len() + v.canvases.len());
+        let mut excluded = Vec::new();
         for path in v.paths.iter().chain(&v.canvases) {
             if cancel() {
                 return None;
+            }
+            if !rules.is_empty() {
+                let skip = rules.matches(path);
+                excluded.push(skip);
+                if skip {
+                    // Preserve positional lookup without watching this source.
+                    stamps.push(None);
+                    continue;
+                }
             }
             stamps.push(scan.stamp(&v.root, path))
         }
         Some(Self {
             stamps,
+            excluded,
             created: Instant::now(),
         })
     }
@@ -130,12 +181,25 @@ impl QueryWatch {
                 .stamps
                 .iter()
                 .zip(v.paths.iter().chain(&v.canvases))
-                .any(|(stamp, path)| cancel() || *stamp != scan.stamp(&v.root, path))
+                .enumerate()
+                .any(|(i, (stamp, path))| {
+                    cancel() || (!self.excluded_at(i) && *stamp != scan.stamp(&v.root, path))
+                })
+    }
+
+    pub(crate) fn excluded_at(&self, i: usize) -> bool {
+        self.excluded.get(i).copied().unwrap_or(false)
     }
 }
 #[derive(Default)]
-struct Fold(HashMap<char, u32>);
+pub(super) struct Fold(HashMap<char, u32>);
 impl Fold {
+    pub(super) fn text(&mut self, text: &str) -> String {
+        text.chars()
+            .map(|c| char::from_u32(self.code(c)).unwrap_or(c))
+            .collect()
+    }
+
     // Match regex's Unicode *simple* folding (e.g. final sigma, long s and Kelvin).
     fn code(&mut self, c: char) -> u32 {
         if c.is_ascii() {
@@ -178,7 +242,116 @@ impl Mask {
         self.0.iter().zip(&other.0).all(|(a, b)| a & b == *b)
     }
 }
+#[cfg(windows)]
+impl Vault {
+    /// Only for subscribing to changes in the opened vault. Incoming names
+    /// are cache keys, never authority to read a file outside the vault index.
+    pub fn index_watch_root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn indexed_folder(&self, relative: &str) -> bool {
+        self.folders.contains(&format!("{relative}/"))
+    }
+}
+
 impl SearchIndex {
+    /// A lost event can hide a rewrite that preserved all timestamps.
+    /// Queue the reset without blocking on the current reader.
+    pub fn invalidate_all(&self) {
+        let mut pending = self.2.pending.lock().unwrap();
+        pending.paths.clear();
+        pending.reset = true;
+        let epoch = self
+            .2
+            .epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release)
+            + 1;
+        pending.panels = Arc::new(PanelChanges {
+            reset_at: epoch,
+            ..Default::default()
+        });
+    }
+
+    /// A known edit wins over a matching length and creation/modification time.
+    /// Queuing under a separate lock also covers an in-flight scan which adds
+    /// its old mask *after* the save. The next reader drains before consulting it.
+    pub fn invalidate_paths(&self, paths: &BTreeSet<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut pending = self.2.pending.lock().unwrap();
+        if !pending.reset {
+            for path in paths {
+                pending.paths.insert(path.clone());
+                if pending.paths.len() > 4096 {
+                    pending.paths.clear();
+                    pending.reset = true;
+                    break;
+                }
+            }
+        }
+        let epoch = self
+            .2
+            .epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release)
+            + 1;
+        let changes = Arc::make_mut(&mut pending.panels);
+        for path in paths {
+            changes.latest.insert(Arc::from(path.as_str()), epoch);
+            if changes.latest.len() > 4096 {
+                // Older panels must refresh even if we forgot a relevant path.
+                changes.latest.clear();
+                changes.reset_at = epoch;
+                break;
+            }
+        }
+    }
+
+    pub fn write_epoch(&self) -> u64 {
+        self.2.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn expire_pending(&self, state: &mut State) {
+        let (reset, paths) = {
+            let mut pending = self.2.pending.lock().unwrap();
+            (
+                std::mem::take(&mut pending.reset),
+                std::mem::take(&mut pending.paths),
+            )
+        };
+        if reset {
+            state.documents.clear();
+        } else {
+            for path in paths {
+                state.documents.remove(&path);
+            }
+        }
+    }
+
+    /// Fork after known writes without blocking the UI on an in-flight query.
+    /// Old jobs keep their own state and cannot republish a stale negative mask.
+    pub fn after_rewrite(&self, changed: &BTreeSet<String>) -> Self {
+        let Ok(mut guard) = self.0.try_lock() else {
+            return Self::default();
+        };
+        let mut state = std::mem::take(&mut *guard);
+        self.expire_pending(&mut state);
+        for path in changed {
+            state.documents.remove(path);
+        }
+        state.stats = SearchStats {
+            indexed: state.documents.len(),
+            signature_bytes: state.documents.len() * std::mem::size_of::<Mask>(),
+            ..Default::default()
+        };
+        Self(
+            Arc::new(Mutex::new(state)),
+            Default::default(),
+            Default::default(),
+        )
+    }
+
     pub fn stats(&self) -> SearchStats {
         self.0.lock().unwrap().stats
     }
@@ -188,6 +361,12 @@ impl SearchIndex {
         };
         if state.root != v.root {
             return false;
+        }
+        {
+            let pending = self.2.pending.lock().unwrap();
+            if pending.reset || !pending.paths.is_empty() {
+                return true;
+            }
         }
         let mut scan = Scan::default();
         state.documents.iter().any(|(path, item)| {
@@ -226,6 +405,18 @@ impl SearchIndex {
         progress: impl FnMut(&Results),
         read: impl Fn(&str, bool) -> Option<search::SearchDocument>,
     ) -> Results {
+        self.run_watched(v, request, cancel, progress, read, None)
+    }
+
+    fn run_watched(
+        &self,
+        v: &Vault,
+        request: SearchRequest<'_>,
+        cancel: impl Fn() -> bool,
+        progress: impl FnMut(&Results),
+        read: impl Fn(&str, bool) -> Option<search::SearchDocument>,
+        mut watch: Option<&mut PanelWatch>,
+    ) -> Results {
         let mut state = self.0.lock().unwrap();
         if cancel() {
             return Results::default();
@@ -236,59 +427,88 @@ impl SearchIndex {
                 ..State::default()
             };
         }
+        self.expire_pending(&mut state);
         state.generation += 1;
         let generation = state.generation;
         let mut stats = SearchStats::default();
-        let mut scan = Scan::default();
+        let by_date = matches!(
+            request.order,
+            Some(
+                SearchOrder::ModifiedNewest
+                    | SearchOrder::ModifiedOldest
+                    | SearchOrder::CreatedNewest
+                    | SearchOrder::CreatedOldest
+            )
+        );
         let mut mask = None;
         let State {
             documents, fold, ..
         } = &mut *state;
-        let result = v.find_with(request, cancel, progress, |path, only_path, literal| {
-            if only_path {
-                return read(path, true);
-            }
-            let stamp = scan.stamp(&v.root, path);
-            let needle = literal
-                .filter(|s| s.chars().nth(2).is_some())
-                .map(|s| mask.get_or_insert_with(|| Mask::new(s, fold)));
-            let current = documents
-                .get_mut(path)
-                .filter(|d| Some(d.stamp) == stamp && d.built.elapsed() < LIFETIME);
-            if let Some(item) = current {
-                item.generation = generation;
-                if needle.is_some_and(|m| !item.mask.contains(m)) {
-                    stats.skipped += 1;
-                    return None;
-                }
-            }
-            stats.reads += 1;
-            let Some(text) = read(path, false) else {
-                documents.remove(path);
-                return None;
-            };
-            if let Some(stamp) = stamp
-                && (documents.len() < MAX_FILES || documents.contains_key(path))
-            {
-                let mask = if text.text.len() > MAX_INPUT {
-                    Mask([u64::MAX; 32])
-                } else {
-                    Mask::new(&text.text, fold)
+        let result = v.find_with(
+            request,
+            cancel,
+            progress,
+            |path, only_path, literal, scan| {
+                let Some(scan) = scan else {
+                    if !only_path {
+                        stats.reads += 1;
+                    }
+                    return read(path, only_path);
                 };
-                documents.insert(
-                    path.into(),
-                    Document {
-                        stamp,
-                        built: Instant::now(),
-                        mask,
-                        generation,
-                    },
-                );
-            } else {
-                documents.remove(path);
-            }
-            Some(text)
-        });
+                if only_path && !by_date {
+                    return read(path, true);
+                }
+                let stamp = scan.stamp(&v.root, path);
+                if let Some(panel) = watch.as_deref_mut() {
+                    panel.observe(path, stamp);
+                }
+                if only_path {
+                    return read(path, true);
+                }
+                let needle = literal
+                    .filter(|s| s.chars().nth(2).is_some())
+                    .map(|s| mask.get_or_insert_with(|| Mask::new(s, fold)));
+                let current = documents
+                    .get_mut(path)
+                    .filter(|d| Some(d.stamp) == stamp && d.built.elapsed() < LIFETIME);
+                if let Some(item) = current {
+                    item.generation = generation;
+                    if needle.is_some_and(|m| !item.mask.contains(m)) {
+                        if let Some(panel) = watch.as_deref_mut() {
+                            panel.include_age(item.built);
+                        }
+                        stats.skipped += 1;
+                        return None;
+                    }
+                }
+                stats.reads += 1;
+                let Some(text) = read(path, false) else {
+                    documents.remove(path);
+                    return None;
+                };
+                if let Some(stamp) = stamp
+                    && (documents.len() < MAX_FILES || documents.contains_key(path))
+                {
+                    let mask = if text.text.len() > MAX_INPUT {
+                        Mask([u64::MAX; 32])
+                    } else {
+                        Mask::new(&text.text, fold)
+                    };
+                    documents.insert(
+                        path.into(),
+                        Document {
+                            stamp,
+                            built: Instant::now(),
+                            mask,
+                            generation,
+                        },
+                    );
+                } else {
+                    documents.remove(path);
+                }
+                Some(text)
+            },
+        );
         documents.retain(|p, d| d.generation == generation || v.paths.contains(p) || v.is_board(p));
         stats.indexed = documents.len();
         stats.signature_bytes = stats.indexed * std::mem::size_of::<Mask>();

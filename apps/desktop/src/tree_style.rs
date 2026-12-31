@@ -54,7 +54,7 @@ pub(crate) struct Style {
     padding: f32,
 }
 
-fn hex(c: Rgba) -> String {
+pub(crate) fn hex(c: Rgba) -> String {
     let b = |v: f32| (v * 255.).round() as u8;
     format!("#{:02x}{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b), b(c.a))
 }
@@ -226,6 +226,10 @@ impl Style {
             })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep layout inputs separate from the state of the rendered view"
+    )]
     pub fn row(
         self,
         button: Stateful<Div>,
@@ -280,22 +284,43 @@ impl Style {
             }))
     }
 
-    fn paint(
+    pub(crate) fn bookmark_icon(self, item: &vault::MarkItem, folded: bool) -> Div {
+        let mut slot = div().flex_none().flex().items_center().w(px(20.));
+        if item.group() {
+            slot = slot.child(self.tag_icon(folded));
+        } else {
+            slot = slot.child(Desk::colored_glyph(
+                crate::bookmarks::reveal::icon(item),
+                15.,
+                self.icon,
+            ));
+        }
+        slot
+    }
+
+    pub(crate) fn tag_icon(self, collapsed: bool) -> impl IntoElement {
+        let (glyph, color) = if collapsed {
+            (Icon::ChevronRight, self.folded)
+        } else {
+            (Icon::ChevronDown, self.icon)
+        };
+        Desk::colored_glyph(glyph, 13., color)
+    }
+
+    pub(crate) fn row_frame(
         self,
         button: Stateful<Div>,
-        path: &str,
-        note: bool,
-        collapsed: bool,
+        level_count: usize,
+        parent: bool,
         active: bool,
         selected: bool,
         cursor: bool,
     ) -> Stateful<Div> {
-        let entry = Entry::new(path, note);
-        let [top, right, bottom, left] = self.insets[usize::from(entry.folder)];
+        let [top, right, bottom, left] = self.insets[usize::from(parent)];
         let step = (self.padding + self.margin).min(96.);
         // Bound the visual indentation, keeping deep names readable in narrow panes.
         let depth = if step > 0. {
-            entry.depth.min(32).min((96. / step).floor() as usize)
+            level_count.min(32).min((96. / step).floor() as usize)
         } else {
             0
         };
@@ -357,6 +382,24 @@ impl Style {
                         .bg(self.guide)
                 }))
             })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep layout inputs separate from the state of the rendered view"
+    )]
+    fn paint(
+        self,
+        button: Stateful<Div>,
+        path: &str,
+        note: bool,
+        collapsed: bool,
+        active: bool,
+        selected: bool,
+        cursor: bool,
+    ) -> Stateful<Div> {
+        let entry = Entry::new(path, note);
+        self.row_frame(button, entry.depth, entry.folder, active, selected, cursor)
             .when(entry.folder, |d| {
                 let (glyph, color) = if collapsed {
                     (Icon::ChevronRight, self.folded)

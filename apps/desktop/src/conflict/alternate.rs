@@ -71,7 +71,7 @@ impl Desk {
             || r.preview.is_some()
             || r.picker.is_some()
             || self.v.contains_note(&data.base.path)
-            || (r.alternate.is_none() && data.disk.is_ok())
+            || (r.alternate.is_none() && !data.original_absent)
         {
             return;
         }

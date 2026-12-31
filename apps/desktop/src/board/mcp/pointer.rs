@@ -12,10 +12,18 @@ pub(super) fn bounds_json(r: Bounds<Pixels>) -> Value {
         "width":f32::from(r.size.width),"height":f32::from(r.size.height)})
 }
 
-pub(super) fn curve(view: &View, index: usize) -> (Value, Value) {
+pub(super) fn curve(view: &View, index: usize) -> (Value, Value, Side, Side) {
     let edge = &view.data.edges[index];
     let screen = |id: &str| view.screen(&view.data.nodes[view.data.index[id]]);
-    let points = edge_curve(screen(&edge.from_node), screen(&edge.to_node), edge);
+    let (a, b) = (screen(&edge.from_node), screen(&edge.to_node));
+    let (from, to) = resolved_sides(
+        a,
+        b,
+        edge.from_side,
+        edge.to_side,
+        edge.from_node == edge.to_node,
+    );
+    let points = edge_curve(a, b, edge);
     let label = if curve_visible(&points, view.bounds.get().size) {
         view.label_bounds(index, points).map(bounds_json)
     } else {
@@ -24,6 +32,8 @@ pub(super) fn curve(view: &View, index: usize) -> (Value, Value) {
     (
         json!(points.map(|p| [f32::from(p.x), f32::from(p.y) - BAR])),
         label.unwrap_or(Value::Null),
+        from,
+        to,
     )
 }
 
@@ -62,6 +72,42 @@ pub(super) fn preview(v: &mut View, a: &Value, options: Options) -> Result<(), &
     }
 }
 
+pub(super) fn layers(v: &View, a: &Value, offset: usize, lang: vault::UiLanguage) -> Reply {
+    mcp_session::check_parameters(
+        a,
+        &[
+            "layerX",
+            "layerY",
+            "stepToken",
+            "offset",
+            "limit",
+            "itemOffset",
+        ],
+    )?;
+    if !v.mcp_idle()
+        || a["revision"] != v.data.file_revision()
+        || a["stepToken"] != traversal_token(v)
+    {
+        return Err("Refresh desktop_canvas before inspecting layers");
+    }
+    let p = position(v.bounds.get(), a, "layerX", "layerY")?;
+    let hits = v.layers_at(p).collect::<Vec<_>>();
+    if offset > hits.len() {
+        return Err("Invalid layer offset");
+    }
+    let limit = a["limit"].as_u64().unwrap_or(25).clamp(1, 100) as usize;
+    let records = hits.iter().skip(offset).take(limit).map(|&i| {
+        json!({"layer":i+1, "id":v.data.nodes[i].id, "label":v.layer_label(i, lang),
+            "selected":v.selected_node == Some(i) || v.multi.contains(&i),
+            "viewportRect":rectangle(v, &v.data.nodes[i])})
+    });
+    let (items, next) = mcp_session::record_page(a, offset, hits.len(), records)?;
+    Ok(
+        json!({"path":v.path,"revision":v.data.file_revision(),"stepToken":a["stepToken"],
+        "collection":"layers","activeLayer":v.chosen_layer().map(|i|i+1),"total":hits.len(),"items":items,"nextOffset":next}),
+    )
+}
+
 pub(super) fn apply(v: &mut View, a: &Value) -> Reply {
     if a["stepToken"] != traversal_token(v) {
         return Err("Selection or viewport changed. Refresh desktop_canvas");
@@ -71,6 +117,7 @@ pub(super) fn apply(v: &mut View, a: &Value) -> Reply {
         "selectAll" => &[],
         "pick" => &["x", "y", "extend"],
         "cycle" => &["x", "y"],
+        "pickLayer" => &["x", "y", "layer"],
         "marquee" => &["x", "y", "endX", "endY", "extend"],
         "pan" => &["x", "y", "endX", "endY"],
         "zoom" => &["x", "y", "actualPercent", "zoomPercent"],
@@ -91,6 +138,16 @@ pub(super) fn apply(v: &mut View, a: &Value) -> Reply {
     } else {
         let start = position("x", "y")?;
         match gesture {
+            "pickLayer" => {
+                let i = a["layer"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(|n| n.checked_sub(1))
+                    .ok_or("Supply a one-based layer")?;
+                if !v.pick_layer(start, i) {
+                    return Err("Layer not under this point");
+                }
+            }
             "pick" | "cycle" => {
                 let cycle = gesture == "cycle";
                 if !v.pick_marked_label(start, cycle) {
@@ -130,7 +187,7 @@ pub(super) fn apply(v: &mut View, a: &Value) -> Reply {
     let edge = v.selected_edge.map(|i| &v.data.edges[i].id);
     let center = v.center - v.pan * (1. / v.scale());
     Ok(
-        json!({"dispatched":true,"selectedNodes":selected.len(),"node":node,"edge":edge,
+        json!({"dispatched":true,"selectedNodes":selected.len(),"activeLayer":v.chosen_layer().map(|i|i+1),"node":node,"edge":edge,
         "center":[f32::from(center.x),f32::from(center.y)],"actualPercent":v.scale()*100.,
         "zoomPercent":v.zoom*100.,"stepToken":traversal_token(v)}),
     )

@@ -237,8 +237,8 @@ impl State<'_> {
         let can_stage = list && self.draft.can_stage(text);
         out["listDraft"] = json!(list);
         out["stagedValues"] = json!(self.draft.items);
-        out["editingIndex"] = json!(self.draft.editing.as_ref().map(|edit|edit.index));
-        out["pendingValue"] = json!(self.draft.editing.as_ref().map(|edit|&edit.pending));
+        out["editingIndex"] = json!(self.draft.editing.as_ref().map(|edit| edit.index));
+        out["pendingValue"] = json!(self.draft.editing.as_ref().map(|edit| &edit.pending));
         out["canStage"] = json!(can_stage);
         let tag_field = vault::tags::tag_key(key.trim());
         let ordinary = self.value_info.is_some();
@@ -248,16 +248,24 @@ impl State<'_> {
         out["valuesTruncated"] = json!(self.value_info.is_some_and(|info| info.truncated));
         out["valuesUnavailable"] = json!(self.value_info.is_some_and(|info| info.unavailable));
         out["valueSuggestions"] = json!(
-            self.links.iter().flatten().filter(|row| row.value_count.is_some())
+            self.links
+                .iter()
+                .flatten()
+                .filter(|row| row.value_count.is_some())
                 .map(|row| json!({"text":row.text,"selected":row.selected,
                     "noteCount":row.value_count,"excluded":row.excluded}))
                 .collect::<Vec<_>>()
         );
         out["tagsPending"] = json!(tag_field && self.links.is_none());
         out["tagSuggestions"] = json!(
-            self.links.iter().flatten().filter(|row| row.tag_count.is_some())
-                .map(|row| json!({"text":row.text,"label":row.label,"selected":row.selected,
-                    "noteCount":row.tag_count,"excluded":row.excluded}))
+            self.links
+                .iter()
+                .flatten()
+                .filter(|row| row.tag_count.is_some())
+                .map(
+                    |row| json!({"text":row.text,"label":row.label,"selected":row.selected,
+                    "noteCount":row.tag_count,"excluded":row.excluded})
+                )
                 .collect::<Vec<_>>()
         );
         out["linkSuggestions"] = json!(
@@ -301,7 +309,9 @@ impl State<'_> {
         // Preview the same YAML prefix as the GUI. A new frontmatter block is
         // inserted at byte zero without including note body text in the reply.
         let prefix = yaml_prefix(self.snapshot);
-        let preview = self.draft.patch(&prefix, op, key, text)
+        let preview = self
+            .draft
+            .patch(&prefix, op, key, text)
             .map(|(span, replacement)| preview_yaml(&prefix, span, &replacement));
         match &preview {
             Ok((before, after)) => {
@@ -341,12 +351,19 @@ impl State<'_> {
             a,
             match operation {
                 "chooseLink" | "selectLink" => &["view", "text", "destination"],
-                "setName" | "setValue" | "chooseSuggestion" | "selectSuggestion" | "chooseTag" | "selectTag" | "chooseValueSuggestion" | "selectValueSuggestion" => &["view", "text"],
+                "setName"
+                | "setValue"
+                | "chooseSuggestion"
+                | "selectSuggestion"
+                | "chooseTag"
+                | "selectTag"
+                | "chooseValueSuggestion"
+                | "selectValueSuggestion" => &["view", "text"],
                 "replaceValueRange" | "replaceNameRange" => &["view", "text", "start", "end"],
                 "selectValue" | "selectName" => &["view", "start", "end", "reversed"],
                 "undoInput" | "redoInput" => &["view", "field"],
                 "unstageValue" | "editStagedValue" => &["view", "index"],
-                "moveStagedValue" => &["view","index","to"],
+                "moveStagedValue" => &["view", "index", "to"],
                 "chooseDay" => &["view", "date"],
                 "stepTime" => &["view", "minutes"],
                 "check" => &["view", "enabled"],
@@ -369,8 +386,13 @@ impl State<'_> {
             );
         }
         if !self.inline && operation == "copyPending" {
-            let pending = self.draft.editing.as_ref().map(|edit| &edit.pending)
-                .filter(|text| !text.is_empty()).ok_or(INVALID)?;
+            let pending = self
+                .draft
+                .editing
+                .as_ref()
+                .map(|edit| &edit.pending)
+                .filter(|text| !text.is_empty())
+                .ok_or(INVALID)?;
             return Ok(Command::Copy(pending.clone()));
         }
         if !self.inline && operation == "copyStaged" {
@@ -404,10 +426,17 @@ impl State<'_> {
                 Ok(Command::History(input.clone(), operation == "undoInput"))
             }
             "stageValue" if can_stage => Ok(Command::Stage(DraftAction::Stage)),
-            "cancelStagedEdit" if list && self.draft.editing.is_some() => Ok(Command::Stage(DraftAction::CancelEdit)),
+            "cancelStagedEdit" if list && self.draft.editing.is_some() => {
+                Ok(Command::Stage(DraftAction::CancelEdit))
+            }
             "unstageValue" | "editStagedValue" | "moveStagedValue" if list => {
-                let index = |field: &str| a[field].as_u64().and_then(|i| usize::try_from(i).ok())
-                    .filter(|&i| i < self.draft.items.len()).ok_or(INVALID);
+                let index = |field: &str| {
+                    a[field]
+                        .as_u64()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .filter(|&i| i < self.draft.items.len())
+                        .ok_or(INVALID)
+                };
                 let from = index("index")?;
                 let editing = self.draft.editing.as_ref().map(|e| e.index);
                 let action = match operation {
@@ -415,7 +444,9 @@ impl State<'_> {
                     "unstageValue" if editing != Some(from) => DraftAction::Remove(from),
                     "moveStagedValue" => {
                         let to = index("to")?;
-                        if to == from {return Err(INVALID);}
+                        if to == from {
+                            return Err(INVALID);
+                        }
                         DraftAction::Move(from, to)
                     }
                     _ => return Err(INVALID),
@@ -423,12 +454,21 @@ impl State<'_> {
                 Ok(Command::Stage(action))
             }
             "expand" if self.inline => Ok(Command::Expand),
-            "clearValueSuggestion" if ordinary && self.links.iter().flatten().any(|r| r.selected) => {
+            "clearValueSuggestion"
+                if ordinary && self.links.iter().flatten().any(|r| r.selected) =>
+            {
                 Ok(Command::HighlightLink(None))
             }
-            "selectValueSuggestion" | "chooseValueSuggestion" if ordinary && self.value.is_some() => {
+            "selectValueSuggestion" | "chooseValueSuggestion"
+                if ordinary && self.value.is_some() =>
+            {
                 let text = content()?;
-                if !self.links.iter().flatten().any(|r| r.value_count.is_some() && r.text == text) {
+                if !self
+                    .links
+                    .iter()
+                    .flatten()
+                    .any(|r| r.value_count.is_some() && r.text == text)
+                {
                     return Err(STALE);
                 }
                 if operation == "selectValueSuggestion" {
@@ -437,13 +477,21 @@ impl State<'_> {
                     Ok(Command::Value(text))
                 }
             }
-            "clearLink" | "clearTag" if !ordinary && tag_field == (operation == "clearTag")
-                && self.links.iter().flatten().any(|r| r.selected) => {
+            "clearLink" | "clearTag"
+                if !ordinary
+                    && tag_field == (operation == "clearTag")
+                    && self.links.iter().flatten().any(|r| r.selected) =>
+            {
                 Ok(Command::HighlightLink(None))
             }
             "selectTag" | "chooseTag" if tag_field && self.value.is_some() => {
                 let text = content()?;
-                if !self.links.iter().flatten().any(|r| r.tag_count.is_some() && r.text == text) {
+                if !self
+                    .links
+                    .iter()
+                    .flatten()
+                    .any(|r| r.tag_count.is_some() && r.text == text)
+                {
                     return Err(STALE);
                 }
                 if operation == "selectTag" {
@@ -452,7 +500,9 @@ impl State<'_> {
                     Ok(Command::Value(text))
                 }
             }
-            "chooseLink" | "selectLink" if !ordinary && !tag_field && self.current && self.value.is_some() => {
+            "chooseLink" | "selectLink"
+                if !ordinary && !tag_field && self.current && self.value.is_some() =>
+            {
                 let text = content()?;
                 if !self.links.iter().flatten().any(|row| {
                     row.text == text && a["destination"].as_str() == Some(row.path.as_str())
@@ -465,7 +515,9 @@ impl State<'_> {
                     Ok(Command::Value(text))
                 }
             }
-            "clearSuggestion" if visible && matches!(op, Op::Add(_)) => Ok(Command::HighlightName(None)),
+            "clearSuggestion" if visible && matches!(op, Op::Add(_)) => {
+                Ok(Command::HighlightName(None))
+            }
             "chooseSuggestion" | "selectSuggestion" if visible && matches!(op, Op::Add(_)) => {
                 let text = content()?;
                 if !self.suggestions.iter().any(|(n, _)| n == &text) {
@@ -614,7 +666,10 @@ impl Desk {
         };
         let command = pages.command(&state, tool, a, cx)?;
         if let Command::Value(text) = &command
-            && matches!(a["operation"].as_str(), Some("chooseLink" | "chooseTag" | "chooseValueSuggestion"))
+            && matches!(
+                a["operation"].as_str(),
+                Some("chooseLink" | "chooseTag" | "chooseValueSuggestion")
+            )
             && !edit
                 .completion
                 .accepts(self, edit.extra.as_ref().unwrap_or(&p.input), text, cx)
@@ -649,7 +704,7 @@ impl Desk {
                 return Ok(json!({"state":"applied"}));
             }
             Command::Remove => self.delete_property(w, cx),
-            Command::Stage(action) => self.stage_property(action,w,cx),
+            Command::Stage(action) => self.stage_property(action, w, cx),
             Command::Name(name) => self.set_property_name(name, w, cx),
             Command::Copy(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));

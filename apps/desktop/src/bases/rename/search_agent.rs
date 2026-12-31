@@ -7,13 +7,14 @@ impl View {
     // invalidate a request when the visible search or its cursor changes.
     pub(in crate::bases) fn search_stamp(&self) -> Option<String> {
         let edit = self.edit.as_ref().filter(|e| e.search)?;
-        let (kind, query, ordinal) = if let Some((q, n)) = edit.row_stamp() {
-            ("rows", q, n)
-        } else {
-            ("views", edit.view_filter.as_deref()?, 0)
-        };
+        let (kind, query, ordinal, occurrence, page) =
+            if let Some((q, n, occurrence, page)) = edit.row_stamp() {
+                ("rows", q, n, occurrence, page)
+            } else {
+                ("views", edit.view_filter.as_deref()?, 0, 0, None)
+            };
         Some(crate::mcp_session::digest_hex(&format!(
-            "{kind}/{:?}/{}/{ordinal}/{query}",
+            "{kind}/{:?}/{}/{ordinal}/{occurrence}/{page:?}/{query}",
             edit.input.entity_id(),
             edit.choice
         )))
@@ -95,10 +96,22 @@ impl Desk {
             || a.get("resultPath").is_some() != (picking && rows)
             || a.get("resultName").is_some() != (picking && !rows)
             || a.get("resultColumn").is_some() && !(picking && rows)
+            || a.get("occurrence").is_some()
+                && !(action == "focusResult" && rows && a.get("resultColumn").is_some())
         {
             return Err("Check parameters for the active search");
         }
         let done = json!({"dispatched":true});
+        if View::result_action_name(action) {
+            let field = current.ok_or("Open row search first")?.input.entity_id();
+            return self.result_cell_action(field, action, a.get("resultByteOffset"), cx);
+        }
+        if action == "exportResultsCsv" {
+            return view.start_csv(self.v.clone(), CsvScope::Search, cx);
+        }
+        if matches!(action, "copyResultsTsv" | "copyResultsMarkdown") {
+            return view.copy_search_rows(&self.v, action, cx);
+        }
         if action == "close" {
             current.ok_or("Search closed")?;
             self.rename_step(Step::Cancel, w, cx);
@@ -143,6 +156,11 @@ impl Desk {
                 .update_search_filter(query, w, cx)?;
             return Ok(done);
         }
+        if matches!(action, "nextMatch" | "previousMatch") {
+            let field = current.ok_or("Open row search first")?.input.entity_id();
+            self.step_table_text(field, action == "previousMatch", w, cx)?;
+            return Ok(done);
+        }
         if !picking {
             return Err("Unknown search action");
         }
@@ -167,7 +185,11 @@ impl Desk {
                 .and_then(|t| t.rows.get(index))
                 .filter(|item| a["resultPath"] == item.path)
                 .ok_or("Check row index and exact path")?;
-            self.pick_row_result(field, index, column, commit, w, cx)?;
+            let occurrence = a
+                .get("occurrence")
+                .map(|_| number("occurrence"))
+                .transpose()?;
+            self.pick_row_result(field, index, column, occurrence, commit, w, cx)?;
         } else {
             if !doc
                 .views

@@ -5,6 +5,35 @@ use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path, time::Duration};
 use vault::Result;
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod installation;
+
+// Keep the selected object stable during hashing on Windows and never
+// follow a final-component reparse point.
+pub(crate) fn open_verification_file(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_FLAG_OPEN_REPARSE_POINT (separate fields).
+        options.share_mode(1).custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other("Reparse point"));
+        }
+    }
+    if !meta.is_file() {
+        return Err(std::io::Error::other("Not a regular file"));
+    }
+    Ok(file)
+}
+
 pub const TARGET: &str = env!("CK_BUILD_TARGET");
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES: &str = "https://github.com/KosenkovPro/CheKakObs/releases";
@@ -33,6 +62,9 @@ pub struct Report {
 // Match whole package names, including the release version. A substring
 // such as "win" is also present in "darwin" and cannot identify the OS.
 fn package_target(name: &str, version: &Version, digest: &str) -> Option<String> {
+    if name == format!("chekakobs-{version}-1-x86_64.pkg.tar.zst") {
+        return Some("x86_64-unknown-linux-gnu".into());
+    }
     let stem = name.strip_prefix("CheKakObs-")?;
     let package = stem
         .strip_prefix('v')
@@ -63,6 +95,7 @@ fn package_target(name: &str, version: &Version, digest: &str) -> Option<String>
         "windows-x64" => "x86_64-pc-windows-msvc",
         "windows-arm64" => "aarch64-pc-windows-msvc",
         "linux-x64" => "x86_64-unknown-linux-gnu",
+        "ubuntu-x64" if suffix == ".deb" => "x86_64-unknown-linux-gnu",
         "linux-arm64" => "aarch64-unknown-linux-gnu",
         "macos-x64" => "x86_64-apple-darwin",
         "macos-arm64" => "aarch64-apple-darwin",
@@ -83,6 +116,32 @@ fn package_target(name: &str, version: &Version, digest: &str) -> Option<String>
 
 impl Asset {
     pub fn compatible(&self) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        if self.target.as_deref() == Some(TARGET) {
+            let distro = if self.name.ends_with(".pkg.tar.zst") {
+                Some("arch")
+            } else if self.name.ends_with("-ubuntu-x64.deb") {
+                Some("ubuntu")
+            } else {
+                None
+            };
+            if let Some(expected) = distro {
+                let info = std::fs::read_to_string("/etc/os-release").ok()?;
+                let id = info.lines().find_map(|line| line.strip_prefix("ID="))?;
+                if id.trim_matches('"') != expected {
+                    return Some(false);
+                }
+                if expected == "ubuntu" {
+                    let version = info
+                        .lines()
+                        .find_map(|line| line.strip_prefix("VERSION_ID="))?;
+                    let (year, month) = version.trim_matches('"').split_once('.')?;
+                    return Some(
+                        (year.parse::<u32>().ok()?, month.parse::<u32>().ok()?) >= (24, 4),
+                    );
+                }
+            }
+        }
         self.target.as_deref().map(|target| target == TARGET)
     }
 
@@ -100,6 +159,7 @@ impl Asset {
                 ".msi",
                 ".exe",
                 ".deb",
+                ".pkg.tar.zst",
                 ".AppImage",
             ]
             .iter()
@@ -128,7 +188,11 @@ impl Asset {
         if !info.is_file() || info.len() != self.size {
             return Err("Размер файла не совпадает с выпуском".into());
         }
-        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let mut file = open_verification_file(path).map_err(|e| e.to_string())?;
+        let opened = file.metadata().map_err(|_| modified)?;
+        if opened.len() != self.size || opened.modified().ok() != info.modified().ok() {
+            return Err(modified.into());
+        }
         let mut hash = Sha256::new();
         let mut buf = vec![0; 128 * 1024];
         let mut left = self.size;
@@ -162,6 +226,12 @@ impl Release {
         self.assets.iter().filter(|a| a.compatible() == Some(true))
     }
     pub fn recommended(&self) -> Option<&Asset> {
+        #[cfg(target_os = "linux")]
+        if let Some(native) = self.matching().find(|asset| {
+            asset.name.ends_with("-ubuntu-x64.deb") || asset.name.ends_with(".pkg.tar.zst")
+        }) {
+            return Some(native);
+        }
         let mut matches = self.matching();
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
@@ -325,9 +395,7 @@ impl Report {
 
 pub(crate) fn http_agent(https_only: bool) -> ureq::Agent {
     use ureq::tls::{TlsConfig, TlsProvider};
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::Rustls)
-        .build();
+    let tls = TlsConfig::builder().provider(TlsProvider::Rustls).build();
     ureq::Agent::config_builder()
         .https_only(https_only)
         .max_redirects(0)

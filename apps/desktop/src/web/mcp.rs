@@ -35,7 +35,7 @@ impl Action {
             }
         }
         Ok(match operation {
-            "copyTime" => Self::CopyTime,
+            "copyTime" | "copyTimeUri" => Self::CopyTime,
             "play" => Self::Play,
             "pause" => Self::Pause,
             "restart" => Self::Restart,
@@ -131,9 +131,7 @@ impl Desk {
         let path = a["path"].as_str().ok_or("Missing video path")?;
         let (page, _, visible) = self
             .video_sources()
-            .find(|(p, _, _)| {
-                p.video.as_deref() == Some(path) && a["player"] == p.player_id.to_string()
-            })
+            .find(|(p, _, _)| p.video.as_deref() == Some(path) && a["player"] == p.player_id)
             .ok_or("Video player changed. Refresh desktop_videos.")?;
         let action = Action::parse(name, a, page.time)?;
         if !visible && !matches!(action, Action::Inspect | Action::Pause) {
@@ -141,7 +139,13 @@ impl Desk {
         }
         let id = page.player_id;
         if matches!(action, Action::CopyTime) {
-            return self.copy_video_timestamp(id, Some(reply), expired, cx);
+            return self.copy_video_timestamp(
+                id,
+                a["operation"] == "copyTimeUri",
+                Some(reply),
+                expired,
+                cx,
+            );
         }
         let page = self
             .web
@@ -183,9 +187,7 @@ impl Desk {
         let path = a["path"].as_str().ok_or("Missing video path")?;
         let (page, location, _) = self
             .video_sources()
-            .find(|(p, _, _)| {
-                p.video.as_deref() == Some(path) && a["player"] == p.player_id.to_string()
-            })
+            .find(|(p, _, _)| p.video.as_deref() == Some(path) && a["player"] == p.player_id)
             .ok_or("Video player changed. Refresh desktop_videos.")?;
         if name == "desktop_video_link" {
             let position = a["positionMs"].as_u64().ok_or("Missing positionMs")?;
@@ -197,7 +199,10 @@ impl Desk {
                 .v
                 .clipboard_video_time(path, position, self.workspace.links.markdown)
                 .map_err(|_| "Timestamp link unavailable")?;
-            return Ok(json!({"link":link}));
+            return Ok(
+                json!({"link":link, "uri":self.v.media_time_uri(path, position).ok(),
+                "segmentUri":self.v.media_segment_uri(path, page.time).ok()}),
+            );
         }
         if self.mcp_dialog_open()
             || self.jump_busy(cx)
@@ -248,6 +253,7 @@ impl Desk {
         &self,
         id: u64,
         at: u64,
+        uri: bool,
         expired: &dyn Fn() -> bool,
         cx: &mut App,
     ) -> Reply {
@@ -260,10 +266,13 @@ impl Desk {
         if at < start || end.is_some_and(|stop| at >= stop) {
             return Err("Outside video segment");
         }
-        let link = self
-            .v
-            .clipboard_video_time(path, at, self.workspace.links.markdown)
-            .map_err(|_| "Timestamp link unavailable")?;
+        let link = if uri {
+            self.v.media_time_uri(path, at)
+        } else {
+            self.v
+                .clipboard_video_time(path, at, self.workspace.links.markdown)
+        }
+        .map_err(|_| "Timestamp link unavailable")?;
         if expired() {
             return Err("Video request expired");
         }
@@ -274,6 +283,7 @@ impl Desk {
     fn copy_video_timestamp(
         &self,
         id: u64,
+        uri: bool,
         reply: Option<SyncSender<Reply>>,
         expired: impl Fn() -> bool + 'static,
         cx: &mut Context<Self>,
@@ -284,7 +294,7 @@ impl Desk {
             .ok_or("Video closed or hidden")?;
         if let Some(player) = &page.portable {
             let at = player.timestamp().ok_or("Wait for the requested frame")?;
-            let result = self.write_video_timestamp(id, at, &expired, cx)?;
+            let result = self.write_video_timestamp(id, at, uri, &expired, cx)?;
             if let Some(reply) = reply {
                 let _ = reply.try_send(Ok(result));
             }
@@ -310,7 +320,7 @@ impl Desk {
                             let at = s["timestampMs"]
                                 .as_u64()
                                 .ok_or("Wait for the requested frame")?;
-                            desk.write_video_timestamp(id, at, &expired, cx)
+                            desk.write_video_timestamp(id, at, uri, &expired, cx)
                         });
                         if reply.is_none() {
                             desk.status = if result.is_ok() {
@@ -339,6 +349,7 @@ impl Page {
     pub(super) fn timestamp_button(
         &self,
         desk: WeakEntity<Desk>,
+        lang: vault::UiLanguage,
     ) -> Option<impl IntoElement + use<>> {
         if self.video.is_none() || self.browser.is_none() {
             return None;
@@ -353,13 +364,19 @@ impl Page {
                 .px_2()
                 .py_1()
                 .hover(|d| d.bg(rgba(0x88888835)))
-                .child("Ссылка на время")
-                .on_click(move |_, _, cx| {
+                .child(lang.text("Ссылка на время", "Copy timestamp link"))
+                .tooltip(|w, cx| {
+                    gpui_component::tooltip::Tooltip::new("Shift + Click · CheKakObs URI")
+                        .build(w, cx)
+                })
+                .on_click(move |event, _, cx| {
+                    let uri = event.modifiers().shift;
                     cx.stop_propagation();
                     let _ = desk.update(cx, |s, cx| {
                         let start = std::time::Instant::now();
                         if s.copy_video_timestamp(
                             player,
+                            uri,
                             None,
                             move || start.elapsed().as_secs() >= 5,
                             cx,

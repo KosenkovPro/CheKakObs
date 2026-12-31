@@ -1,6 +1,6 @@
 use super::palette::Target;
 use super::*;
-use crate::navigation::trail;
+use crate::navigation::{forget, trail};
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -79,7 +79,10 @@ pub(crate) fn editor_jump(
     cx: &mut App,
     apply: impl FnOnce(&mut Window, &mut App) -> chekakobs_mcp::Reply,
 ) -> chekakobs_mcp::Reply {
-    let pop = Root::read(w, cx).view().clone().downcast::<Popout>()
+    let pop = Root::read(w, cx)
+        .view()
+        .clone()
+        .downcast::<Popout>()
         .map_err(|_| "Editor window closed")?;
     let origin = pop.read(cx).position(d, w.window_handle(), cx);
     let mut reply = apply(w, cx)?;
@@ -97,7 +100,82 @@ pub(crate) fn editor_jump(
     Ok(reply)
 }
 
+pub(crate) fn snapshot_navigation(
+    h: AnyWindowHandle,
+    d: &Desk,
+    cx: &mut App,
+) -> Option<vault::WindowNavigation> {
+    h.update(cx, |_, w, cx| {
+        let view = Root::read(w, cx).view().clone().downcast::<Popout>().ok()?;
+        let trail = &view.read(cx).trail;
+        let save = |stop: &Rc<Stop>| {
+            let tab = d.link_source(stop.editor)?;
+            if tab.n.path != stop.view.path {
+                return None;
+            }
+            let view = Box::new(stop.view.clone());
+            match stop.linked {
+                None if tab.popout == Some(h) => Some(vault::Visit::At(view)),
+                Some(linked)
+                    if d.window_rows
+                        .get(&h.window_id())?
+                        .links
+                        .values()
+                        .any(|l| l.source == stop.editor && l.visit_id == linked) =>
+                {
+                    Some(vault::Visit::Linked { linked, view })
+                }
+                _ => None,
+            }
+        };
+        let history = vault::WindowNavigation {
+            back: trail.back.iter().filter_map(save).collect(),
+            forward: trail.forward.iter().filter_map(save).collect(),
+        };
+        (!history.is_empty()).then_some(history)
+    })
+    .ok()
+    .flatten()
+}
+
 impl Trail {
+    pub(super) fn restore(
+        history: vault::WindowNavigation,
+        d: &Desk,
+        requested: &std::collections::HashSet<EntityId>,
+        links: &std::collections::BTreeMap<usize, Rc<linked::Linked>>,
+    ) -> Self {
+        // Only rebind to the editors already selected for this window. Travel
+        // still checks the buffer revision before restoring a position.
+        let bind = |visit| {
+            let (editor, linked, view) = match visit {
+                vault::Visit::At(view) => {
+                    let tab = d
+                        .tabs
+                        .iter()
+                        .find(|t| requested.contains(&t.e.entity_id()) && t.n.path == view.path)?;
+                    (tab.e.entity_id(), None, view)
+                }
+                vault::Visit::Linked { linked, view } => {
+                    let link = links
+                        .values()
+                        .find(|l| l.visit_id == linked && l.path(d) == view.path)?;
+                    (link.source, Some(linked), view)
+                }
+                vault::Visit::Path(_) => return None,
+            };
+            Some(Rc::new(Stop {
+                editor,
+                linked,
+                view: *view,
+            }))
+        };
+        Self {
+            back: history.back.into_iter().filter_map(bind).collect(),
+            forward: history.forward.into_iter().filter_map(bind).collect(),
+        }
+    }
+
     pub(super) fn relocate(&mut self, old: &str, new: &str) {
         for stop in self.back.iter_mut().chain(&mut self.forward) {
             if let Some(path) = vault::relocated(&stop.view.path, old, new) {
@@ -107,6 +185,13 @@ impl Trail {
     }
     fn stack(&self, back: bool) -> &[Rc<Stop>] {
         if back { &self.back } else { &self.forward }
+    }
+    fn forget(&mut self, back: bool, action: forget::Forget) -> chekakobs_mcp::Reply {
+        action.apply(if back {
+            &mut self.back
+        } else {
+            &mut self.forward
+        })
     }
     pub(super) fn available(&self, back: bool) -> bool {
         !self.stack(back).is_empty()
@@ -129,7 +214,7 @@ impl Trail {
             s.editor == stop.editor && s.linked == stop.linked && s.view == stop.view
         }) {
             self.back.push(Rc::new(stop));
-            if self.back.len() > 100 {
+            if self.back.len() > vault::WindowNavigation::MAX {
                 self.back.remove(0);
             }
         }
@@ -141,9 +226,7 @@ impl Trail {
         } else {
             (&mut self.forward, &mut self.back)
         };
-        to.push(Rc::new(origin));
-        to.extend(from.drain(from.len() - distance..).rev());
-        from.pop();
+        let _ = trail::transfer(from, to, distance, Some(Rc::new(origin)));
     }
 }
 
@@ -200,7 +283,9 @@ impl Popout {
         cx: &mut App,
         run: impl FnOnce(&mut Window, &mut App) -> vault::Result<String>,
     ) -> vault::Result<String> {
-        let origin = jump.then(|| self.position(d, w.window_handle(), cx)).flatten();
+        let origin = jump
+            .then(|| self.position(d, w.window_handle(), cx))
+            .flatten();
         let message = run(w, cx)?;
         if let Some(old) = origin {
             self.trail.push(old);
@@ -328,7 +413,7 @@ impl Popout {
                 blanks.fill(false);
                 blanks[slot] = true;
                 if exact {
-                    link.queue_folds(&target.view,cx);
+                    link.queue_folds(&target.view, cx);
                     groups::restore_editor(&editor, &target.view, cx);
                 }
                 editor.update(cx, |e, cx| e.focus(w, cx));
@@ -362,7 +447,9 @@ impl Popout {
                 tab.popout_selected = tab.e == editor;
             }
             if exact {
-                if let Some(t) = d.tabs.iter().find(|t| t.e == editor) { t.live.queue_folds(&target.view, editor.read(cx)); }
+                if let Some(t) = d.tabs.iter().find(|t| t.e == editor) {
+                    t.live.queue_folds(&target.view, editor.read(cx));
+                }
                 groups::restore_editor(&editor, &target.view, cx);
             }
             editor.update(cx, |e, cx| e.focus(w, cx));
@@ -445,7 +532,7 @@ impl Popout {
                 cx.stop_propagation();
                 p.travel(back, 0, w, cx)
             }))
-            .context_menu(move |mut menu, _, cx| {
+            .context_menu(move |mut menu, w, cx| {
                 let Some(view) = weak.upgrade() else {
                     return menu;
                 };
@@ -472,12 +559,21 @@ impl Popout {
                     );
                     menu = menu.item(item.on_click(move |event, w, cx| {
                         let _ = weak.update(cx, |p, cx| {
-                            if let Some(stop) = p.trail.stack(back).iter().rev().nth(i)
+                            if let Some(stop) = p
+                                .trail
+                                .stack(back)
+                                .iter()
+                                .rev()
+                                .nth(i)
                                 .filter(|s| expected.ptr_eq(&Rc::downgrade(s)))
                             {
-                                if event.modifiers().alt && p.desk.read_with(cx, |d,_| d.workspace.page_preview).unwrap_or(false) {
+                                if event.modifiers().alt
+                                    && p.desk
+                                        .read_with(cx, |d, _| d.workspace.page_preview)
+                                        .unwrap_or(false)
+                                {
                                     let target = stop.point().preview();
-                                    let _ = p.desk.update(cx, |d,cx| {
+                                    let _ = p.desk.update(cx, |d, cx| {
                                         d.preview_visit(target, Some(w.window_handle()), w, cx)
                                     });
                                     cx.notify();
@@ -488,7 +584,34 @@ impl Popout {
                         });
                     }));
                 }
-                menu
+                let lang = d.appearance.language;
+                let stack = p.trail.stack(back);
+                let labels = stack
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .map(|(i, stop)| forget::label(i, &stop.point(), lang))
+                    .collect();
+                let expected = stack.iter().map(Rc::downgrade).collect::<Vec<_>>();
+                let weak = weak.clone();
+                forget::menu(menu, back, labels, lang, w, cx, move |action, cx| {
+                    let _ = weak.update(cx, |pop, cx| {
+                        let current = pop.trail.stack(back);
+                        if current.len() == expected.len()
+                            && current
+                                .iter()
+                                .zip(&expected)
+                                .all(|(s, k)| k.ptr_eq(&Rc::downgrade(s)))
+                            && pop
+                                .desk
+                                .read_with(cx, |d, cx| !crate::navigation::action_blocked(d, cx))
+                                .unwrap_or(false)
+                            && pop.trail.forget(back, action).is_ok()
+                        {
+                            cx.notify();
+                        }
+                    });
+                })
             })
             .into_any_element()
     }
@@ -537,6 +660,7 @@ impl Popout {
                     a,
                     owner,
                     stack.iter().rev().map(|s| s.point()).collect(),
+                    None,
                     cx,
                 )
             })
@@ -544,10 +668,17 @@ impl Popout {
         match action {
             trail::Action::Read(v) => Ok(v),
             trail::Action::Preview(target) => {
-                let reply = self.desk.update(cx, |d,cx| d.preview_visit(target, Some(h), w, cx))
+                let reply = self
+                    .desk
+                    .update(cx, |d, cx| d.preview_visit(target, Some(h), w, cx))
                     .map_err(|_| "Workspace closed")?;
                 cx.notify();
                 reply
+            }
+            trail::Action::Forget(action) => {
+                let reply = self.trail.forget(back, action)?;
+                cx.notify();
+                Ok(reply)
             }
             trail::Action::Go(distance) => Ok(self.travel_result(back, distance, w, cx).reply()),
         }

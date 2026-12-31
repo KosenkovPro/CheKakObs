@@ -10,8 +10,13 @@ pub(super) struct Loading {
     _task: Task<()>,
 }
 
+type SearchSelection = (std::ops::Range<usize>, Box<super::rename::Edit>);
+
 pub(super) struct Editor {
-    draft: Arc<CellDraft>,
+    repeated: Option<Occurrences>,
+    return_to_search: Option<Box<super::rename::Edit>>,
+    pub(super) draft: Arc<CellDraft>,
+    pub(super) conflict: bool,
     preparing: Option<Task<()>>,
     input: Entity<InputState>,
     action: Action,
@@ -21,7 +26,15 @@ pub(super) struct Editor {
     stage: Arc<()>,
 }
 #[derive(Clone, Copy)]
+struct Occurrences {
+    start: usize,
+    end: usize,
+    count: usize,
+}
+
+#[derive(Clone, Copy)]
 enum Change {
+    Repeat(Occurrences),
     Edit(Action),
     RemoveProperty,
     RemoveItem(usize),
@@ -33,16 +46,20 @@ impl Change {
         value: &str,
     ) -> vault::Result<(std::ops::Range<usize>, String)> {
         match self {
+            Self::Repeat(hits) => {
+                let updated = draft.repeated_text_value(hits.start..hits.end, value)?;
+                draft.patch(Action::Value(0), &updated)
+            }
             Self::Edit(action) => draft.patch(action, value),
             Self::RemoveProperty => draft.removal(None),
             Self::RemoveItem(i) => draft.removal(Some(i)),
         }
     }
-    fn button(self) -> &'static str {
+    fn button(self, lang: vault::UiLanguage) -> &'static str {
         match self {
-            Self::Edit(_) => "Сохранить",
-            Self::RemoveProperty => "Удалить свойство",
-            Self::RemoveItem(_) => "Удалить элемент",
+            Self::Edit(_) | Self::Repeat(_) => lang.text("Сохранить", "Save"),
+            Self::RemoveProperty => lang.text("Удалить свойство", "Delete property"),
+            Self::RemoveItem(_) => lang.text("Удалить элемент", "Remove item"),
         }
     }
 }
@@ -54,6 +71,20 @@ struct Preview {
     change: Change,
 }
 impl Editor {
+    pub(super) fn set_conflict(&mut self, conflict: bool) -> bool {
+        if self.conflict == conflict {
+            return false;
+        }
+        // Invalidate queued buttons and any preview being prepared. Keep the
+        // live input entity, selection, undo stack and IME composition intact.
+        self.conflict = conflict;
+        self.preparing = None;
+        self.stage = Arc::new(());
+        self.reviewed = false;
+        self.preview = None;
+        true
+    }
+
     fn changed(&self, cx: &App) -> bool {
         let initial = match self.action {
             Action::Value(i) => self
@@ -70,6 +101,7 @@ impl Editor {
 }
 #[derive(Clone, Copy)]
 enum Step {
+    Repeat,
     Cancel,
     Change(Action),
     Flag(bool),
@@ -82,14 +114,14 @@ enum Step {
     Save,
 }
 
-fn name(kind: Format) -> &'static str {
+fn name(kind: Format, lang: vault::UiLanguage) -> &'static str {
     match kind {
-        Format::Text => "Текст",
-        Format::Number => "Число",
-        Format::Date => "Дата",
-        Format::DateTime => "Дата и время",
-        Format::Boolean => "Флажок",
-        Format::List => "Список",
+        Format::Text => lang.text("Текст", "Text"),
+        Format::Number => lang.text("Число", "Number"),
+        Format::Date => lang.text("Дата", "Date"),
+        Format::DateTime => lang.text("Дата и время", "Date and time"),
+        Format::Boolean => lang.text("Флажок", "Checkbox"),
+        Format::List => lang.text("Список", "List"),
     }
 }
 impl Desk {
@@ -139,6 +171,23 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.begin_base_cell_at(id, row, col, path, None, w, cx)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
+    pub(in crate::bases) fn begin_base_cell_at(
+        &mut self,
+        id: &std::sync::Weak<()>,
+        row: usize,
+        col: usize,
+        path: &str,
+        selected: Option<SearchSelection>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(view) = &self.base else { return };
         if !id.ptr_eq(&Arc::downgrade(&view.generation))
             || view.source
@@ -159,10 +208,26 @@ impl Desk {
         {
             return;
         }
-        let request = match doc.cell_request(&view.path, row, col) {
+        let request = if view.row_writes.pending() && selected.is_none() {
+            Err(self
+                .appearance
+                .language
+                .text(
+                    "Обновляются строки базы. Повторите правку после обновления.",
+                    "Base rows are refreshing. Retry the edit after refresh.",
+                )
+                .to_owned())
+        } else {
+            doc.cell_request(&view.path, row, col)
+        };
+        let request = match request {
             Ok(request) => request,
             Err(error) => {
                 self.status = error;
+                if let Some((_, search)) = selected {
+                    search.input.focus_handle(cx).focus(w, cx);
+                    self.base.as_mut().unwrap().edit = Some(*search);
+                }
                 cx.notify();
                 return;
             }
@@ -224,7 +289,21 @@ impl Desk {
                             "Заметка или представление изменились. Откройте ячейку ещё раз".into();
                         return;
                     }
-                    s.finish_base_cell(result, w, cx)
+                    let result = result.and_then(|draft| {
+                        if let Some((span, _)) = &selected {
+                            let value = view.data.as_ref().and_then(|d| d.as_ref().ok())
+                                .and_then(|d| d.table.as_ref().ok()).and_then(|t| t.rows.get(row))
+                                .and_then(|r| r.cells.get(col)).and_then(|text| draft.exact_cell_text(text));
+                            if value.and_then(|s| s.get(span.clone())).is_none_or(str::is_empty) {
+                                return Err(s.appearance.language.text(
+                                    "Для замены выберите текстовое свойство без преобразования значения",
+                                    "Choose a plain text property whose displayed value is unchanged",
+                                ).into());
+                            }
+                        }
+                        Ok(draft)
+                    });
+                    s.finish_base_cell(result, selected, w, cx)
                 });
             });
         });
@@ -238,6 +317,7 @@ impl Desk {
     fn finish_base_cell(
         &mut self,
         result: vault::Result<CellDraft>,
+        selected: Option<SearchSelection>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -249,10 +329,23 @@ impl Desk {
             Ok(d) => d,
             Err(error) => {
                 self.status = error;
+                if let Some((_, search)) = selected {
+                    search.input.focus_handle(cx).focus(w, cx);
+                    self.base.as_mut().unwrap().edit = Some(*search);
+                }
                 cx.notify();
                 return;
             }
         };
+        let (selected, return_to_search) = selected.unzip();
+        let repeated = selected.as_ref().and_then(|span| {
+            let count = draft.text_repetitions(span.clone())?;
+            (count > 1).then_some(Occurrences {
+                start: span.start,
+                end: span.end,
+                count,
+            })
+        });
         let (action, value) = match draft
             .field
             .as_ref()
@@ -269,14 +362,23 @@ impl Desk {
             Some(f) if f.values.is_empty() => (Action::Append, String::new()),
             Some(f) => (Action::Value(0), f.values[0].text.clone()),
         };
+        let lang = self.appearance.language;
         let input = cx.new(|cx| {
             InputState::new(w, cx)
                 .default_value(value)
-                .placeholder("Значение свойства")
+                .placeholder(lang.text("Значение свойства", "Property value"))
         });
-        input.update(cx, |field, cx| field.focus(w, cx));
+        input.update(cx, |field, cx| {
+            field.focus(w, cx);
+            if let Some(span) = selected {
+                field.set_selected_range(span, cx);
+            }
+        });
         self.base.as_mut().unwrap().cell = Some(Editor {
+            repeated,
+            return_to_search,
             draft: Arc::new(draft),
+            conflict: false,
             preparing: None,
             input,
             action,
@@ -341,8 +443,22 @@ impl Desk {
             next.text.replace_range(span, &token);
             next.rev = self.v.save(&note.path, &note.rev, &next.text)?;
             next.links = vault::links(&next.text);
-            if let Some(tags) = &mut self.tags {
-                tags.update_note(&next)
+            if let Some(host) = &self.file_host {
+                host.with_owner(
+                    move |desk, _, cx| {
+                        if let Some(tags) = &mut desk.tags {
+                            tags.update_note(&next);
+                        }
+                        desk.after_notes_changed([next.path].into(), cx);
+                        cx.notify();
+                    },
+                    cx,
+                );
+            } else {
+                if let Some(tags) = &mut self.tags {
+                    tags.update_note(&next);
+                }
+                self.after_notes_changed([next.path].into(), cx);
             }
         }
         self.property_steps.record_cell(history);
@@ -354,6 +470,9 @@ impl Desk {
         if cell.input.read(cx).is_composing() {
             return;
         }
+        if cell.conflict && !matches!(step, Step::Cancel | Step::Copy) {
+            return;
+        }
         if cell.preparing.is_some() && !matches!(step, Step::Back | Step::Cancel | Step::Copy) {
             return;
         }
@@ -362,8 +481,16 @@ impl Desk {
         }
         match step {
             Step::Cancel => {
+                let search = cell.return_to_search.take();
                 view.cell = None;
-                self.view_focus.focus(w, cx)
+                if let Some(search) = search
+                    .filter(|_| view.external.is_none() && !view.source && view.edit.is_none())
+                {
+                    search.input.focus_handle(cx).focus(w, cx);
+                    view.edit = Some(*search);
+                } else {
+                    self.view_focus.focus(w, cx);
+                }
             }
             Step::Back => {
                 cell.preparing = None;
@@ -373,10 +500,27 @@ impl Desk {
                 cell.input.update(cx, |i, cx| i.focus(w, cx));
             }
             Step::Copy => {
-                cx.write_to_clipboard(ClipboardItem::new_string(
-                    cell.input.read(cx).value().to_string(),
-                ));
-                self.status = "Значение скопировано".into();
+                let value = match &cell.preview {
+                    Some(Preview {
+                        change: Change::Repeat(hits),
+                        value,
+                        ..
+                    }) => match cell.draft.repeated_text_value(hits.start..hits.end, value) {
+                        Ok(updated) => updated,
+                        Err(message) => {
+                            cell.error = Some(message);
+                            cx.notify();
+                            return;
+                        }
+                    },
+                    _ => cell.input.read(cx).value().to_string(),
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(value));
+                self.status = self
+                    .appearance
+                    .language
+                    .text("Значение скопировано", "Value copied")
+                    .into();
             }
             Step::Flag(value) if cell.preview.is_none() => {
                 cell.input.update(cx, |i, cx| {
@@ -388,12 +532,13 @@ impl Desk {
                 if action == cell.action {
                     return;
                 }
-                if matches!(cell.action, Action::Value(_) | Action::Append) {
-                    if cell.changed(cx) {
-                        cell.error=Some("Сначала сохраните изменённый элемент или верните его исходное значение".into());
-                        cx.notify();
-                        return;
-                    }
+                if matches!(cell.action, Action::Value(_) | Action::Append) && cell.changed(cx) {
+                    cell.error = Some(
+                        "Сначала сохраните изменённый элемент или верните его исходное значение"
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
                 }
                 if let Action::Value(i) = action {
                     let Some(v) = cell.draft.field.as_ref().and_then(|f| f.values.get(i)) else {
@@ -408,16 +553,22 @@ impl Desk {
                 cell.action = action;
                 cell.input.update(cx, |field, cx| field.focus(w, cx));
             }
-            Step::Preview | Step::RemoveItem(_) | Step::RemoveProperty
+            Step::Preview | Step::Repeat | Step::RemoveItem(_) | Step::RemoveProperty
                 if cell.preview.is_none() =>
             {
                 let change = match step {
+                    Step::Repeat => {
+                        let Some(hits) = cell.repeated else { return };
+                        Change::Repeat(hits)
+                    }
                     Step::RemoveItem(i) if cell.action == Action::Value(i) => Change::RemoveItem(i),
                     Step::RemoveItem(_) => return,
                     Step::RemoveProperty => Change::RemoveProperty,
                     _ => Change::Edit(cell.action),
                 };
-                if !matches!(change, Change::Edit(_)) && cell.changed(cx) {
+                if matches!(change, Change::RemoveItem(_) | Change::RemoveProperty)
+                    && cell.changed(cx)
+                {
                     cell.error =
                         Some("Перед удалением сохраните ввод или верните исходное значение".into());
                     cx.notify();
@@ -534,12 +685,14 @@ impl Desk {
         true
     }
     pub(super) fn base_cell_form(&self, cell: &Editor, cx: &Context<Self>) -> Div {
+        let lang = self.appearance.language;
         let tint = self.selected();
         let button = |id: usize, label: String, step: Step| {
             let stage = Arc::downgrade(&cell.stage);
             div()
                 .id(("cell-action", id))
                 .role(Role::Button)
+                .aria_label(label.clone())
                 .px_2()
                 .py_1()
                 .rounded_md()
@@ -569,11 +722,11 @@ impl Desk {
             .shadow_lg()
             .p_4()
             .child(div().truncate().child(draft.note.path.clone()))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("Свойство · {}", draft.key)),
-            );
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                "{} · {}",
+                lang.text("Свойство", "Property"),
+                draft.key
+            )));
         if let Some(error) = &cell.error {
             form = form.child(div().text_color(self.accent()).child(error.clone()))
         }
@@ -581,11 +734,33 @@ impl Desk {
             .flex()
             .gap_1()
             .flex_wrap()
-            .child(button(0, "Отмена".into(), Step::Cancel))
-            .child(button(5, "Копировать значение".into(), Step::Copy));
-        if cell.preparing.is_some() {
-            form = form.child("Проверяем YAML и ревизии файлов…");
-            footer = footer.child(button(2, "Назад · Esc".into(), Step::Back));
+            .child(button(
+                0,
+                lang.text("Отмена", "Cancel").into(),
+                Step::Cancel,
+            ))
+            .child(button(
+                5,
+                lang.text("Копировать значение", "Copy value").into(),
+                Step::Copy,
+            ));
+        if cell.conflict {
+            form = form
+                .child(div().text_color(self.accent()).child(lang.text(
+                    "База или заметка изменилась либо недоступна. Скопируйте значение и закройте правку для обновления.",
+                    "The base or note changed or is unavailable. Copy your value and close the editor to refresh.",
+                )))
+                .child(Input::new(&cell.input));
+        } else if cell.preparing.is_some() {
+            form = form.child(lang.text(
+                "Проверяем YAML и ревизии файлов…",
+                "Checking YAML and file revisions…",
+            ));
+            footer = footer.child(button(
+                2,
+                lang.text("Назад · Esc", "Back · Esc").into(),
+                Step::Back,
+            ));
         } else if let Some(Preview {
             before,
             after,
@@ -594,6 +769,14 @@ impl Desk {
         }) = &cell.preview
         {
             let warning = match change {
+                Change::Repeat(hits) => Some(format!(
+                    "{} · {}",
+                    self.appearance.language.text(
+                        "Точные замены в этой ячейке",
+                        "Exact replacements in this cell"
+                    ),
+                    hits.count
+                )),
                 Change::Edit(_) => None,
                 Change::RemoveProperty => Some(format!(
                     "Свойство «{}» будет удалено целиком вместе со всеми значениями.",
@@ -615,31 +798,41 @@ impl Desk {
                 form = form.child(div().font_weight(FontWeight::SEMIBOLD).child(message));
             }
             let after = if after.is_empty() {
-                "(фрагмент удалён)"
+                lang.text("(фрагмент удалён)", "(removed)")
             } else {
                 after.as_str()
             };
             form = form
-                .child("Изменится YAML заметки. Файл базы останется прежним.")
+                .child(lang.text(
+                    "Изменится YAML заметки. Файл базы останется прежним.",
+                    "Only the note’s YAML will change. The base file will stay unchanged.",
+                ))
                 .child(
                     div()
+                        .id("cell-yaml-review")
+                        .w_full()
+                        .overflow_x_scroll()
                         .font_family(crate::fonts::mono())
                         .whitespace_nowrap()
-                        .child(format!("Было\n{before}\nСтанет\n{after}")),
+                        .child(format!(
+                            "{}\n{before}\n{}\n{after}",
+                            lang.text("Было", "Before"),
+                            lang.text("Станет", "After")
+                        )),
                 )
                 .child(button(
                     1,
                     if cell.reviewed {
-                        "☑ Изменение проверено"
+                        lang.text("☑ Изменение проверено", "☑ Change reviewed")
                     } else {
-                        "☐ Изменение проверено"
+                        lang.text("☐ Изменение проверено", "☐ Change reviewed")
                     }
                     .into(),
                     Step::Review,
                 ));
-            footer = footer.child(button(2, "Назад".into(), Step::Back));
+            footer = footer.child(button(2, lang.text("Назад", "Back").into(), Step::Back));
             if cell.reviewed {
-                footer = footer.child(button(3, change.button().into(), Step::Save))
+                footer = footer.child(button(3, change.button(lang).into(), Step::Save))
             }
         } else {
             let option = |id, action, label: String| {
@@ -668,10 +861,10 @@ impl Desk {
                     form = form.child(list).child(option(
                         6,
                         Action::Append,
-                        "+ Элемент списка".into(),
+                        lang.text("+ Элемент списка", "+ List item").into(),
                     ));
                 } else {
-                    form = form.child(name(field.format().unwrap_or(Format::Text)));
+                    form = form.child(name(field.format().unwrap_or(Format::Text), lang));
                 }
             } else {
                 let mut kinds = div().flex().flex_wrap().gap_1();
@@ -686,13 +879,13 @@ impl Desk {
                 .into_iter()
                 .enumerate()
                 {
-                    kinds = kinds.child(option(10 + i, Action::Add(kind), name(kind).into()));
+                    kinds = kinds.child(option(10 + i, Action::Add(kind), name(kind, lang).into()));
                 }
                 form = form
                     .child(if draft.field.is_some() {
-                        "Заполнить пустое свойство"
+                        lang.text("Заполнить пустое свойство", "Fill empty property")
                     } else {
-                        "Добавить свойство в заметку"
+                        lang.text("Добавить свойство в заметку", "Add property to note")
                     })
                     .child(kinds);
             }
@@ -718,29 +911,70 @@ impl Desk {
                     div()
                         .flex()
                         .gap_1()
-                        .child(button(7, "Да · true".into(), Step::Flag(true)))
-                        .child(button(8, "Нет · false".into(), Step::Flag(false))),
+                        .child(button(
+                            7,
+                            lang.text("Да · true", "Yes · true").into(),
+                            Step::Flag(true),
+                        ))
+                        .child(button(
+                            8,
+                            lang.text("Нет · false", "No · false").into(),
+                            Step::Flag(false),
+                        )),
                 ),
-                Some(Format::Date) => form.child("Дата · ГГГГ-ММ-ДД"),
-                Some(Format::DateTime) => form.child("Дата и время · ГГГГ-ММ-ДДTчч:мм"),
-                Some(Format::List) => {
-                    form.child("Введите первый элемент или оставьте поле пустым для пустого списка")
+                Some(Format::Date) => {
+                    form.child(lang.text("Дата · ГГГГ-ММ-ДД", "Date · YYYY-MM-DD"))
                 }
+                Some(Format::DateTime) => form.child(lang.text(
+                    "Дата и время · ГГГГ-ММ-ДДTчч:мм",
+                    "Date and time · YYYY-MM-DDThh:mm",
+                )),
+                Some(Format::List) => form.child(lang.text(
+                    "Введите первый элемент или оставьте поле пустым для пустого списка",
+                    "Enter the first item or leave blank for an empty list",
+                )),
                 _ => form,
             };
             form = form.child(Input::new(&cell.input));
-            footer = footer.child(button(4, "Проверить".into(), Step::Preview));
+            if let Some(hits) = cell.repeated {
+                form = form.child(div().text_sm().child(lang.text(
+                    "Измените только выделенный фрагмент. Можно заменить все точные повторы в этой ячейке с учётом регистра.",
+                    "Edit only the selected text to replace all exact, case-sensitive matches in this cell.",
+                )));
+                footer = footer.child(button(
+                    18,
+                    format!(
+                        "{} · {}",
+                        lang.text("Проверить все замены", "Preview all replacements"),
+                        hits.count
+                    ),
+                    Step::Repeat,
+                ));
+            }
+            footer = footer.child(button(
+                4,
+                lang.text("Проверить", "Preview").into(),
+                Step::Preview,
+            ));
             if let Some(field) = &draft.field {
                 if field.list
                     && let Action::Value(i) = cell.action
                 {
                     footer = footer.child(button(
                         16,
-                        format!("Удалить элемент №{}…", i + 1),
+                        format!(
+                            "{} {}…",
+                            lang.text("Удалить элемент №", "Remove item"),
+                            i + 1
+                        ),
                         Step::RemoveItem(i),
                     ));
                 }
-                footer = footer.child(button(17, "Удалить свойство…".into(), Step::RemoveProperty));
+                footer = footer.child(button(
+                    17,
+                    lang.text("Удалить свойство…", "Delete property…").into(),
+                    Step::RemoveProperty,
+                ));
             }
         }
         div()
@@ -775,10 +1009,15 @@ impl Desk {
         } else if let Some(view) = &mut self.base {
             view.cell = None;
         }
+        let lang = self.appearance.language;
         self.status = match change {
-            Change::Edit(_) => "Свойство заметки сохранено",
-            Change::RemoveProperty => "Свойство удалено из заметки",
-            Change::RemoveItem(_) => "Элемент удалён из списка",
+            Change::Edit(_) | Change::Repeat(_) => {
+                lang.text("Свойство заметки сохранено", "Note property saved")
+            }
+            Change::RemoveProperty => {
+                lang.text("Свойство удалено из заметки", "Property deleted from note")
+            }
+            Change::RemoveItem(_) => lang.text("Элемент удалён из списка", "List item removed"),
         }
         .into();
     }
@@ -833,7 +1072,43 @@ impl Desk {
             keys.extend_from_slice(specific);
             mcp_session::check_parameters(a, &keys)
         };
+        let mut edited = None;
         let change = match a["operation"].as_str() {
+            Some("replaceMatch" | "replaceAllMatches") => {
+                params(&["startByte", "endByte", "matched", "value"])?;
+                let text = target
+                    .cells
+                    .get(column)
+                    .and_then(|shown| draft.exact_cell_text(shown))
+                    .ok_or("Choose a plain text property with an unchanged displayed value")?;
+                let span = index("startByte")?..index("endByte")?;
+                let matched = text
+                    .get(span.clone())
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Expected a non-empty UTF-8 byte range in the displayed text")?;
+                if a["matched"] != matched {
+                    return Err("Cell match changed. Refresh search results");
+                }
+                let replacement = a["value"]
+                    .as_str()
+                    .filter(|s| !s.contains(['\n', '\r', '\0']))
+                    .ok_or("Expected a single-line replacement")?;
+                let mut next = text.to_owned();
+                next.replace_range(span.clone(), replacement);
+                edited = Some(next);
+                if a["operation"] == "replaceAllMatches" {
+                    let count = draft
+                        .text_repetitions(span.clone())
+                        .ok_or("Selected match overlaps a previous exact match")?;
+                    Change::Repeat(Occurrences {
+                        start: span.start,
+                        end: span.end,
+                        count,
+                    })
+                } else {
+                    Change::Edit(Action::Value(0))
+                }
+            }
             Some("add") => {
                 params(&["value", "format"])?;
                 let kind = match a["format"].as_str() {
@@ -865,7 +1140,9 @@ impl Desk {
             }
             _ => return Err("Unknown cell operation"),
         };
-        let value: SharedString = if matches!(change, Change::Edit(_)) {
+        let value: SharedString = if let Some(next) = edited {
+            next.into()
+        } else if matches!(change, Change::Edit(_)) {
             a["value"]
                 .as_str()
                 .ok_or("Missing property value")?
@@ -879,7 +1156,10 @@ impl Desk {
             .map_err(|_| "Unsupported YAML change, invalid value or no change")?;
         let (before, after) = properties::preview_yaml(&draft.note.text, span, &replacement);
         draft.verify(&self.v).map_err(|_| "Note or base changed")?;
-        let review = serde_json::json!({"request":a,"target":draft.note.path,"property":draft.key,"before":before,"after":after});
+        let mut review = serde_json::json!({"request":a,"target":draft.note.path,"property":draft.key,"before":before,"after":after});
+        if let Change::Repeat(hits) = change {
+            review["replacementCount"] = hits.count.into();
+        }
         let preview = Preview {
             before,
             after,

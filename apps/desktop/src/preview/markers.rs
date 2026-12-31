@@ -18,6 +18,7 @@ pub(crate) enum NoteAction {
     EditorJump(Option<usize>, Range<usize>),
     EditorTask(usize),
     MirrorImage(String, Option<usize>),
+    MirrorCanvas(String, Option<usize>, crate::live_media::CanvasAction),
 }
 
 enum Marker {
@@ -32,6 +33,10 @@ enum Marker {
 }
 
 impl Desk {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep layout inputs separate from the state of the rendered view"
+    )]
     pub(crate) fn note_markers(
         &self,
         t: &Tab,
@@ -49,15 +54,17 @@ impl Desk {
         }
         let commands = |line: &vault::ReadingLine| {
             source::commands(
+                self.appearance.language,
                 line.code.as_ref().map(|c| c.info.editable_language),
                 line.callout.is_some() || line.parent_callout.is_some(),
                 self.workspace.bookmarks_enabled,
                 self.workspace.files_enabled,
             )
         };
+        let live = self.live_for(surface.e.entity_id());
         let mode = if reader.is_some() {
             "reading"
-        } else if self.workspace.live {
+        } else if live {
             "live"
         } else {
             "source"
@@ -89,7 +96,9 @@ impl Desk {
         let bullet = if kind == "list" && mode != "source" {
             let style = reading::colors::tasks(self.appearance.light);
             reading::lists::bullet(style, self.appearance.font as f32).map(|dot| dot.describe())
-        } else { None };
+        } else {
+            None
+        };
         if kind == "list" {
             hash.update(json!(bullet).to_string().as_bytes());
         }
@@ -155,7 +164,9 @@ impl Desk {
                 record["index"] = json!(index);
                 record["row"] = json!(row);
                 record["path"] = json!(path);
-                if kind == "rule" && let Some((lines, _)) = reader {
+                if kind == "rule"
+                    && let Some((lines, _)) = reader
+                {
                     record["rule"] = json!(true);
                     record["sourceRow"] = json!(lines[row].source_row);
                 }
@@ -207,28 +218,41 @@ impl Desk {
             for (row, line) in visible_note_rows(lines) {
                 if kind == "list" {
                     if let Some(marker) = line.layout.marker
-                        && !line.embed_warning && line.code.is_none()
+                        && !line.embed_warning
+                        && line.code.is_none()
                         && let Some(origin) = &line.origin
                     {
                         let ordinal = match marker {
                             vault::ListMarker::Number(n) => Some(n),
                             vault::ListMarker::Bullet => None,
                         };
-                        let label = (line.task.is_none() && !line.heading)
-                            .then(|| reading::lists::marker_label(line.layout, self.appearance.light));
-                        emit(row, &origin.path, Marker::List(row, None, json!({
-                            "sourceRow":line.source_row,"listDepth":line.layout.list_depth,
-                            "listIndentPx":reading::lists::indent(line.layout.list_depth, self.appearance.font, self.appearance.light),
-                            "listSpacingPx":f32::from(reading::lists::gap(line.layout, self.appearance.font, self.appearance.light)),
-                            "ordinal":ordinal,"listMarker":label,"folded":line.layout.folded,
-                            "taskDone":line.task.as_ref().map(|t|t.done),
-                        })));
+                        let label = (line.task.is_none() && !line.heading).then(|| {
+                            reading::lists::marker_label(line.layout, self.appearance.light)
+                        });
+                        emit(
+                            row,
+                            &origin.path,
+                            Marker::List(
+                                row,
+                                None,
+                                json!({
+                                    "sourceRow":line.source_row,"listDepth":line.layout.list_depth,
+                                    "listIndentPx":reading::lists::indent(line.layout.list_depth, self.appearance.font, self.appearance.light),
+                                    "listSpacingPx":f32::from(reading::lists::gap(line.layout, self.appearance.font, self.appearance.light)),
+                                    "ordinal":ordinal,"listMarker":label,"folded":line.layout.folded,
+                                    "taskDone":line.task.as_ref().map(|t|t.done),
+                                }),
+                            ),
+                        );
                     }
                     continue;
                 }
                 if kind == "rule" {
-                    if line.layout.rule && line.code.is_none() && line.table.is_none()
-                        && !line.embed_warning && let Some(origin) = &line.origin
+                    if line.layout.rule
+                        && line.code.is_none()
+                        && line.table.is_none()
+                        && !line.embed_warning
+                        && let Some(origin) = &line.origin
                     {
                         emit(row, &origin.path, Marker::Source(row));
                     }
@@ -289,17 +313,21 @@ impl Desk {
             if display.is_composing() || editor.is_composing() {
                 return Err("Finish composing before listing items");
             }
-            let step = style.editor_step(self.workspace.live, self.appearance.font as f32);
+            let step = style.editor_step(live, self.appearance.font as f32);
             let gap = reading::lists::spacing(style, self.appearance.font as f32);
             surface.each_list_item(cx, |row, item, levels| {
                 let range = item.marker.clone();
                 let raw = &buffer[range.clone()];
-                let label = if self.workspace.live {
+                let label = if live {
                     match item.ordinal {
-                        Some(n) => style.numbering.map_or_else(|| raw.to_owned(), |v| v.label(n)),
+                        Some(n) => style
+                            .numbering
+                            .map_or_else(|| raw.to_owned(), |v| v.label(n)),
                         None => vault::list_bullet(item.depth).to_string(),
                     }
-                } else { raw.to_owned() };
+                } else {
+                    raw.to_owned()
+                };
                 let details = json!({
                     "start":range.start,"end":range.end,"itemEnd":item.end,"sourceMarker":raw,
                     "listDepth":item.depth,"ordinal":item.ordinal,"listMarker":label,
@@ -309,9 +337,11 @@ impl Desk {
                 });
                 emit(row, &t.n.path, Marker::List(row, Some(range), details));
             })?;
-        } else if kind == "rule" && !self.workspace.live {
+        } else if kind == "rule" && !live {
             for span in vault::horizontal_rules(&buffer) {
-                let row = editor.text().byte_to_line_idx(span.start, ropey::LineType::LF);
+                let row = editor
+                    .text()
+                    .byte_to_line_idx(span.start, ropey::LineType::LF);
                 emit(row, &t.n.path, Marker::EditorRule(span));
             }
         } else {
@@ -319,12 +349,10 @@ impl Desk {
                 let marker = match style {
                     vault::LiveStyle::HorizontalRule if kind == "rule" => Marker::EditorRule(range),
                     vault::LiveStyle::Tag(tag) if kind == "tag" => Marker::Tag(tag.clone()),
-                    vault::LiveStyle::Task(done) if kind == "task" && self.workspace.live => {
+                    vault::LiveStyle::Task(done) if kind == "task" && live => {
                         Marker::EditorTask(range.start + 1, *done)
                     }
-                    vault::LiveStyle::Footnote { number, body }
-                        if kind == "footnote" && self.workspace.live =>
-                    {
+                    vault::LiveStyle::Footnote { number, body } if kind == "footnote" && live => {
                         Marker::EditorNote(*number, range.start, body.clone())
                     }
                     _ => return,
@@ -366,10 +394,16 @@ impl Desk {
         if (kind != "tag" && (a.get("tag").is_some() || a.get("toggle").is_some()))
             || (kind != "task" && a.get("done").is_some())
             || (kind != "source" && a.get("sourceAction").is_some())
-            || (a.get("formula").is_some() && (kind != "source" || a["sourceAction"] != "copyFormula"))
+            || (a.get("formula").is_some()
+                && (kind != "source" || a["sourceAction"] != "copyFormula"))
             || (a.get("column").is_some()
                 && (kind != "source"
-                    || !matches!(a["sourceAction"].as_str(), Some("cell" | "copyCell" | "selectColumn" | "copyColumn"))))
+                    || !matches!(
+                        a["sourceAction"].as_str(),
+                        Some(
+                            "cell" | "copyCell" | "selectColumn" | "copyColumn" | "copyColumnHtml"
+                        )
+                    )))
         {
             return Err("Unexpected marker argument");
         }
@@ -383,16 +417,30 @@ impl Desk {
                     a["sourceAction"].as_str().ok_or("Supply sourceAction")?
                 };
                 let action = if key == "copyFormula" {
-                    let i = a["formula"].as_u64().and_then(|n| usize::try_from(n).ok())
+                    let i = a["formula"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
                         .ok_or("Supply formula")?;
                     source::formulas(line).nth(i).ok_or("Unknown formula")?;
                     source::Action::CopyFormula(i)
-                } else if crate::reading::source::table::PARTS.iter().any(|p| p.0 == key) {
-                    let column = a.get("column").map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok())
-                        .ok_or("Invalid column")).transpose()?;
+                } else if crate::reading::source::table::PARTS
+                    .iter()
+                    .any(|p| p.0 == key)
+                {
+                    let column = a
+                        .get("column")
+                        .map(|v| {
+                            v.as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or("Invalid column")
+                        })
+                        .transpose()?;
                     crate::reading::source::table::part_action(
-                        line.table.as_ref().ok_or("Choose a table row")?, key, column,
-                    ).ok_or("Choose a complete table and supply column only for column actions")?
+                        line.table.as_ref().ok_or("Choose a table row")?,
+                        key,
+                        column,
+                    )
+                    .ok_or("Choose a complete table and supply column only for column actions")?
                 } else if matches!(key, "cell" | "copyCell") {
                     let column = a["column"]
                         .as_u64()
@@ -411,11 +459,15 @@ impl Desk {
                         .2
                 };
                 if self.v.changed(&t.n.path, &t.n.rev)
-                    || self.tabs.iter().chain(self.linked_sources.values()).any(|tab| {
-                        tab.n.path == path
-                            && path != t.n.path
-                            && self.v.changed(&tab.n.path, &tab.n.rev)
-                    })
+                    || self
+                        .tabs
+                        .iter()
+                        .chain(self.linked_sources.values())
+                        .any(|tab| {
+                            tab.n.path == path
+                                && path != t.n.path
+                                && self.v.changed(&tab.n.path, &tab.n.rev)
+                        })
                 {
                     return Err("Source changed on disk");
                 }
@@ -469,7 +521,9 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
         match action {
-            NoteAction::EditorJump(Some(at), range) => self.follow_editor_marker(id, at, range, w, cx),
+            NoteAction::EditorJump(Some(at), range) => {
+                self.follow_editor_marker(id, at, range, w, cx)
+            }
             NoteAction::EditorJump(None, range) => self.reveal_editor_range(id, range, w, cx),
             NoteAction::EditorTask(mark) => self
                 .toggle_live(id, mark, w, cx)

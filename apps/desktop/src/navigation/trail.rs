@@ -39,7 +39,7 @@ impl<'a> Point<'a> {
         }
     }
 
-    fn offset(&self) -> Option<usize> {
+    pub(super) fn offset(&self) -> Option<usize> {
         let v = self.view?;
         if v.reading == Some(true) {
             Some(v.reading_anchor.map_or(0, |(at, _)| at))
@@ -81,7 +81,10 @@ impl<'a> Previews<'a> {
     }
 
     pub(super) fn preview_hint(&self) -> &'static str {
-        self.desk.appearance.language.text("Alt+щелчок · Предпросмотр", "Alt-click · Preview")
+        self.desk
+            .appearance
+            .language
+            .text("Alt+щелчок · Предпросмотр", "Alt-click · Preview")
     }
 
     pub(super) fn language(&self) -> vault::UiLanguage {
@@ -139,8 +142,29 @@ impl<'a> Previews<'a> {
         if chars.next().is_some() {
             snippet.push('…')
         }
-        Some(Location { line: row + 1, column_utf16, character, snippet })
+        Some(Location {
+            line: row + 1,
+            column_utf16,
+            character,
+            snippet,
+        })
     }
+}
+
+// Both stacks keep their nearest stop last. Going back N stops must
+// make the intermediate visits reachable in their original order.
+pub(crate) fn transfer<T>(
+    from: &mut Vec<T>,
+    to: &mut Vec<T>,
+    distance: usize,
+    origin: Option<T>,
+) -> Option<T> {
+    if distance >= from.len() {
+        return None;
+    }
+    to.extend(origin);
+    to.extend(from.drain(from.len() - distance..).rev());
+    from.pop()
 }
 
 pub(crate) enum Outcome {
@@ -160,6 +184,7 @@ impl Outcome {
 pub(crate) enum Action {
     Read(Value),
     Go(usize),
+    Forget(forget::Forget),
     Preview(vault::PreviewTarget),
 }
 pub(crate) fn direction(a: &Value) -> Result<bool, &'static str> {
@@ -176,6 +201,7 @@ pub(crate) fn inspect(
     a: &Value,
     owner: String,
     entries: Vec<Point<'_>>,
+    local: Option<&in_place::Local>,
     cx: &App,
 ) -> Result<Action, &'static str> {
     let total = entries.len();
@@ -207,12 +233,31 @@ pub(crate) fn inspect(
         return Err("Navigation changed. Read desktop_navigation again.");
     }
     if name == "desktop_travel" {
-        if d.jump_busy(cx) || d.mcp_dialog_open() || d.file_host.is_some() || cx.has_active_drag() {
+        if action_blocked(d, cx) {
             return Err("Finish current operation before navigating");
         }
         let i = a["index"].as_u64().ok_or("Specify index")? as usize;
         if !entries.get(i).is_some_and(|p| a["path"] == p.path) {
             return Err("Check index and path");
+        }
+        if let Some(flag) = a.get("inPlace") {
+            if !flag.is_boolean() {
+                return Err("Expected boolean inPlace");
+            }
+            if flag == true {
+                if ["preview", "forget", "reviewed"]
+                    .iter()
+                    .any(|key| a.get(*key).is_some())
+                {
+                    return Err("Omit preview, forget and reviewed for inPlace");
+                }
+                if !local.is_some_and(|here| here.accepts(&entries[i])) {
+                    return Err("Choose an inPlaceAvailable entry in a background editor");
+                }
+            }
+        }
+        if let Some(action) = forget::Forget::parse(a, i)? {
+            return Ok(Action::Forget(action));
         }
         return match a.get("preview") {
             Some(Value::Bool(true)) => Ok(Action::Preview(entries[i].preview())),
@@ -228,6 +273,7 @@ pub(crate) fn inspect(
     let records=entries.iter().enumerate().skip(offset).take(limit).map(|(index,p)|{
         let line=previews.line(p,cx);
         json!({"index":index,"path":p.path,"linked":p.linked.is_some(),"reading":p.view.and_then(|v|v.reading),
+        "inPlaceAvailable":local.is_some_and(|here| here.accepts(p)),
         "savedByte":p.offset(),"line":line.as_ref().map(|v|v.line),
         "columnUtf16":line.as_ref().map(|v|v.column_utf16),
         "character":line.as_ref().map(|v|v.character),"snippet":line.map(|v|v.snippet)})
@@ -271,7 +317,10 @@ impl Desk {
             VisitMenu::source(self, pane, back).ok_or("No navigation for this pane")?;
         let entries = stack.iter().rev().map(Point::from_visit).collect();
         let identity = format!(
-            "{owner:?}/{side}/{:?}/{:?}/{:?}/{:?}",
+            "{:p}/{:p}/{:?}/{side}/{:?}/{:?}/{:?}/{:?}",
+            owner.vault.as_ptr(),
+            owner.group.as_ptr(),
+            owner.editor,
             self.grid.group_order(),
             self.selected_link(false).map(|l| l.visit_id),
             self.active_tree_path(),
@@ -281,9 +330,27 @@ impl Desk {
                 &p.state.empty_tabs
             ))
         );
-        match inspect(self, name, a, identity, entries, cx)? {
+        let identity = format!(
+            "{identity}/{:?}",
+            self.pane_link(pane).map(|link| link.visit_id)
+        );
+        let local = if name == "desktop_navigation" || a["inPlace"] == true {
+            in_place::Local::capture(self, pane, cx)
+        } else {
+            None
+        };
+        match inspect(self, name, a, identity, entries, local.as_ref(), cx)? {
             Action::Read(v) => Ok(v),
             Action::Preview(target) => self.preview_visit(target, None, w, cx),
+            Action::Forget(action) => {
+                let menu = VisitMenu {
+                    pane,
+                    owner,
+                    back,
+                    entries: stack.to_vec(),
+                };
+                menu.forget(action, self, cx)
+            }
             Action::Go(distance) => {
                 let menu = VisitMenu {
                     pane,
@@ -291,6 +358,9 @@ impl Desk {
                     back,
                     entries: stack.to_vec(),
                 };
+                if a["inPlace"] == true {
+                    return Ok(menu.in_place(self, distance, cx)?.reply());
+                }
                 Ok(menu.choose(self, distance, w, cx).reply())
             }
         }

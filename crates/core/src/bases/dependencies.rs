@@ -4,11 +4,13 @@ use std::collections::BTreeSet;
 
 type References = BTreeSet<(String, String)>;
 
-fn expression(src: &str, place: &str, out: &mut References) -> Result<()> {
+fn expression(src: &str, place: &str, out: &mut Review) -> Result<()> {
     let tokens = expr::Parser::tokens(src)?;
     let mut dynamic = false;
     for (i, &token) in tokens.iter().enumerate() {
-        if matches!(token, "link" | "file" | "hasLink") && tokens.get(i + 1) == Some(&"(") {
+        if matches!(token, "link" | "file" | "hasLink" | "linksTo" | "image")
+            && tokens.get(i + 1) == Some(&"(")
+        {
             let arg = &tokens[i + 2..];
             let literal = matches!(arg, [s, ","|")",..] if s.starts_with(['\'','"']));
             // A nested link() is checked when the loop reaches its own token.
@@ -21,25 +23,39 @@ fn expression(src: &str, place: &str, out: &mut References) -> Result<()> {
                 dynamic = true;
             }
         }
+        if token == "inFolder"
+            && tokens.get(i + 1) == Some(&"(")
+            && !matches!(&tokens[i+2..], [s, ")", ..] if s.starts_with(['\'', '"']))
+        {
+            dynamic = true;
+        }
         if !token.starts_with(['\'', '"']) {
             continue;
         }
         let text = expr::string(token)?;
         let before = &tokens[..i];
         let after = &tokens[i + 1..];
+        if (before.ends_with(&["inFolder", "("]) && after.starts_with(&[")"]))
+            || matches!(before, [.., "file", ".", "folder", "==" | "!="])
+            || matches!(after, ["==" | "!=", "file", ".", "folder", ..])
+        {
+            out.folders.insert((place.into(), text.clone()));
+        }
         let property = |s: &str| matches!(s, "path" | "name" | "basename");
         let argument = matches!(
             before,
-            [.., "hasLink" | "link" | "file", "("] | [.., "links", ".", "contains", "("]
+            [.., "hasLink" | "linksTo" | "link" | "file" | "image", "("]
+                | [.., "links", ".", "contains", "("]
         ) && matches!(after, ["," | ")", ..]);
         let direct = argument
             || matches!(before,[..,"file",".",key,"=="|"!="] if property(key))
             || matches!(after,["=="|"!=","file",".",key,..] if property(key));
         if direct && !text.starts_with("[[") {
-            out.insert((place.into(), text.clone()));
+            out.references.insert((place.into(), text.clone()));
         }
         for (_, _, raw) in crate::graph::visible_links(&text, &text) {
-            out.insert((place.into(), crate::references::address(raw).into()));
+            out.references
+                .insert((place.into(), crate::references::address(raw).into()));
         }
     }
     if dynamic {
@@ -51,6 +67,7 @@ fn expression(src: &str, place: &str, out: &mut References) -> Result<()> {
 #[derive(Default)]
 pub(crate) struct Review {
     pub references: References,
+    pub folders: References,
     pub incomplete: BTreeSet<String>,
 }
 
@@ -60,7 +77,7 @@ impl Review {
             match v {
                 Value::Null => return,
                 Value::String(s) => {
-                    if expression(s, place, &mut self.references).is_ok() {
+                    if expression(s, place, self).is_ok() {
                         return;
                     }
                 }
@@ -86,6 +103,13 @@ impl Review {
 impl Vault {
     pub(crate) fn base_references(&self, path: &str) -> Result<Review> {
         let source = self.read_definition(path)?;
+        Self::base_references_in(&source)
+    }
+
+    pub(crate) fn base_references_in(source: &str) -> Result<Review> {
+        if source.len() > 1_048_576 {
+            return Err("Описание базы больше 1 МиБ".into());
+        }
         let def: Definition = rename::parse(source.trim_start_matches('\u{feff}'))?;
         let mut out = Review::default();
         out.filter(&def.filters, "Общий фильтр", 0);
@@ -93,7 +117,7 @@ impl Vault {
             let place = format!("Формула «{}»", name.chars().take(80).collect::<String>());
             if !value
                 .as_str()
-                .is_some_and(|s| expression(s, &place, &mut out.references).is_ok())
+                .is_some_and(|s| expression(s, &place, &mut out).is_ok())
             {
                 out.incomplete.insert(place);
             }
@@ -102,7 +126,7 @@ impl Vault {
             let place = format!("Сводка «{}»", name.chars().take(80).collect::<String>());
             if !value
                 .as_str()
-                .is_some_and(|s| expression(s, &place, &mut out.references).is_ok())
+                .is_some_and(|s| expression(s, &place, &mut out).is_ok())
             {
                 out.incomplete.insert(place);
             }

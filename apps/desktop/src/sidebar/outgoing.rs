@@ -4,7 +4,8 @@ use ropey::extra::esoterica::ropes_are_instances;
 
 impl Desk {
     pub(crate) fn link_details(&mut self, i: usize, offset: Option<usize>, cx: &App) {
-        if self.sidebar.links.folded || !self.valid_outgoing(cx)
+        if self.sidebar.links.folded
+            || !self.valid_outgoing(cx)
             || !self
                 .sidebar
                 .links
@@ -36,11 +37,20 @@ impl Desk {
         }
         let target = &row.target;
         let status = if let Some(path) = self.v.missing_note_path(&source.n.path, target) {
-            format!("{} · {path}", self.appearance.language.text("Создать при переходе", "Create on open"))
+            format!(
+                "{} · {path}",
+                self.appearance
+                    .language
+                    .text("Создать при переходе", "Create on open")
+            )
         } else {
-            let paths = self.v.link_targets(&source.n.path, target);
+            let paths = self.v.navigation_paths(&source.n.path, target);
             if paths.len() > 1 {
-                format!("{} {} · {target}", self.appearance.language.text("Выбор из", "Choose from"), paths.len())
+                format!(
+                    "{} {} · {target}",
+                    self.appearance.language.text("Выбор из", "Choose from"),
+                    paths.len()
+                )
             } else {
                 target.clone()
             }
@@ -57,18 +67,25 @@ impl Desk {
             header = header.child(Input::new(q));
         }
         if !self.valid_outgoing(cx) {
-            return (header, right.child(lang.text("Обновление…", "Updating…")), links.scroll.clone());
+            return (
+                header,
+                right.child(lang.text("Обновление…", "Updating…")),
+                links.scroll.clone(),
+            );
         }
         let stamp = links.stamp.clone();
         let folded = links.folded;
-        header = header.child(self.outgoing_heading(links.filtered.len(), folded)
-            .on_click(cx.listener(move |d, _, _, cx| {
-                cx.stop_propagation();
-                if Arc::ptr_eq(&stamp, &d.sidebar.links.stamp) && d.outgoing_ready(cx) {
-                    d.fold_outgoing(!folded, cx);
-                }
-            })));
-        if !folded && let Some((text, rows)) = &self.sidebar.cache
+        header = header.child(
+            self.outgoing_heading(links.filtered.len(), folded)
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    cx.stop_propagation();
+                    if Arc::ptr_eq(&stamp, &d.sidebar.links.stamp) && d.outgoing_ready(cx) {
+                        d.fold_outgoing(!folded, cx);
+                    }
+                })),
+        );
+        if !folded
+            && let Some((text, rows)) = &self.sidebar.cache
             && let Some(source) = self.link_tab()
         {
             if links.filtered.is_empty() {
@@ -110,12 +127,17 @@ impl Desk {
                                 Cmd::LinkDetails(group, expanded.is_none().then_some(0)),
                                 cx,
                             ))
-                            .child(div().flex_1().min_w_0().child(self.outgoing_btn(
-                                10000 + i,
-                                label,
-                                Cmd::Link(source.n.path.clone(), row.target.clone()),
-                                cx,
-                            ))),
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    self.outgoing_btn(
+                                        10000 + i,
+                                        label,
+                                        Cmd::Link(source.n.path.clone(), row.target.clone()),
+                                        cx,
+                                    )
+                                    .map(|btn| self.main_link_menu(btn, group, None, row, cx)),
+                                ),
+                            ),
                         (group, None),
                         &links.scroll,
                         self,
@@ -158,17 +180,24 @@ impl Desk {
                                 hit.matched.replace('\n', " "),
                                 hit.after.trim_end()
                             );
-                            right = right.child(links.cursor.row(
-                                div().text_xs().pl_2().child(self.outgoing_btn(
-                                    161120 + j - offset,
-                                    snippet,
-                                    Cmd::LinkSource(source.n.path.clone(), Arc::new(hit)),
-                                    cx,
-                                )),
-                                (group, Some(j)),
-                                &links.scroll,
-                                self,
-                            ));
+                            right = right.child(
+                                links.cursor.row(
+                                    div().text_xs().pl_2().child(
+                                        self.outgoing_btn(
+                                            161120 + j - offset,
+                                            snippet,
+                                            Cmd::LinkSource(source.n.path.clone(), Arc::new(hit)),
+                                            cx,
+                                        )
+                                        .map(|btn| {
+                                            self.main_link_menu(btn, group, Some(j), row, cx)
+                                        }),
+                                    ),
+                                    (group, Some(j)),
+                                    &links.scroll,
+                                    self,
+                                ),
+                            );
                         }
                     }
                     if end < row.count {
@@ -193,13 +222,12 @@ impl Desk {
 
         if links.query.is_empty() {
             if links.saved {
-                right = right.child(self.suggestions_view(cx));
+                right = right.child(self.suggestions_view(&links.scroll, cx));
             } else {
-                right = right.child(
-                    div()
-                        .text_xs()
-                        .child(lang.text("Сохраните заметку для поиска упоминаний без ссылок", "Save the note to find unlinked mentions")),
-                );
+                right = right.child(div().text_xs().child(lang.text(
+                    "Сохраните заметку для поиска упоминаний без ссылок",
+                    "Save the note to find unlinked mentions",
+                )));
             }
         }
         (header, right, links.scroll.clone())
@@ -331,8 +359,16 @@ impl Desk {
         if tab.n.path != source.path || tab.n.text != *text {
             return None;
         }
-        link_cursor::snapshot(&source.path, &tab.n.rev, &panel.query, self.sidebar.page, PAGE,
-            self.sidebar.details.as_ref().map(|(i,j,_)| (*i,*j)), &panel.cursor, &panel.scroll)
+        link_cursor::snapshot(
+            &source.path,
+            &tab.n.rev,
+            &panel.query,
+            self.sidebar.page,
+            PAGE,
+            self.sidebar.details.as_ref().map(|(i, j, _)| (*i, *j)),
+            &panel.cursor,
+            &panel.scroll,
+        )
     }
 
     fn install_outgoing(
@@ -355,14 +391,24 @@ impl Desk {
         }
         self.sidebar.links.saved = t.n.text == text;
         self.sidebar.cache = Some((text, rows));
-        self.sidebar.filter_outgoing(self.sidebar.links.query.clone());
-        let Some(saved) = self.sidebar.saved.outgoing_position.take() else { return };
+        self.sidebar
+            .filter_outgoing(self.sidebar.links.query.clone());
+        let Some(saved) = self.sidebar.saved.outgoing_position.take() else {
+            return;
+        };
         let panel = &self.sidebar.links;
         if panel.saved
             && let Some(source) = &panel.source
             && let Some((_, rows)) = &self.sidebar.cache
-            && let Some(step) = link_cursor::restore(&saved, &source.path, &source.revision,
-                &panel.query, rows, panel.filtered.iter().copied(), true)
+            && let Some(step) = link_cursor::restore(
+                &saved,
+                &source.path,
+                &source.revision,
+                &panel.query,
+                rows,
+                panel.filtered.iter().copied(),
+                true,
+            )
         {
             self.sidebar.page = step.start;
             if let Some((i, offset)) = step.expanded {
@@ -372,6 +418,27 @@ impl Desk {
             panel.cursor.resume(&saved, panel.folded, &panel.scroll);
         }
     }
+    pub(super) fn restore_main_suggestions(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar.saved.suggestion_position.is_none()
+            || self.sidebar.suggestions.is_some()
+            || !self.sidebar.links.query.is_empty()
+            || !self.sidebar.links.saved
+            || !self.valid_outgoing(cx)
+        {
+            return;
+        }
+        let Some((t, editor)) = self.outgoing_source() else {
+            return;
+        };
+        if t.e.read(cx).is_composing() || editor.read(cx).is_composing() {
+            return;
+        }
+        let saved = self.sidebar.saved.suggestion_position.take().unwrap();
+        self.sidebar.suggestions = self
+            .link_tab()
+            .and_then(|t| self.restore_suggestions(t, None, saved, cx));
+    }
+
     pub(super) fn sync_outgoing(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some((t, editor)) = self.outgoing_source() else {
             if self.sidebar.links.source.is_some() {
@@ -422,8 +489,16 @@ impl Desk {
             token: Arc::new(()),
             _watch: cx.observe(&editor, |_, _, cx| cx.notify()),
         };
+        let keep = t.e == editor
+            && self
+                .sidebar
+                .suggestions
+                .as_ref()
+                .is_some_and(|p| p.valid_buffer(self, t, cx));
         self.sidebar.cache = None;
-        self.sidebar.suggestions = None;
+        if !keep {
+            self.sidebar.suggestions = None;
+        }
         self.sidebar.reset_outgoing();
         let panel = &mut self.sidebar.links;
         panel.saved = false;
@@ -435,7 +510,11 @@ impl Desk {
             panel.query = query.trim().to_lowercase();
             let input = cx.new(|cx| {
                 InputState::new(w, cx)
-                    .placeholder(self.appearance.language.text("Найти ссылку или подпись", "Find a link or label"))
+                    .placeholder(
+                        self.appearance
+                            .language
+                            .text("Найти ссылку или подпись", "Find a link or label"),
+                    )
                     .default_value(query)
             });
             cx.subscribe(
@@ -522,7 +601,11 @@ impl Desk {
     }
 
     pub(crate) fn outgoing_page(&mut self, page: usize, cx: &App) {
-        if !self.sidebar.links.folded && self.valid_outgoing(cx) && page % PAGE == 0 && page < self.sidebar.links.filtered.len() {
+        if !self.sidebar.links.folded
+            && self.valid_outgoing(cx)
+            && page.is_multiple_of(PAGE)
+            && page < self.sidebar.links.filtered.len()
+        {
             self.sidebar.reset_outgoing();
             self.sidebar.page = page;
         }
@@ -533,13 +616,101 @@ impl Desk {
         label: String,
         cmd: Cmd,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let guard = Guard {
             stamp: self.sidebar.links.stamp.clone(),
             suggestions: self.sidebar.suggestions.as_ref().map(|p| p.stamp()),
         };
         self.button(id, label, cmd, None, Some(guard), cx)
     }
+    fn main_link_menu(
+        &self,
+        button: Stateful<Div>,
+        group: usize,
+        at: Option<usize>,
+        row: &vault::Outgoing,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let desk = cx.weak_entity();
+        let guard = Guard {
+            stamp: self.sidebar.links.stamp.clone(),
+            suggestions: self.sidebar.suggestions.as_ref().map(|p| p.stamp()),
+        };
+        let page = self.sidebar.page;
+        let Some(source) = self.link_tab() else {
+            return button.into_any_element();
+        };
+        let origin = (desk.clone(), source.n.path.clone());
+        link_menu::menu(
+            button,
+            self.appearance.language,
+            row,
+            origin,
+            at.is_some(),
+            move |action, w, cx| {
+                let _ = desk.update(cx, |d, cx| {
+                    use link_menu::Action;
+                    let links = &d.sidebar.links;
+                    if !d.outgoing_ready(cx)
+                        || d.mcp_dialog_open()
+                        || cx.has_active_drag()
+                        || !Arc::ptr_eq(&guard.stamp, &links.stamp)
+                        || links.folded
+                        || page != d.sidebar.page
+                        || !links
+                            .filtered
+                            .iter()
+                            .skip(page)
+                            .take(PAGE)
+                            .any(|&i| i == group)
+                        || at.is_some_and(|j| {
+                            !d.sidebar.details.as_ref().is_some_and(|(i, first, _)| {
+                                *i == group && (*first..*first + link_cursor::EXCERPTS).contains(&j)
+                            })
+                        })
+                    {
+                        return;
+                    }
+                    let Some((t, editor)) = d.outgoing_source() else {
+                        return;
+                    };
+                    if editor.read(cx).is_composing() {
+                        return;
+                    }
+                    let Some((text, rows)) = &d.sidebar.cache else {
+                        return;
+                    };
+                    let Some(link) = rows.get(group) else { return };
+                    match action {
+                        Action::Follow(mode) => {
+                            d.action(mode.command(t.n.path.clone(), link.target.clone()), w, cx)
+                        }
+                        Action::Source(duplicate) => {
+                            let Some(hit) = at.and_then(|j| link.location(text, j)) else {
+                                return;
+                            };
+                            d.outgoing_click(
+                                &guard,
+                                Cmd::LinkSource(t.n.path.clone(), Arc::new(hit)),
+                                Modifiers {
+                                    control: duplicate,
+                                    ..Default::default()
+                                },
+                                w,
+                                cx,
+                            );
+                        }
+                        Action::Copy(part) => {
+                            if link_menu::copy(link, text, at, part, cx).is_some() {
+                                d.search_panel.match_copy = None;
+                            }
+                        }
+                    }
+                });
+            },
+        )
+    }
+
     fn outgoing_ready(&self, cx: &App) -> bool {
         self.valid_outgoing(cx)
             && !self.jump_busy(cx)
@@ -670,6 +841,34 @@ impl Desk {
             return true;
         }
         let empty = input.read(cx).value().is_empty();
+        if empty
+            && self.sidebar.links.saved
+            && let Some(p) = self.sidebar.suggestions.as_ref()
+            && let Some(cmd) = p.key_command(e)
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            if !cx.has_active_drag() {
+                let guard = Guard {
+                    stamp: self.sidebar.links.stamp.clone(),
+                    suggestions: Some(p.stamp()),
+                };
+                self.sidebar.links.enter = None;
+                self.outgoing_click(&guard, cmd, e.keystroke.modifiers, w, cx);
+            }
+            return true;
+        }
+        if empty
+            && self
+                .sidebar
+                .suggestions
+                .as_ref()
+                .is_some_and(|p| p.reserves_key(e))
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
         if let Some(fold) = link_cursor::fold_key(e, empty, self.sidebar.links.folded) {
             w.prevent_default();
             cx.stop_propagation();
@@ -781,11 +980,19 @@ impl Desk {
             paged: true,
             expanded: self.sidebar.details.as_ref().map(|(i, j, _)| (*i, *j)),
             cursor: Some(&links.cursor),
-            data: Data::Links(text, rows, &links.filtered, links.folded,
-                crate::tree_style::Style::new(self).describe_heading()),
+            data: Data::Links(
+                text,
+                rows,
+                &links.filtered,
+                links.folded,
+                crate::tree_style::Style::new(self).describe_heading(),
+            ),
         };
-        match session.dispatch(panel, self.appearance.language, name, a, w, cx)? {
+        match session.dispatch(panel, self, name, a, w, cx)? {
             Effect::Done(reply) => {
+                if name == "desktop_reference_control" && a["operation"] == "copyResult" {
+                    self.search_panel.match_copy = None;
+                }
                 if a["operation"] == "filter" {
                     self.sidebar
                         .filter_outgoing(a["query"].as_str().unwrap_or("").trim().to_lowercase());
@@ -797,15 +1004,7 @@ impl Desk {
             Effect::Pin(_) => self.toggle_panel_pin(RightTab::Outgoing),
             Effect::Page(start) => self.outgoing_page(start, cx),
             Effect::Details(i, start) => self.link_details(i, start, cx),
-            Effect::Link(target, beside) => self.action(
-                if beside {
-                    Cmd::LinkBeside(path, target)
-                } else {
-                    Cmd::Link(path, target)
-                },
-                w,
-                cx,
-            ),
+            Effect::Link(target, opening) => self.action(opening.command(path, target), w, cx),
             Effect::Hit(hit, true) => {
                 let range = hit.selection_in(text).ok_or(WAIT)?;
                 self.duplicate_range(

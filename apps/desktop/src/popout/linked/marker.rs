@@ -12,6 +12,43 @@ pub(crate) struct Visit {
     action: NoteAction,
 }
 
+impl Tab {
+    pub(crate) fn reference_target(
+        &self,
+        selected: std::ops::Range<usize>,
+        previous: Option<usize>,
+        cx: &App,
+    ) -> vault::Result<(std::ops::Range<usize>, Option<usize>)> {
+        let mut back = None;
+        let mut forward = None;
+        let mut boundary = None;
+        self.each_inline_span(cx, |_, span, style| {
+            let vault::LiveStyle::Footnote { body, .. } = style else {
+                return;
+            };
+            if selected.start >= body.start
+                && selected.end <= body.end
+                && (back.is_none() || previous == Some(span.start))
+            {
+                back = Some(span.clone());
+            }
+            if span.contains(&selected.start) && selected.end <= span.end {
+                forward = Some((span.start, body.clone()));
+            } else if selected.is_empty() && span.end == selected.start {
+                boundary = Some((span.start, body.clone()));
+            }
+        })
+        .map_err(|_| "Дождитесь обновления разметки сносок")?;
+        if let Some(range) = back {
+            Ok((range, None))
+        } else if let Some((at, body)) = forward.or(boundary) {
+            Ok((body, Some(at)))
+        } else {
+            Err("Поместите курсор на ссылку или в текст сноски".into())
+        }
+    }
+}
+
 impl Linked {
     pub(crate) fn hover_destination(&self, ev: &MouseMoveEvent, cx: &App) -> Option<String> {
         let mirror = self.mirror.borrow();
@@ -29,6 +66,7 @@ impl Linked {
         &self,
         tab: &Tab,
         editor: &Entity<EditorState>,
+        focus: bool,
         w: &mut Window,
         cx: &mut App,
     ) -> vault::Result<String> {
@@ -45,35 +83,11 @@ impl Linked {
             .borrow()
             .as_ref()
             .and_then(|m| m.last_reference.get());
-        let mut back = None;
-        let mut forward = None;
-        let mut boundary = None;
-        tab.each_inline_span(cx, |_, span, style| {
-            let vault::LiveStyle::Footnote { body, .. } = style else {
-                return;
-            };
-            if selected.start >= body.start
-                && selected.end <= body.end
-                && (back.is_none() || previous == Some(span.start))
-            {
-                back = Some(span.clone());
-            }
-            if span.contains(&selected.start) && selected.end <= span.end {
-                forward = Some((span.start, body.clone()));
-            } else if selected.is_empty() && span.end == selected.start {
-                boundary = Some((span.start, body.clone()));
-            }
-        })
-        .map_err(|_| "Дождитесь обновления разметки сносок")?;
-        let target = if let Some(range) = back {
-            range
-        } else if let Some((at, body)) = forward.or(boundary) {
+        let (target, marker) = tab.reference_target(selected, previous, cx)?;
+        if let Some(at) = marker {
             self.remember_reference(at);
-            body
-        } else {
-            return Err("Поместите курсор на ссылку или в текст сноски".into());
-        };
-        reveal(editor, target, w, cx);
+        }
+        reveal(editor, target, focus, w, cx);
         Ok(String::new())
     }
 
@@ -84,12 +98,18 @@ impl Linked {
     pub(crate) fn marker_visit(&self, d: &Desk, action: NoteAction, cx: &App) -> Option<Visit> {
         let tab = d.link_source(self.source)?;
         let editor = self.editor()?;
+        let action = match action {
+            NoteAction::MirrorImage(path, None) if d.v.is_board(&path) => {
+                NoteAction::MirrorCanvas(path, None, live_media::CanvasAction::Preview)
+            }
+            other => other,
+        };
         let visit = Visit {
             editor: editor.entity_id(),
             source: editor.read(cx).committed_text().clone(),
             path: tab.n.path.clone(),
             revision: tab.n.rev.clone(),
-            live: d.workspace.live,
+            live: d.note_live(tab),
             action,
         };
         visit.current(d, self, cx)?;
@@ -102,7 +122,7 @@ impl Linked {
         let mirror = self.mirror.borrow();
         let Some(m) = mirror.as_ref() else { return };
         m.marker_press.take();
-        if !d.workspace.live {
+        if !d.live_for(self.source) {
             return;
         }
         let action = match m.styles.marker_at(m.editor.read(cx), ev) {
@@ -132,26 +152,35 @@ impl Linked {
 fn reveal(
     editor: &Entity<EditorState>,
     range: std::ops::Range<usize>,
+    focus: bool,
     w: &mut Window,
     cx: &mut App,
 ) {
     editor.update(cx, |state, cx| {
         groups::reveal_selections(state, std::iter::once(&range), cx);
         state.set_selected_range(range, cx);
-        state.focus(w, cx);
+        if focus {
+            state.focus(w, cx);
+        }
     });
     w.refresh();
 }
 
 impl Visit {
     fn current(&self, d: &Desk, link: &Linked, cx: &App) -> Option<Entity<EditorState>> {
-        let navigation = matches!(&self.action, NoteAction::Command(Cmd::Link(..) | Cmd::LinkBeside(..) | Cmd::WindowLink(..)));
+        let navigation = matches!(
+            &self.action,
+            NoteAction::Command(
+                Cmd::Link(..) | Cmd::SplitLink(..) | Cmd::LinkBeside(..) | Cmd::WindowLink(..)
+            )
+        );
         if d.jump_busy(cx)
             || d.mcp_dialog_open()
             || cx.has_active_drag()
-            || (!navigation && (self.live != d.workspace.live
-                || link.inline_preview(cx) != Some(self.live)
-                || (!self.live && !matches!(&self.action, NoteAction::EditorJump(None, _)))))
+            || (!navigation
+                && (self.live != d.live_for(link.source)
+                    || link.inline_preview(cx) != Some(self.live)
+                    || (!self.live && !matches!(&self.action, NoteAction::EditorJump(None, _)))))
         {
             return None;
         }
@@ -168,12 +197,23 @@ impl Visit {
             return (d.zoom.is_none() && d.picker.is_none()).then_some(editor);
         }
         match &self.action {
-            NoteAction::MirrorImage(image, marker)
-                if d.zoom.is_none() && d.v.local_media(image) == Some(vault::LocalMedia::Picture)
+            NoteAction::MirrorCanvas(file, marker, action)
+                if d.zoom.is_none()
+                    && d.workspace.canvas
+                    && d.v.is_board(file)
+                    && (!matches!(action, live_media::CanvasAction::Preview)
+                        || d.workspace.page_preview)
                     && !d.v.changed(&path, &self.revision)
-                    && tab.surface().pictures_for(&editor, cx).ok()?.iter().any(|(_, at, file)| {
-                        file == image && marker.is_none_or(|wanted| wanted == *at)
-                    }) => {}
+                    && tab.surface().pictures_for(&editor, cx).ok()?.iter().any(
+                        |(_, at, p)| p == file && marker.is_none_or(|wanted| wanted == *at),
+                    ) => {}
+            NoteAction::MirrorImage(image, marker)
+                if d.zoom.is_none()
+                    && d.v.local_media(image) == Some(vault::LocalMedia::Picture)
+                    && !d.v.changed(&path, &self.revision)
+                    && tab.surface().pictures_for(&editor, cx).ok()?.iter().any(
+                        |(_, at, file)| file == image && marker.is_none_or(|wanted| wanted == *at),
+                    ) => {}
             NoteAction::Command(Cmd::SearchTag(..)) if d.workspace.search_enabled => {}
             NoteAction::EditorJump(at, range)
                 if self.source.try_slice(range.clone()).is_ok()
@@ -205,8 +245,26 @@ impl Desk {
             return false;
         }
         match visit.action {
+            NoteAction::MirrorCanvas(path, marker, action) => {
+                if let Some(at) = marker
+                    && let Some(editor) = link.editor()
+                {
+                    live::video::reveal_embed(at, &editor, cx);
+                }
+                match action {
+                    live_media::CanvasAction::Preview => {
+                        return self
+                            .preview_visit(vault::PreviewTarget::File(path, None), None, w, cx)
+                            .is_ok();
+                    }
+                    live_media::CanvasAction::Open => self.action(Cmd::Open(path), w, cx),
+                    live_media::CanvasAction::Reveal => {}
+                }
+            }
             NoteAction::MirrorImage(path, marker) => {
-                if let Some(at) = marker && let Some(editor) = link.editor() {
+                if let Some(at) = marker
+                    && let Some(editor) = link.editor()
+                {
                     live::video::reveal_embed(at, &editor, cx);
                 }
                 self.dismiss_hover(cx);
@@ -236,12 +294,12 @@ impl Popout {
         visit: Visit,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(slot) = self.blank.active else {
-            return;
+            return false;
         };
         if !self.can_transfer(cx) || self.search.input.read(cx).is_composing() {
-            return;
+            return false;
         }
         let h = w.window_handle();
         let Ok(Some(editor)) = self.desk.read_with(cx, |d, cx| {
@@ -257,11 +315,34 @@ impl Popout {
             }
             Some(editor)
         }) else {
-            return;
+            return false;
         };
         match visit.action {
             NoteAction::Command(Cmd::SearchTag(tag, toggle)) => {
                 self.search_tag(&tag, toggle, w, cx)
+            }
+            NoteAction::MirrorCanvas(path, marker, action) => {
+                if let Some(at) = marker {
+                    live::video::reveal_embed(at, &editor, cx);
+                }
+                match action {
+                    live_media::CanvasAction::Preview => {
+                        return self
+                            .desk
+                            .update(cx, |d, cx| {
+                                d.preview_visit(
+                                    vault::PreviewTarget::File(path, None),
+                                    Some(h),
+                                    w,
+                                    cx,
+                                )
+                                .is_ok()
+                            })
+                            .unwrap_or(false);
+                    }
+                    live_media::CanvasAction::Open => self.route_link(Cmd::Open(path), w, cx),
+                    live_media::CanvasAction::Reveal => {}
+                }
             }
             NoteAction::MirrorImage(path, marker) => {
                 if let Some(at) = marker {
@@ -273,10 +354,11 @@ impl Popout {
             NoteAction::Command(cmd) => self.route_link(cmd, w, cx),
             NoteAction::EditorJump(_, range) => {
                 self.remember_current(w, cx);
-                reveal(&editor, range, w, cx);
+                reveal(&editor, range, true, w, cx);
             }
-            _ => return,
+            _ => return false,
         }
         cx.notify();
+        true
     }
 }

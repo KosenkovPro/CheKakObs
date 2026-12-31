@@ -13,6 +13,7 @@ macro_rules! catalog_mut {
 mod batch;
 mod menu;
 mod navigation;
+mod position;
 mod windows;
 use crate::sidebar::link_cursor;
 fn next_epoch() -> u64 {
@@ -48,7 +49,9 @@ pub(crate) struct CatalogPanel {
     data: Option<vault::Result<Arc<Catalog>>>,
     force: bool,
     pub(crate) by_count: bool,
+    pub(crate) reverse: bool,
     pub(crate) initial_query: String,
+    pub(crate) parked: Option<vault::CatalogPosition>,
     indices: Vec<usize>,
     mismatches: usize,
     unused: Vec<String>,
@@ -87,7 +90,12 @@ impl CatalogPanel {
         }
     }
 
-    pub(crate) fn new_type(&self, v: &Arc<Vault>, workspace: &vault::Workspace, name: &str) -> Option<Format> {
+    pub(crate) fn new_type(
+        &self,
+        v: &Arc<Vault>,
+        workspace: &vault::Workspace,
+        name: &str,
+    ) -> Option<Format> {
         workspace.new_property_type(name).or_else(|| {
             let keys = &self.names(v)?.keys;
             let folded = name.to_lowercase();
@@ -136,9 +144,18 @@ impl CatalogPanel {
             let item = self.data.as_ref()?.as_ref().ok()?.keys.get(i)?;
             Some((item.folded.clone(), item.files.get(start)?.clone(), start))
         });
+        if data.is_err() {
+            self.parked = self.snapshot_position();
+        }
         self.epoch = next_epoch();
         self.data = Some(data);
         self.filter(workspace, cx);
+        if matches!(self.data, Some(Ok(_)))
+            && let Some(position) = self.parked.take()
+        {
+            self.restore_position(position);
+            return;
+        }
         self.page = old_page.min(self.indices.len().saturating_sub(1) / PAGE * PAGE);
         if let (Some((name, path, old)), Some(Ok(data))) = (anchor, &self.data)
             && let Some(rank) = self
@@ -159,13 +176,19 @@ impl CatalogPanel {
             self.restore_choice(anchor);
         }
     }
-    fn resort(&mut self, by_count: bool, workspace: &vault::Workspace, cx: &App) {
-        if by_count == self.by_count {
+    pub(crate) fn resort(
+        &mut self,
+        (by_count, reverse): (bool, bool),
+        workspace: &vault::Workspace,
+        cx: &App,
+    ) {
+        if (by_count, reverse) == (self.by_count, self.reverse) {
             return;
         }
         let anchor = self.anchor();
         let open = self.expanded;
         self.by_count = by_count;
+        self.reverse = reverse;
         self.filter(workspace, cx);
         if let Some(anchor) = anchor {
             self.restore_choice(anchor);
@@ -197,7 +220,7 @@ impl CatalogPanel {
             .input
             .as_ref()
             .map(|q| q.read(cx).value().trim().to_lowercase())
-            .unwrap_or_default();
+            .unwrap_or_else(|| self.initial_query.trim().to_lowercase());
         self.unused.extend(
             workspace
                 .property_types
@@ -219,26 +242,55 @@ impl CatalogPanel {
                 .map(|(i, _)| i),
         );
         if self.by_count {
-            self.indices
-                .sort_by_key(|&i| std::cmp::Reverse(data.keys[i].files.len()));
+            self.indices.sort_by(|&a, &b| {
+                let order = data.keys[a].files.len().cmp(&data.keys[b].files.len());
+                if self.reverse { order } else { order.reverse() }
+            });
+        } else if self.reverse {
+            self.indices.reverse();
+            self.unused.reverse();
         }
         self.count_mismatches(workspace);
     }
 }
 
 impl Desk {
-    pub(crate) fn import_property_types(&mut self, preview:&vault::properties::type_import::Preview, cx:&mut Context<Self>) -> vault::Result<()> {
-        if !self.workspace.properties || self.picker.is_some() || self.review.is_some() || self.move_progress.is_some()
-            || self.recovery_in_progress() || std::iter::once(&self.sidebar.catalog)
-                .chain(self.window_mentions.values().map(|r| &r.catalog)).any(|p|p.writing() || p.batch.is_some()) {
-            return Err(self.appearance.language.text("Включите свойства и завершите текущую операцию.","Enable properties and finish pending operations.").into());
+    pub(crate) fn import_property_types(
+        &mut self,
+        preview: &vault::properties::type_import::Preview,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if !self.workspace.properties
+            || self.picker.is_some()
+            || self.review.is_some()
+            || self.move_progress.is_some()
+            || self.recovery_in_progress()
+            || std::iter::once(&self.sidebar.catalog)
+                .chain(self.window_mentions.values().map(|r| &r.catalog))
+                .any(|p| p.writing() || p.batch.is_some())
+        {
+            return Err(self
+                .appearance
+                .language
+                .text(
+                    "Включите свойства и завершите текущую операцию.",
+                    "Enable properties and finish pending operations.",
+                )
+                .into());
         }
         let mut next = self.workspace.clone();
-        preview.apply(&mut next).map_err(|_|self.appearance.language.text("Повторите просмотр типов.","Review property types again.").to_owned())?;
-        self.v.save_workspace(&self.workspace,&next)?;
-        self.workspace=next;
-        for p in std::iter::once(&mut self.sidebar.catalog).chain(self.window_mentions.values_mut().map(|r| &mut r.catalog)){
-            p.filter(&self.workspace,cx);
+        preview.apply(&mut next).map_err(|_| {
+            self.appearance
+                .language
+                .text("Повторите просмотр типов.", "Review property types again.")
+                .to_owned()
+        })?;
+        self.v.save_workspace(&self.workspace, &next)?;
+        self.workspace = next;
+        for p in std::iter::once(&mut self.sidebar.catalog)
+            .chain(self.window_mentions.values_mut().map(|r| &mut r.catalog))
+        {
+            p.filter(&self.workspace, cx);
         }
         cx.refresh_windows();
         cx.notify();
@@ -297,7 +349,9 @@ impl Desk {
         {
             return;
         }
-        let Some(query) = vault::properties::search_query(name, None) else { return };
+        let Some(query) = vault::properties::search_query(name, None) else {
+            return;
+        };
         if self.has_window(w.window_handle()) {
             self.defer_catalog_action(w, Some(query), None, cx);
             return;
@@ -305,7 +359,12 @@ impl Desk {
         self.search_property_query(query, w, cx);
     }
 
-    pub(crate) fn search_property_query(&mut self, query: String, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn search_property_query(
+        &mut self,
+        query: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.workspace.search_enabled || self.q.read(cx).is_composing() {
             return;
         }
@@ -352,7 +411,8 @@ impl Desk {
         let empty = input.read(cx).value().is_empty();
         let direction = link_cursor::direction(e, empty);
         let modifiers = e.keystroke.modifiers;
-        let mismatch = e.keystroke.key == "f3" && !modifiers.alt && !modifiers.platform && !modifiers.control;
+        let mismatch =
+            e.keystroke.key == "f3" && !modifiers.alt && !modifiers.platform && !modifiers.control;
         let copy_name = e.keystroke.key == "c"
             && if cfg!(target_os = "macos") {
                 modifiers.platform && !modifiers.control
@@ -363,7 +423,8 @@ impl Desk {
             && !modifiers.shift
             && input.read(cx).selected_range().is_empty()
             && matches!(p.cursor.selected, Some((_, None)));
-        if !copy_name && !mismatch
+        if !copy_name
+            && !mismatch
             && direction.is_none()
             && !matches!(e.keystroke.key.as_str(), "enter" | "escape" | "f2")
         {
@@ -491,6 +552,7 @@ impl Desk {
         if !main && !other && panel.forms.borrow().strong_count() == 0 {
             panel.invalidate();
             panel.batch = None;
+            panel.parked = panel.snapshot_position();
             panel.data = None;
             panel.indices.clear();
             panel.cursor.select(None);
@@ -503,7 +565,11 @@ impl Desk {
         if panel.input.is_none() && (main || other) {
             let input = cx.new(|cx| {
                 InputState::new(w, cx)
-                    .placeholder(self.appearance.language.text("Найти свойство в хранилище", "Find property in vault"))
+                    .placeholder(
+                        self.appearance
+                            .language
+                            .text("Найти свойство в хранилище", "Find property in vault"),
+                    )
                     .default_value(std::mem::take(&mut panel.initial_query))
             });
             cx.subscribe(
@@ -562,9 +628,13 @@ impl Desk {
         // Cancel its worker before scheduling another vault-wide metadata check.
         if self.sidebar.catalog.token.is_some()
             && self.sidebar.catalog.forms.borrow().strong_count() == 0
-            && !(self.sidebar.catalog.active && self.sidebar_visible()
+            && !(self.sidebar.catalog.active
+                && self.sidebar_visible()
                 && self.inspector_shows(RightTab::Properties))
-            && !self.window_mentions.values().any(|r| r.shows(RightTab::Properties) && r.catalog.active)
+            && !self
+                .window_mentions
+                .values()
+                .any(|r| r.shows(RightTab::Properties) && r.catalog.active)
         {
             self.sidebar.catalog.invalidate();
             cx.notify();
@@ -612,7 +682,9 @@ impl Desk {
         let lang = self.appearance.language;
         if self.sidebar.catalog.writing() {
             return (
-                div().p_2().child(lang.text("Запись изменений…", "Saving changes…")),
+                div()
+                    .p_2()
+                    .child(lang.text("Запись изменений…", "Saving changes…")),
                 div(),
                 p.scroll.clone(),
             );
@@ -630,14 +702,13 @@ impl Desk {
         }
         let other_batch = self.sidebar.catalog.batch.is_some();
         if other_batch {
-            header = header.child(
-                div()
-                    .text_xs()
-                    .child(lang.text("Завершите массовое изменение свойств в другом окне", "Finish the bulk property change in the other window")),
-            );
+            header = header.child(div().text_xs().child(lang.text(
+                "Завершите массовое изменение свойств в другом окне",
+                "Finish the bulk property change in the other window",
+            )));
         }
         let mut controls = div().flex().items_center().gap_2().text_sm();
-        for (id, label, sort) in [
+        for (id, label, order) in [
             (
                 "catalog-order",
                 if p.by_count {
@@ -645,21 +716,39 @@ impl Desk {
                 } else {
                     lang.text("По имени", "By name")
                 },
-                true,
+                Some((!p.by_count, false)),
             ),
-            ("catalog-refresh", lang.text("Обновить", "Refresh"), false),
+            (
+                "catalog-direction",
+                if p.by_count == p.reverse {
+                    "↑"
+                } else {
+                    "↓"
+                },
+                Some((p.by_count, !p.reverse)),
+            ),
+            ("catalog-refresh", lang.text("Обновить", "Refresh"), None),
         ] {
             controls = controls.child(
                 div()
                     .id(id)
                     .role(Role::Button)
+                    .aria_label(if id == "catalog-direction" {
+                        if p.by_count == p.reverse {
+                            lang.text("Сортировать по убыванию", "Sort descending")
+                        } else {
+                            lang.text("Сортировать по возрастанию", "Sort ascending")
+                        }
+                    } else {
+                        label
+                    })
                     .cursor_pointer()
                     .text_color(self.accent())
                     .child(label)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         let p = catalog_mut!(s, owner, return);
-                        if sort {
-                            p.resort(!p.by_count, &s.workspace, cx);
+                        if let Some(order) = order {
+                            p.resort(order, &s.workspace, cx);
                         } else {
                             s.sidebar.catalog.force = true;
                             s.sidebar.catalog.invalidate();
@@ -673,12 +762,22 @@ impl Desk {
             && self.sidebar.catalog.watch.is_none()
             && !matches!(self.sidebar.catalog.data, Some(Err(_)))
         {
-            return (header, rows.child(lang.text("Обновление…", "Updating…")), scroll);
+            return (
+                header,
+                rows.child(lang.text("Обновление…", "Updating…")),
+                scroll,
+            );
         }
         let data = match &p.data {
             Some(Ok(data)) => data,
             Some(Err(e)) => return (header, rows.child(e.clone()), scroll),
-            None => return (header, rows.child(lang.text("Собираю свойства…", "Collecting properties…")), scroll),
+            None => {
+                return (
+                    header,
+                    rows.child(lang.text("Собираю свойства…", "Collecting properties…")),
+                    scroll,
+                );
+            }
         };
         let Some(token) = &p.token else {
             return (header, rows, scroll);
@@ -691,32 +790,70 @@ impl Desk {
             data.scanned
         )));
         if p.mismatches > 0 {
-            let tint=self.selected();
-            let mut line = div().flex().flex_wrap().items_center().gap_2().text_xs()
-                .child(format!("{} · {}",lang.text("Расхождения типов","Type mismatches"),p.mismatches));
+            let tint = self.selected();
+            let mut line = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .text_xs()
+                .child(format!(
+                    "{} · {}",
+                    lang.text("Расхождения типов", "Type mismatches"),
+                    p.mismatches
+                ));
             for (prev, label, key) in [
-                (true, lang.text("Предыдущее расхождение", "Previous mismatch"), "Shift+F3"),
-                (false, lang.text("Следующее расхождение", "Next mismatch"), "F3")
+                (
+                    true,
+                    lang.text("Предыдущее расхождение", "Previous mismatch"),
+                    "Shift+F3",
+                ),
+                (
+                    false,
+                    lang.text("Следующее расхождение", "Next mismatch"),
+                    "F3",
+                ),
             ] {
                 let stamp = Arc::downgrade(token);
                 let title = format!("{label} · {key}");
-                line = line.child(div().id(key).role(Role::Button).aria_label(title.clone())
-                    .tab_index(0).cursor_pointer().px_1().rounded_sm().text_color(self.accent())
-                    .hover(move |el| el.bg(tint))
-                    .tooltip(move |w,cx|gpui_component::tooltip::Tooltip::new(title.clone()).build(w,cx))
-                    .child(if prev {"↑"} else {"↓"})
-                    .on_click(cx.listener(move |s,_,w,cx|{
-                        if !s.sidebar.catalog.current(&stamp) { return; }
-                        let p = catalog_mut!(s,owner,return);
-                        if !p.current(&stamp) || p.input.as_ref().is_some_and(|q|q.read(cx).is_composing()) { return; }
-                        let Some(Ok(data))=p.data.clone() else { return };
-                        if p.jump_mismatch(&data,&s.workspace,prev) {
-                            if let Some(input)=&p.input {input.read(cx).focus_handle(cx).focus(w,cx);}
-                            cx.notify();
-                        }
-                    })));
+                line = line.child(
+                    div()
+                        .id(key)
+                        .role(Role::Button)
+                        .aria_label(title.clone())
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .px_1()
+                        .rounded_sm()
+                        .text_color(self.accent())
+                        .hover(move |el| el.bg(tint))
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(title.clone()).build(w, cx)
+                        })
+                        .child(if prev { "↑" } else { "↓" })
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if !s.sidebar.catalog.current(&stamp) {
+                                return;
+                            }
+                            let p = catalog_mut!(s, owner, return);
+                            if !p.current(&stamp)
+                                || p.input.as_ref().is_some_and(|q| q.read(cx).is_composing())
+                            {
+                                return;
+                            }
+                            let Some(Ok(data)) = p.data.clone() else {
+                                return;
+                            };
+                            if p.jump_mismatch(&data, &s.workspace, prev) {
+                                if let Some(input) = &p.input {
+                                    input.read(cx).focus_handle(cx).focus(w, cx);
+                                }
+                                cx.notify();
+                            }
+                        })),
+                );
             }
-            header=header.child(line);
+            header = header.child(line);
         }
         if !other_batch && data.recovery.is_some() {
             let id = Arc::downgrade(token);
@@ -726,7 +863,10 @@ impl Desk {
                     .role(Role::Button)
                     .cursor_pointer()
                     .text_color(self.accent())
-                    .child(lang.text("Проверить незавершённое переименование", "Review unfinished rename"))
+                    .child(lang.text(
+                        "Проверить незавершённое переименование",
+                        "Review unfinished rename",
+                    ))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if s.sidebar.catalog.current(&id) {
                             s.begin_batch(None, None, w, cx);
@@ -735,18 +875,22 @@ impl Desk {
             );
         }
         if data.skipped > 0 {
-            header = header.child(
-                div()
-                    .text_xs()
-                    .child(format!("{} · {}", lang.text("Не разобрано заметок", "Unparsed notes"), data.skipped)),
-            );
+            header = header.child(div().text_xs().child(format!(
+                "{} · {}",
+                lang.text("Не разобрано заметок", "Unparsed notes"),
+                data.skipped
+            )));
         }
         if p.indices.is_empty() && p.unused.is_empty() {
             rows = rows.child(lang.text("Свойства не найдены", "No properties found"));
         }
         if p.page == 0 && !p.unused.is_empty() {
             rows = rows.child(div().text_xs().child(format!(
-                "{} · {}", lang.text("Настроены, но не найдены в индексе", "Configured but missing from the index"),
+                "{} · {}",
+                lang.text(
+                    "Настроены, но не найдены в индексе",
+                    "Configured but missing from the index"
+                ),
                 p.unused.len()
             )));
             for (i, key) in p.unused.iter().take(p.unused_limit).enumerate() {
@@ -764,7 +908,10 @@ impl Desk {
                             .gap_1()
                             .child(self.glyph(property_icon(&name, Some(*kind)), 15.))
                             .child({
-                                let label = format!("{name} · {}", type_label(*kind, self.appearance.language));
+                                let label = format!(
+                                    "{name} · {}",
+                                    type_label(*kind, self.appearance.language)
+                                );
                                 let mut row = div()
                                     .id(("catalog-unused", i))
                                     .flex_1()
@@ -783,7 +930,10 @@ impl Desk {
                                     let property = name.clone();
                                     row = row
                                         .role(Role::Button)
-                                        .aria_label(format!("{} «{name}»", lang.text("Искать по свойству", "Search for property")))
+                                        .aria_label(format!(
+                                            "{} «{name}»",
+                                            lang.text("Искать по свойству", "Search for property")
+                                        ))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |d, _, w, cx| {
                                             if d.sidebar.catalog.current(&stamp) {
@@ -804,7 +954,13 @@ impl Desk {
                             .child(
                                 div()
                                     .id(("catalog-forget", i))
-                                    .aria_label(format!("{} «{name}»", lang.text("Сбросить тип свойства", "Reset type for property")))
+                                    .aria_label(format!(
+                                        "{} «{name}»",
+                                        lang.text(
+                                            "Сбросить тип свойства",
+                                            "Reset type for property"
+                                        )
+                                    ))
                                     .role(Role::Button)
                                     .text_sm()
                                     .text_color(self.accent())
@@ -855,23 +1011,45 @@ impl Desk {
                 .filter(|_| !mixed)
                 .and_then(|label| TYPES.iter().find(|(_, l)| *l == label).map(|(f, _)| *f));
             let icon = property_icon(&item.name, preferred.or(inferred));
-            let types = item.types.iter().map(|&name| {
-                if name == "Пусто" {
-                    lang.text("Пусто", "Empty")
-                } else {
-                    TYPES.iter().find(|(_, label)| name == *label)
-                        .map_or(name, |(kind, _)| type_label(*kind, lang))
-                }
-            }).collect::<Vec<_>>().join(", ");
+            let types = item
+                .types
+                .iter()
+                .map(|&name| {
+                    if name == "Пусто" {
+                        lang.text("Пусто", "Empty")
+                    } else {
+                        TYPES
+                            .iter()
+                            .find(|(_, label)| name == *label)
+                            .map_or(name, |(kind, _)| type_label(*kind, lang))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
             let mut detail = preferred.map_or_else(
                 || format!("{} · {types}", lang.text("В файлах", "In files")),
-                |kind| format!("{} · {}. {} · {types}", lang.text("При добавлении", "Default"), type_label(kind, lang), lang.text("В файлах", "In files")),
+                |kind| {
+                    format!(
+                        "{} · {}. {} · {types}",
+                        lang.text("При добавлении", "Default"),
+                        type_label(kind, lang),
+                        lang.text("В файлах", "In files")
+                    )
+                },
             );
             let mismatches = item.mismatches(preferred);
             if mismatches > 0 {
-                detail.push_str(&format!(" · {} {mismatches}",lang.text("Расхождений","Mismatches")));
+                detail.push_str(&format!(
+                    " · {} {mismatches}",
+                    lang.text("Расхождений", "Mismatches")
+                ));
             }
-            let label = format!("{} · {} {} · {detail}", item.name, lang.text("файлов", "files"), item.files.len());
+            let label = format!(
+                "{} · {} {} · {detail}",
+                item.name,
+                lang.text("файлов", "files"),
+                item.files.len()
+            );
             let stamp = id.clone();
             let row = div()
                 .id(("catalog-key", i))
@@ -907,7 +1085,14 @@ impl Desk {
                     12.,
                 ))
                 .child(self.glyph(icon, 15.))
-                .when(mismatches>0,|el|el.child(div().font_weight(FontWeight::BOLD).text_color(self.accent()).child("!")))
+                .when(mismatches > 0, |el| {
+                    el.child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(self.accent())
+                            .child("!"),
+                    )
+                })
                 .child(div().min_w_0().flex_1().truncate().child(item.name.clone()))
                 .child(
                     div()
@@ -938,7 +1123,8 @@ impl Desk {
             );
             rows = rows.child(p.cursor.row(div().child(row), (i, None), &scroll, self));
             if open.is_some()
-                || mixed || mismatches > 0
+                || mixed
+                || mismatches > 0
                 || preferred.is_some_and(|f| inferred.is_some_and(|k| k != f))
             {
                 rows = rows.child(div().pl_3().text_xs().opacity(0.75).child(detail));
@@ -972,26 +1158,33 @@ impl Desk {
                 {
                     let id = Arc::downgrade(token);
                     let name = item.name.clone();
-                    options = options.child(
-                        div()
-                            .id(("catalog-type", n))
-                            .role(Role::Button)
-                            .cursor_pointer()
-                            .rounded_sm()
-                            .px_1()
-                            .py_1()
-                            .when(kind == preferred, |d| d.bg(tint).text_color(self.accent()))
-                            .hover(move |d| d.bg(tint))
-                            .child(kind.map_or(self.appearance.language.text("Авто", "Auto"), |k| type_label(k, self.appearance.language)))
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if s.sidebar.catalog.current(&id) {
-                                    s.set_property_type(&name, kind, cx);
-                                }
-                            })),
-                    );
+                    options =
+                        options.child(
+                            div()
+                                .id(("catalog-type", n))
+                                .role(Role::Button)
+                                .cursor_pointer()
+                                .rounded_sm()
+                                .px_1()
+                                .py_1()
+                                .when(kind == preferred, |d| d.bg(tint).text_color(self.accent()))
+                                .hover(move |d| d.bg(tint))
+                                .child(kind.map_or(
+                                    self.appearance.language.text("Авто", "Auto"),
+                                    |k| type_label(k, self.appearance.language),
+                                ))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    if s.sidebar.catalog.current(&id) {
+                                        s.set_property_type(&name, kind, cx);
+                                    }
+                                })),
+                        );
                 }
                 rows = rows
-                    .child(div().pl_3().text_xs().child(lang.text("Тип при добавлении свойства", "Default type for new properties")))
+                    .child(div().pl_3().text_xs().child(lang.text(
+                        "Тип при добавлении свойства",
+                        "Default type for new properties",
+                    )))
                     .child(options);
             }
             if self.workspace.search_enabled && !item.name.chars().any(char::is_control) {
@@ -1018,9 +1211,20 @@ impl Desk {
             }
             for (n, path) in item.files.iter().enumerate().skip(start).take(FILES) {
                 let path = path.to_string();
-                let mismatch=item.file_mismatch(n,preferred);
-                let caption=item.file_format(n).map_or(lang.text("Без типа","Unclassified"),|k|type_label(k,lang));
-                let title=format!("{path} · {caption}{}", if mismatch {lang.text(" · Расхождение типов"," · Type mismatch")} else {""});
+                let mismatch = item.file_mismatch(n, preferred);
+                let caption = item
+                    .file_format(n)
+                    .map_or(lang.text("Без типа", "Unclassified"), |k| {
+                        type_label(k, lang)
+                    });
+                let title = format!(
+                    "{path} · {caption}{}",
+                    if mismatch {
+                        lang.text(" · Расхождение типов", " · Type mismatch")
+                    } else {
+                        ""
+                    }
+                );
                 let id = Arc::downgrade(token);
                 rows = rows.child(
                     p.cursor.row(
@@ -1029,17 +1233,33 @@ impl Desk {
                                 .id(("catalog-file", n))
                                 .role(Role::Button)
                                 .aria_label(title.clone())
-                                .tooltip(move|w,cx|gpui_component::tooltip::Tooltip::new(title.clone()).build(w,cx))
+                                .tooltip(move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(title.clone())
+                                        .build(w, cx)
+                                })
                                 .pl_3()
                                 .py_1()
                                 .text_sm()
                                 .cursor_pointer()
                                 .hover(move |d| d.bg(tint))
-                                .flex().items_center().gap_1()
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .child(div().min_w_0().flex_1().truncate().child(path.clone()))
-                                .child(div().text_xs().flex_none()
-                                    .when(mismatch,|el|el.text_color(self.accent()).font_weight(FontWeight::BOLD))
-                                    .child(if mismatch {format!("! {caption}")} else {caption.to_owned()}))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .flex_none()
+                                        .when(mismatch, |el| {
+                                            el.text_color(self.accent())
+                                                .font_weight(FontWeight::BOLD)
+                                        })
+                                        .child(if mismatch {
+                                            format!("! {caption}")
+                                        } else {
+                                            caption.to_owned()
+                                        }),
+                                )
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     if s.sidebar.catalog.current(&id) && s.v.contains_note(&path) {
                                         s.open_catalog_note(path.clone(), w, cx);
@@ -1089,7 +1309,10 @@ impl Desk {
         ));
         for (label, next) in [
             (lang.text("Назад", "Previous"), start.checked_sub(size)),
-            (lang.text("Далее", "Next"), (start + size < len).then_some(start + size)),
+            (
+                lang.text("Далее", "Next"),
+                (start + size < len).then_some(start + size),
+            ),
         ] {
             let Some(next) = next else {
                 continue;

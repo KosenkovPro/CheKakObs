@@ -40,11 +40,19 @@ fn millis(text: &str) -> Option<u64> {
     sec.checked_mul(1000)?.checked_add(decimal)
 }
 impl MediaTime {
+    fn time_field(link: &str) -> Option<&str> {
+        let (_, fragment) = crate::references::address(link).split_once('#')?;
+        fragment.split('&').find_map(|s| s.strip_prefix("t="))
+    }
+
+    /// A link starting at zero explicitly selects a segment, even though its
+    /// normalized bounds are identical to the whole file.
+    pub fn has_fragment(link: &str) -> bool {
+        Self::time_field(link).is_some()
+    }
+
     pub fn parse(link: &str) -> Result<Self> {
-        let Some((_, fragment)) = crate::references::address(link).split_once('#') else {
-            return Ok(Self::default());
-        };
-        let Some(t) = fragment.split('&').find_map(|s| s.strip_prefix("t=")) else {
+        let Some(t) = Self::time_field(link) else {
             return Ok(Self::default());
         };
         let t = t.strip_prefix("npt:").unwrap_or(t);
@@ -68,6 +76,15 @@ impl MediaTime {
     pub fn milliseconds(self) -> (u64, Option<u64>) {
         (self.start, self.end)
     }
+    /// Locale-neutral, explicit start even for an open-ended range at zero.
+    pub fn segment_label(self) -> String {
+        let stamp = |ms: u64| format!("{}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000);
+        match self.end {
+            Some(end) => format!("{} – {}", stamp(self.start), stamp(end)),
+            None => format!("{} →", stamp(self.start)),
+        }
+    }
+
     pub fn range_label(self) -> String {
         fn stamp(ms: u64) -> String {
             let sec = ms / 1000;
@@ -76,7 +93,7 @@ impl MediaTime {
             } else {
                 format!("{}:{:02}", sec / 60, sec % 60)
             };
-            if ms % 1000 != 0 {
+            if !ms.is_multiple_of(1000) {
                 s.push_str(format!(".{:03}", ms % 1000).trim_end_matches('0'))
             }
             s

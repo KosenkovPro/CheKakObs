@@ -110,15 +110,14 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Reply {
-        if let Some(show) = &self.slides {
-            if !self.workspace.slides
+        if let Some(show) = &self.slides
+            && (!self.workspace.slides
                 || self
                     .tabs
                     .get(self.active)
-                    .is_none_or(|t| t.e.entity_id() != show.source)
-            {
-                return Err("Presentation source changed");
-            }
+                    .is_none_or(|t| t.e.entity_id() != show.source))
+        {
+            return Err("Presentation source changed");
         }
         let (reply, action) = request(self.slides.as_ref(), name, a)?;
         if let Some(action) = action {

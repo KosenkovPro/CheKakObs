@@ -21,22 +21,62 @@ pub fn check_insertion(target: &str, start: usize, text: &str) -> Result<()> {
     }
     check_body_position(target, start)
 }
-pub fn check_body_position(target: &str, start: usize) -> Result<()> {
-    if target.lines().next().is_some_and(|s| s.trim_end() == "---") {
-        let mut lines = target.split_inclusive('\n');
-        let mut end = lines.next().unwrap().len();
-        for line in lines {
-            end += line.len();
-            if matches!(line.trim_end(), "---" | "...") {
-                if start >= end && line.ends_with('\n') {
-                    return Ok(());
+/// First byte available for body edits. An unclosed header or a closing
+/// marker at EOF without a newline has no safe insertion point after it.
+pub fn note_body_start(target: &str) -> Option<usize> {
+    note_body_start_chars(target.chars())
+}
+
+/// Same delimiter rules for a rope or a contiguous note. No need to collect
+/// the document or even a complete line when the first token is not YAML.
+pub fn note_body_start_chars(chars: impl Iterator<Item = char>) -> Option<usize> {
+    let mut opening = true;
+    let mut end = 0;
+    let mut marker = '-';
+    let mut matched = 0;
+    let mut possible = true;
+    for c in chars {
+        end += c.len_utf8();
+        if c == '\n' {
+            if possible && matched == 3 {
+                if !opening {
+                    return Some(end);
                 }
-                break;
+                opening = false;
+            } else if opening {
+                return Some(0);
             }
+            matched = 0;
+            possible = true;
+            continue;
         }
-        return Err("Поместите курсор в текст ниже свойств".into());
+        if !possible {
+            continue;
+        }
+        if matched == 0 {
+            marker = c;
+            possible = c == '-' || (!opening && c == '.');
+            matched = 1;
+        } else if matched < 3 {
+            possible = c == marker;
+            matched += 1;
+        } else {
+            possible = c.is_whitespace();
+        }
+        if opening && !possible {
+            return Some(0);
+        }
     }
-    Ok(())
+    // A closing delimiter requires a trailing newline, including at EOF.
+    (opening && matched != 3).then_some(0)
+}
+
+pub fn check_body_position(target: &str, start: usize) -> Result<()> {
+    if note_body_start(target).is_some_and(|boundary| start >= boundary) {
+        Ok(())
+    } else {
+        Err("Поместите курсор в текст ниже свойств".into())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +201,19 @@ impl Journal {
         changed || updated
     }
 
+    pub(crate) fn random_filter(&self) -> Result<impl Fn(&str) -> bool + '_> {
+        if !self.random {
+            return Err("Случайная заметка выключена".into());
+        }
+        let excluded = self.exclusions()?;
+        Ok(move |path: &str| {
+            !excluded.contains(path)
+                && !path
+                    .match_indices('/')
+                    .any(|(i, _)| excluded.contains(&path[..i]))
+        })
+    }
+
     fn exclusions(&self) -> Result<BTreeSet<&str>> {
         let mut excluded = BTreeSet::new();
         for path in self
@@ -190,28 +243,52 @@ impl Journal {
     fn format(&self, at: DateTime, fmt: &str) -> Result<String> {
         Ok(Pattern::parse(fmt, self.template_locale, false)?.format(at))
     }
+    pub(crate) fn choose_unique(
+        &self,
+        at: DateTime,
+        mut accept: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<String> {
+        if !self.unique {
+            return Err("Уникальная заметка выключена".into());
+        }
+        let (fmt, step) = self.unique_pattern()?;
+        let mut seen = BTreeSet::new();
+        for offset in 0..10000 {
+            let stamp = at
+                .checked_add(jiff::SignedDuration::from_millis(offset * step))
+                .map_err(err)?;
+            let name = fmt.format(stamp);
+            let path = format!("{}{name}.md", prefix(&self.unique_folder));
+            if !seen.insert(path.clone()) {
+                break;
+            }
+            if accept(&path)? {
+                return Ok(path);
+            }
+        }
+        Err("Нет свободной отметки времени. Уточните формат имени".into())
+    }
+
     pub fn unique_example(&self) -> Result<String> {
         let (fmt, _) = self.unique_pattern()?;
         let name = fmt.format(now()?);
         Ok(format!("{}{name}.md", prefix(&self.unique_folder)))
     }
-    fn daily_path(&self, at: DateTime) -> Result<String> {
-        let file = Pattern::parse(&self.format, self.daily_locale, true)?.format(at);
+    pub(crate) fn checked_daily_path(&self, at: DateTime) -> Result<String> {
+        let file = Daily::new(&self.format, self.daily_locale)?
+            .verified_name(at)
+            .ok_or("Не удалось однозначно восстановить дату из имени. Используйте MM и DD или разделители")?;
         Ok(format!("{}{file}.md", prefix(&self.folder)))
     }
-    fn checked_daily_path(&self, at: DateTime) -> Result<String> {
-        let path = self.daily_path(at)?;
-        let name = &path[prefix(&self.folder).len()..path.len() - 3];
-        if Daily::new(&self.format, self.daily_locale)?.date(name) != Some(at.date()) {
-            return Err("Не удалось однозначно восстановить дату из имени. Используйте MM и DD или разделители".into());
+    pub fn property_day_path(&self, date: &str) -> Option<String> {
+        if !self.daily || date.len() != 10 {
+            return None;
         }
-        Ok(path)
-    }
-    pub(crate) fn property_day_path(&self, date: &str) -> Option<String> {
-        if !self.daily || date.len() != 10 { return None; }
         let day = date.parse::<Date>().ok()?;
-        if day.to_string() != date { return None; }
-        self.checked_daily_path(day.at(0,0,0,0)).ok()
+        if day.to_string() != date {
+            return None;
+        }
+        self.checked_daily_path(day.at(0, 0, 0, 0)).ok()
     }
     pub fn daily_example(&self) -> Result<String> {
         self.checked_daily_path(now()?)
@@ -223,7 +300,7 @@ impl Journal {
     pub fn examples(&self) -> Result<[String; 3]> {
         let at = now()?;
         Ok([
-            self.daily_path(at)?,
+            self.checked_daily_path(at)?,
             self.format(at, &self.date)?,
             self.format(at, &self.time)?,
         ])
@@ -231,33 +308,58 @@ impl Journal {
     pub fn clock_text(&self, time: bool) -> Result<String> {
         self.format(now()?, if time { &self.time } else { &self.date })
     }
-    fn expand(&self, source: &str, target: &str, at: DateTime) -> Result<String> {
+    pub(crate) fn expand(&self, source: &str, target: &str, at: DateTime) -> Result<String> {
         static VAR: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(r"\{\{(title|date|time)(?::([^{}\r\n]*))?\}\}").unwrap()
         });
         let mut out = String::new();
         let mut offset = 0;
-        for cap in VAR.captures_iter(source) {
-            let m = cap.get(0).unwrap();
-            out.push_str(&source[offset..m.start()]);
-            match &cap[1] {
-                "title" if cap.get(2).is_none() => out.push_str(title(target)),
-                "title" => out.push_str(m.as_str()),
-                key => {
-                    let fmt = cap.get(2).map(|v| v.as_str()).unwrap_or(if key == "time" {
-                        &self.time
-                    } else {
-                        &self.date
-                    });
-                    out.push_str(&self.format(at, fmt)?);
-                }
+        if source.lines().next().is_some_and(|s| s.trim_end() == "---") {
+            let body = properties::body(source);
+            let end = if body.len() == source.len() {
+                source.len()
+            } else {
+                source.len() - body.len()
+            };
+            let raw = &source[..end];
+            if VAR.is_match(raw) {
+                out = insertion::expand_header(raw, &VAR, |cap| self.variable(cap, target, at))?;
+                offset = end;
             }
-            offset = m.end();
         }
-        out.push_str(&source[offset..]);
+        let body = &source[offset..];
+        let mut pos = 0;
+        for cap in VAR.captures_iter(body) {
+            let m = cap.get(0).unwrap();
+            out.push_str(&body[pos..m.start()]);
+            out.push_str(&self.variable(&cap, target, at)?);
+            pos = m.end();
+        }
+        out.push_str(&body[pos..]);
         Ok(out)
     }
+
+    fn variable(&self, cap: &regex::Captures<'_>, target: &str, at: DateTime) -> Result<String> {
+        match &cap[1] {
+            "title" if cap.get(2).is_none() => Ok(title(target).to_owned()),
+            "title" => Ok(cap[0].to_owned()),
+            key => self.format(
+                at,
+                cap.get(2).map(|v| v.as_str()).unwrap_or(if key == "time" {
+                    &self.time
+                } else {
+                    &self.date
+                }),
+            ),
+        }
+    }
 }
+#[derive(Default, Clone)]
+pub struct DailyMonth {
+    pub existing: Vec<u8>,
+    pub unresolved: Vec<u8>,
+}
+
 impl Vault {
     pub(crate) fn journal_folder(&self, dir: &str, create: bool) -> Result<()> {
         let check = format!("{}test.md", prefix(dir));
@@ -267,11 +369,13 @@ impl Vault {
         parts.next_back();
         for part in parts {
             path.push(part);
-            if create && !path.try_exists().map_err(err)? {
-                fs::create_dir(&path).map_err(err)?
-            }
-            if !path.is_dir() || path.canonicalize().map_err(err)? != path {
-                return Err(format!("Папка недоступна · {dir}"));
+            if !crate::access::plain_directory(&path)? {
+                if create {
+                    fs::create_dir(&path).map_err(err)?;
+                }
+                if !create || !crate::access::plain_directory(&path)? {
+                    return Err(format!("Папка недоступна · {dir}"));
+                }
             }
         }
         Ok(())
@@ -318,6 +422,65 @@ impl Vault {
         }
         Ok(paths)
     }
+    // Keep the checked source open until the new note and any attachments
+    // have been published. Windows denies writers and renames for this handle.
+    pub(crate) fn pin_template(&self, path: &str, expected: &str) -> Result<fs::File> {
+        self.pin_template_limited(path, expected, u64::MAX)
+    }
+
+    pub(crate) fn pin_template_limited(
+        &self,
+        path: &str,
+        expected: &str,
+        limit: u64,
+    ) -> Result<fs::File> {
+        use std::io::Read;
+        let file = access::pinned_copy(&self.checked(path)?)?;
+        if file.metadata().map_err(err)?.len() > limit {
+            return Err("Превышен размер шаблона".into());
+        }
+        let mut digest = self.revision_hasher(path);
+        digest
+            .update_reader((&file).take(limit.saturating_add(1)))
+            .map_err(err)?;
+        if digest.finalize().to_hex().as_str() != expected {
+            return Err(format!("Шаблон изменился · {path}"));
+        }
+        Ok(file)
+    }
+
+    /// Keep the indexed destination stable only through the in-memory edit.
+    /// Drop the handle before checkpointing or scheduling a note save.
+    pub fn guard_journal_target(&self, note: &Note) -> Result<fs::File> {
+        let input = access::external_input(&self.checked(&note.path)?)?;
+        let mut digest = self.revision_hasher(&note.path);
+        digest.update_reader(&input).map_err(err)?;
+        if digest.finalize().to_hex().as_str() != note.rev {
+            return Err(format!(
+                "Заметка изменилась. Проверьте её перед вставкой · {}",
+                note.path
+            ));
+        }
+        Ok(input)
+    }
+
+    /// Hold the reviewed source through the editor transaction.
+    pub fn guard_insertion(&self, plan: &TemplateInsertion) -> Result<impl Sized + use<>> {
+        self.pin_template(&plan.path, &plan.revision)
+    }
+
+    fn creation_template(&self, path: &str) -> Result<Option<(Note, fs::File)>> {
+        use std::io::Read;
+        if path.is_empty() {
+            return Ok(None);
+        }
+        let mut file = access::pinned_copy(&self.checked(path)?)?;
+        let mut raw = String::new();
+        file.read_to_string(&mut raw).map_err(err)?;
+        let note = Self::decode_note(path, &raw, self.revision(path, raw.as_bytes()))?;
+        Ok(Some((note, file)))
+    }
+
     fn template_note(&self, j: &Journal, path: &str, target: &str) -> Result<Note> {
         if !path.starts_with(&self.library(j)?) || target == path {
             return Err("Проверьте источник и назначение шаблона".into());
@@ -384,38 +547,22 @@ impl Vault {
     }
 
     pub fn random_note(&self, j: &Journal) -> Result<String> {
-        if !j.random {
-            return Err("Случайная заметка выключена".into());
+        if j.random && j.excluded.trim().is_empty() && !self.paths.is_empty() {
+            return Ok(self
+                .paths
+                .iter()
+                .nth(fastrand::usize(..self.paths.len()))
+                .unwrap()
+                .clone());
         }
-        let excluded = j.exclusions()?;
-        let selected = if excluded.is_empty() {
-            if self.paths.is_empty() {
-                None
-            } else {
-                self.paths.iter().nth(fastrand::usize(..self.paths.len()))
+        let allowed = j.random_filter()?;
+        let mut choice = None;
+        for (i, path) in self.paths.iter().filter(|p| allowed(p)).enumerate() {
+            if fastrand::usize(..=i) == 0 {
+                choice = Some(path.clone());
             }
-        } else {
-            // Reservoir sampling avoids constructing a second list of vault paths.
-            let mut choice = None;
-            let mut count = 0usize;
-            for path in &self.paths {
-                if excluded.contains(path.as_str())
-                    || path
-                        .match_indices('/')
-                        .any(|(i, _)| excluded.contains(&path[..i]))
-                {
-                    continue;
-                }
-                count += 1;
-                if fastrand::usize(..count) == 0 {
-                    choice = Some(path)
-                }
-            }
-            choice
-        };
-        selected
-            .cloned()
-            .ok_or_else(|| "Нет доступных заметок для случайного выбора".into())
+        }
+        choice.ok_or_else(|| "Нет доступных заметок для случайного выбора".into())
     }
     pub fn validate_unique(&self, j: &Journal) -> Result<()> {
         self.validate_note_path(&j.unique_example()?)?;
@@ -432,47 +579,31 @@ impl Vault {
         if !j.unique {
             return Err("Уникальная заметка выключена".into());
         }
-        let (fmt, step) = j.unique_pattern()?;
         self.journal_folder(&j.unique_folder, false)?;
-        let template = if j.unique_template.is_empty() {
-            None
-        } else {
-            Some(self.read(&j.unique_template)?)
-        };
-        let mut seen = BTreeSet::new();
-        for offset in 0..10000 {
-            let stamp = at
-                .checked_add(jiff::SignedDuration::from_millis(offset * step))
-                .map_err(err)?;
-            let name = fmt.format(stamp);
-            let path = format!("{}{name}.md", prefix(&j.unique_folder));
-            self.validate_note_path(&path)?;
-            if !seen.insert(path.clone()) {
-                break;
+        let template = self.creation_template(&j.unique_template)?;
+        j.choose_unique(at, |path| {
+            self.validate_note_path(path)?;
+            if self.paths.contains(path) || self.missing.contains(path) {
+                return Ok(false);
             }
-            if self.paths.contains(&path) || self.missing.contains(&path) {
-                continue;
-            }
-            let text = if let Some(t) = &template {
-                t.encoded(&j.expand(&t.text, &path, at)?)?
+            let text = if let Some((t, _)) = &template {
+                t.encoded(&j.expand(&t.text, path, at)?)?
             } else {
                 String::new()
             };
             if let Some((dir, _)) = path.rsplit_once('/') {
                 self.journal_folder(dir, true)?
             }
-            let dest = self.destination(&path)?;
-            if dest.try_exists().map_err(err)? {
-                continue;
+            let dest = self.destination(path)?;
+            if !self.recovery_name_free(path)? {
+                return Ok(false);
             }
-            // Another writer may claim the timestamp between the check and persist_noclobber.
-            match self.create(&path, &text) {
-                Ok(()) => return Ok(path),
-                Err(_) if dest.try_exists().map_err(err)? => continue,
-                Err(e) => return Err(e),
+            match self.create(path, &text) {
+                Ok(()) => Ok(true),
+                Err(_) if dest.try_exists().map_err(err)? => Ok(false),
+                Err(e) => Err(e),
             }
-        }
-        Err("Нет свободной отметки времени. Уточните формат имени".into())
+        })
     }
     pub fn today(&mut self, j: &Journal) -> Result<String> {
         self.daily_at(j, now()?)
@@ -497,12 +628,12 @@ impl Vault {
             }
             return Ok(path);
         }
-        let text = if j.template.is_empty() {
-            String::new()
+        let template = self.creation_template(&j.template)?;
+        let text = if let Some((note, _)) = &template {
+            let expanded = j.expand(&note.text, &path, at)?;
+            note.encoded(&expanded)?
         } else {
-            let template = self.read(&j.template)?;
-            let expanded = j.expand(&template.text, &path, at)?;
-            template.encoded(&expanded)?
+            String::new()
         };
         if let Some((dir, _)) = path.rsplit_once('/') {
             self.journal_folder(dir, true)?
@@ -510,32 +641,168 @@ impl Vault {
         self.create(&path, &text)?;
         Ok(path)
     }
+    pub fn indexed_daily_days(&self, j: &Journal, month: &str) -> Vec<u8> {
+        self.daily_month(j, month).existing
+    }
+
+    /// Probe only canonical names, without reading notes or listing unrelated folders.
+    pub fn daily_month(&self, j: &Journal, month: &str) -> DailyMonth {
+        let mut result = DailyMonth::default();
+        if !j.daily {
+            return result;
+        }
+        let Some(month) = crate::properties::month(month, 0) else {
+            return result;
+        };
+        let Ok(pattern) = Daily::new(&j.format, j.daily_locale) else {
+            return result;
+        };
+        let base = prefix(&j.folder);
+        for day in 1..=month.days {
+            let Ok(date) = month.first.with().day(day as i8).build() else {
+                continue;
+            };
+            let Some(name) = pattern.verified_name(date.at(0, 0, 0, 0)) else {
+                result.unresolved.push(day);
+                continue;
+            };
+            let path = format!("{base}{name}.md");
+            if self.contains_note(&path) && self.daily_link_allowed(&path) {
+                result.existing.push(day);
+            }
+        }
+        result
+    }
+
     pub fn nearby_daily(&self, j: &Journal, current: &str, next: bool) -> Result<String> {
+        self.nearby_daily_until(j, current, next, || false)
+    }
+
+    pub fn nearby_daily_until(
+        &self,
+        j: &Journal,
+        current: &str,
+        next: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<String> {
         if !j.daily {
             return Err("Ежедневные заметки выключены".into());
         }
         let base = prefix(&j.folder);
         let fmt = Daily::new(&j.format, j.daily_locale)?;
         let date = |p: &str| {
-            let file = p.strip_prefix(&base)?.strip_suffix(".md")?;
+            let Some(file) = p.strip_prefix(&base).and_then(|s| s.strip_suffix(".md")) else {
+                return Ok(None);
+            };
             fmt.date(file)
         };
-        let anchor = date(current).unwrap_or(now()?.date());
+        let anchor = match date(current)? {
+            Some(day) => day,
+            None => now()?.date(),
+        };
+        self.daily_neighbor(&fmt, &base, anchor, next, cancelled)
+            .map(|(_, path)| path)
+    }
+
+    pub fn adjacent_daily_date(&self, j: &Journal, date: &str, next: bool) -> Result<String> {
+        self.adjacent_daily_date_until(j, date, next, || false)
+    }
+
+    pub fn adjacent_daily_date_until(
+        &self,
+        j: &Journal,
+        date: &str,
+        next: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<String> {
+        let anchor = date.parse::<Date>().map_err(|_| "Некорректная дата")?;
+        if !j.daily || date.len() != 10 || anchor.to_string() != date {
+            return Err("Ежедневная заметка недоступна".into());
+        }
+        let fmt = Daily::new(&j.format, j.daily_locale)?;
+        self.daily_neighbor(&fmt, &prefix(&j.folder), anchor, next, cancelled)
+            .map(|(day, _)| day.to_string())
+    }
+
+    fn daily_neighbor(
+        &self,
+        fmt: &Daily,
+        base: &str,
+        anchor: Date,
+        next: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(Date, String)> {
+        use std::ops::Bound::{Excluded, Included};
+        let candidate = |path: &String| {
+            let file = path.strip_prefix(base)?.strip_suffix(".md")?;
+            let day = fmt.date(file).ok()??;
+            let beyond = if next { day > anchor } else { day < anchor };
+            (beyond && self.daily_link_allowed(path)).then_some(day)
+        };
+        let absent = || {
+            if cancelled() {
+                "Поиск отменён".to_owned()
+            } else {
+                "Нет соседней ежедневной заметки".to_owned()
+            }
+        };
+        if let Some(head) = fmt.chronological_prefix()
+            && let Some(name) = fmt.verified_name(anchor.at(0, 0, 0, 0))
+            && name
+                .strip_prefix(&head)
+                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            let pivot = format!("{base}{name}.md");
+            let pick = |path: &String| candidate(path).map(|day| (day, path.clone()));
+            // ':' is the first ASCII character after '9'.
+            return if next {
+                self.paths
+                    .range((Excluded(pivot), Excluded(format!("{base}{head}:"))))
+                    .take_while(|_| !cancelled())
+                    .find_map(pick)
+            } else {
+                self.paths
+                    .range((Included(format!("{base}{head}0")), Excluded(pivot)))
+                    .rev()
+                    .take_while(|_| !cancelled())
+                    .find_map(pick)
+            }
+            .ok_or_else(absent);
+        }
+        // Localized and unpadded names need calendar ordering. Probe a week
+        // directly before falling back to parsing the journal directory.
+        for distance in 1..=7 {
+            if cancelled() {
+                return Err(absent());
+            }
+            let delta = if next { distance } else { -distance };
+            let Ok(day) = anchor.checked_add(jiff::Span::new().days(delta)) else {
+                break;
+            };
+            let Some(name) = fmt.verified_name(day.at(0, 0, 0, 0)) else {
+                continue;
+            };
+            let path = format!("{base}{name}.md");
+            if self.paths.contains(&path) && self.daily_link_allowed(&path) {
+                return Ok((day, path));
+            }
+        }
         let mut best = None;
         for path in self
             .paths
-            .range(base.clone()..)
-            .take_while(|p| p.starts_with(&base))
+            .range(base.to_owned()..)
+            .take_while(|p| p.starts_with(base))
         {
-            if let Some(day) = date(path)
-                && if next { day > anchor } else { day < anchor }
+            if cancelled() {
+                return Err(absent());
+            }
+            if let Some(day) = candidate(path)
                 && best.is_none_or(|(old, _)| if next { day < old } else { day > old })
             {
                 best = Some((day, path))
             }
         }
-        best.map(|(_, p)| p.clone())
-            .ok_or_else(|| "Нет соседней ежедневной заметки".into())
+        best.map(|(day, p)| (day, p.clone())).ok_or_else(absent)
     }
 }
 
@@ -545,6 +812,34 @@ mod tests {
     fn at() -> DateTime {
         jiff::civil::date(2026, 12, 15).at(2, 29, 0, 0)
     }
+    #[test]
+    fn template_variables_preserve_yaml_values_and_body() {
+        let j = Journal::default();
+        let raw = "---\nname: {{title}} # {{date:YYYY}}\naliases: ['{{title}}', \"{{title}}\"]\ncreated: {{date}}\nunchanged: '007'\n---\n# {{title}}";
+        let target = "Дни/O'Brien, [план] #2.md";
+        let text = j.expand(raw, target, at()).unwrap();
+        assert_eq!(
+            text,
+            "---\nname: \"O'Brien, [план] #2\" # 2026\naliases: ['O''Brien, [план] #2', \"O'Brien, [план] #2\"]\ncreated: 2026-12-15\nunchanged: '007'\n---\n# O'Brien, [план] #2"
+        );
+        for name in ["007", "true", "null", "{{time}}", "2026-12-15"] {
+            let text = j
+                .expand("---\nname: {{title}}\n---\n", &format!("{name}.md"), at())
+                .unwrap();
+            assert_eq!(text, format!("---\nname: \"{name}\"\n---\n"));
+        }
+        assert!(
+            j.expand("---\n{{title}}: value\n---\n", "A.md", at())
+                .is_err()
+        );
+        assert!(j.expand("---\nname: {{title}}\n", "A.md", at()).is_err());
+        assert_eq!(
+            j.expand("---\nkey: [1, [2]]\n---\n{{title}}", "A.md", at())
+                .unwrap(),
+            "---\nkey: [1, [2]]\n---\nA"
+        );
+    }
+
     #[test]
     fn template_guard_and_vault_local_settings() {
         let body = "---\nx: 007\n---\n";
@@ -752,6 +1047,30 @@ mod tests {
         assert_eq!(canvas(&edited), canvas(&lab.join("CKObsLab")));
     }
     #[test]
+    fn daily_capture_rejects_bom_change_before_creating_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        let j = Journal {
+            daily: true,
+            folder: "Days".into(),
+            format: "YYYY/MM/DD".into(),
+            template: "Source.md".into(),
+            ..Default::default()
+        };
+        v.create(&j.template, "{{title}}\r\n").unwrap();
+        let req = crate::launch::Capture::property_daily("2026-12-15").unwrap();
+        // The configured base must exist. Year and month are created on commit.
+        assert!(v.prepare_capture(&req, &j, "/", None).is_err());
+        assert!(!d.path().join(&j.folder).exists());
+        fs::create_dir(d.path().join(&j.folder)).unwrap();
+        let plan = v.prepare_capture(&req, &j, "/", None).unwrap();
+        assert_eq!(plan.template_source().unwrap().0, j.template);
+        fs::write(d.path().join(&j.template), "\u{feff}{{title}}\r\n").unwrap();
+        assert!(v.save_capture(&plan).is_err());
+        assert!(!d.path().join(&j.folder).join("2026").exists());
+    }
+
+    #[test]
     fn c08_daily_and_template_bytes() {
         let d = tempfile::tempdir().unwrap();
         let lab = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../DebugVault/CKObsLab");
@@ -783,6 +1102,66 @@ mod tests {
         assert_eq!(fs::read_to_string(d.path().join(path)).unwrap(), source);
         assert_eq!(v.search("", 0).len(), 2);
     }
+    #[test]
+    fn cancelled_calendar_scan_never_returns_a_partial_match() {
+        let d = tempfile::tempdir().unwrap();
+        let j = Journal {
+            format: "D-M-YYYY".into(),
+            ..Journal::default()
+        };
+        for file in ["1-12-2024.md", "2-2-2024.md"] {
+            fs::write(d.path().join(file), "").unwrap();
+        }
+        let v = Vault::open(d.path()).unwrap();
+        // Seven probes, then one non-optimal candidate in lexical order.
+        let polls = std::cell::Cell::new(0);
+        let result = v.adjacent_daily_date_until(&j, "2024-01-01", true, || {
+            polls.set(polls.get() + 1);
+            polls.get() > 8
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            v.adjacent_daily_date(&j, "2024-01-01", true).unwrap(),
+            "2024-02-02"
+        );
+        assert!(
+            v.nearby_daily_until(&j, "1-12-2024.md", false, || true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn calendar_neighbors_skip_gaps_and_sort_by_date() {
+        for format in [
+            "[Journal-]YYYY-MM-DD",
+            "YYYY-DDDD",
+            "GGGG-[W]WW-E",
+            "gggg-ww-e",
+            "D-M-YYYY",
+            "YYYY-M-D",
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let j = Journal {
+                format: format.into(),
+                ..Journal::default()
+            };
+            for date in ["2024-02-29", "2024-11-02", "2025-01-03"] {
+                fs::write(d.path().join(j.property_day_path(date).unwrap()), "").unwrap();
+            }
+            fs::write(d.path().join("Journal-2024-02-30.md"), "").unwrap();
+            fs::write(d.path().join("Journal-2024-11-03-copy.md"), "").unwrap();
+            let v = Vault::open(d.path()).unwrap();
+            let jump = |date, next| v.adjacent_daily_date(&j, date, next);
+            assert_eq!(jump("2024-03-01", false).unwrap(), "2024-02-29", "{format}");
+            assert_eq!(jump("2024-02-29", true).unwrap(), "2024-11-02", "{format}");
+            assert_eq!(jump("2024-11-02", true).unwrap(), "2025-01-03", "{format}");
+            assert_eq!(jump("2025-01-03", false).unwrap(), "2024-11-02", "{format}");
+            assert!(jump("2024-02-29", false).is_err());
+            assert!(jump("2025-01-03", true).is_err());
+            assert!(jump("2024-02-30", true).is_err());
+        }
+    }
+
     #[test]
     fn nested_daily_local_formats_and_nearby() {
         let d = tempfile::tempdir().unwrap();

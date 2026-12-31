@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="cover" x1="0" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#aa89ff"/>
+      <stop offset=".48" stop-color="#8056df"/>
+      <stop offset="1" stop-color="#422489"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#eee6ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="7" y="9" width="114" height="114" rx="28" fill="#25164b" opacity=".22"/>
+  <rect x="7" y="6" width="114" height="114" rx="28" fill="url(#cover)"/>
+  <path d="M25 40Q44 35 64 48Q84 35 103 40V94Q84 90 64 102Q44 90 25 94Z" fill="#371e79" opacity=".55"/>
+  <path d="M23 38Q43 33 64 45Q85 33 105 38V90Q85 85 64 97Q43 85 23 90Z" fill="#cabaFF"/>
+  <path d="M30 30Q46 28 61 39V87Q46 77 30 79Z" fill="url(#paper)"/>
+  <path d="M98 30Q82 28 67 39V87Q82 77 98 79Z" fill="url(#paper)"/>
+  <path d="M78 32Q84 30 90 30V61L84 56L78 62Z" fill="#7246cd"/>
+  <path d="M38 47L53 51M38 59L48 62" fill="none" stroke="#9776e5" stroke-width="5" stroke-linecap="round"/>
+</svg>

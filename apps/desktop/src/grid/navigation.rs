@@ -103,7 +103,12 @@ impl Desk {
     }
 
     pub(super) fn focus_group_id(&mut self, id: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if self.jump_busy(cx) {
+        let Some(split) = &self.split else { return };
+        if id == usize::from(split.state.second_active)
+            || id >= self.grid.branches.len() + 2
+            || self.jump_busy(cx)
+            || self.group_input_pending(cx)
+        {
             return;
         }
         if id < 2 {

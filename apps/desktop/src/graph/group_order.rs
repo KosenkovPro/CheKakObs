@@ -117,7 +117,7 @@ impl Desk {
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(title).build(w, cx))
             .on_click(cx.listener(move |s, _, w, cx| {
                 let Some(g) = &s.graph else { return };
-                if !s.right
+                if !g.panel_open
                     || !g.sections[1]
                     || g.group_order() != order
                     || g.inputs[index].input.read(cx).is_composing()
@@ -143,7 +143,7 @@ impl Desk {
         let id = rows[index];
         let lang = self.appearance.language;
         let row = div().id(("graph-group-row", id)).py_1();
-        let field = Input::new(&g.inputs[index].input);
+        let field = self.graph_filter_field(g, &g.inputs[index].input, cx);
         if !movable {
             return row.child(field);
         }
@@ -207,7 +207,7 @@ impl Desk {
         })
         .on_drop(cx.listener(move |s, source: &Drag, w, cx| {
             let Some(g) = s.graph.as_ref() else { return };
-            if !s.right
+            if !g.panel_open
                 || !g.sections[1]
                 || !g.can_move_group(cx)
                 || owner != source.owner

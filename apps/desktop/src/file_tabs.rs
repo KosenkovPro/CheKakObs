@@ -25,13 +25,14 @@ impl Render for PageDrag {
 
 pub(super) fn file_label(s: &Desk, path: &str) -> Div {
     let stem = s.labels.captions.stem(path);
-    let ext = path.rsplit_once('.').map_or("", |(_,ext)|ext);
+    let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
     let label = div().flex().flex_1().min_w_0().items_center().gap_1();
     match ext.to_ascii_lowercase().as_str() {
         "canvas" => label.child(s.glyph(Icon::Canvas, 15.)),
         "base" => label.child(s.glyph(Icon::Table, 15.)),
         _ => label.child(div().flex_none().text_xs().child("PDF")),
-    }.child(div().min_w_0().truncate().child(stem.to_owned()))
+    }
+    .child(div().min_w_0().truncate().child(stem.to_owned()))
 }
 
 pub(super) fn file_title(path: &str) -> String {
@@ -175,16 +176,26 @@ impl Row<'_> {
         let title = path.to_owned();
         let tip = title.clone();
         let other = self.other;
-        let d = s.horizontal_tab(div().id(("file-tab", k)).aria_label(title.clone()), active)
+        let d = s
+            .horizontal_tab(
+                div().id(("file-tab", k)).aria_label(title.clone()),
+                active,
+                !other,
+            )
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
             .when(s.main_links[other as usize].file_pins.contains(path), |d| {
                 d.child(s.glyph(Icon::PinView, 14.))
             })
             .child(file_label(s, path))
-            .when(!s.files_out.contains_key(path), |d| d.child(s.group_close_button(
-                div().id(("close-file-tab", k)), &s.main_links[other as usize],
-                grid::Pick::File(path.into()), active, cx,
-            )))
+            .when(!s.files_out.contains_key(path), |d| {
+                d.child(s.group_close_button(
+                    div().id(("close-file-tab", k)),
+                    &s.main_links[other as usize],
+                    grid::Pick::File(path.into()),
+                    active,
+                    cx,
+                ))
+            })
             .on_click(cx.listener(move |s, _, w, cx| s.activate_file(title.clone(), other, w, cx)));
         if !enabled {
             return d;
@@ -200,9 +211,15 @@ impl Row<'_> {
         cx: &Context<Desk>,
     ) -> Stateful<Div> {
         let desk = cx.weak_entity();
-        d.on_mouse_down(MouseButton::Middle, s.middle_close(
-            &s.main_links[self.other as usize], grid::Pick::File(path.into()), cx,
-        )).on_drag(
+        d.on_mouse_down(
+            MouseButton::Middle,
+            s.middle_close(
+                &s.main_links[self.other as usize],
+                grid::Pick::File(path.into()),
+                cx,
+            ),
+        )
+        .on_drag(
             Drag {
                 epoch: s.window_epoch.clone(),
                 other: self.other,
@@ -278,7 +295,10 @@ impl Desk {
         true
     }
 
-    pub(super) fn move_file_pin(&mut self, path: &str, from_other: bool) {
+    pub(super) fn move_file_state(&mut self, path: &str, from_other: bool) {
+        if self.v.is_board(path) {
+            self.move_canvas_group(path, from_other);
+        }
         if self.main_links[from_other as usize].file_pins.remove(path) {
             self.main_links[(!from_other) as usize]
                 .file_pins
@@ -317,6 +337,20 @@ impl Desk {
         let row = self.pane_row(self.strip_tabs(other).len(), other);
         row.slots(&row.order)
     }
+    pub(super) fn file_in_strip(
+        &self,
+        path: &str,
+        other: bool,
+        assigned: bool,
+        stored: bool,
+    ) -> bool {
+        if other {
+            assigned
+        } else {
+            self.shared_file(path) || (!assigned && (stored || self.grid.file(path).is_none()))
+        }
+    }
+
     fn make_file_row<'a>(
         &'a self,
         notes: usize,
@@ -349,13 +383,12 @@ impl Desk {
             .iter()
             .enumerate()
             .filter(|(_, (path, _))| {
-                if other {
-                    assigned.contains(path)
-                } else {
-                    self.shared_file(path)
-                        || (!assigned.contains(path)
-                            && (stored.contains_key(path) || self.grid.file(path).is_none()))
-                }
+                self.file_in_strip(
+                    path,
+                    other,
+                    assigned.contains(path),
+                    stored.contains_key(path),
+                )
             })
             .map(|(i, (path, _))| {
                 let (rank, sequence) = stored.get(path).copied().unwrap_or((tail, ranks.len() + i));
@@ -374,8 +407,11 @@ impl Desk {
             }
             if rank == tail {
                 // Preserve global logical indices when filtering the current group.
-                order.extend((0..web).filter(|&i| Arc::ptr_eq(self.page_owner(i), &self.main_links[0].group))
-                    .map(|i| notes + 1 + files.len() + i));
+                order.extend(
+                    (0..web)
+                        .filter(|&i| Arc::ptr_eq(self.page_owner(i), &self.main_links[0].group))
+                        .map(|i| notes + 1 + files.len() + i),
+                );
             }
             if rank < total {
                 let i = slots.logical(rank, notes, 0);
@@ -395,16 +431,26 @@ impl Desk {
         }
     }
     pub(super) fn page_drop_target(
-        &self, nav: Stateful<Div>, group: &Arc<()>, cx: &Context<Self>,
+        &self,
+        nav: Stateful<Div>,
+        group: &Arc<()>,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
         let over = Arc::downgrade(group);
         let target = group.clone();
         let accent = self.accent();
         nav.drag_over::<PageDrag>(move |d, drag, _, _| {
-            if drag.source.ptr_eq(&over) { d } else { d.border_b_2().border_color(accent) }
-        }).on_drop(cx.listener(move |s, drag: &PageDrag, w, cx| {
+            if drag.source.ptr_eq(&over) {
+                d
+            } else {
+                d.border_b_2().border_color(accent)
+            }
+        })
+        .on_drop(cx.listener(move |s, drag: &PageDrag, w, cx| {
             cx.stop_propagation();
-            let Some(i) = s.web.locate(&drag.key) else { return };
+            let Some(i) = s.web.locate(&drag.key) else {
+                return;
+            };
             if drag.source.ptr_eq(&Arc::downgrade(s.page_owner(i)))
                 && !Arc::ptr_eq(s.page_owner(i), &target)
                 && let Err(message) = s.place_page(i, &target, w, cx)
@@ -420,7 +466,12 @@ impl Desk {
         if p.title.is_empty() { &p.url } else { &p.title }
     }
 
-    pub(super) fn web_header(&self, i: usize, spine: Option<usize>, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn web_header(
+        &self,
+        i: usize,
+        spine: Option<usize>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let p = &self.web.items[i];
         let name = self.page_title(i);
         let key = self.web.key(i).unwrap();
@@ -441,7 +492,8 @@ impl Desk {
         let active = self.web.active == Some(i) || self.parked_pages().any(|page| page == i);
         let close = move |s: &mut Desk, w: &mut Window, cx: &mut Context<Desk>| {
             if tab_search::Views::guard_tabs(s, cx).is_err()
-                || s.move_progress.is_some() || !s.guard_file_edit(cx)
+                || s.move_progress.is_some()
+                || !s.guard_file_edit(cx)
             {
                 return;
             }
@@ -452,61 +504,92 @@ impl Desk {
             }
         };
         let middle = close.clone();
-        let close_button = self.tab_close_button(div().id(("close-web", i)), active, false)
+        let close_button = self
+            .tab_close_button(div().id(("close-web", i)), active, false)
             .on_click(cx.listener(move |s, _, w, cx| {
                 cx.stop_propagation();
                 close(s, w, cx);
             }));
         let hover = self.chrome_hover();
         let tab = if spine.is_some() {
-            let d = div().id(("web-spine", i)).role(Role::Button).aria_label(label.clone())
-                .flex_none().flex().flex_col().items_center().w(px(32.)).h_full().pt_3()
-                .gap_2().overflow_hidden().cursor_pointer();
-            self.labels.palette.spine(d, active)
+            let d = div()
+                .id(("web-spine", i))
+                .role(Role::Button)
+                .aria_label(label.clone())
+                .flex_none()
+                .flex()
+                .flex_col()
+                .items_center()
+                .h_full()
+                .pt_3()
+                .gap_2()
+                .overflow_hidden()
+                .cursor_pointer();
+            self.labels
+                .palette
+                .spine(d, active, self.web.active == Some(i))
                 .when(!active, |d| d.hover(move |d| d.bg(hover)))
         } else {
-            self.horizontal_tab(div().id(("web-tab", i)), active)
+            self.horizontal_tab(div().id(("web-tab", i)), active, self.web.active == Some(i))
         };
-        tab
-            .on_mouse_down(MouseButton::Middle, cx.listener(move |s, _, w, cx| {
+        tab.on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |s, _, w, cx| {
                 cx.stop_propagation();
                 w.prevent_default();
                 middle(s, w, cx);
-            }))
-            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-            .drag_over::<PageDrag>(move |d, drag, _, _| match drag.start.cmp(&i) {
-                std::cmp::Ordering::Less => d.border_r_2().border_color(accent),
-                std::cmp::Ordering::Greater => d.border_l_2().border_color(accent),
-                _ => d,
-            })
-            .on_drop(cx.listener(move |s, drag: &PageDrag, w, cx| {
-                cx.stop_propagation();
-                if let (Some(from), Some(to)) = (s.web.locate(&drag.key), s.web.locate(&target)) {
-                    if !drag.source.ptr_eq(&Arc::downgrade(s.page_owner(from))) { return; }
-                    let group = s.page_owner(to).clone();
-                    if !Arc::ptr_eq(s.page_owner(from), &group)
-                        && s.place_page(from, &group, w, cx).is_err() { return; }
-                    let (Some(from), Some(to)) = (s.web.locate(&drag.key), s.web.locate(&target)) else { return };
-                    s.web.move_page(from, to);
-                    cx.notify();
+            }),
+        )
+        .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+        .drag_over::<PageDrag>(move |d, drag, _, _| match drag.start.cmp(&i) {
+            std::cmp::Ordering::Less => d.border_r_2().border_color(accent),
+            std::cmp::Ordering::Greater => d.border_l_2().border_color(accent),
+            _ => d,
+        })
+        .on_drop(cx.listener(move |s, drag: &PageDrag, w, cx| {
+            cx.stop_propagation();
+            if let (Some(from), Some(to)) = (s.web.locate(&drag.key), s.web.locate(&target)) {
+                if !drag.source.ptr_eq(&Arc::downgrade(s.page_owner(from))) {
+                    return;
                 }
-            }))
-            .when(p.pinned, |d| d.child(self.glyph(Icon::PinView, 14.)))
-            .when(p.video.is_none(), |d| d.child(self.glyph(Icon::Globe, 15.)))
-            .when(p.video.is_some(), |d| d.child("▶"))
-            .map(|d| if let Some(pos) = spine {
-                d.child(close_button).child(self.labels.caption(name, pos, active))
+                let group = s.page_owner(to).clone();
+                if !Arc::ptr_eq(s.page_owner(from), &group)
+                    && s.place_page(from, &group, w, cx).is_err()
+                {
+                    return;
+                }
+                let (Some(from), Some(to)) = (s.web.locate(&drag.key), s.web.locate(&target))
+                else {
+                    return;
+                };
+                s.web.move_page(from, to);
+                cx.notify();
+            }
+        }))
+        .when(p.pinned, |d| d.child(self.glyph(Icon::PinView, 14.)))
+        .when(p.video.is_none(), |d| d.child(self.glyph(Icon::Globe, 15.)))
+        .when(p.video.is_some(), |d| d.child("▶"))
+        .map(|d| {
+            if let Some(pos) = spine {
+                d.child(close_button).child(self.labels.caption(
+                    name,
+                    pos,
+                    active,
+                    self.web.active == Some(i),
+                ))
             } else {
-                d.child(div().flex_1().min_w_0().truncate().child(label)).child(close_button)
-            })
-            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
-            .on_click(cx.listener(move |s, _, w, cx| {
-                if let Some(page) = s.web.locate(&select_key) {
-                    s.action(Cmd::WebTab(page), w, cx);
-                }
-            }))
-            .context_menu(move |menu, _, cx| Self::page_pin_menu(menu, &owner, &key, cx))
-            .into_any_element()
+                d.child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(close_button)
+            }
+        })
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+        .on_click(cx.listener(move |s, _, w, cx| {
+            if let Some(page) = s.web.locate(&select_key) {
+                s.action(Cmd::WebTab(page), w, cx);
+            }
+        }))
+        .context_menu(move |menu, w, cx| Self::page_pin_menu(menu, &owner, &key, w, cx))
+        .into_any_element()
     }
     fn forget_rank(&mut self, rank: usize) {
         for (_, n) in &mut self.file_slots {
@@ -610,7 +693,9 @@ impl Desk {
         {
             return;
         }
-        let Some(site) = self.pane_drop(w.mouse_position(), other) else { return };
+        let Some(site) = self.pane_drop(w.mouse_position(), other) else {
+            return;
+        };
         self.move_file_to_site(&drag.path, k, drag.other, site, w, cx);
     }
     pub(super) fn move_file_to_site(
@@ -623,14 +708,20 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> bool {
         let crossing = site.other != from_other;
-        if let Some(ok) = self.move_graph_document((from_other, site.other), grid::Pick::File(path.into()), site.pos, w, cx) {
+        if let Some(ok) = self.move_graph_document(
+            (from_other, site.other),
+            grid::Pick::File(path.into()),
+            site.pos,
+            w,
+            cx,
+        ) {
             return ok;
         }
         if crossing && !self.sync(w, cx) {
             return false;
         }
         if crossing {
-            self.move_file_pin(path, from_other);
+            self.move_file_state(path, from_other);
         }
         if crossing && let Some(p) = &mut self.split {
             p.state.shared.retain(|v| v.path() != path);

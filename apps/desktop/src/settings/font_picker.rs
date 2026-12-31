@@ -493,10 +493,10 @@ impl Preferences {
                 format!(
                     "{}–{end} / {total}  ·  {}",
                     start + 1,
-                    l.text(
+                    crate::hotkeys::display_chord(l.text(
                         "↑ ↓ Выбор · Enter Применить · Shift+Enter Добавить · Esc Назад",
                         "↑ ↓ Select · Enter Apply · Shift+Enter Append · Esc Back"
-                    )
+                    ))
                 )
             }))
     }

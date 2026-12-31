@@ -1,5 +1,7 @@
 //! Live Preview PDF state belongs to one editor and one Markdown occurrence.
 //! Paging changes the preview only. The source link retains its original page.
+type PdfWatch = (WeakEntity<Desk>, Option<Range<usize>>, Vec<Range<usize>>);
+
 use super::*;
 use std::cell::Cell;
 use vault::PdfTarget;
@@ -12,7 +14,7 @@ pub(crate) struct PageState {
     path: String,
     vault: std::sync::Weak<vault::Vault>,
     hidden: std::collections::BTreeMap<usize, u32>,
-    watch: Option<(WeakEntity<Desk>, Option<Range<usize>>, Vec<Range<usize>>)>,
+    watch: Option<PdfWatch>,
 }
 
 impl PageState {
@@ -67,7 +69,7 @@ impl Slot {
             .map_or(54., |t| t.height.unwrap_or(420) as f32 + 52.)
     }
     pub(crate) fn valid(&self, s: &Desk, cx: &App) -> bool {
-        s.workspace.live
+        s.live_for(self.editor)
             && s.pdf_editors().any(|v| {
                 if v.reading || v.e.entity_id() != self.editor {
                     return false;
@@ -145,7 +147,7 @@ impl Slot {
 pub(crate) struct PdfEditor<'a> {
     path: &'a str,
     live: &'a Index,
-    e: Entity<EditorState>,
+    pub(crate) e: Entity<EditorState>,
     media: Rc<live_media::Media>,
     linked: Option<&'a crate::popout::linked::Linked>,
     reading: bool,
@@ -205,7 +207,7 @@ impl PdfEditor<'_> {
         let state = self.e.read(cx);
         let mut cache = self.live.0.borrow_mut();
         let Some(snapshot) = cache.as_mut().filter(|p| {
-            s.workspace.live
+            s.live_for(self.e.entity_id())
                 && !self.reading
                 && !state.is_composing()
                 && match self.linked {

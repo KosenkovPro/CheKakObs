@@ -230,3 +230,24 @@ pub(crate) fn svg_face(db: &resvg::usvg::fontdb::Database) -> &'static str {
     })
     .unwrap_or("Arial")
 }
+
+/// Shared by the rotated tab titles and background Canvas renderer.
+pub(crate) fn svg_fonts() -> &'static std::sync::Arc<resvg::usvg::fontdb::Database> {
+    use resvg::usvg;
+    use std::sync::Arc;
+    static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        if let Some(dir) = std::env::var_os("WINDIR") {
+            let dir = std::path::PathBuf::from(dir).join("Fonts");
+            for file in ["segoeui.ttf", "segoeuib.ttf", "seguisb.ttf", "segoeuil.ttf"] {
+                let _ = db.load_font_file(dir.join(file));
+            }
+        }
+        if db.is_empty() {
+            db.load_system_fonts();
+        }
+        db.set_sans_serif_family(crate::fonts::svg_face(&db));
+        Arc::new(db)
+    })
+}

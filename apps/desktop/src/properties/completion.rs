@@ -147,6 +147,10 @@ impl Completion {
         Some(None)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn sync<T: 'static>(
         &self,
         v: Arc<Vault>,
@@ -350,7 +354,8 @@ impl Completion {
                             yaml_prefix(&snapshot)
                         };
                         let mut seen = std::collections::HashSet::new();
-                        cache.property_choices(&v, &from, &draft, &query, &rules, cancelled)
+                        cache
+                            .property_choices(&v, &from, &draft, &query, &rules, cancelled)
                             .filter_map(|hit| {
                                 if hit.path.len() > 4096 || hit.needs_id() {
                                     return None;
@@ -552,12 +557,15 @@ impl Completion {
         // The editor snapshot guards the current note. Named views depend
         // on the base definition, which uses a separate revision check.
         let stale = if row.base_view {
-            row.revision.as_ref().is_none_or(|rev| d.v.base_changed(&row.path, rev))
+            row.revision
+                .as_ref()
+                .is_none_or(|rev| d.v.base_changed(&row.path, rev))
         } else {
-            row.revision.as_ref().is_some_and(|rev| d.v.changed(&row.path, rev))
+            row.revision
+                .as_ref()
+                .is_some_and(|rev| d.v.changed(&row.path, rev))
         };
-        if stale
-        {
+        if stale {
             self.job.borrow_mut().take();
             self.cache.replace(Cache::default());
             return false;
@@ -639,7 +647,10 @@ impl Completion {
                 )
             } else {
                 if base_view {
-                    format!("{caption} · {} · {path}", lang.text("Представление базы", "Base view"))
+                    format!(
+                        "{caption} · {} · {path}",
+                        lang.text("Представление базы", "Base view")
+                    )
                 } else {
                     format!("{caption} · {path} · {text}")
                 }

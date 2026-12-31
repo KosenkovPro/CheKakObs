@@ -17,8 +17,15 @@ impl Desk {
         Some(vault::WindowPanel {
             outgoing_folded: r.index[RightTab::Outgoing].links_folded,
             outgoing_position: r.index[RightTab::Outgoing].snapshot_links(self, cx),
+            suggestion_position: r
+                .suggestions
+                .as_ref()
+                .map(|p| p.snapshot())
+                .or_else(|| r.index[RightTab::Outgoing].parked_suggestions.clone()),
             catalog_active: r.catalog.active,
             catalog_by_count: r.catalog.by_count,
+            catalog_reverse: r.catalog.reverse,
+            catalog_position: r.catalog.snapshot_position(),
             catalog_filter: safe(r.catalog.input.as_ref().map_or_else(
                 || r.catalog.initial_query.clone(),
                 |q| q.read(cx).value().to_string(),
@@ -94,9 +101,16 @@ impl Desk {
                 .filter
                 .update(cx, |q, cx| q.set_value(state.backlinks, w, cx));
         }
-        let mut index = references::Indices::new(w, cx, state.filters, state.outline, self.appearance.language);
+        let mut index = references::Indices::new(
+            w,
+            cx,
+            state.filters,
+            state.outline,
+            self.appearance.language,
+        );
         index[RightTab::Outgoing].links_folded = state.outgoing_folded;
         index[RightTab::Outgoing].parked_links = state.outgoing_position;
+        index[RightTab::Outgoing].parked_suggestions = state.suggestion_position;
         self.window_mentions.insert(
             window.window_id(),
             Rail {
@@ -117,6 +131,8 @@ impl Desk {
                     let mut catalog = crate::properties::CatalogPanel::default();
                     catalog.active = state.catalog_active;
                     catalog.by_count = state.catalog_by_count;
+                    catalog.reverse = state.catalog_reverse;
+                    catalog.parked = state.catalog_position;
                     catalog.initial_query = state.catalog_filter;
                     catalog
                 },

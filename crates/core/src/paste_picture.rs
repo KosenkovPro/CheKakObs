@@ -52,20 +52,19 @@ fn raster(mut bytes: Vec<u8>) -> Result<(Vec<u8>, &'static str)> {
 impl Vault {
     fn picture_destination(&self, path: &str, rev: &str) -> Result<()> {
         if self.root.canonicalize().map_err(err)? != self.root || self.read(path)?.rev != rev {
-            return Err("Заметка изменилась до вставки изображения".into());
+            return Err("Заметка изменилась до вставки вложения".into());
         }
         access::writable(&self.checked(path)?)?;
         Ok(())
     }
 
-    pub fn prepare_picture(
+    pub(super) fn check_embed_target(
         &self,
         path: &str,
         rev: &str,
         text: &str,
         range: Range<usize>,
-        bytes: Vec<u8>,
-    ) -> Result<PreparedPicture> {
+    ) -> Result<()> {
         text.get(range.clone())
             .ok_or("Недопустимый диапазон вставки")?;
         templates::check_body_position(text, range.start)?;
@@ -94,6 +93,18 @@ impl Vault {
             return Err("Выберите место вне кода, формул, комментариев и других ссылок".into());
         }
         self.picture_destination(path, rev)?;
+        Ok(())
+    }
+
+    pub fn prepare_picture(
+        &self,
+        path: &str,
+        rev: &str,
+        text: &str,
+        range: Range<usize>,
+        bytes: Vec<u8>,
+    ) -> Result<PreparedPicture> {
+        self.check_embed_target(path, rev, text, range)?;
         let (bytes, ext) = raster(bytes)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&self.root).map_err(err)?;
         write_bytes(&mut tmp, &bytes)?;

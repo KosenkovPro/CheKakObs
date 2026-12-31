@@ -140,6 +140,15 @@ impl Plan {
             ignored: map.len(),
         })
     }
+    pub(super) fn set_row(&mut self, index: usize, selected: bool) -> Result<(), &'static str> {
+        let row = self
+            .rows
+            .get_mut(index)
+            .filter(|r| r.selectable())
+            .ok_or("Unavailable appearance row")?;
+        row.selected = selected;
+        Ok(())
+    }
     pub(crate) fn select(&mut self, only: &Value) -> Result<(), &'static str> {
         let mut keys = std::collections::BTreeSet::new();
         for v in only.as_array().ok_or("Expected source keys")? {
@@ -374,8 +383,7 @@ impl Preferences {
         let mut controls = div().flex().gap_2().child(
             button("appearance-cancel", l.text("Отмена", "Cancel").into()).on_click(cx.listener(
                 |s, _, _, cx| {
-                    s.appearance_import = None;
-                    s.error.clear();
+                    s.cancel_review("appearance");
                     cx.notify();
                 },
             )),

@@ -85,7 +85,11 @@ impl Desk {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(self.date_button(None, lang.text("← К версиям", "← Back to versions").into(), cx))
+            .child(self.date_button(
+                None,
+                lang.text("← К версиям", "← Back to versions").into(),
+                cx,
+            ))
             .child(
                 div()
                     .px_2()
@@ -103,7 +107,12 @@ impl Desk {
                                 let day = s.sidebar.history_dates.rows.get(i)?;
                                 Some(s.date_button(
                                     Some(i),
-                                    format!("{}  ·  {} {}", day.date, lang.text("версий", "versions"), day.count),
+                                    format!(
+                                        "{}  ·  {} {}",
+                                        day.date,
+                                        lang.text("версий", "versions"),
+                                        day.count
+                                    ),
                                     cx,
                                 ))
                             })

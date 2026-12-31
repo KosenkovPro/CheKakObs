@@ -14,7 +14,7 @@ Extract the Windows ZIP into a new folder and run **CheKakObs.exe**. Use **copie
 
 ## Build from source
 
-The development build includes [ckobs, a read-only Markdown CLI](docs/AUTOMATION.md). Run `ckobs --help` for commands. This tool is not included in alpha.1.
+The development build includes [ckobs, a Markdown CLI](docs/AUTOMATION.md). Creating notes, inserting text and updating tasks require a preview token. Run `ckobs --help` for commands. This tool is not included in alpha.1.
 
 The main Windows client uses Rust, GPUI and gpui-component. Build from the repository root with the MSVC Rust toolchain. The default build needs no Node.js. The optional web viewer requires Microsoft Edge WebView2 Runtime. Use disposable UTF-8 test folders only. Autosave is enabled.
 

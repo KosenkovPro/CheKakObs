@@ -1,6 +1,7 @@
 //! Small, bounded interpreter shared by Bases filters and calculated columns.
-//! Only values and explicit operations are available. No I/O or extension hooks.
+//! Only values and explicit operations are available. Linked reads use the same watched inputs as rows.
 mod collections;
+mod linked;
 mod patterns;
 use super::{BTreeMap, File, Result, Value, label, tags};
 use super::{computed, temporal};
@@ -154,10 +155,15 @@ impl<'a> Parser<'a> {
             ("matches", 2) if matches!(args.first(), Some(Expr::Pattern(_))) => {
                 Ok(Expr::Call(op.into(), args))
             }
-            ("link", 1 | 2)
+            ("file" | "asFile", 1)
+            | ("asLink", 1 | 2)
+            | ("linksTo" | "hasProperty" | "hasLink" | "inFolder", 2)
+            | ("hasTag", 2..)
+            | ("link", 1 | 2)
             | ("file.asLink" | "this.file.asLink", 0 | 1)
             | ("if", 2 | 3)
-            | ("today" | "now", 0)
+            | ("today" | "now" | "random", 0)
+            | ("escapeHTML" | "keys" | "values" | "image" | "icon" | "html", 1)
             | ("date" | "number" | "duration" | "midnight" | "time" | "relative" | "isTruthy", 1)
             | ("format", 2)
             | ("file.hasTag" | "this.file.hasTag" | "min" | "max", 1..)
@@ -228,6 +234,11 @@ impl<'a> Parser<'a> {
                     if !matches!(
                         t,
                         "if" | "link"
+                            | "file"
+                            | "image"
+                            | "icon"
+                            | "html"
+                            | "escapeHTML"
                             | "list"
                             | "min"
                             | "max"
@@ -235,6 +246,7 @@ impl<'a> Parser<'a> {
                             | "duration"
                             | "today"
                             | "now"
+                            | "random"
                             | "number"
                     ) {
                         return Err(format!("Не поддерживается функция · {t}"));
@@ -318,11 +330,17 @@ impl<'a> Parser<'a> {
                     if matches!(
                         method,
                         "if" | "link"
+                            | "file"
+                            | "image"
+                            | "icon"
+                            | "html"
+                            | "escapeHTML"
                             | "list"
                             | "number"
                             | "duration"
                             | "today"
                             | "now"
+                            | "random"
                             | "midnight"
                     ) {
                         return Err("Неизвестный метод".into());
@@ -400,6 +418,7 @@ pub(super) struct Plan {
     pub context_metadata: bool,
     pub minute: bool,
     pub daily: bool,
+    pub randomized: bool,
     pub clock: std::sync::OnceLock<jiff::Zoned>,
     pub context_tags: bool,
     pub backlinks: bool,
@@ -407,6 +426,7 @@ pub(super) struct Plan {
     pub context_links: bool,
     pub fields: bool,
     pub tags: bool,
+    linked: std::cell::RefCell<linked::Cache>,
     nodes: usize,
     patterns: usize,
 }
@@ -447,6 +467,8 @@ impl Plan {
                     k.as_str(),
                     "this.file.size" | "this.file.ctime" | "this.file.mtime"
                 );
+                self.fields |= k == "file.properties";
+                self.context_fields |= k == "this.file.properties";
                 self.tags |= k == "file.tags";
                 self.backlinks |= matches!(k.as_str(), "file.backlinks" | "this.file.backlinks");
                 self.links |= k == "file.links";
@@ -472,16 +494,16 @@ impl Plan {
                     self.formulas.insert(k.clone(), expr);
                 } else if let Some(key) = k.strip_prefix("this.") {
                     if key.is_empty()
-                        || matches!(key, "file" | "note")
+                        || key == "note"
                         || (key.starts_with("file.") && label(key) == key)
                     {
                         return Err(format!("Не поддерживается свойство · {k}"));
                     }
                     self.context = true;
-                    self.context_fields |= !key.starts_with("file.");
+                    self.context_fields |= key != "file" && !key.starts_with("file.");
                 } else if k.is_empty() || (k.starts_with("file.") && label(k) == k) {
                     return Err(format!("Не поддерживается свойство · {k}"));
-                } else if !k.starts_with("file.") {
+                } else if k != "file" && !k.starts_with("file.") {
                     self.fields = true
                 }
             }
@@ -491,6 +513,15 @@ impl Plan {
                 }
                 self.minute |= matches!(op.as_str(), "now" | "relative");
                 self.daily |= op == "today";
+                self.randomized |= op == "random";
+                if matches!(op.as_str(), "field" | "index")
+                    && args.get(1).is_some_and(
+                        |arg| matches!(arg, Expr::Const(Value::String(s)) if s == "backlinks"),
+                    )
+                {
+                    self.backlinks = true;
+                    self.linked.get_mut().need_incoming = true;
+                }
                 self.tags |= op == "file.hasTag";
                 self.links |= op == "file.hasLink";
                 self.context_links |= op == "this.file.hasLink";
@@ -562,6 +593,9 @@ pub(super) fn number(x: f64) -> Result<Value> {
     })
 }
 fn equal(a: &Value, b: &Value) -> bool {
+    if computed::url(a).is_some() || computed::url(b).is_some() {
+        return computed::string_ref(a) == computed::string_ref(b);
+    }
     if let Some(path) = computed::path(a) {
         return computed::path(b) == Some(path) && computed::fragment(a) == computed::fragment(b);
     }
@@ -617,6 +651,14 @@ impl Eval<'_> {
         })
     }
     fn key(&mut self, k: &str, depth: usize) -> Result<Value> {
+        if matches!(k, "file" | "this.file") {
+            let file = if k == "file" {
+                self.file
+            } else {
+                self.context.ok_or("Нет контекста базы")?
+            };
+            return Ok(linked::object(file.path));
+        }
         if k == "values"
             && let Some(values) = &self.values
         {
@@ -673,12 +715,15 @@ impl Eval<'_> {
         if let [Expr::Pattern(pattern), input] = args
             && op == "matches"
         {
-            return pattern.matches(self.eval(input, depth)?, &mut self.pattern_work);
+            return pattern.matches(
+                computed::string_value(self.eval(input, depth)?),
+                &mut self.pattern_work,
+            );
         }
         if let [input, Expr::Pattern(pattern), rest @ ..] = args
             && matches!(op, "replace" | "split")
         {
-            let text = self.eval(input, depth)?;
+            let text = computed::string_value(self.eval(input, depth)?);
             let extra = rest.first().map(|arg| self.eval(arg, depth)).transpose()?;
             return pattern.apply(op, text, extra, self.remaining, &mut self.pattern_work);
         }
@@ -689,7 +734,15 @@ impl Eval<'_> {
                     Value::String(s) => values.push(s),
                     Value::Null if op == "link" && values.is_empty() => return Ok(Value::Null),
                     Value::Null => values.push(String::new()),
-                    _ => return Err(format!("Ожидалась строка · {op}")),
+                    value if !values.is_empty() || op != "link" => {
+                        values.push(collections::text(&value))
+                    }
+                    value => values.push(
+                        computed::file_path(&value)
+                            .or_else(|| computed::url(&value))
+                            .ok_or("link ожидает строку или файл")?
+                            .to_owned(),
+                    ),
                 }
             }
             let file = if op == "this.file.asLink" {
@@ -700,6 +753,11 @@ impl Eval<'_> {
             let mut values = values.iter().map(String::as_str);
             let raw = if op == "link" { values.next() } else { None };
             return computed::make(file, raw, values.next());
+        }
+        // Each call is independent. The existing per-row formula memo keeps
+        // repeated reads of a named formula consistent across all consumers.
+        if op == "random" {
+            return number(fastrand::f64());
         }
         if matches!(op, "now" | "today") {
             return temporal::apply(
@@ -726,6 +784,20 @@ impl Eval<'_> {
             return Ok(all.into());
         }
         let a = self.eval(&args[0], depth)?;
+        let a = if matches!(op, "isType" | "list" | "image" | "==" | "!=") {
+            a
+        } else {
+            computed::string_value(a)
+        };
+        if op == "html" {
+            return super::html::parse(&a);
+        }
+        if op == "icon" {
+            return computed::icon(&a);
+        }
+        if op == "image" {
+            return computed::image(self.file, &a);
+        }
         if op == "if" {
             return match args.get(if truth(&a) { 1 } else { 2 }) {
                 Some(branch) => self.eval(branch, depth),
@@ -763,6 +835,19 @@ impl Eval<'_> {
             .transpose()
             .map(|v| v.unwrap_or(Value::Null));
         }
+        if matches!(
+            op,
+            "file"
+                | "asFile"
+                | "asLink"
+                | "linksTo"
+                | "hasLink"
+                | "hasProperty"
+                | "inFolder"
+                | "hasTag"
+        ) {
+            return self.linked_call(a, op, &args[1..], depth);
+        }
         if matches!(op, "filter" | "map" | "reduce") {
             return self.transform(a, op, args, depth);
         }
@@ -784,7 +869,8 @@ impl Eval<'_> {
             return self.multiple(a, op, &args[1..], depth);
         }
         let b = match args.get(1) {
-            Some(x) => self.eval(x, depth)?,
+            Some(x) if matches!(op, "==" | "!=" | "contains") => self.eval(x, depth)?,
+            Some(x) => computed::string_value(self.eval(x, depth)?),
             None => Value::Null,
         };
         let bad = || format!("Недопустимые аргументы · {op}");
@@ -805,6 +891,7 @@ impl Eval<'_> {
             "isEmpty" => {
                 return Ok((a.is_null()
                     || a.as_str() == Some("")
+                    || super::html::text(&a) == Some("")
                     || a.as_object().is_some_and(|m| m.is_empty())
                     || a.as_array().is_some_and(Vec::is_empty))
                 .into());
@@ -814,6 +901,18 @@ impl Eval<'_> {
 
         if a.is_null() || args.len() > 1 && b.is_null() {
             return Ok(Value::Null);
+        }
+        if computed::image_source(&a).is_some()
+            || computed::icon_name(&a).is_some()
+            || super::html::text(&a).is_some()
+        {
+            return Err(bad());
+        }
+        if let Some(path) = computed::file_path(&a) {
+            if matches!(op, "field" | "index") {
+                return self.linked_field(path, b.as_str().ok_or_else(bad)?);
+            }
+            return Err(bad());
         }
         if let Some(path) = computed::path(&a)
             && matches!(op, "field" | "index")
@@ -826,6 +925,14 @@ impl Eval<'_> {
             });
         }
         if a.is_object() && temporal::kind(&a).is_none() && computed::path(&a).is_none() {
+            if matches!(op, "keys" | "values") {
+                let fields = a.as_object().ok_or_else(bad)?;
+                return Ok(Value::Array(if op == "keys" {
+                    fields.keys().map(|key| Value::from(key.as_str())).collect()
+                } else {
+                    fields.values().cloned().collect()
+                }));
+            }
             if matches!(op, "field" | "index") {
                 let key = b.as_str().ok_or_else(bad)?;
                 return Ok(a.get(key).cloned().unwrap_or_default());
@@ -905,9 +1012,16 @@ impl Eval<'_> {
             return Ok((collections::text(&a) + &collections::text(&b)).into());
         }
         if let Some(s) = a.as_str() {
-            let arg = || b.as_str().ok_or_else(bad);
+            let arg = || computed::string_ref(&b).ok_or_else(bad);
             return Ok(match op {
                 "lower" => s.to_lowercase().into(),
+                "escapeHTML" => s
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('"', "&quot;")
+                    .replace('\'', "&#39;")
+                    .into(),
                 "upper" => s.to_uppercase().into(),
                 "length" => s.chars().count().into(),
                 "contains" => s.contains(arg()?).into(),

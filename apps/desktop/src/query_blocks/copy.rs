@@ -23,7 +23,14 @@ impl Desk {
     ) -> Result<(), &'static str> {
         let vault = self.v.clone();
         let engine = self.search_index.clone();
+        if !self.workspace.search_enabled {
+            return Err("Search disabled");
+        }
+        let rules = self.workspace.search.excluded.clone();
         let blocks = self.host_queries(host).ok_or("Query closed")?;
+        if blocks.excluded != rules || !blocks.source.ptr_eq(&Arc::downgrade(&vault)) {
+            return Err("Wait for search settings to refresh");
+        }
         if blocks.rows.get(&row) != Some(&Ok(id)) {
             return Err("Query moved");
         }
@@ -62,18 +69,16 @@ impl Desk {
         let stamp = Arc::downgrade(&menu.job);
         let query = slot.query.clone();
         let order = slot.order;
-        let rules = blocks.excluded.clone();
         blocks.sort_menu = None;
         // A single page already contains all paths. Otherwise collect the ordered
         // list on demand without building another page of document excerpts.
         if current.files == 0 || (current.files == current.groups.len() && slot.offset == 0) {
             let paths = current.groups.iter().map(|g| g.path.clone()).collect();
+            let mut results = Results::default();
+            results.files = current.files;
+            results.paths = paths;
             blocks.copy = Some(CopyMenu {
-                results: Some(Results {
-                    files: current.files,
-                    paths,
-                    ..Results::default()
-                }),
+                results: Some(results),
                 ..menu
             });
             cx.notify();
@@ -93,14 +98,17 @@ impl Desk {
                 || cancel.strong_count() == 0,
                 |_| {},
             );
-            (vault, result)
+            (vault, result, rules)
         });
         cx.spawn(async move |desk, cx| {
-            let (vault, result) = work.await;
+            let (vault, result, rules) = work.await;
             drop(loading);
             let _ = desk.update(cx, |s, cx| {
                 cx.notify();
-                if !Arc::ptr_eq(&s.v, &vault) || !s.workspace.search_enabled {
+                if !Arc::ptr_eq(&s.v, &vault)
+                    || !s.workspace.search_enabled
+                    || s.workspace.search.excluded != rules
+                {
                     return;
                 }
                 let Some(blocks) = s.host_queries(host) else {

@@ -16,7 +16,7 @@ pub(super) fn prepare(
     let html = data.html.as_deref();
     let formatted = if convert
         && let Some(raw) = html
-        && vault::markdown_pair_positions(source.to_owned(), &[at..at])
+        && vault::markdown_pair_positions(source.to_owned(), std::slice::from_ref(&(at..at)))
     {
         match vault::web::html_to_markdown(raw) {
             Ok(paste) if paste.formatted || data.plain.is_none() => Some(paste),
@@ -55,8 +55,14 @@ pub(super) fn prepare(
     if source.contains('|') {
         let rows = vault::markdown_rows(source);
         if vault::in_cell(&rows, at) {
-            return vault::paste_cell_text(source, &ranges, &text)
-                .ok_or_else(|| "Для нескольких ячеек используйте вставку таблицы".into());
+            if formatted
+                .as_ref()
+                .is_some_and(|paste| paste.table_tsv.is_some())
+            {
+                return Err("Для заполнения нескольких ячеек используйте вставку таблицы".into());
+            }
+            return vault::paste_live_cells(source, &ranges, vault::CellPaste::Repeat(&text))?
+                .ok_or_else(|| "Проверьте границы ячейки".into());
         }
         if rows.iter().any(|r| r.source.contains(&at)) {
             return Err("Перетащите текст внутрь ячейки или за пределы таблицы".into());
@@ -80,7 +86,7 @@ pub(super) fn target(
     body.relative()
         .on_drop(handler(desk, editor.entity_id()))
         .drag_over::<ExternalPaths>(move |style, paths, _, _| {
-            over.set(paths.paths().is_empty());
+            over.set(paths.paths().len() <= 32);
             style
         })
         .child(
@@ -119,11 +125,13 @@ fn handler(
     id: EntityId,
 ) -> impl Fn(&ExternalPaths, &mut Window, &mut App) + 'static {
     move |paths, w, cx| {
-        if !paths.paths().is_empty() {
-            return;
-        }
-        let Some(data) = chekakobs_drop::take() else {
-            return;
+        let data = if paths.paths().is_empty() {
+            let Some(data) = chekakobs_drop::take() else {
+                return;
+            };
+            Some(data)
+        } else {
+            None
         };
         cx.stop_propagation();
         let _ = desk.update(cx, |d, cx| {
@@ -158,6 +166,29 @@ fn handler(
                 cx.notify();
                 return;
             }
+            let Some(data) = data else {
+                if paths.paths().len() > 32 {
+                    d.status = d
+                        .appearance
+                        .language
+                        .text("Выберите до 32 вложений", "Select up to 32 attachments")
+                        .into();
+                    cx.notify();
+                    return;
+                }
+                let source = vault::AttachmentSources::Local(paths.paths().to_vec());
+                if let Err(message) = d.start_attachment(
+                    id,
+                    paste_picture::Source::Files(source),
+                    Some(offset),
+                    w,
+                    cx,
+                ) {
+                    d.status = message;
+                    cx.notify();
+                }
+                return;
+            };
             let editor = t.e.clone();
             let edit = prepare(&state.value(), offset, data, d.workspace.convert_html());
             if let Err(message) = edit.and_then(|e| d.apply_note_paste(editor, e, w, cx)) {

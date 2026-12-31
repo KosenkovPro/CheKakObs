@@ -47,7 +47,7 @@ impl Cursor<'_> {
         &self,
         after: &Cursor<'_>,
         removed: &HashSet<(usize, usize)>,
-    ) -> Result<(Vec<String>, usize)> {
+    ) -> Result<(Vec<String>, usize, usize)> {
         let mut copied = Vec::new();
         let mut expected = std::collections::HashMap::new();
         for (&(group, destination), fields) in &self.copies {
@@ -94,9 +94,10 @@ impl Cursor<'_> {
             return Err("Обнаружены незапланированные дополнительные поля холста".into());
         }
         let count = lost.len();
+        let copies = copied.len();
         lost.extend(retained);
         lost.extend(copied);
-        Ok((lost, count))
+        Ok((lost, count, copies))
     }
 
     pub(super) fn removed_owners(
@@ -121,4 +122,51 @@ impl Cursor<'_> {
         }
         gone
     }
+}
+
+// Keep page boundaries with the immutable plan. Even a single extension
+// value can span most of the canvas. Never split inside a UTF-8 character.
+pub(super) type Page = Vec<(usize, Range<usize>)>;
+
+pub(super) fn pages(lines: &[String]) -> Vec<Page> {
+    const BYTES: usize = 4096;
+    const ROWS: usize = 24;
+    let mut result = Vec::new();
+    let mut page = Page::new();
+    let mut used = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let mut start = 0;
+        while start < line.len() {
+            if !page.is_empty() && (page.len() >= ROWS || used + line.len() - start > BYTES) {
+                result.push(std::mem::take(&mut page));
+                used = 0;
+            }
+            let end = line.floor_char_boundary((start + BYTES).min(line.len()));
+            page.push((index, start..end));
+            used += end - start;
+            start = end;
+        }
+    }
+    if !page.is_empty() {
+        result.push(page);
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn extension_pages_are_bounded_and_lossless() {
+    let mut lines = vec!["a".to_owned(); 25];
+    lines.push(format!("{}{}", "я".repeat(2047), "📝".repeat(2050)));
+    lines.push("end".into());
+    let mut joined = vec![String::new(); lines.len()];
+    for page in pages(&lines) {
+        assert!((1..=24).contains(&page.len()));
+        assert!(page.iter().map(|(_, r)| r.len()).sum::<usize>() <= 4096);
+        for (i, range) in page {
+            assert_eq!(joined[i].len(), range.start);
+            joined[i].push_str(&lines[i][range]);
+        }
+    }
+    assert_eq!(lines, joined);
 }

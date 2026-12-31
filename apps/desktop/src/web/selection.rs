@@ -336,7 +336,7 @@ impl Page {
             .on_mouse_down(MouseButton::Left, move |e, w, cx| {
                 focus.focus(w, cx);
                 down(
-                    Pointer::Down(e.click_count as usize, e.modifiers.shift),
+                    Pointer::Down(e.click_count, e.modifiers.shift),
                     e.position,
                     cx,
                 );

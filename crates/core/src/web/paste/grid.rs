@@ -39,7 +39,7 @@ impl Cell {
                     .filter_map(|s| s.split_once(':'))
                     .filter(|(k, _)| k.trim().eq_ignore_ascii_case("text-align"))
                     .map(|(_, v)| v.trim().to_ascii_lowercase())
-                    .last()
+                    .next_back()
             })
             .or_else(|| attr("align").map(|v| v.trim().to_ascii_lowercase()));
         let alignment = match align.as_deref() {

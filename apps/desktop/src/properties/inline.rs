@@ -19,7 +19,7 @@ impl Desk {
         from: &str,
         value: &yaml::Value,
     ) -> Option<yaml::PropertyLink> {
-        let date = value.kind == Kind::Date;
+        let date = matches!(value.kind, Kind::Date | Kind::DateTime);
         if !date {
             value.link_text()?;
         }
@@ -166,10 +166,11 @@ impl Desk {
             .child("↗")
     }
 
-    pub(crate) fn property_link_button(
+    pub(crate) fn property_link_control(
         &self,
         id: usize,
         link: &yaml::PropertyLink,
+        compact: bool,
     ) -> Stateful<Div> {
         let lang = self.appearance.language;
         let label = format!(
@@ -207,17 +208,19 @@ impl Desk {
             .when(link.daily.is_some(), |el| {
                 el.text_color(self.accent()).underline()
             })
-            .child(if let Some(date) = &link.daily {
-                if link.kind == vault::FileKind::MissingNote {
-                    format!("{date} +")
+            .child(
+                if let Some(date) = link.daily.as_ref().filter(|_| !compact) {
+                    if link.kind == vault::FileKind::MissingNote {
+                        format!("{date} +")
+                    } else {
+                        date.clone()
+                    }
+                } else if link.kind == vault::FileKind::MissingNote {
+                    "+".to_owned()
                 } else {
-                    date.clone()
-                }
-            } else if link.kind == vault::FileKind::MissingNote {
-                "+".to_owned()
-            } else {
-                "↗".to_owned()
-            })
+                    "↗".to_owned()
+                },
+            )
     }
 
     pub(crate) fn property_tag_button(
@@ -317,6 +320,12 @@ impl Desk {
             value.text.clone()
         };
         let description = match value.kind {
+            Kind::DateTime if link.is_some_and(|l| l.daily.is_some()) => {
+                format!(
+                    "{} · {text}",
+                    lang.text("Изменить дату и время", "Edit date and time")
+                )
+            }
             Kind::Date if link.is_some_and(|l| l.daily.is_some()) => {
                 format!("{} · {text}", lang.text("Изменить дату", "Edit date"))
             }
@@ -368,6 +377,9 @@ impl Desk {
                 .child(self.property_mark(checked));
         }
         if let Some(link) = link {
+            if link.daily.is_some() && value.kind == Kind::DateTime {
+                return button.truncate().child(text.replacen('T', " ", 1));
+            }
             if link.daily.is_some() {
                 return button
                     .flex()

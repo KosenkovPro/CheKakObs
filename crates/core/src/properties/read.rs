@@ -104,18 +104,36 @@ pub(super) fn header(reader: &mut impl BufRead, limit: usize) -> std::io::Result
     }
 }
 
-pub(crate) fn aliases(text: &str) -> Vec<String> {
+pub fn aliases(text: &str) -> Vec<String> {
+    aliases_at(text, MAX_HEADER).unwrap_or_default()
+}
+
+const MENTION_HEADER: usize = 1 << 20;
+
+// A missing alias can change an ambiguous occurrence into a batch edit.
+// Distinguish an empty header from one that could not be inspected.
+pub(crate) fn read_mention_aliases(reader: &mut impl BufRead) -> Option<Vec<String>> {
+    let bytes = header(reader, MENTION_HEADER).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    mention_aliases(text)
+}
+
+pub(crate) fn mention_aliases(text: &str) -> Option<Vec<String>> {
+    aliases_at(text, MENTION_HEADER)
+}
+
+fn aliases_at(text: &str, limit: usize) -> Option<Vec<String>> {
     let text = text.trim_start_matches('\u{feff}');
-    if !text.starts_with("---") {
-        return vec![];
+    if !text.starts_with("---\n") && !text.starts_with("---\r\n") {
+        return Some(Vec::new());
     }
-    let prefix = &text[..text.floor_char_boundary((MAX_HEADER + 1).min(text.len()))];
+    let prefix = &text[..text.floor_char_boundary((limit + 1).min(text.len()))];
     let len = prefix.len() - super::body(prefix).len();
     if len == 0
-        || len > MAX_HEADER
+        || len > limit
         || (len == prefix.len() && prefix.len() < text.len() && !prefix.ends_with('\n'))
     {
-        return vec![];
+        return None;
     }
     let header = &prefix[..len];
     let wanted =
@@ -134,7 +152,8 @@ pub(crate) fn aliases(text: &str) -> Vec<String> {
                 add(&value.text);
             }
         }
-    } else if let Some(fields) = nested(header) {
+    } else {
+        let fields = nested(header)?;
         for (_, v) in fields.into_iter().filter(|(k, _)| wanted(k)) {
             match v {
                 Value::String(s) => add(&s),
@@ -149,5 +168,5 @@ pub(crate) fn aliases(text: &str) -> Vec<String> {
             }
         }
     }
-    names
+    Some(names)
 }

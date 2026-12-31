@@ -1,9 +1,14 @@
 use super::*;
-mod mcp;
+mod footer;
 mod keyboard;
+mod mcp;
+mod review;
+use review::{Mark, Selection};
 mod navigation;
+mod result_menu;
 use crate::search_panel::SearchOpen;
-use crate::sidebar::link_cursor::{Cursor,Choice};
+use crate::sidebar::link_cursor::{Choice, Cursor};
+pub(crate) use result_menu::BacklinkMatch;
 use std::sync::Weak;
 use vault::{
     SearchOrder,
@@ -14,8 +19,8 @@ const PAGE: usize = 20;
 
 // A view can fail to reload even after a successful disk commit.
 pub(super) struct SavedMention {
-    revision: String,
-    warning: Option<String>,
+    pub(super) revision: String,
+    pub(super) warning: Option<String>,
 }
 #[derive(Clone)]
 pub(super) enum Op {
@@ -30,9 +35,15 @@ pub(super) enum Op {
     Page(usize, usize),
     Hits(usize, usize, usize, Arc<()>),
     Link(usize, usize, Arc<()>),
+    Review(usize, usize, Arc<()>),
+    MarkReview(usize, Mark, Arc<()>),
+    CancelReview(Arc<()>),
+    SaveReview(usize, usize, Arc<()>),
+    Card(usize, usize, Arc<()>, Option<String>),
 }
 pub(super) struct Panel {
     pub result: Option<vault::Result<Arc<Report>>>,
+    linked_hits: usize,
     shared: bool,
     pub filter: Entity<InputState>,
     pub(crate) show_filter: bool,
@@ -40,9 +51,11 @@ pub(super) struct Panel {
     excluded: String,
     pub(crate) target: String,
     target_rev: String,
+    write_epoch: u64,
     source: Weak<Vault>,
     generation: Arc<()>,
     pub stamp: Arc<()>,
+    review: Option<Selection>,
     task: Option<Task<()>>,
     order: SearchOrder,
     menu: bool,
@@ -55,6 +68,7 @@ pub(super) struct Panel {
     selected_section: usize,
     requested_hit: Option<usize>,
     pub(crate) scroll: ScrollHandle,
+    pub(super) footer_height: u16,
     // Keep at most one extra page per section, even for very large vaults.
     detail: [Option<(usize, vault::mentions::Source)>; 2],
     pending: Option<(usize, usize, Arc<()>)>,
@@ -64,16 +78,22 @@ impl Panel {
     pub(super) fn new(w: &mut Window, cx: &mut Context<Desk>, lang: vault::UiLanguage) -> Self {
         Self {
             result: None,
+            linked_hits: 0,
             shared: false,
-            filter: cx.new(|cx| InputState::new(w, cx).placeholder(lang.text("Фильтр по запросу", "Filter by query"))),
+            filter: cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder(lang.text("Фильтр по запросу", "Filter by query"))
+            }),
             query: String::new(),
             excluded: String::new(),
             show_filter: false,
             target: String::new(),
             target_rev: String::new(),
+            write_epoch: 0,
             source: Weak::new(),
             generation: Arc::new(()),
             stamp: Arc::new(()),
+            review: None,
             task: None,
             order: SearchOrder::Name,
             menu: false,
@@ -86,6 +106,7 @@ impl Panel {
             selected_section: 0,
             requested_hit: None,
             scroll: Default::default(),
+            footer_height: footer::DEFAULT,
             detail: [None, None],
             pending: None,
             detail_error: None,
@@ -105,8 +126,18 @@ impl Panel {
         self.collapsed = options.collapsed;
         self.folded = options.folded;
     }
+    fn selection(&self, i: usize, format: vault::LinkFormat) -> Option<&Selection> {
+        self.review.as_ref().filter(|r| {
+            r.group == i
+                && r.format == format
+                && self.pending.is_none()
+                && r.stamp.ptr_eq(&Arc::downgrade(&self.stamp))
+        })
+    }
+
     fn set_collapsed(&mut self, collapsed: bool) {
         self.clear_cursor();
+        self.review = None;
         self.collapsed = collapsed;
         self.exceptions = Default::default();
     }
@@ -141,12 +172,12 @@ impl Panel {
     fn install_report(&mut self, result: vault::Result<Arc<Report>>) {
         self.clear_cursor();
         if let Ok(r) = &result {
+            self.linked_hits = r.linked.iter().map(|g| g.count).sum();
             self.pending = None;
             self.detail_error = None;
             for (i, groups) in [&r.linked, &r.plain].into_iter().enumerate() {
                 if let Some((_, detail)) = self.detail[i].take()
-                    && let Some(index) =
-                        groups.iter().position(|g| g.same_source(&detail))
+                    && let Some(index) = groups.iter().position(|g| g.same_source(&detail))
                 {
                     self.page[i] = index / PAGE * PAGE;
                     self.detail[i] = Some((index, detail));
@@ -177,6 +208,39 @@ impl Panel {
     }
 }
 impl Desk {
+    // Reuse live, unfiltered reports. Rendering a status bar must never
+    // initiate vault I/O or walk all matching files on every frame.
+    pub(crate) fn status_backlinks(&self, t: &Tab) -> Option<crate::status::Incoming> {
+        if !self.workspace.backlinks || t.opening {
+            return None;
+        }
+        let source = Arc::downgrade(&self.v);
+        self.backlinks
+            .iter()
+            .chain(t.footer.iter())
+            .chain(self.sidebar.companion_links.iter().map(|(_, p)| p))
+            .chain(self.linked_backlinks.iter().map(|l| &l.panel))
+            .chain(self.window_mentions.values().flat_map(|r| r.reports()))
+            .find_map(|p| {
+                if p.task.is_none()
+                    || p.write_epoch != self.search_index.write_epoch()
+                    || !p.source.ptr_eq(&source)
+                    || p.target != t.n.path
+                    || p.target_rev != t.n.rev
+                    || !p.query.is_empty()
+                    || p.excluded != self.workspace.search.excluded
+                {
+                    return None;
+                }
+                let report = p.result.as_ref()?.as_ref().ok()?;
+                Some(crate::status::Incoming {
+                    occurrences: p.linked_hits,
+                    files: report.linked.len(),
+                    skipped: report.skipped,
+                })
+            })
+    }
+
     fn new_side_report(&self, plain: bool, w: &mut Window, cx: &mut Context<Self>) -> Panel {
         let saved = &self.sidebar.saved;
         let mut panel = Panel::new(w, cx, self.appearance.language);
@@ -187,7 +251,9 @@ impl Desk {
         panel.show_filter = show;
         panel.restore_options(options.clone());
         if !query.is_empty() {
-            panel.filter.update(cx, |q, cx| q.set_value(query.clone(), w, cx));
+            panel
+                .filter
+                .update(cx, |q, cx| q.set_value(query.clone(), w, cx));
         }
         panel
     }
@@ -201,7 +267,12 @@ impl Desk {
                 return;
             }
         };
-        if self.sidebar.companion_links.as_ref().is_some_and(|(current, _)| *current == plain) {
+        if self
+            .sidebar
+            .companion_links
+            .as_ref()
+            .is_some_and(|(current, _)| *current == plain)
+        {
             return;
         }
         self.park_companion_links(cx);
@@ -226,7 +297,12 @@ impl Desk {
         }
         self.right = true;
         if self.backlinks.is_none() {
-            if self.sidebar.companion_links.as_ref().is_some_and(|(plain, _)| *plain == self.sidebar.plain) {
+            if self
+                .sidebar
+                .companion_links
+                .as_ref()
+                .is_some_and(|(plain, _)| *plain == self.sidebar.plain)
+            {
                 self.park_companion_links(cx);
             }
             self.backlinks = Some(self.new_side_report(self.sidebar.plain, w, cx));
@@ -243,10 +319,16 @@ impl Desk {
             })
             .collect();
         for t in &mut self.tabs {
-            if !self.workspace.backlinks || !t.show_footer {
+            if !t.show_footer {
                 t.footer = None;
+                t.saved_footer = None;
+            } else if !self.workspace.backlinks {
+                if t.footer.is_some() {
+                    t.saved_footer = Some(t.snapshot_footer(cx));
+                    t.footer = None;
+                }
             } else if visible.contains(&t.e.entity_id()) {
-                t.footer.get_or_insert_with(|| Panel::new(w, cx, self.appearance.language));
+                t.open_footer(w, cx, self.appearance.language);
             } else if let Some(p) = &mut t.footer
                 && p.task.is_some()
             {
@@ -258,8 +340,14 @@ impl Desk {
         match owner {
             Some(id) => {
                 if let Some((plain, _)) = self.companion_report(id) {
-                    let kind = if plain { RightTab::Mentions } else { RightTab::Backlinks };
-                    return (self.companion_kind() == Some(kind)).then(|| self.link_tab()).flatten();
+                    let kind = if plain {
+                        RightTab::Mentions
+                    } else {
+                        RightTab::Backlinks
+                    };
+                    return (self.companion_kind() == Some(kind))
+                        .then(|| self.link_tab())
+                        .flatten();
                 }
                 if let Some(rail) = self.rail_by_id(id) {
                     rail.report_by_id(id)?;
@@ -283,9 +371,16 @@ impl Desk {
             return Some(panel);
         }
         if let Some(id) = owner
-            && let Some(rail) = self.window_mentions.values_mut().find(|r| r.report_by_id(id).is_some())
+            && let Some(rail) = self
+                .window_mentions
+                .values_mut()
+                .find(|r| r.report_by_id(id).is_some())
         {
-            return Some(if rail.id() == id { &mut rail.panel } else { &mut rail.plain });
+            return Some(if rail.id() == id {
+                &mut rail.panel
+            } else {
+                &mut rail.plain
+            });
         }
         if let Some(id) = owner
             && let Some(l) = self.linked_backlinks.iter_mut().find(|l| l.id() == id)
@@ -357,24 +452,38 @@ impl Desk {
         };
         let v = self.v.clone();
         let excluded = self.workspace.search.excluded.clone();
+        let epoch = self.search_index.write_epoch();
         // Both sections are produced by one query. Only share immutable reports
         // while the same primary worker owns the exact target and options.
         let shared = owner.and_then(|id| {
             let (primary, secondary) = if let Some(rail) = self.rail_by_id(id) {
-                if id != rail.plain.filter.entity_id() { return None; }
-                (rail.report(RightTab::Backlinks)?, rail.report(RightTab::Mentions)?)
+                if id != rail.plain.filter.entity_id() {
+                    return None;
+                }
+                (
+                    rail.report(RightTab::Backlinks)?,
+                    rail.report(RightTab::Mentions)?,
+                )
             } else {
                 (self.backlinks.as_ref()?, self.companion_report(id)?.1)
             };
             let filter = secondary.filter.read(cx);
             let query = filter.value();
             (primary.task.is_some()
+                && primary.write_epoch == epoch
                 && primary.source.ptr_eq(&Arc::downgrade(&v))
-                && primary.target == target && primary.target_rev == target_rev
-                && primary.excluded == excluded && primary.order == secondary.order
+                && primary.target == target
+                && primary.target_rev == target_rev
+                && primary.excluded == excluded
+                && primary.order == secondary.order
                 && primary.expanded == secondary.expanded
-                && primary.query == if secondary.show_filter { query.as_ref() } else { "" })
-                .then(|| primary.result.clone())
+                && primary.query
+                    == if secondary.show_filter {
+                        query.as_ref()
+                    } else {
+                        ""
+                    })
+            .then(|| primary.result.clone())
         });
         let Some(p) = self.mentions_mut(owner) else {
             return;
@@ -396,6 +505,19 @@ impl Desk {
             p.source = Arc::downgrade(&v);
             p.query = query;
             p.excluded = excluded.clone();
+            cx.notify();
+        }
+        if p.write_epoch != epoch {
+            // Preserve pages and folds when a different source changed.
+            // install_report checks the exact source revision before reusing detail.
+            p.write_epoch = epoch;
+            p.generation = Arc::default();
+            p.stamp = Arc::default();
+            p.task = None;
+            p.result = None;
+            p.pending = None;
+            p.review = None;
+            p.clear_cursor();
             cx.notify();
         }
         if let Some(report) = shared {
@@ -466,7 +588,8 @@ impl Desk {
                             {
                                 return false;
                             }
-                            let valid = Arc::ptr_eq(&v, &s.v);
+                            let valid =
+                                Arc::ptr_eq(&v, &s.v) && s.search_index.write_epoch() == epoch;
                             let Some(p) = s.mentions_mut(owner) else {
                                 return false;
                             };
@@ -493,11 +616,13 @@ impl Desk {
         owner: Option<EntityId>,
         i: usize,
         j: usize,
+        batch: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<SavedMention> {
         let p = match owner {
-            Some(id) if self.companion_report(id).is_some() => self.companion_report(id)
+            Some(id) if self.companion_report(id).is_some() => self
+                .companion_report(id)
                 .filter(|(plain, _)| *plain && self.companion_kind() == Some(RightTab::Mentions))
                 .map(|(_, p)| p),
             Some(id) => self
@@ -540,6 +665,39 @@ impl Desk {
         {
             return Err("Обновите упоминания".into());
         }
+        if batch {
+            let review = p
+                .selection(i, self.workspace.links)
+                .ok_or("Обновите просмотр упоминаний")?;
+            if review.seed != j
+                || review.selected.is_empty()
+                || p.folded[1]
+                || (p.collapsed ^ p.exceptions[1].contains(&source.path))
+                || !(p.page[1]..p.page[1] + PAGE).contains(&i)
+            {
+                return Err("Обновите просмотр упоминаний".into());
+            }
+            let indices = source.repeated(j).ok_or("Обновите упоминания")?;
+            if !indices.into_iter().eq(review.members.iter().copied()) {
+                return Err("Обновите просмотр упоминаний".into());
+            }
+            let mut hits = Vec::with_capacity(review.selected.len());
+            let mut checked = [false; 2];
+            for &k in &review.selected {
+                let hit = &source.hits[k];
+                let known = &mut checked[hit.in_table() as usize];
+                if !*known {
+                    let current = self.v.mention_markup(hit, review.format)?;
+                    if review.replacement(k) != Some(current.as_str()) {
+                        return Err("Формат ссылки изменился · повторите просмотр".into());
+                    }
+                    *known = true;
+                }
+                hits.push(hit.clone());
+            }
+            let (path, target) = (source.path.clone(), p.target.clone());
+            return self.apply_mentions(&path, &target, &hits, w, cx);
+        }
         let (source, target, hit) = (source.path.clone(), p.target.clone(), hit.clone());
         self.apply_mention(&source, &target, &hit, w, cx)
     }
@@ -551,6 +709,19 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<SavedMention> {
+        self.apply_mentions(source, target, std::slice::from_ref(hit), w, cx)
+    }
+
+    pub(super) fn apply_mentions(
+        &mut self,
+        source: &str,
+        target: &str,
+        hits: &[vault::mentions::Mention],
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<SavedMention> {
+        let first = hits.first().ok_or("Нет упоминаний")?;
+        let last = hits.last().ok_or("Нет упоминаний")?;
         if self.review.is_some()
             || self.move_progress.is_some()
             || self.rename.is_some()
@@ -577,12 +748,12 @@ impl Desk {
         {
             return Err("Сохраните изменения и обновите упоминания".into());
         }
-        let save = || self.v.link_mention_with(hit, self.workspace.links);
+        let save = || self.v.link_mentions_with(hits, self.workspace.links);
         let next = if let Some(t) = self.tabs.iter().find(|t| t.n.path == source) {
             self.in_note_window(t, w, cx, |window, cx| {
                 let next = save()?;
                 t.e.update(cx, |e, cx| {
-                    let range = hit.navigation().selection_in(&t.n.text);
+                    let range = Some(first.source_span().start..last.source_span().end);
                     reload::replace_edit(e, &t.n.text, &next.text, range, window, cx)
                 });
                 Ok(next)
@@ -603,15 +774,14 @@ impl Desk {
             .values_mut()
             .find(|t| t.n.path == next.path)
         {
-            if let Err(message) = t.install_external(next, w, cx) {
+            if let Err(message) = t.install_external(&self.v, next, w, cx) {
                 t.conflict = Some(message);
                 warning = Some("Ссылка сохранена · обновите связанный вид".to_owned());
             } else if let Some(tags) = &mut self.tags {
                 tags.update_note(&t.n);
             }
         }
-        self.after_notes_changed(cx);
-        self.invalidate_live_source(source);
+        self.after_notes_changed([source.to_owned()].into(), cx);
         self.poll_live_notes(false, cx);
         self.poll_window_readers(cx);
         Ok(SavedMention { revision, warning })
@@ -647,6 +817,7 @@ impl Desk {
         let token = Arc::new(());
         let cancel = Arc::downgrade(&token);
         p.clear_cursor();
+        p.review = None;
         p.pending = Some((section, index, token));
         p.detail_error = None;
         cx.spawn(async move |this, cx| {
@@ -679,7 +850,7 @@ impl Desk {
                 match result {
                     Ok(group) => {
                         if let Some(hit) = p.requested_hit.take()
-                            && (group.offset..group.offset+group.hits.len()).contains(&hit)
+                            && (group.offset..group.offset + group.hits.len()).contains(&hit)
                         {
                             p.choose(section, (index, Some(hit)));
                         }
@@ -706,21 +877,32 @@ impl Desk {
             && let Some(id) = owner
             && let Some(rail) = self.rail_by_id(id)
             && rail.report_by_id(id).is_some_and(|p| p.shared)
-            && let Some(primary) = rail.report(RightTab::Backlinks).map(|p| p.filter.entity_id())
+            && let Some(primary) = rail
+                .report(RightTab::Backlinks)
+                .map(|p| p.filter.entity_id())
         {
-            if let Some(p) = self.mentions_mut(Some(primary)) { p.reset(); }
+            if let Some(p) = self.mentions_mut(Some(primary)) {
+                p.reset();
+            }
             self.watch_panel(Some(primary), cx);
         }
-        if matches!(op, Refresh) && owner.and_then(|id| self.companion_report(id))
-            .is_some_and(|(_, p)| p.shared) && let Some(primary) = &mut self.backlinks {
+        if matches!(op, Refresh)
+            && owner
+                .and_then(|id| self.companion_report(id))
+                .is_some_and(|(_, p)| p.shared)
+            && let Some(primary) = &mut self.backlinks
+        {
             primary.reset();
             self.watch_panel(None, cx);
         }
+        let format = self.workspace.links;
+        let vault = self.v.clone();
         let Some(p) = self.mentions_mut(owner) else {
             return;
         };
         if matches!(op, ToggleSource(..) | Section(_) | Page(..) | Filter) {
             p.clear_cursor();
+            p.review = None;
         }
         match op {
             Refresh => p.reset(),
@@ -763,12 +945,91 @@ impl Desk {
             Hits(section, index, offset, stamp) => {
                 self.request_mentions(owner, section, index, offset, stamp, cx)
             }
+            Card(i, absolute, stamp, expected) => {
+                let Some((source, hit)) = p
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|r| r.plain.get(i))
+                    .and_then(|g| {
+                        let group = p.source(1, i, g);
+                        let hit = group.hits.get(absolute.checked_sub(group.offset)?)?;
+                        Some((group.path.clone(), hit.clone()))
+                    })
+                else {
+                    return;
+                };
+                let (target, rev) = (p.target.clone(), p.target_rev.clone());
+                if !self.backlink_current(owner, &stamp, cx)
+                    || self.jump_busy(cx)
+                    || self.mcp_dialog_open()
+                    || !self.workspace.canvas
+                {
+                    self.status = "Обновите упоминания на холсте".into();
+                    cx.notify();
+                    return;
+                }
+                self.draft_canvas_mention(owner, stamp, source, target, rev, hit, expected, w, cx);
+            }
+            Review(i, j, stamp) => {
+                if !Arc::ptr_eq(&stamp, &p.stamp)
+                    || p.pending.is_some()
+                    || p.folded[1]
+                    || !(p.page[1]..p.page[1] + PAGE).contains(&i)
+                {
+                    return;
+                }
+                let Some(base) = p
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|r| r.plain.get(i))
+                else {
+                    return;
+                };
+                let g = p.source(1, i, base);
+                if p.collapsed ^ p.exceptions[1].contains(&g.path) {
+                    return;
+                }
+                let mut review = match Selection::new(i, j, g, &vault, format) {
+                    Ok(review) => review,
+                    Err(message) => {
+                        self.status = message;
+                        return;
+                    }
+                };
+                p.stamp = Arc::new(());
+                review.stamp = Arc::downgrade(&p.stamp);
+                p.review = Some(review);
+            }
+            MarkReview(i, mark, stamp) => {
+                if !Arc::ptr_eq(&stamp, &p.stamp) || p.selection(i, format).is_none() {
+                    return;
+                }
+                if let Some(review) = p.review.as_mut()
+                    && review.mark(mark)
+                {
+                    p.stamp = Arc::new(());
+                    review.stamp = Arc::downgrade(&p.stamp);
+                }
+            }
+            CancelReview(stamp) => {
+                if Arc::ptr_eq(&stamp, &p.stamp) && p.pending.is_none() {
+                    p.review = None;
+                    p.stamp = Arc::new(());
+                }
+            }
+            SaveReview(i, j, stamp) => {
+                if Arc::ptr_eq(&stamp, &p.stamp) {
+                    let _ = self.commit_mention(owner, i, j, true, w, cx);
+                }
+            }
             Link(i, j, stamp) => {
                 if !Arc::ptr_eq(&stamp, &p.stamp) {
                     self.status = "Список изменился · выберите упоминание ещё раз".into();
                     return;
                 }
-                let _ = self.commit_mention(owner, i, j, w, cx);
+                let _ = self.commit_mention(owner, i, j, false, w, cx);
             }
         }
         cx.notify()
@@ -778,10 +1039,11 @@ impl Desk {
         owner: Option<EntityId>,
         i: usize,
         j: usize,
+        batch: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<SavedMention> {
-        let result = self.convert_mention(owner, i, j, w, cx);
+        let result = self.convert_mention(owner, i, j, batch, w, cx);
         let message = match &result {
             Ok(saved) => saved.warning.clone(),
             Err(error) => Some(error.clone()),
@@ -800,7 +1062,9 @@ impl Desk {
         self.status = message.unwrap_or_else(|| "Упоминание связано".into());
         // A conversion moves a hit from plain to linked. Invalidate both views
         // before either can reuse the previous shared report.
-        if result.is_ok() && (owner.is_none() || owner.and_then(|id| self.companion_report(id)).is_some()) {
+        if result.is_ok()
+            && (owner.is_none() || owner.and_then(|id| self.companion_report(id)).is_some())
+        {
             if let Some(p) = &mut self.backlinks {
                 p.reset();
             }
@@ -914,12 +1178,16 @@ impl Desk {
         if p.show_filter {
             let only = match owner {
                 None => Some(self.sidebar.plain as usize),
-                Some(id) => self.rail_by_id(id).map(|r| (id == r.plain.filter.entity_id()) as usize)
-                    .or_else(|| self.companion_report(id).map(|(plain,_)| plain as usize)),
+                Some(id) => self
+                    .rail_by_id(id)
+                    .map(|r| (id == r.plain.filter.entity_id()) as usize)
+                    .or_else(|| self.companion_report(id).map(|(plain, _)| plain as usize)),
             };
-            view = view.capture_key_down(cx.listener(move |d,e:&KeyDownEvent,w,cx| {
-                d.mention_key(owner,host,only,e,w,cx)
-            })).child(Input::new(&p.filter))
+            view = view
+                .capture_key_down(cx.listener(move |d, e: &KeyDownEvent, w, cx| {
+                    d.mention_key(owner, host, only, e, w, cx)
+                }))
+                .child(Input::new(&p.filter))
         }
         let report = match &p.result {
             None => return view.child(lang.text("Поиск упоминаний…", "Finding mentions…")),
@@ -930,35 +1198,52 @@ impl Desk {
             view = view.child(div().text_color(self.accent()).child(message.clone()));
         }
         if report.skipped > 0 {
-            view = view.child(format!("{} · {}", lang.text("Пропущено файлов", "Skipped files"), report.skipped))
+            view = view.child(format!(
+                "{} · {}",
+                lang.text("Пропущено файлов", "Skipped files"),
+                report.skipped
+            ))
         }
-        for (section, (name, groups)) in [(lang.text("Ссылки", "Linked mentions"), &report.linked), (lang.text("Без ссылки", "Unlinked mentions"), &report.plain)]
-            .into_iter()
-            .enumerate()
+        for (section, (name, groups)) in [
+            (lang.text("Ссылки", "Linked mentions"), &report.linked),
+            (lang.text("Без ссылки", "Unlinked mentions"), &report.plain),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let count = groups.iter().map(|g| g.count).sum::<usize>();
             if owner
                 .and_then(|id| self.rail_by_id(id))
                 .is_some_and(|r| (owner == Some(r.plain.filter.entity_id())) != (section == 1))
-                || owner.and_then(|id| self.companion_report(id)).is_some_and(|(plain, _)| plain != (section == 1))
+                || owner
+                    .and_then(|id| self.companion_report(id))
+                    .is_some_and(|(plain, _)| plain != (section == 1))
                 || owner.is_none() && (section == 1) != self.sidebar.plain
             {
                 continue;
             }
             let folded = p.folded[section];
             let stamp = p.stamp.clone();
-            let label = format!("{name} · {count} · {} {}", lang.text("файлов", "files"), groups.len());
-            view = view.child(crate::tree_style::Style::new(self)
-                .heading(div().id(95020 + section), label, folded)
-                .on_click(cx.listener(move |s, _, w, cx| {
-                    cx.stop_propagation();
-                    if s.workspace.backlinks && s.move_progress.is_none()
-                        && s.mentions_mut(owner).is_some_and(|panel|
-                            Arc::ptr_eq(&panel.stamp, &stamp) && panel.folded[section] == folded)
-                    {
-                        s.mention_op(owner, Section(section), w, cx);
-                    }
-                })));
+            let label = format!(
+                "{name} · {count} · {} {}",
+                lang.text("файлов", "files"),
+                groups.len()
+            );
+            view = view.child(
+                crate::tree_style::Style::new(self)
+                    .heading(div().id(95020 + section), label, folded)
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        if s.workspace.backlinks
+                            && s.move_progress.is_none()
+                            && s.mentions_mut(owner).is_some_and(|panel| {
+                                Arc::ptr_eq(&panel.stamp, &stamp) && panel.folded[section] == folded
+                            })
+                        {
+                            s.mention_op(owner, Section(section), w, cx);
+                        }
+                    })),
+            );
             if p.folded[section] {
                 continue;
             }
@@ -978,22 +1263,24 @@ impl Desk {
                 if i > start {
                     view = view.child(div().h(px(1.)).bg(self.chrome_line()).my_1());
                 }
-                view = view.child(p.mark(self,section,(i,None),
-                    div()
-                        .flex()
-                        .items_center()
-                        .min_w_0()
-                        .child(button(
-                            id + 67,
-                            if closed { "▸" } else { "▾" }.into(),
-                            ToggleSource(section, g.path.clone()),
-                        ))
-                        .child(div().min_w_0().flex_1().child(
-                            {
-                                let path = g.path.clone();
-                                let stamp = p.stamp.clone();
+                view = view.child(
+                    p.mark(
+                        self,
+                        section,
+                        (i, None),
+                        div()
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .child(button(
+                                id + 67,
+                                if closed { "▸" } else { "▾" }.into(),
+                                ToggleSource(section, g.path.clone()),
+                            ))
+                            .child(div().min_w_0().flex_1().child({
+                                let path = &g.path;
                                 let hover = self.chrome_hover();
-                                div()
+                                let title = div()
                                     .id(id)
                                     .role(Role::Button)
                                     .aria_label(format!("{} · {}", path, g.count))
@@ -1002,15 +1289,13 @@ impl Desk {
                                     .px_2()
                                     .cursor_pointer()
                                     .hover(move |d| d.bg(hover))
-                                    .child(format!("{} · {}", path, g.count))
-                                    .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
-                                        cx.stop_propagation();
-                                        s.route_backlink(owner, host, stamp.clone(), path.clone(), None,
-                                            SearchOpen::from_modifiers(event.modifiers()), w, cx);
-                                    }))
-                            },
-                        )),
-                ));
+                                    .child(format!("{} · {}", path, g.count));
+                                self.mention_menu(
+                                    title, owner, host, p, section, i, &g.path, None, cx,
+                                )
+                            })),
+                    ),
+                );
                 if closed {
                     continue;
                 }
@@ -1022,7 +1307,8 @@ impl Desk {
                 if g.navigable() && (g.offset > 0 || end < g.count) {
                     let mut controls = div().flex().flex_wrap().items_center().gap_1();
                     if loading {
-                        controls = controls.child(lang.text("Загрузка упоминаний…", "Loading mentions…"));
+                        controls =
+                            controls.child(lang.text("Загрузка упоминаний…", "Loading mentions…"));
                     } else {
                         if g.offset > 0 {
                             controls = controls.child(button(
@@ -1037,8 +1323,13 @@ impl Desk {
                             ));
                         }
                         if !g.hits.is_empty() {
-                            controls =
-                                controls.child(format!("{}–{} {} {}", g.offset + 1, end, lang.text("из", "of"), g.count));
+                            controls = controls.child(format!(
+                                "{}–{} {} {}",
+                                g.offset + 1,
+                                end,
+                                lang.text("из", "of"),
+                                g.count
+                            ));
                         }
                         if end < g.count {
                             controls = controls.child(button(
@@ -1055,70 +1346,209 @@ impl Desk {
                     }
                     view = view.child(controls);
                 }
+                let review = p
+                    .selection(i, self.workspace.links)
+                    .filter(|_| section == 1);
+                if let Some(r) = review {
+                    view = view.child(div().text_xs().child(format!(
+                        "{} · {} / {}",
+                        lang.text("Выбрано", "Selected"),
+                        r.selected.len(),
+                        r.members.len()
+                    )));
+                    let mut controls = div().flex().flex_wrap();
+                    for (n, (label, mark)) in [
+                        (lang.text("Все", "All"), Mark::All(true)),
+                        (lang.text("Снять все", "Clear"), Mark::All(false)),
+                        (lang.text("Инвертировать", "Invert"), Mark::Invert),
+                        (lang.text("В таблицах", "Tables only"), Mark::Tables(true)),
+                        (
+                            lang.text("Вне таблиц", "Outside tables"),
+                            Mark::Tables(false),
+                        ),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        controls = controls.child(button(
+                            3000000 + id * 100 + 70 + n,
+                            label.into(),
+                            MarkReview(i, mark, p.stamp.clone()),
+                        ));
+                    }
+                    view = view.child(controls);
+                }
                 for (j, h) in g.hits.iter().enumerate() {
                     let hover = self.chrome_hover();
                     let range = h.before.len()..h.before.len() + h.text.len();
-                    let label = StyledText::new(format!("{}{}{}", h.before, h.text, h.after))
-                        .with_highlights([(
-                            range,
-                            HighlightStyle {
-                                background_color: Some(self.selected().into()),
-                                color: Some(self.accent().into()),
-                                ..Default::default()
-                            },
-                        )]);
-                    let path = g.path.clone();
-                    let hit = h.navigation();
-                    let stamp = p.stamp.clone();
-                    view = view.child(p.mark(self,section,(i,Some(g.offset+j)),div().child(
-                        div()
-                            .id(("mention", id + j)).role(Role::Button).aria_label(format!("{} · {} {} · {}", g.path, lang.text("строка", "line"), h.row+1, h.text))
-                            .when(owner.is_some() && i == 0 && j == 0, |d| {
-                                #[cfg(all(test, windows))]
-                                let d = smoke::toolbar_point(d, marker + section);
-                                d
-                            })
-                            .cursor_pointer()
-                            .rounded_sm()
-                            .px_2()
-                            .py_1()
-                            .hover(move |d| d.bg(hover))
-                            .when(g.count > 1 || h.card_position().is_some(), |d| {
-                                let position = match h.card_position() {
-                                    Some((number,row)) => format!("{} {number} · {} {row}", lang.text("Карточка", "Card"), lang.text("строка", "line")),
-                                    None => format!("{} {}", lang.text("Строка", "Line"), h.row+1),
-                                };
-                                d.child(div().flex().justify_between().text_xs()
-                                    .text_color(self.accent()).child(position)
-                                    .when(g.count > 1, |line|line.child(format!("{} / {}",g.offset+j+1,g.count))))
-                            })
-                            .child(label)
-                            .on_click(cx.listener(move |s, event:&ClickEvent, w, cx| {
-                                cx.stop_propagation();
-                                s.route_backlink(owner, host, stamp.clone(), path.clone(), Some(hit.clone()),
-                                    SearchOpen::from_modifiers(event.modifiers()), w, cx);
-                            })),
-                    )));
+                    let label = StyledText::new(format!(
+                        "{}{}{}{}",
+                        h.before,
+                        h.text,
+                        if h.clipped() { "…" } else { "" },
+                        h.after
+                    ))
+                    .with_highlights([(
+                        range,
+                        HighlightStyle {
+                            background_color: Some(self.selected().into()),
+                            color: Some(self.accent().into()),
+                            ..Default::default()
+                        },
+                    )]);
+                    let row = div()
+                        .id(("mention", id + j))
+                        .role(Role::Button)
+                        .aria_label(format!(
+                            "{} · {} {} · {}",
+                            g.path,
+                            lang.text("строка", "line"),
+                            h.row + 1,
+                            h.text
+                        ))
+                        .when(owner.is_some() && i == 0 && j == 0, |d| {
+                            #[cfg(all(test, windows))]
+                            let d = smoke::toolbar_point(d, marker + section);
+                            d
+                        })
+                        .cursor_pointer()
+                        .rounded_sm()
+                        .px_2()
+                        .py_1()
+                        .hover(move |d| d.bg(hover))
+                        .when(g.count > 1 || h.card_position().is_some(), |d| {
+                            let position = match h.card_position() {
+                                Some((number, row)) => format!(
+                                    "{} {number} · {} {row}",
+                                    lang.text("Карточка", "Card"),
+                                    lang.text("строка", "line")
+                                ),
+                                None => format!("{} {}", lang.text("Строка", "Line"), h.row + 1),
+                            };
+                            d.child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(self.accent())
+                                    .child(position)
+                                    .when(g.count > 1, |line| {
+                                        line.child(format!("{} / {}", g.offset + j + 1, g.count))
+                                    }),
+                            )
+                        })
+                        .child(label);
+                    let absolute = g.offset + j;
+                    let menu = self.mention_menu(
+                        row,
+                        owner,
+                        host,
+                        p,
+                        section,
+                        i,
+                        &g.path,
+                        Some((absolute, h.navigation())),
+                        cx,
+                    );
+                    view =
+                        view.child(p.mark(self, section, (i, Some(absolute)), div().child(menu)));
+                    if section == 1
+                        && self.workspace.canvas
+                        && h.can_draft_card()
+                        && self
+                            .mention_tab(owner)
+                            .is_some_and(|t| t.n.path == p.target)
+                    {
+                        view = view.child(div().text_color(self.accent()).child(button(
+                            id + j + 1,
+                            lang.text("Связать в карточке…", "Link in card…").into(),
+                            Card(i, g.offset + j, p.stamp.clone(), None),
+                        )));
+                    }
                     if h.can_link()
                         && self
                             .mention_tab(owner)
                             .is_some_and(|t| t.n.path == p.target)
                     {
-                        let button =
-                            button(id + j + 1, lang.text("Связать", "Link").into(), Link(i, j, p.stamp.clone()));
+                        if let Some(r) = review {
+                            if let Some(markup) = r.replacement(j) {
+                                let included = r.selected.contains(&j);
+                                let check = if included { "☑" } else { "☐" };
+                                let table = if h.in_table() {
+                                    lang.text(" · таблица", " · table")
+                                } else {
+                                    ""
+                                };
+                                view = view.child(button(
+                                    id + j + 1,
+                                    format!(
+                                        "{check} {} {}{table}",
+                                        lang.text("Строка", "Line"),
+                                        h.row + 1
+                                    ),
+                                    MarkReview(i, Mark::One(j, !included), p.stamp.clone()),
+                                ));
+                                if included {
+                                    view = view.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(self.accent())
+                                            .child(format!("→ {markup}")),
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        let single = button(
+                            id + j + 1,
+                            lang.text("Связать", "Link").into(),
+                            Link(i, j, p.stamp.clone()),
+                        );
                         view = view.child(
                             div()
                                 .text_color(self.accent())
-                                .child(self.mention_link_button(id + j, h, button)),
-                        )
+                                .child(self.mention_link_button(id + j, h, single)),
+                        );
+                        if section == 1
+                            && p.pending.is_none()
+                            && let Some(indices) = g.repeated(j)
+                            && indices[0] == j
+                        {
+                            view = view.child(button(
+                                3000000 + id * 100 + j,
+                                format!(
+                                    "{} · {}",
+                                    lang.text("Повторы на странице…", "Review repeats on page…"),
+                                    indices.len()
+                                ),
+                                Review(i, j, p.stamp.clone()),
+                            ));
+                        }
+                    }
+                }
+                if let Some(r) = review {
+                    view = view.child(button(
+                        id + 68,
+                        lang.text("Отмена", "Cancel").into(),
+                        CancelReview(p.stamp.clone()),
+                    ));
+                    if !r.selected.is_empty() {
+                        view = view.child(button(
+                            id + 69,
+                            format!(
+                                "{} · {}",
+                                lang.text("Связать и сохранить", "Link and save"),
+                                r.selected.len()
+                            ),
+                            SaveReview(i, r.seed, p.stamp.clone()),
+                        ));
                     }
                 }
                 if !g.navigable() && self.v.is_board(&g.path) {
-                    view = view.child(
-                        div()
-                            .text_xs()
-                            .child(lang.text("Доступно только количество. Переход к карточкам недоступен.", "Only the count is available. Navigation to cards is unavailable.")),
-                    )
+                    view = view.child(div().text_xs().child(lang.text(
+                        "Доступно только количество. Переход к карточкам недоступен.",
+                        "Only the count is available. Navigation to cards is unavailable.",
+                    )))
                 }
             }
             if groups.len() > start + PAGE {
@@ -1133,7 +1563,6 @@ impl Desk {
     }
 }
 
-pub(super) const FOOTER_HEIGHT: f32 = 276.;
 impl Desk {
     pub(super) fn document_panel(&self, owner: EntityId, cx: &Context<Self>) -> Option<AnyElement> {
         let tab = self.mention_tab(Some(owner))?;
@@ -1149,26 +1578,35 @@ impl Desk {
             div()
                 .id("document-backlinks")
                 .w_full()
-                .h(px(FOOTER_HEIGHT))
+                .h(px(f32::from(panel.footer_height)))
                 .flex_none()
+                .flex()
+                .flex_col()
                 .border_t_1()
                 .border_color(self.selected())
-                .pt_2()
-                .px_2()
-                .overflow_y_scroll()
-                .track_scroll(&panel.scroll)
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(self.accent())
-                        .mb_1()
-                        .child(self.appearance.language.text("Обратные ссылки", "Backlinks")),
+                        .id("document-backlinks-content")
+                        .flex_1()
+                        .min_h_0()
+                        .pt_2()
+                        .px_2()
+                        .overflow_y_scroll()
+                        .track_scroll(&panel.scroll)
+                        .child(
+                            div().text_sm().text_color(self.accent()).mb_1().child(
+                                self.appearance
+                                    .language
+                                    .text("Обратные ссылки", "Backlinks"),
+                            ),
+                        )
+                        .child(self.mentions_view(Some(owner), panel, cx)),
                 )
-                .child(self.mentions_view(Some(owner), panel, cx))
+                .child(self.footer_handle(owner, panel, cx))
                 .into_any_element(),
         )
     }

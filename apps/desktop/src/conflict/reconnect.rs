@@ -3,6 +3,45 @@ use super::*;
 const BATCH: usize = 32;
 
 impl Snapshot {
+    // Compare the actual affected records, not just their names. Unrelated layout
+    // edits are preserved when constructing the replacement from the current profile.
+    fn affected_layouts(&self, layouts: &vault::Layouts) -> Option<Box<vault::Layouts>> {
+        let impact = &self.layout_impact;
+        if impact.warning.is_some() || (!impact.last && !impact.recent && impact.named.is_empty()) {
+            return None;
+        }
+        let mut selected = Box::<vault::Layouts>::default();
+        for name in &impact.named {
+            selected
+                .named
+                .insert(name.clone(), layouts.named.get(name)?.clone());
+        }
+        if impact.last {
+            selected.last = layouts.last.clone();
+        }
+        if impact.recent {
+            selected.recent.clone_from(&layouts.recent);
+        }
+        Some(selected)
+    }
+
+    pub(super) fn layouts_current(&self, layouts: &vault::Layouts) -> bool {
+        let Some(expected) = &self.reviewed_layouts else {
+            return false;
+        };
+        let impact = &self.layout_impact;
+        (!impact.last || expected.last == layouts.last)
+            && (!impact.recent || expected.recent == layouts.recent)
+            && expected
+                .named
+                .iter()
+                .all(|(name, value)| layouts.named.get(name) == Some(value))
+    }
+
+    pub(super) fn advance_selection(&mut self) {
+        self.reconnect_generation = self.reconnect_generation.wrapping_add(1);
+    }
+
     pub(super) fn visible_candidates(&self) -> &[(String, String)] {
         &self.candidates
             [self.candidate_start..self.candidates.len().min(self.candidate_start + BATCH)]
@@ -32,6 +71,8 @@ impl Desk {
             return;
         };
         data.searching = None;
+        data.advance_selection();
+        data.reviewed_layouts = None;
         data.candidates.clear();
         data.candidate_start = 0;
         data.more_candidates = false;
@@ -48,7 +89,7 @@ impl Desk {
             {
                 data.candidates.push((path.clone(), revision.clone()));
             }
-        } else if data.disk.is_err() {
+        } else if data.original_absent {
             self.fetch_candidates(cx);
         }
     }
@@ -72,8 +113,10 @@ impl Desk {
             return false;
         }
         if !forward && d.candidate_start >= BATCH {
+            d.advance_selection();
             d.candidate_start -= BATCH;
         } else if forward && d.candidate_start + BATCH < d.candidates.len() {
+            d.advance_selection();
             d.candidate_start += BATCH;
         } else if forward && d.more_candidates {
             self.fetch_candidates(cx);
@@ -94,6 +137,7 @@ impl Desk {
         let owner = Arc::new(());
         let ticket = Arc::downgrade(&owner);
         let cancel = ticket.clone();
+        data.advance_selection();
         data.searching = Some(owner);
         let job = cx.background_executor().spawn(async move {
             vault.reconnect_candidates(&base, after.as_deref(), BATCH + 1, || {
@@ -130,6 +174,8 @@ impl Desk {
     ) -> AnyElement {
         let dirty = data.local.as_ref() != data.base.text;
         let fill = self.panel_active();
+        let generation = data.reconnect_generation;
+        let lang = self.appearance.language;
         if let Some(index) = data.reconnect_choice
             && let Some((path, revision)) = data.candidates.get(index)
         {
@@ -142,18 +188,25 @@ impl Desk {
             let toggle = request.clone();
             let mut labels = expected.named.clone();
             if expected.last {
-                labels.insert(0, "Последний сеанс".into());
+                labels.insert(0, lang.text("Последний сеанс", "Last session").into());
             }
             if expected.recent {
-                labels.insert(0, "Недавние файлы".into());
+                labels.insert(0, lang.text("Недавние файлы", "Recent files").into());
             }
-            let available = !labels.is_empty() && expected.warning.is_none();
+            let available = data.reviewed_layouts.is_some();
+            let changed = available && !data.layouts_current(&self.layouts);
             return div()
                 .flex_none()
                 .child(if dirty {
-                    "Перенести правки и возобновить автосохранение в этом файле?"
+                    lang.text(
+                        "Перенести правки и возобновить автосохранение в этом файле?",
+                        "Move your edits here and resume autosaving to this file?",
+                    )
                 } else {
-                    "Привязать редактор к этому файлу?"
+                    lang.text(
+                        "Привязать редактор к этому файлу?",
+                        "Reconnect the editor to this file?",
+                    )
                 })
                 .child(
                     div()
@@ -163,25 +216,43 @@ impl Desk {
                         .child(path.clone())
                         .when(available, |el| el.child(div().child(labels.join(", "))))
                         .when_some(expected.warning.clone(), |el, e| {
-                            el.child(div().child(format!("Раскладки недоступны. {e}")))
+                            el.child(div().child(format!(
+                                "{} {e}",
+                                lang.text("Раскладки недоступны.", "Workspaces unavailable.")
+                            )))
                         }),
                 )
-                .when(available, |el| {
+                .when(changed, |el| {
+                    el.child(lang.text(
+                        "Раскладки изменились. Выберите файл заново для обновления путей.",
+                        "Workspaces changed. Select the file again to update paths.",
+                    ))
+                })
+                .when(available && (!changed || update), |el| {
                     el.child(
                         div()
                             .id("update-reconnect-layouts")
                             .cursor_pointer()
                             .child(if update {
-                                "☑ Обновить пути в перечисленных раскладках и списках"
+                                lang.text(
+                                    "☑ Обновить пути в перечисленных раскладках и списках",
+                                    "☑ Update paths in the listed workspaces and lists",
+                                )
                             } else {
-                                "☐ Обновить пути в перечисленных раскладках и списках"
+                                lang.text(
+                                    "☐ Обновить пути в перечисленных раскладках и списках",
+                                    "☐ Update paths in the listed workspaces and lists",
+                                )
                             })
                             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                                 if let Some(r) = &mut s.review
                                     && toggle.ptr_eq(&Arc::downgrade(&r.request))
                                     && let Some(d) = &mut r.data
+                                    && d.reconnect_generation == generation
                                     && d.reconnect_choice == Some(index)
+                                    && (d.update_layouts || d.layouts_current(&s.layouts))
                                 {
+                                    d.advance_selection();
                                     d.update_layouts = !d.update_layouts;
                                     cx.notify();
                                 }
@@ -198,13 +269,15 @@ impl Desk {
                                 .cursor_pointer()
                                 .px_2()
                                 .py_1()
-                                .child("К списку")
+                                .child(lang.text("К списку", "Back to list"))
                                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                                     if let Some(r) = &mut s.review
                                         && cancel.ptr_eq(&Arc::downgrade(&r.request))
-                                        && let Some(d) = &mut r.data
+                                        && let Some(d) = &r.data
+                                        && d.reconnect_generation == generation
+                                        && d.reconnect_choice == Some(index)
                                     {
-                                        d.reconnect_choice = None;
+                                        s.select_reconnect(None);
                                         cx.notify();
                                     }
                                 })),
@@ -218,15 +291,16 @@ impl Desk {
                                 .rounded_sm()
                                 .bg(fill)
                                 .child(if dirty {
-                                    "Привязать и сохранять"
+                                    lang.text("Привязать и сохранять", "Reconnect and autosave")
                                 } else {
-                                    "Привязать"
+                                    lang.text("Привязать", "Reconnect")
                                 })
                                 .on_click(cx.listener(move |s, _: &ClickEvent, w, cx| {
                                     if !s.review.as_ref().is_some_and(|r| {
                                         request.ptr_eq(&Arc::downgrade(&r.request))
                                             && r.data.as_ref().is_some_and(|d| {
-                                                d.reconnect_choice == Some(index)
+                                                d.reconnect_generation == generation
+                                                    && d.reconnect_choice == Some(index)
                                                     && d.update_layouts == update
                                                     && d.layout_impact == expected
                                             })
@@ -263,7 +337,7 @@ impl Desk {
                     .px_2()
                     .py_1()
                     .hover(move |d| d.bg(fill))
-                    .child(format!("Выбрать {path}"))
+                    .child(format!("{} {path}", lang.text("Выбрать", "Select")))
                     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                         if !s
                             .review
@@ -276,14 +350,22 @@ impl Desk {
                             .as_ref()
                             .and_then(|r| r.data.as_ref())
                             .filter(|d| {
-                                d.searching.is_none()
+                                d.reconnect_generation == generation
+                                    && d.searching.is_none()
                                     && d.reconnect_choice.is_none()
                                     && d.candidate_start + row == index
                             })
                             .and_then(|d| d.candidates.get(index))
                             .is_some_and(|(p, rev)| *p == path && *rev == revision)
                         {
-                            s.select_reconnect(Some(index));
+                            if !s.select_reconnect(Some(index))
+                                && let Some(r) = &mut s.review
+                            {
+                                r.notice = lang.text(
+                                    "Путь изменился или файл занят. Обновите сравнение.",
+                                    "The path changed or the file is busy. Refresh the comparison.",
+                                ).into();
+                            }
                             cx.notify();
                         }
                     })),
@@ -291,22 +373,22 @@ impl Desk {
         }
         div()
             .flex_none()
-            .child("Содержимое совпадает с исходным файлом. Проверьте путь, это может быть копия.")
+            .child(lang.text("Содержимое совпадает с исходным файлом. Проверьте путь, это может быть копия.", "The contents match the original file. Check the path carefully. This may be a copy."))
             .when(dirty, |d| {
-                d.child("Внимание! Автосохранение запишет правки в выбранный файл.")
+                d.child(lang.text("Внимание! Автосохранение запишет правки в выбранный файл.", "Warning! Autosave will write your edits to the selected file."))
             })
             .when(
                 data.candidate_start > 0 || data.has_next_candidates(),
                 |d| {
                     let start = data.candidate_start;
                     let mut nav = div().flex().gap_2().items_center().child(format!(
-                        "Совпадения {}–{}",
+                        "{} {}–{}",lang.text("Совпадения","Matches"),
                         start + 1,
                         start + data.visible_candidates().len()
                     ));
                     for (forward, enabled, title) in [
-                        (false, start > 0, "← Назад"),
-                        (true, data.has_next_candidates(), "Далее →"),
+                        (false, start > 0, lang.text("← Назад", "← Previous")),
+                        (true, data.has_next_candidates(), lang.text("Далее →", "Next →")),
                     ] {
                         if !enabled {
                             continue;
@@ -325,7 +407,7 @@ impl Desk {
                                         request.ptr_eq(&Arc::downgrade(&r.request))
                                             && r.data
                                                 .as_ref()
-                                                .is_some_and(|d| d.candidate_start == start)
+                                                .is_some_and(|d| d.reconnect_generation == generation && d.candidate_start == start)
                                     }) {
                                         s.page_candidates(forward, cx);
                                     }
@@ -339,10 +421,22 @@ impl Desk {
             .into_any_element()
     }
 
-    pub(super) fn select_reconnect(&mut self, choice: Option<usize>) {
+    pub(super) fn select_reconnect(&mut self, choice: Option<usize>) -> bool {
         let Some(d) = self.review.as_mut().and_then(|r| r.data.as_mut()) else {
-            return;
+            return false;
         };
+        if let Some(i) = choice {
+            let Some((path, rev)) = d.candidates.get(i) else {
+                return false;
+            };
+            if !self
+                .v
+                .review_is_current(&d.base.path, Some(path), &Ok(rev.clone()))
+            {
+                return false;
+            }
+        }
+        d.advance_selection();
         d.reconnect_choice = choice;
         d.update_layouts = false;
         d.layout_impact = choice
@@ -354,6 +448,8 @@ impl Desk {
                 )
             })
             .unwrap_or_default();
+        d.reviewed_layouts = d.affected_layouts(&self.layouts);
+        true
     }
 
     pub(super) fn reconnect_editor(
@@ -365,7 +461,11 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
-        let stale = "Обновите сравнение и снова выберите путь";
+        let lang = self.appearance.language;
+        let stale = lang.text(
+            "Обновите сравнение и снова выберите путь",
+            "Refresh the comparison and select the path again",
+        );
         let r = self.review.as_ref().ok_or(stale)?;
         let data = r.data.as_ref().ok_or(stale)?;
         if r.picker.is_some()
@@ -400,10 +500,16 @@ impl Desk {
             return Err(stale.into());
         }
         let layouts = if update_layouts {
-            if crate::rename::LayoutImpact::for_moves(&self.layouts, &moves) != data.layout_impact {
-                return Err(
-                    "Раскладки изменились. Вернитесь к списку и выберите путь заново.".into(),
-                );
+            if !data.layouts_current(&self.layouts)
+                || crate::rename::LayoutImpact::for_moves(&self.layouts, &moves)
+                    != data.layout_impact
+            {
+                return Err(lang
+                    .text(
+                        "Раскладки изменились. Вернитесь к списку и выберите путь заново.",
+                        "Workspaces changed. Return to the list and select the path again.",
+                    )
+                    .into());
             }
             Some(self.layouts.relocated_paths(&moves)?.ok_or(stale)?)
         } else {
@@ -418,20 +524,33 @@ impl Desk {
                 .values()
                 .any(|t| t.n.path == path || t.n.path == old)
         {
-            return Err("Закройте другое представление файла перед привязкой".into());
+            return Err(lang
+                .text(
+                    "Закройте другое представление файла перед привязкой",
+                    "Close the other view of this file before reconnecting",
+                )
+                .into());
         }
         let index = self.verify_review(w, cx).ok_or(stale)?;
         let tab = &mut self.tabs[index];
         if tab.conflict.is_none() || tab.opening || tab.picture_paste.pending() {
             return Err(stale.into());
         }
-        let next = self.v.reconnect_note(&tab.n, path, revision, dirty)?;
         let mut draft = None;
-        if dirty {
+        let draft_pins = if dirty {
+            let next = self.v.reconnect_note(&tab.n, path, revision, true)?;
             let local = tab.e.read(cx).value();
-            self.v.preserve_buffer(&tab.n, &local, &mut tab.draft)?;
-            self.v.preserve_buffer(&next, &local, &mut draft)?;
-        }
+            let original = self
+                .v
+                .preserve_buffer_pinned(&tab.n, &local, &mut tab.draft)?;
+            let relocated = self.v.preserve_buffer_pinned(&next, &local, &mut draft)?;
+            Some((original, relocated))
+        } else {
+            None
+        };
+        // Recheck after recovery I/O, then deny writers and renames while
+        // committing the layouts and adopting the reviewed note on Windows.
+        let (next, pin) = self.v.hold_reconnect(&tab.n, path, revision, dirty)?;
         if let Some(layouts) = layouts {
             self.commit_layouts(layouts)?;
         }
@@ -439,6 +558,8 @@ impl Desk {
         // Keep the original recovery file. The editor and its undo stack stay alive.
         tab.n = next;
         tab.draft = draft;
+        drop(draft_pins);
+        drop(pin);
         tab.local_saves = Default::default();
         tab.conflict = None;
         self.sweep.pending.remove(&tab.e.entity_id());
@@ -452,14 +573,20 @@ impl Desk {
         }
         self.review = None;
         let saved = if update_layouts {
-            " Раскладки обновлены."
+            lang.text(" Раскладки обновлены.", " Workspaces updated.")
         } else {
             ""
         };
         let warning = self.remap_open_paths(&moves, false, cx);
         self.refresh_after_move(&moves, w, cx);
-        self.status =
-            format!("Редактор привязан к {path}.{saved} Ссылки в заметках не изменены{warning}");
+        self.status = format!(
+            "{} {path}.{saved} {}{warning}",
+            lang.text("Редактор привязан к", "Editor reconnected to"),
+            lang.text(
+                "Ссылки в заметках не изменены",
+                "Links in notes were left unchanged"
+            )
+        );
         cx.notify();
         Ok(())
     }

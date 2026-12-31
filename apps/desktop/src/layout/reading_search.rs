@@ -21,7 +21,7 @@ impl Saved {
     }
 }
 
-fn selected(layout: &Layout, key: usize) -> Option<&vault::View> {
+pub(super) fn selected(layout: &Layout, key: usize) -> Option<&vault::View> {
     let pane = match key {
         0 => return layout.tabs.get(layout.active),
         1 => layout.split.as_ref()?,
@@ -75,14 +75,14 @@ pub(super) fn capture(d: &Desk, layout: &mut Layout, cx: &mut App) {
     for (index, t) in d.tabs.iter().enumerate() {
         if let Some(h) = t.popout
             && layout.tabs[index].window_tab == Some(index)
-            && let Some(search) = popout::snapshot_reading_search(h, t.e.entity_id(), cx)
+            && let Some(search) = popout::snapshot_reading_search(h, t, cx)
         {
             layout.window_reading_searches.insert(index, search);
         }
     }
 }
 
-pub(super) fn restore(
+pub(crate) fn restore(
     d: &mut Desk,
     entries: Vec<(usize, Saved)>,
     w: &mut Window,

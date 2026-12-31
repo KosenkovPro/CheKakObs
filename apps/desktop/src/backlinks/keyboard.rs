@@ -238,7 +238,15 @@ impl Desk {
         let path = g.path.clone();
         let hit = h.map(|j| g.hits[j - g.offset].navigation());
         let stamp = p.stamp.clone();
-        self.route_backlink(owner, host, stamp, path, hit,
-            SearchOpen::from_modifiers(e.keystroke.modifiers), w, cx);
+        self.route_backlink(
+            owner,
+            host,
+            stamp,
+            path,
+            hit,
+            SearchOpen::from_modifiers(e.keystroke.modifiers),
+            w,
+            cx,
+        );
     }
 }

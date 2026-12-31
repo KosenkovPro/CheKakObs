@@ -5,7 +5,7 @@ pub(super) fn saved_message(path: &str, language: vault::UiLanguage) -> String {
 }
 
 pub(super) const TICK: Duration = Duration::from_millis(225);
-const LARGE: usize = 512 * 1024;
+pub(super) const LARGE: usize = 512 * 1024;
 const NORMAL: u8 = 4;
 const LIMIT: u8 = 7;
 
@@ -92,9 +92,20 @@ struct Outcome {
 
 impl Write {
     fn run(mut self, v: &Vault, full: bool) -> Outcome {
+        // Preserve the draft handle and the other tabs' outcomes if a
+        // single file operation unwinds inside the worker.
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner(v, full)))
+                .unwrap_or_else(|_| Err(format!("Ошибка автосохранения · {}", self.note.path)));
+        Outcome {
+            write: self,
+            result,
+        }
+    }
+
+    fn run_inner(&mut self, v: &Vault, full: bool) -> vault::Result<Option<Saved>> {
         let n = &self.note;
-        let result = n
-            .encoded(&n.text)
+        n.encoded(&n.text)
             .and_then(|raw| v.checkpoint(&n.path, &raw, &mut self.draft))
             .and_then(|()| {
                 if !full || self.draft_only {
@@ -108,18 +119,17 @@ impl Write {
                     links,
                     headings,
                 }))
-            });
-        Outcome {
-            write: self,
-            result,
-        }
+            })
     }
 }
 mod state;
 pub(super) use state::BufferCache;
 
+type Snapshot = (EntityId, gpui_component::input::Rope, bool);
+
 pub(super) struct Pending {
-    snapshots: Vec<(EntityId, gpui_component::input::Rope, bool)>,
+    snapshots: Vec<Snapshot>,
+    follow_up: bool,
     task: thread::JoinHandle<Vec<Outcome>>,
     ids: Vec<EntityId>,
     token: Arc<()>,
@@ -129,6 +139,20 @@ pub(super) struct Pending {
 impl Pending {
     pub(super) fn contains(&self, id: EntityId) -> bool {
         self.ids.contains(&id)
+    }
+}
+
+impl super::Tab {
+    // Direct edits (outline, reading tasks, paired links) install the new
+    // comparison base before releasing the previous editor checkpoint.
+    pub(super) fn retire_after_edit(&mut self, vault: &Vault) -> Option<String> {
+        match vault.retire_checkpoint(&self.n, &mut self.draft) {
+            Ok(warning) => warning,
+            Err(error) => {
+                self.conflict = Some(error.clone());
+                Some(error)
+            }
+        }
     }
 }
 
@@ -148,7 +172,7 @@ impl Desk {
             } else {
                 editor.text()
             };
-            if current == t.n.text.as_str() && (t.conflict.is_none() || t.draft.is_none()) {
+            if current == t.n.text.as_str() && t.conflict.is_none() {
                 continue;
             }
             if let Err(e) = self
@@ -171,6 +195,13 @@ impl Desk {
             return true;
         };
         let Ok(results) = p.task.join() else {
+            for tab in self
+                .tabs
+                .iter_mut()
+                .filter(|t| p.ids.contains(&t.e.entity_id()))
+            {
+                tab.conflict = Some(format!("Ошибка потока автосохранения · {}", tab.n.path));
+            }
             self.protect_failed_batch(
                 &p.ids,
                 "Ошибка потока автосохранения. Проверьте историю.".into(),
@@ -178,7 +209,7 @@ impl Desk {
             );
             return false;
         };
-        let mut changed = false;
+        let mut changed = std::collections::BTreeSet::new();
         let mut error = None;
         let mut saved = None;
         let active = self.tabs.get(self.active).map(|a| a.e.entity_id());
@@ -193,6 +224,10 @@ impl Desk {
             result,
         } in results
         {
+            // The file was committed even if the editor moved before join.
+            if matches!(&result, Ok(Some(_))) {
+                changed.insert(note.path.clone());
+            }
             let Some(t) = self.tabs.iter_mut().find(|t| {
                 t.e.entity_id() == id
                     && t.n.path == note.path
@@ -230,23 +265,31 @@ impl Desk {
                     // in the editor. Only the comparison base advances.
                     let editor = t.e.read(cx);
                     if !editor.is_composing() && editor.value().as_ref() == t.n.text {
-                        if let Some(d) = t.draft.take()
-                            && let Err(e) = d.clear()
-                        {
-                            self.status = format!("{} · {e}", saved_message(&t.n.path, self.appearance.language));
-                        } else if active == Some(id) {
-                            saved = Some(saved_message(&t.n.path, self.appearance.language));
+                        match self.v.retire_checkpoint(&t.n, &mut t.draft) {
+                            Err(e) => {
+                                t.conflict = Some(e.clone());
+                                error = Some(e);
+                            }
+                            Ok(Some(e)) => {
+                                self.status = format!(
+                                    "{} · {e}",
+                                    saved_message(&t.n.path, self.appearance.language)
+                                );
+                            }
+                            Ok(None) if active == Some(id) => {
+                                saved = Some(saved_message(&t.n.path, self.appearance.language));
+                            }
+                            Ok(None) => {}
                         }
                     }
                     if let Some(tags) = &mut self.tags {
                         tags.update_note(&t.n);
                     }
-                    changed = true;
                 }
             }
         }
-        if changed {
-            self.after_notes_changed(cx);
+        if !changed.is_empty() {
+            self.after_notes_changed(changed, cx);
         }
         if let Some(e) = error {
             self.protect_failed_batch(&p.ids, e, cx);
@@ -274,7 +317,7 @@ impl Desk {
             }
         }
         if full {
-            self.sync_notes(&[], super::outline::dragging_draft(cx), w, cx)
+            self.sync_notes(&[], super::outline::dragging_draft(cx), false, w, cx)
         } else {
             self.checkpoint(cx)
         }
@@ -292,7 +335,8 @@ impl Desk {
         let mut writes = Vec::new();
         let mut snapshots = Vec::new();
         let drag = super::outline::dragging_draft(cx);
-        let outline = self.workspace.outline && self.inspector_shows(RightTab::Outline) && self.right;
+        let outline =
+            self.workspace.outline && self.inspector_shows(RightTab::Outline) && self.right;
         for (index, t) in self.tabs.iter_mut().enumerate() {
             let editor = t.e.read(cx);
             let composing = editor.is_composing();
@@ -310,12 +354,11 @@ impl Desk {
             {
                 continue;
             }
-            let value = text.to_string();
-            if value == t.n.text {
+            if !t.committed_dirty(cx) {
                 continue;
             }
             let mut note = t.n.clone();
-            note.text = value;
+            note.text = text.to_string();
             let draft_only = composing || drag == Some(t.e.entity_id());
             snapshots.push((t.e.entity_id(), text.clone(), full && !draft_only));
             writes.push(Write {
@@ -329,13 +372,85 @@ impl Desk {
         let deferred = writes.iter().any(|j| j.draft_only);
         let ids: Vec<_> = writes.iter().map(|j| j.id).collect();
         let ok = if full {
-            self.sync_notes(&ids, drag, w, cx) && !deferred
+            self.sync_notes(&ids, drag, false, w, cx) && !deferred
         } else {
             self.checkpoint_except(&ids, cx)
         };
         if writes.is_empty() {
             return ok;
         }
+        match self.start_writes(writes, snapshots, ids, full, true, cx) {
+            Ok(()) => ok,
+            Err(writes) => self.retry_inline(writes, full, w, cx),
+        }
+    }
+
+    // Only the asynchronous completion callback may start a second worker.
+    // Explicit flushes, tab closes and command handlers must leave no work pending.
+    pub(super) fn finish_scheduled(&mut self, cx: &mut Context<Self>) {
+        let late = self
+            .pending_save
+            .as_ref()
+            .filter(|p| p.follow_up)
+            .map(|p| {
+                p.snapshots
+                    .iter()
+                    .filter_map(|(id, snapshot, _)| {
+                        let t = self.tabs.iter().find(|t| t.e.entity_id() == *id)?;
+                        let text = t.e.read(cx).committed_text();
+                        (!ropey::extra::esoterica::ropes_are_instances(snapshot, text)
+                            && snapshot != text)
+                            .then_some(*id)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if !self.finish_periodic(cx) || late.is_empty() || self.pending_save.is_some() {
+            return;
+        }
+        let mut writes = Vec::new();
+        let mut snapshots = Vec::new();
+        for t in &mut self.tabs {
+            let id = t.e.entity_id();
+            if !late.contains(&id) || t.conflict.is_some() {
+                continue;
+            }
+            let text = t.e.read(cx).committed_text();
+            let mut note = t.n.clone();
+            note.text = text.to_string();
+            snapshots.push((id, text.clone(), false));
+            writes.push(Write {
+                id,
+                note,
+                draft: t.draft.take(),
+                outline: false,
+                draft_only: true,
+            });
+        }
+        if writes.is_empty() {
+            return;
+        }
+        let ids = writes.iter().map(|j| j.id).collect();
+        // One draft-only follow-up per tick, never an unbounded write loop.
+        if let Err(writes) = self.start_writes(writes, snapshots, ids, false, false, cx) {
+            for j in writes {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.e.entity_id() == j.id) {
+                    t.draft = j.draft;
+                }
+            }
+            self.checkpoint_except(&[], cx);
+        }
+    }
+
+    fn start_writes(
+        &mut self,
+        writes: Vec<Write>,
+        snapshots: Vec<Snapshot>,
+        ids: Vec<EntityId>,
+        full: bool,
+        follow_up: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), Vec<Write>> {
         let token = Arc::new(());
         let v = self.v.clone();
         let (done, signal) = async_channel::bounded::<()>(1);
@@ -354,15 +469,16 @@ impl Desk {
             Ok(task) => {
                 // The worker owns its receiver until this channel closes.
                 if let Err(failed) = send.send(writes) {
-                    return self.retry_inline(failed.0, full, w, cx);
+                    return Err(failed.0);
                 }
                 drop(send);
                 task
             }
-            Err(_) => return self.retry_inline(writes, full, w, cx),
+            Err(_) => return Err(writes),
         };
         self.pending_save = Some(Pending {
             snapshots,
+            follow_up,
             task,
             ids,
             token: token.clone(),
@@ -376,12 +492,12 @@ impl Desk {
                     .as_ref()
                     .is_some_and(|p| Arc::ptr_eq(&p.token, &token))
                 {
-                    s.finish_periodic(cx);
+                    s.finish_scheduled(cx);
                 }
             });
         })
         .detach();
-        ok
+        Ok(())
     }
 }
 

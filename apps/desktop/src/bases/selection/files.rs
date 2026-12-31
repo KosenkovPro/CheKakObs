@@ -26,6 +26,67 @@ impl Action {
     }
 }
 
+type Geometry = std::rc::Weak<std::cell::RefCell<drag::Geometry>>;
+
+pub(crate) struct FileRequest {
+    at: Location,
+    source: AnyWindowHandle,
+    detached: Option<(String, EntityId)>,
+    generation: std::sync::Weak<()>,
+    geometry: Geometry,
+    cells: [Cell; 3],
+    paths: Vec<String>,
+    action: Action,
+}
+
+impl FileRequest {
+    pub(crate) fn finish(
+        self,
+        d: &mut Desk,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> chekakobs_mcp::Reply {
+        let stale = "Обновите выделение в окне базы";
+        let (paths, geometry, cells) = if let Some((path, id)) = &self.detached {
+            let child = d
+                .files_out
+                .get(path)
+                .filter(|link| link.window == self.source && link.view.entity_id() == *id)
+                .ok_or(stale)?
+                .view
+                .clone();
+            child.update(cx, |desk, cx| {
+                desk.range_paths(self.at, &self.generation, cx)
+            })?
+        } else {
+            let Some((Host::Window(editor), _)) = self.at else {
+                return Err(stale);
+            };
+            if !d.window_blocks.get(&editor).is_some_and(|b| {
+                b.active && b.window == self.source && b.owner == w.window_handle()
+            }) {
+                return Err(stale);
+            }
+            d.range_paths(self.at, &self.generation, cx)?
+        };
+        if !geometry.ptr_eq(&self.geometry) || cells != self.cells || paths != self.paths {
+            return Err(stale);
+        }
+        let reply = d.apply_range_files(self.action, paths, w, cx)?;
+        if reply["dispatched"] == true {
+            w.activate_window();
+        }
+        Ok(reply)
+    }
+
+    fn apply_menu_choice(self, d: &mut Desk, w: &mut Window, cx: &mut Context<Desk>) {
+        if let Err(message) = self.finish(d, w, cx) {
+            d.status = message.into();
+            cx.notify();
+        }
+    }
+}
+
 impl Desk {
     pub(super) fn range_context_menu(
         &self,
@@ -36,8 +97,15 @@ impl Desk {
     ) -> AnyElement {
         let owner = cx.weak_entity();
         let act = std::rc::Rc::new(self.range_handler(view, at));
+        let formatted = view.csv_formatted();
+        let separator = view.csv_separator;
         let lang = self.appearance.language;
         let properties = self.workspace.properties;
+        let multi = view.selection.as_ref().is_some_and(|s| s.anchor != s.head);
+        let across = view
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.columns().count() >= 2);
         let files = self.workspace.files_enabled;
         let bookmarks = self.workspace.bookmarks_enabled;
         let generation = Arc::downgrade(&view.generation);
@@ -57,6 +125,9 @@ impl Desk {
                             if !desk.workspace.bases
                                 || !desk.panel_mut(at, &generation).is_some_and(|v| {
                                     v.mcp_idle()
+                                        && (!matches!(change, Change::ExportCsv)
+                                            || (formatted == v.csv_formatted()
+                                                && separator == v.csv_separator))
                                         && !v.checking
                                         && v.selection.as_ref().is_some_and(|s| {
                                             geometry.as_ref().is_some_and(|g| {
@@ -73,8 +144,41 @@ impl Desk {
                 };
                 menu = item(
                     menu,
+                    lang.text(
+                        "Показать или скрыть статистику",
+                        "Toggle selection statistics",
+                    ),
+                    Change::Statistics,
+                );
+                menu = item(
+                    menu,
                     lang.text("Копировать ячейки", "Copy cells"),
-                    Change::Copy,
+                    Change::Copy(RangeCopy::Cells),
+                );
+                menu = item(
+                    menu,
+                    lang.text("Копировать с заголовками (TSV)", "Copy with headers (TSV)"),
+                    Change::Copy(RangeCopy::WithHeaders),
+                );
+                menu = item(
+                    menu,
+                    lang.text("Копировать как таблицу Markdown", "Copy as Markdown table"),
+                    Change::Copy(RangeCopy::Markdown),
+                );
+                menu = item(
+                    menu,
+                    if formatted {
+                        lang.text(
+                            "Выделение в CSV с форматами…",
+                            "Export formatted selection to CSV…",
+                        )
+                    } else {
+                        lang.text(
+                            "Экспортировать выделение в CSV…",
+                            "Export selection to CSV…",
+                        )
+                    },
+                    Change::ExportCsv,
                 );
                 if properties {
                     menu = item(
@@ -82,6 +186,45 @@ impl Desk {
                         lang.text("Вставить…", "Paste…"),
                         Change::Paste(RangeMode::Values),
                     );
+                    menu = item(
+                        menu,
+                        lang.text("Копировать с типами", "Copy with types"),
+                        Change::CopyTyped,
+                    );
+                    menu = item(
+                        menu,
+                        lang.text("Вставить с типами…", "Paste with types…"),
+                        Change::Paste(RangeMode::TypedValues),
+                    );
+                    if multi {
+                        menu = item(
+                            menu,
+                            lang.text("Повторить образец…", "Repeat pattern…"),
+                            Change::Paste(RangeMode::RepeatValues),
+                        );
+                    }
+                    menu = item(
+                        menu,
+                        lang.text("Заполнить вниз…", "Fill down…"),
+                        Change::Paste(RangeMode::FillDown),
+                    );
+                    menu = item(
+                        menu,
+                        lang.text("Заполнить вверх…", "Fill up…"),
+                        Change::Paste(RangeMode::FillUp),
+                    );
+                    if across {
+                        menu = item(
+                            menu,
+                            lang.text("Заполнить вправо…", "Fill right…"),
+                            Change::Paste(RangeMode::FillRight),
+                        );
+                        menu = item(
+                            menu,
+                            lang.text("Заполнить влево…", "Fill left…"),
+                            Change::Paste(RangeMode::FillLeft),
+                        );
+                    }
                     menu = item(
                         menu,
                         lang.text("Удалить свойства…", "Delete properties…"),
@@ -95,9 +238,18 @@ impl Desk {
                     Change::Files(Action::Copy(TreeCopy::Path)),
                 );
                 for (title, format) in [
-                    (lang.text("Копировать полные пути", "Copy absolute paths"), TreeCopy::Absolute),
-                    (lang.text("Копировать URI CheKakObs", "Copy CheKakObs URIs"), TreeCopy::Uri(false)),
-                    (lang.text("Копировать URI Obsidian", "Copy Obsidian URIs"), TreeCopy::Uri(true)),
+                    (
+                        lang.text("Копировать полные пути", "Copy absolute paths"),
+                        TreeCopy::Absolute,
+                    ),
+                    (
+                        lang.text("Копировать URI CheKakObs", "Copy CheKakObs URIs"),
+                        TreeCopy::Uri(false),
+                    ),
+                    (
+                        lang.text("Копировать URI Obsidian", "Copy Obsidian URIs"),
+                        TreeCopy::Uri(true),
+                    ),
                 ] {
                     menu = item(menu, title, Change::Files(Action::Copy(format)));
                 }
@@ -134,14 +286,12 @@ impl Desk {
             .into_any_element()
     }
 
-    pub(super) fn range_files(
+    fn range_paths(
         &mut self,
         at: Location,
         id: &std::sync::Weak<()>,
-        action: Action,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> chekakobs_mcp::Reply {
+        cx: &App,
+    ) -> Result<(Vec<String>, Geometry, [Cell; 3]), &'static str> {
         if !self.workspace.bases
             || self.jump_busy(cx)
             || self.mcp_dialog_open()
@@ -193,6 +343,24 @@ impl Desk {
         if count == 0 {
             return Err("Нет выделенных файлов");
         }
+        Ok((
+            paths,
+            std::rc::Rc::downgrade(&selection.geometry),
+            [selection.anchor, selection.head, selection.cursor],
+        ))
+    }
+
+    pub(super) fn range_files(
+        &mut self,
+        at: Location,
+        id: &std::sync::Weak<()>,
+        action: Action,
+        pending: Option<&mut Option<FileRequest>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        let (paths, geometry, cells) = self.range_paths(at, id, cx)?;
+        let count = paths.len();
         if let Action::Copy(format) = action {
             let files = paths.iter().map(String::as_str).collect::<Vec<_>>();
             if !self.copy_tree_entries(&files, format, cx) {
@@ -200,67 +368,43 @@ impl Desk {
             }
             return Ok(json!({"dispatched":true,"copied":true,"count":count}));
         }
-        let geometry = std::rc::Rc::downgrade(&selection.geometry);
-        let queued = if let Some(host) = &self.file_host {
-            host.with_owner(
-                move |desk, w, cx| {
-                    if geometry.upgrade().is_some() {
-                        desk.finish_range_files(action, paths, w, cx);
-                    }
-                },
-                cx,
-            );
-            true
+        if self.file_host.is_none() && !matches!(at, Some((Host::Window(_), _))) {
+            return self.apply_range_files(action, paths, w, cx);
+        }
+        let request = FileRequest {
+            at,
+            source: w.window_handle(),
+            detached: self
+                .file_host
+                .as_ref()
+                .map(|host| (host.path.clone(), cx.entity_id())),
+            generation: id.clone(),
+            geometry,
+            cells,
+            paths,
+            action,
+        };
+        if let Some(slot) = pending {
+            *slot = Some(request);
+            return Ok(Value::Null);
+        }
+        if let Some(host) = &self.file_host {
+            host.with_owner(move |d, w, cx| request.apply_menu_choice(d, w, cx), cx);
         } else if let Some((Host::Window(editor), _)) = at {
-            let blocks = self
+            let owner = self
                 .window_blocks
                 .get(&editor)
                 .filter(|b| b.active && b.window == w.window_handle())
-                .ok_or("Обновите окно заметки")?;
-            let owner = blocks.owner;
-            let source = blocks.window;
+                .ok_or("Обновите окно заметки")?
+                .owner;
             let desk = cx.weak_entity();
-            let id = id.clone();
             cx.defer(move |cx| {
                 let _ = owner.update(cx, |_, main, cx| {
-                    let _ = desk.update(cx, |d, cx| {
-                        if d.window_blocks
-                            .get(&editor)
-                            .is_some_and(|b| b.active && b.window == source && b.owner == owner)
-                            && d.panel_mut(at, &id).is_some_and(|v| {
-                                v.mcp_idle()
-                                    && v.selection.as_ref().is_some_and(|s| {
-                                        geometry.ptr_eq(&std::rc::Rc::downgrade(&s.geometry))
-                                    })
-                            })
-                        {
-                            d.finish_range_files(action, paths, main, cx);
-                        }
-                    });
+                    let _ = desk.update(cx, |d, cx| request.apply_menu_choice(d, main, cx));
                 });
             });
-            true
-        } else {
-            self.apply_range_files(action, paths, w, cx)?;
-            false
-        };
-        Ok(json!({"dispatched":true,"queued":queued,"count":count}))
-    }
-
-    fn finish_range_files(
-        &mut self,
-        action: Action,
-        paths: Vec<String>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match self.apply_range_files(action, paths, w, cx) {
-            Ok(()) => w.activate_window(),
-            Err(message) => {
-                self.status = message.into();
-                cx.notify();
-            }
         }
+        Ok(Value::Null)
     }
 
     fn apply_range_files(
@@ -269,8 +413,9 @@ impl Desk {
         paths: Vec<String>,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(), &'static str> {
+    ) -> chekakobs_mcp::Reply {
         if self.jump_busy(cx)
+            || cx.has_active_drag()
             || self.mcp_dialog_open()
             || self.mark_edit.is_some()
             || self.deleting.is_some()
@@ -280,6 +425,7 @@ impl Desk {
         {
             return Err("Завершите операцию в главном окне");
         }
+        let count = paths.len();
         let first = paths.first().ok_or("Нет выделенных файлов")?.clone();
         let mut expanded = self.collapsed.clone();
         for path in &paths {
@@ -287,13 +433,18 @@ impl Desk {
                 .expand_tree_path(path, &mut expanded)
                 .map_err(|_| "Обновите список файлов")?;
         }
-        match action {
+        let reply = match action {
             Action::Bookmark if self.workspace.bookmarks_enabled => {
                 self.place_marks(
                     paths.into_iter().map(vault::MarkItem::File).collect(),
                     w,
                     cx,
                 );
+                let form = self.mark_edit.as_ref().filter(|edit| edit.in_window(w));
+                let included = form.map_or(0, |edit| edit.items.len());
+                json!({"dispatched":form.is_some(),"queued":false,"count":count,
+                    "formOpen":form.is_some(),"formCount":included,"skipped":count-included,
+                    "editingExisting":form.is_some_and(|edit|edit.key.is_some())})
             }
             Action::Show if self.workspace.files_enabled => {
                 self.collapsed = expanded;
@@ -301,10 +452,12 @@ impl Desk {
                 self.selection.files = paths.into_iter().collect();
                 self.selection.anchor = Some(first);
                 self.tree_focus.focus(w, cx);
+                json!({"dispatched":true,"queued":false,"count":count,
+                    "selectedCount":self.selection.files.len(),"anchor":self.selection.anchor})
             }
             _ => return Err("Включите проводник или закладки"),
-        }
+        };
         cx.notify();
-        Ok(())
+        Ok(reply)
     }
 }

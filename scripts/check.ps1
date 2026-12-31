@@ -1,9 +1,29 @@
 [CmdletBinding()]
 param([ValidateRange(1, 100)][int]$NativeRuns = 1, [ValidateRange(1,240)][int]$SessionPairs=1,
-      [ValidateRange(1,2000)][int]$EditCycles=1)
+      [ValidateRange(1,2000)][int]$EditCycles=1,
+      [ValidatePattern('^[a-fA-F0-9]{40}$')][string]$WindowsSigner,
+      [ValidatePattern('^[A-Z0-9]{10}$')][string]$NotarizedTeam,
+      [switch]$LocalWindows,
+      [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$LocalArchiveSha256,
+      [ValidateNotNullOrEmpty()][string]$Archive, [ValidateNotNullOrEmpty()][string]$Candidate)
 
 $ErrorActionPreference = 'Stop'
+if ([bool]$Archive -ne [bool]$Candidate) { throw 'Supply both -Archive and -Candidate' }
+if (($WindowsSigner -or $NotarizedTeam) -and !$Archive) { throw 'Publisher checks require a packaged candidate' }
+if ($Archive) {
+    $Archive = (Resolve-Path -LiteralPath $Archive).ProviderPath
+    $Candidate = (Resolve-Path -LiteralPath $Candidate).ProviderPath
+    if ($env:CK_SEARCH_BENCH -or $env:CK_TEST_BOARD_STAGE -or $env:CK_BENCH -or $env:CK_TABS) {
+        throw 'Disable benchmark overrides for candidate regression'
+    }
+}
 $windowsHost = $env:OS -eq 'Windows_NT'
+if ([bool]$LocalWindows -ne [bool]$LocalArchiveSha256) {
+    throw 'Supply both -LocalWindows and -LocalArchiveSha256 from the packaging output'
+}
+if ($LocalWindows -and (!$windowsHost -or !$Archive)) {
+    throw 'LocalWindows requires Windows x64, -Archive and -Candidate'
+}
 $npm = if ($windowsHost) { 'npm.cmd' } else { 'npm' }
 $exe = if ($windowsHost) { '.exe' } else { '' }
 $expectedTarget = if ($windowsHost) {
@@ -59,19 +79,46 @@ try {
         Select-String -LiteralPath $file -Pattern '^test result:' | ForEach-Object { Write-Host $_.Line }
     }
 
+    if ($Archive) {
+        function Assert-CheKakReleaseSources {
+            $changes = & git status --porcelain --untracked-files=normal -- Cargo.toml Cargo.lock apps crates vendor prototypes scripts examples/extensions
+            if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Use a clean release checkout for candidate regression' }
+        }
+        if (!$LocalWindows) { Assert-CheKakReleaseSources }
+        $python = if ($windowsHost) { 'python' } else { 'python3' }
+        $receiptName = if ($LocalWindows) { 'local-windows.json' } else { 'candidate.json' }
+        $receipt = Join-Path $logs $receiptName
+        $candidateArgs = @('-B','scripts/check-candidate.py','--target',$expectedTarget,
+            '--archive',$Archive,'--installed',$Candidate,'--report',$receipt)
+        if ($LocalWindows) { $candidateArgs += @('--local-windows', $LocalArchiveSha256) }
+        if ($WindowsSigner) { $candidateArgs += @('--windows-signer', $WindowsSigner) }
+        if ($NotarizedTeam) { $candidateArgs += @('--notarized-team', $NotarizedTeam) }
+        Invoke-CheKakCheck 'candidate' $python $candidateArgs
+        $package = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+    }
     Invoke-CheKakCheck 'npm-ci' $npm @('--prefix','prototypes/tauri-editor','ci')
     Invoke-CheKakCheck 'npm-build' $npm @('--prefix','prototypes/tauri-editor','run','build')
     Invoke-CheKakCheck 'format' 'cargo' @('fmt','--all','--check')
     # rustfmt does not traverse include! from the two desktop entry points.
     Invoke-CheKakCheck 'format-desktop' 'rustfmt' @('--edition','2024','--check','apps/desktop/src/main.rs')
-    Invoke-CheKakCheck 'build' 'cargo' @('build','--locked','--release')
-    $release = @("target/release/chekakobs-mcp$exe", "target/release/CheKakObs$exe", "target/release/ckobs$exe")
+    $cargoPaths = @()
+    $releaseDir = 'target/release'
+    if ($LocalWindows) {
+        # Reuse the native packager's artifacts. Never build into the extracted app.
+        $cache = Join-Path $PWD 'target/candidate-build'
+        $cargoPaths = @('--target', $expectedTarget, '--target-dir', $cache)
+        $releaseDir = Join-Path $cache "$expectedTarget/release"
+    }
+    $jointBuild = @('build','--locked','--release') + $cargoPaths
+    Invoke-CheKakCheck 'build' 'cargo' $jointBuild
+    $release = @("$releaseDir/chekakobs-mcp$exe", "$releaseDir/CheKakObs$exe", "$releaseDir/ckobs$exe")
     $built = Get-FileHash -LiteralPath $release
-    Invoke-CheKakCheck 'lint' 'cargo' @('clippy','--locked','--release','--workspace','--all-targets','--','-D','warnings')
+    $lint = @('clippy','--locked','--release','--workspace','--all-targets') + $cargoPaths + @('--','-D','warnings')
+    Invoke-CheKakCheck 'lint' 'cargo' $lint
     $env:CK_SECOND = '1'
     $env:LOCALAPPDATA = Join-Path $logs 'profile'
     New-Item -ItemType Directory -Path $env:LOCALAPPDATA | Out-Null
-    $test = @('test','--locked','--release','-p')
+    $test = @('test','--locked','--release') + $cargoPaths + @('-p')
     if ($windowsHost) {
         Invoke-CheKakCheck 'accesskit' 'cargo' ($test + @('accesskit_windows','--lib'))
     }
@@ -80,7 +127,7 @@ try {
     Invoke-CheKakCheck 'desktop' 'cargo' ($test + 'chekakobs-desktop')
     # A package-only integration test can replace release EXEs with a different
     # Cargo feature set. Restore the joint build before testing its workers.
-    Invoke-CheKakCheck 'restore-build' 'cargo' @('build','--locked','--release')
+    Invoke-CheKakCheck 'restore-build' 'cargo' $jointBuild
     for ($i = 1; $i -le $NativeRuns; $i++) {
         $env:CK_EDIT_CYCLES=if($i -eq 1){"$EditCycles"}else{"1"}
         $env:CK_SESSION_PAIRS=if($i -eq 1){"$SessionPairs"}else{"1"}
@@ -99,6 +146,39 @@ try {
         $hash = (Get-FileHash -LiteralPath $binary.Path).Hash
         if ($hash -ne $binary.Hash) { throw "Сборка изменилась во время проверки $($binary.Path)" }
         $hash
+    }
+    if ($Archive) {
+        if ($LocalWindows) {
+            $source = & $python -B scripts/local_windows.py
+            if ($LASTEXITCODE -ne 0 -or $source -cnotmatch '^[a-f0-9]{64}$' -or
+                $source -cne $package.localSourceSha256 -or $null -ne $package.commit) {
+                throw 'Local Windows source changed during regression'
+            }
+        } else {
+            Assert-CheKakReleaseSources
+            $head = & git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or $head -ne $package.commit) {
+                throw 'Release commit changed during regression'
+            }
+        }
+        if ((Get-FileHash -LiteralPath $Archive).Hash -ne $package.archiveSha256) {
+            throw 'Archive changed during regression'
+        }
+        $digests = [ordered]@{}
+        foreach ($file in (Get-ChildItem -LiteralPath $logs -Filter '*.log' -File)) {
+            $digests[$file.Name] = (Get-FileHash -LiteralPath $file.FullName).Hash
+        }
+        $resultName = if ($LocalWindows) { 'local-windows-regression.json' } else { 'native-regression.json' }
+        $local = [ordered]@{}
+        foreach ($binary in $built) { $local[(Split-Path -Leaf $binary.Path)] = $binary.Hash }
+        [ordered]@{
+            package = $package
+            candidateReportSha256 = (Get-FileHash -LiteralPath $receipt).Hash
+            localBuild = $local
+            nativeMarker = $nativeMarker
+            nativeRuns = $NativeRuns
+            logs = $digests
+        } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $logs $resultName) -Encoding utf8
     }
 } finally {
     $env:CK_EDIT_CYCLES=$oldCycles

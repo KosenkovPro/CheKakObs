@@ -9,6 +9,10 @@ enum Action {
 }
 
 impl Desk {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(super) fn catalog_menu(
         &self,
         row: Stateful<Div>,
@@ -114,12 +118,24 @@ impl Desk {
                     })
                 }
             };
-            menu = menu.item(item(lang.text("Копировать имя свойства", "Copy property name").into(), Action::Copy));
+            menu = menu.item(item(
+                lang.text("Копировать имя свойства", "Copy property name")
+                    .into(),
+                Action::Copy,
+            ));
             if searchable {
-                menu = menu.item(item(lang.text("Искать по свойству", "Search for property").into(), Action::Search));
+                menu = menu.item(item(
+                    lang.text("Искать по свойству", "Search for property")
+                        .into(),
+                    Action::Search,
+                ));
             }
             if can_rename {
-                menu = menu.item(item(lang.text("Переименовать в заметках…", "Rename in notes…").into(), Action::Rename));
+                menu = menu.item(item(
+                    lang.text("Переименовать в заметках…", "Rename in notes…")
+                        .into(),
+                    Action::Rename,
+                ));
             }
             if typed {
                 menu = menu.submenu(
@@ -129,7 +145,8 @@ impl Desk {
                     move |mut sub, _, _| {
                         for kind in std::iter::once(None).chain(TYPES.iter().map(|(f, _)| Some(*f)))
                         {
-                            let title = kind.map_or(lang.text("Авто", "Auto"), |k| type_label(k, lang));
+                            let title =
+                                kind.map_or(lang.text("Авто", "Auto"), |k| type_label(k, lang));
                             let title = if kind == preferred {
                                 format!("✓  {title}")
                             } else {

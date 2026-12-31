@@ -186,7 +186,14 @@ impl Popout {
                 let switch = closing.iter().any(|&(_, target)| target == active);
                 let keep = if switch { anchor } else { active };
                 let mut entries = Vec::with_capacity(closing.len());
-                if !ids.is_empty() && !d.finish_periodic(cx) {
+                if closing.iter().any(|(_, target)| match target {
+                    Target::Editor(id) => d.window_base_edit(h, *id),
+                    Target::Blank(i) => d.linked_base_edit(h, *i),
+                }) {
+                    d.guard_base_blocks(Some(h), cx);
+                    return Err(d.status.clone());
+                }
+                if !ids.is_empty() && !d.settle_note_writes(cx) {
                     return Err(format!("Вкладки оставлены открытыми · {}", d.status));
                 }
                 // No change to ownership, tab order, or the reopen stack until every

@@ -30,7 +30,18 @@ impl Recording {
             self.frames += 1;
         }
         if self.frames - self.flushed >= self.rate {
-            writer.flush().map_err(err)?;
+            self.flush_fragment()?;
+        }
+        Ok(())
+    }
+    /// Update the WAV header when the microphone pauses between full seconds.
+    pub fn flush_fragment(&mut self) -> Result<()> {
+        if self.flushed != self.frames {
+            self.writer
+                .as_mut()
+                .ok_or("Запись остановлена")?
+                .flush()
+                .map_err(err)?;
             self.flushed = self.frames;
         }
         Ok(())
@@ -385,11 +396,35 @@ mod tests {
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
         let old = d.path().join(format!("Запись {}.wav", a.stamp));
         fs::write(&old, b"existing").unwrap();
+        let first = d.path().join(format!("Запись {} 1.wav", a.stamp));
+        fs::write(&first, b"first").unwrap();
         let name = v.publish_recording(&mut a).unwrap();
         assert_eq!(fs::read(old).unwrap(), b"existing");
+        assert_eq!(fs::read(first).unwrap(), b"first");
         assert!(name.ends_with(" 2.wav"));
         assert_eq!(v.playback(&name).unwrap().frames, 2);
     }
+    #[test]
+    fn short_pause_updates_header_without_padding_or_closing_writer() {
+        let (_d, v) = sample();
+        let mut clip = v.start_recording(8000).unwrap();
+        clip.push(&[1, 2, 3]).unwrap();
+        clip.flush_fragment().unwrap();
+        clip.flush_fragment().unwrap();
+        assert_eq!(
+            hound::WavReader::open(clip.file.path()).unwrap().duration(),
+            3
+        );
+        clip.push(&[-4, -5]).unwrap();
+        clip.flush_fragment().unwrap();
+        let mut reader = hound::WavReader::open(clip.file.path()).unwrap();
+        let samples = reader
+            .samples::<i16>()
+            .map(|s| s.unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(samples, [1, 2, 3, -4, -5]);
+    }
+
     #[test]
     fn recover_interrupted_capture() {
         if let Some(dir) = std::env::var_os("CK_AUDIO_TEST_CHILD") {

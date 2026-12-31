@@ -1,14 +1,16 @@
 //! JSON Canvas 1.0. Never serialize this projection over the source.
 mod edit;
 pub use edit::{
-    Arrangement, ArrangementDraft, BackgroundDraft, BackgroundMode, CanvasHistory, CanvasRestore,
-    CanvasSnapshot, CanvasStep, CardDraft, CardPlan, Connection, EdgeDraft, Geometry, NewCard,
-    ObjectDraft, StyleDraft, TargetDraft,
+    Arrangement, ArrangementDraft, ArrangementImpact, BackgroundDraft, BackgroundMode,
+    CanvasHistory, CanvasObjectCounts, CanvasRestore, CanvasRestoreSummary, CanvasSnapshot,
+    CanvasStep, CanvasTextFormat, CanvasTextPatch, CardDraft, CardPlan, Connection, EdgeDraft,
+    Geometry, NewCard, ObjectDraft, PlacementImpact, StyleDraft, TargetDraft,
 };
 mod card;
-pub use edit::{CardTasks, CardTask};
+mod transclusion;
 use super::{Result, Vault, err};
-pub use card::{CardBlock, CardCode, CardPreview, CardStyle};
+pub use card::{CardBlock, CardCode, CardObject, CardPreview, CardStyle, NoteExcerpt};
+pub use edit::{CanvasFragment, CanvasFragmentIndex, CardTask, CardTasks};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -20,6 +22,8 @@ use std::{
 pub struct Board {
     #[serde(skip)]
     revision: String,
+    #[serde(skip)]
+    content: [u8; 32],
     #[serde(default)]
     pub nodes: Vec<Node>,
     #[serde(default)]
@@ -31,6 +35,11 @@ pub struct Board {
 #[derive(Default)]
 pub struct CardWatch(Vec<(String, Option<super::index::Stamp>)>);
 impl CardWatch {
+    /// Includes nested embeds and even dependencies without visible excerpts.
+    pub fn affected_by(&self, paths: &std::collections::BTreeSet<String>) -> bool {
+        self.0.iter().any(|(path, _)| paths.contains(path))
+    }
+
     fn stamp(v: &Vault, path: &str) -> Option<super::index::Stamp> {
         let checked = v.checked(path).ok()?;
         super::index::Stamp::new(checked.metadata().ok()?)
@@ -100,6 +109,18 @@ pub enum Side {
     Bottom,
     Left,
 }
+impl Side {
+    /// Keep a loop visible if one fixed port occupies the default automatic
+    /// port. Explicit attachments always take precedence.
+    pub fn loop_sides(from: Option<Self>, to: Option<Self>) -> (Self, Self) {
+        use Side::*;
+        match (from, to) {
+            (Some(Top), None) => (Top, Right),
+            (None, Some(Right)) => (Top, Right),
+            _ => (from.unwrap_or(Right), to.unwrap_or(Top)),
+        }
+    }
+}
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum End {
@@ -157,6 +178,28 @@ fn pdf_card(result: Result<crate::PdfTarget>) -> crate::ReadingLine {
         },
     }
 }
+#[cfg(test)]
+#[test]
+fn explicit_zero_on_audio_cards_survives_normalization() {
+    for (part, source, link, explicit) in [
+        ("", "", "", false),
+        ("#t=0", "", "", true),
+        ("t=0", "[[a.wav#t=0|clip]]", "a.wav#t=0|clip", true),
+        ("", "[[a.wav|#t=0]]", "a.wav|#t=0", false),
+    ] {
+        let media = media_card("a.wav".into(), part, source, link)
+            .media
+            .unwrap();
+        assert_eq!(media.time, crate::MediaTime::default());
+        assert_eq!(media.explicit_time, explicit);
+    }
+    assert!(
+        media_card("a.wav".into(), "#t=12,3", "", "")
+            .media
+            .is_none()
+    );
+}
+
 fn media_card(file: String, part: &str, source: &str, link: &str) -> crate::ReadingLine {
     let fragment = part.strip_prefix('#').unwrap_or(part);
     let time = if fragment.is_empty() {
@@ -172,6 +215,7 @@ fn media_card(file: String, part: &str, source: &str, link: &str) -> crate::Read
                 crate::MediaEmbed {
                     path: file,
                     time,
+                    explicit_time: !fragment.is_empty(),
                     caption: None,
                     size: None,
                 }
@@ -201,7 +245,9 @@ impl Vault {
     }
     /// Bounded previews for a single view. Only indexed Markdown may be read.
     pub fn board_previews(&self, board: &Board) -> HashMap<String, String> {
-        self.board_snippets(board, false, |_, raw, _, _| super::markup::plain_snippet(raw))
+        self.board_snippets(board, false, |_, raw, _, _| {
+            super::markup::plain_snippet(raw)
+        })
     }
 
     pub fn board_cards(&self, path: &str, board: &Board) -> HashMap<String, crate::ReadingLine> {
@@ -212,6 +258,15 @@ impl Vault {
     }
 
     pub fn board_card_layouts(&self, path: &str, board: &Board) -> HashMap<String, CardPreview> {
+        self.board_watched_layouts(path, board).0
+    }
+
+    pub fn board_watched_layouts(
+        &self,
+        path: &str,
+        board: &Board,
+    ) -> (HashMap<String, CardPreview>, CardWatch) {
+        let mut watch = CardWatch::capture(self, board);
         let mut cards = self.board_snippets(board, true, |kind, raw, source, truncated| {
             if let Kind::Text { text } = kind
                 && raw == text
@@ -222,9 +277,9 @@ impl Vault {
             if let Kind::File { file, subpath } = kind {
                 let mut preview = if subpath.as_deref().is_none_or(str::is_empty) {
                     let clean = raw.replace("\r\n", "\n");
-                    card::render_with(Some(self), file, crate::properties::body(&clean))
+                    card::render_with(Some(self), file, crate::properties::body(&clean), truncated)
                 } else {
-                    card::render_with(Some(self), file, raw)
+                    card::render_with(Some(self), file, raw, truncated)
                 };
                 if let Some((note, start)) = source {
                     preview.note_tasks = crate::Task::for_card(note, start, &preview.blocks);
@@ -232,7 +287,7 @@ impl Vault {
                 preview.truncated = truncated;
                 return preview;
             }
-            let mut preview = card::render_with(Some(self), path, raw);
+            let mut preview = card::render_with(Some(self), path, raw, truncated);
             if let Kind::Text { text } = kind {
                 preview.tasks = CardTasks::parse(text);
                 preview.truncated = truncated;
@@ -260,7 +315,8 @@ impl Vault {
             };
             cards.insert(node.id.clone(), CardPreview::from(line));
         }
-        cards
+        transclusion::expand(self, board, &mut cards, &mut watch);
+        (cards, watch)
     }
 
     fn card_embed(&self, path: &str, text: &str) -> Option<crate::ReadingLine> {
@@ -370,38 +426,19 @@ impl Vault {
                         else {
                             continue;
                         };
-                        let Some(rows) = super::references::fragment_range(&note.text, fragment)
+                        let Some((snippet, start)) =
+                            transclusion::section(&note.text, fragment, cap)
                         else {
                             continue;
                         };
-                        let lines = note.text.lines().skip(rows.start).take(rows.len());
-                        let marker = fragment
-                            .strip_prefix('#')
-                            .and_then(|part| {
-                                percent_encoding::percent_decode_str(part)
-                                    .decode_utf8()
-                                    .ok()
-                            })
-                            .filter(|part| part.starts_with('^'));
-                        let snippet: String = lines
-                            .enumerate()
-                            .flat_map(|(i, line)| {
-                                let text = if i + 1 == rows.len()
-                                    && let Some(id) = marker.as_deref()
-                                    && super::references::block_id(line) == Some(id)
-                                {
-                                    line.trim_end().strip_suffix(id).unwrap_or(line).trim_end()
-                                } else {
-                                    line
-                                };
-                                (i > 0).then_some('\n').into_iter().chain(text.chars())
-                            })
-                            .take(cap + 1)
-                            .collect();
-                        source = Some((note, rows.start));
+                        source = Some((note, start));
                         snippet
                     } else {
-                        if f.by_ref().take((4 * (cap+1)) as u64).read_to_end(&mut buf).is_err() || buf.contains(&0)
+                        if f.by_ref()
+                            .take((4 * (cap + 1)) as u64)
+                            .read_to_end(&mut buf)
+                            .is_err()
+                            || buf.contains(&0)
                         {
                             continue;
                         }
@@ -450,10 +487,12 @@ impl Vault {
                 }
                 _ => continue,
             };
-            let truncated = if let Some((end,_)) = raw.char_indices().nth(cap) {
+            let truncated = if let Some((end, _)) = raw.char_indices().nth(cap) {
                 raw.truncate(end);
                 true
-            } else {false};
+            } else {
+                false
+            };
             extra_chars = extra_chars.saturating_sub(raw.chars().count().saturating_sub(1024));
             output.insert(
                 n.id.clone(),
@@ -483,8 +522,20 @@ impl Vault {
         }
         self.attachment_target(from, name)
     }
+    pub fn board_stamp(&self, path: &str) -> Option<(u64, std::time::SystemTime)> {
+        if !self.is_board(path) {
+            return None;
+        }
+        let m = self.checked_entry(path).ok()?.metadata().ok()?;
+        Some((m.len(), m.modified().ok()?))
+    }
+
     pub fn board(&self, path: &str) -> Result<Board> {
         self.decode_board(path, &self.board_bytes(path)?)
+    }
+    pub fn board_revision_matches(&self, path: &str, revision: &str) -> bool {
+        self.board_bytes(path)
+            .is_ok_and(|bytes| self.revision(path, &bytes) == revision)
     }
     pub fn board_if_changed(&self, path: &str, revision: &str) -> Result<Option<Board>> {
         let bytes = self.board_bytes(path)?;
@@ -499,8 +550,7 @@ impl Vault {
         }
         const LIMIT: u64 = 8 * 1024 * 1024;
         let mut bytes = Vec::new();
-        fs::File::open(self.checked_entry(path)?)
-            .map_err(err)?
+        self.open_indexed_input(path)?
             .take(LIMIT + 1)
             .read_to_end(&mut bytes)
             .map_err(err)?;
@@ -514,6 +564,7 @@ impl Vault {
             serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
                 .map_err(|e| format!("{path} · {e}"))?;
         board.revision = self.revision(path, bytes);
+        board.content = *blake3::hash(bytes).as_bytes();
         let mut ids = HashSet::new();
         for (i, n) in board.nodes.iter().enumerate() {
             if n.width == 0 || n.height == 0 || board.index.insert(n.id.clone(), i).is_some() {

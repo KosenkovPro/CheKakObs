@@ -10,6 +10,7 @@ pub(super) struct Index {
     titles: Vec<String>,
     markup: Vec<Option<String>>,
     offset: Cell<usize>,
+    leaf: RefCell<String>,
     cache: RefCell<Option<(String, Vec<usize>)>>,
 }
 
@@ -39,6 +40,7 @@ impl Index {
             headings,
             parents,
             offset: Cell::new(0),
+            leaf: RefCell::default(),
             cache: RefCell::new(None),
         }
     }
@@ -83,11 +85,13 @@ impl Index {
             if let Some((leaf, parents)) = parts.split_last() {
                 let hits = rank(parents, leaf);
                 if !hits.is_empty() || leaf == query {
+                    self.leaf.replace(leaf.clone());
                     return hits;
                 }
             }
         }
         // Literal hash in an ordinary title such as C#.
+        self.leaf.replace(query.to_owned());
         rank(&[], query)
     }
 
@@ -109,6 +113,7 @@ impl Index {
             .is_none_or(|(q, _)| *q != query)
         {
             self.offset.set(0);
+            self.leaf.borrow_mut().clear();
             let hits = if query.is_empty() {
                 (0..self.headings.len()).collect()
             } else if let Some(line) = query
@@ -126,6 +131,95 @@ impl Index {
             self.cache.replace(Some((query, hits)));
         }
         Ref::map(self.cache.borrow(), |c| c.as_ref().unwrap().1.as_slice())
+    }
+
+    pub(super) fn total(&self) -> usize {
+        self.cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |(_, hits)| hits.len())
+    }
+
+    fn result(&self, selected: usize) -> Option<usize> {
+        if selected >= PAGE {
+            return None;
+        }
+        self.cache
+            .borrow()
+            .as_ref()?
+            .1
+            .get(self.offset.get() + selected)
+            .copied()
+    }
+
+    pub(super) fn parts(&self, selected: usize, d: &Desk) -> Option<(AnyElement, AnyElement)> {
+        let i = self.result(selected)?;
+        let h = &self.headings[i];
+        let lang = d.appearance.language;
+        let mut trail = self
+            .ancestors(i)
+            .map(|p| self.headings[p].title.as_str())
+            .collect::<Vec<_>>();
+        trail.reverse();
+        let title = if h.title.is_empty() {
+            lang.text("Без названия", "Untitled")
+        } else {
+            &h.title
+        };
+        let marks = picker::match_ranges(&h.title, &self.leaf.borrow());
+        let (text, _) =
+            picker::QuickLabel::paint_fields(title, "", &marks, &[], d.appearance.light);
+        let name = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(div().truncate().child(text))
+            .when(!trail.is_empty(), |row| {
+                row.child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(d.muted_text())
+                        .child(trail.join(" › ")),
+                )
+            });
+        let detail = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .child(
+                div()
+                    .rounded_sm()
+                    .px_1()
+                    .border_1()
+                    .border_color(d.chrome_line())
+                    .child(format!("H{}", h.level)),
+            )
+            .child(format!("{} {}", lang.text("Стр.", "Ln"), h.row + 1));
+        Some((name.into_any_element(), detail.into_any_element()))
+    }
+
+    pub(super) fn info(&self, selected: usize) -> Option<Value> {
+        let i = self.result(selected)?;
+        let h = &self.headings[i];
+        let mut ancestors = self
+            .ancestors(i)
+            .map(|p| {
+                let parent = &self.headings[p];
+                json!({"title":parent.title,"level":parent.level,"line":parent.row+1})
+            })
+            .collect::<Vec<_>>();
+        ancestors.reverse();
+        let ranges = picker::match_ranges(&h.title, &self.leaf.borrow())
+            .into_iter()
+            .map(|r| [r.start, r.end])
+            .collect::<Vec<_>>();
+        Some(
+            json!({"title":h.title,"level":h.level,"line":h.row+1,"depth":h.depth,
+            "syntax":if h.underline.is_some() {"setext"} else {"atx"},
+            "ancestors":ancestors,"titleRanges":ranges}),
+        )
     }
 
     pub(super) fn offset(&self) -> usize {
@@ -200,7 +294,12 @@ impl Index {
     }
 }
 
-pub(super) fn page(index: &Index, source: &Rope, token: &str, args: &Value) -> Result<Value, &'static str> {
+pub(super) fn page(
+    index: &Index,
+    source: &Rope,
+    token: &str,
+    args: &Value,
+) -> Result<Value, &'static str> {
     let query = args["query"].as_str().unwrap_or("");
     let hits = index.matches(query);
     let offset = args["offset"].as_u64().unwrap_or(0) as usize;
@@ -210,8 +309,11 @@ pub(super) fn page(index: &Index, source: &Rope, token: &str, args: &Value) -> R
     let limit = args["limit"].as_u64().unwrap_or(25).clamp(1, 100) as usize;
     let last = source.byte_to_line_idx(source.len(), LineType::LF);
     let position = |row: usize| {
-        if row > last { source.len_chars() }
-        else { source.byte_to_char_idx(source.line_to_byte_idx(row, LineType::LF)) }
+        if row > last {
+            source.len_chars()
+        } else {
+            source.byte_to_char_idx(source.line_to_byte_idx(row, LineType::LF))
+        }
     };
     let records = hits.iter().skip(offset).take(limit).map(|&i| {
         let h = &index.headings[i];

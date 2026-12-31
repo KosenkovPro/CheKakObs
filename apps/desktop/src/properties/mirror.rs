@@ -78,8 +78,7 @@ impl Jump {
                 Some(Cmd::Link(self.path.clone(), url.clone()))
             }
             Destination::Edit(key, op)
-                if d.workspace.properties
-                    && tab.e.read(cx).is_editable() =>
+                if d.workspace.properties && tab.e.read(cx).is_editable() =>
             {
                 if let Op::Convert(expected) = op {
                     let fields = d.sidebar.properties.inline_fields(&self.source);
@@ -153,7 +152,10 @@ type Follow = Rc<dyn Fn(&Jump, &mut Window, &mut App)>;
 
 impl Desk {
     pub(crate) fn open_writer_property(
-        &mut self, jump: &Jump, w: &mut Window, cx: &mut Context<Self>,
+        &mut self,
+        jump: &Jump,
+        w: &mut Window,
+        cx: &mut Context<Self>,
     ) -> bool {
         let Some(tab) = self.tabs.get(self.active) else {
             return false;
@@ -178,8 +180,7 @@ impl Desk {
             cx.notify();
             return false;
         }
-        self
-            .picker
+        self.picker
             .as_ref()
             .is_some_and(|p| matches!(p.mode, picker::Mode::Property(_)))
     }
@@ -384,7 +385,7 @@ impl Desk {
                 }
                 if let Some(link) = self.rendered_property_link(&tab.n.path, value) {
                     row = row.child(button(
-                        self.property_link_button(id, &link),
+                        self.property_link_control(id, &link, true),
                         Destination::Internal(link),
                     ));
                 }
@@ -471,43 +472,84 @@ impl Desk {
     }
 
     pub(crate) fn split_property_layer(
-        &self, target: PaneTarget, cx: &Context<Self>,
+        &self,
+        target: PaneTarget,
+        cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        if !self.workspace.live || self.workspace.live_property_display() != vault::PropertyDisplay::Visible {
+        if !self.live_in_pane(target)
+            || self.workspace.live_property_display() != vault::PropertyDisplay::Visible
+        {
             return None;
         }
         let (tab, pane) = self.split_note(target, cx).ok()?;
-        if pane.state.reading || pane.live.1.property_rows.get() == 0 { return None; }
-        self.live_views().find(|v| v.target == target)?.property_form_rows(cx)?;
+        if pane.state.reading || pane.live.1.property_rows.get() == 0 {
+            return None;
+        }
+        self.live_views()
+            .find(|v| v.target == target)?
+            .property_form_rows(cx)?;
         let owner = cx.weak_entity();
         let fields = self.mirror_fields(
-            tab, pane.mirror.entity_id(), pane.mirror.read(cx).committed_text(),
+            tab,
+            pane.mirror.entity_id(),
+            pane.mirror.read(cx).committed_text(),
             Rc::new(move |jump, w, cx| {
                 let _ = owner.update(cx, |d, cx| d.follow_split_property(target, jump, w, cx));
             }),
         );
-        Some(Self::property_overlay(pane.mirror.clone(), &pane.live.1, fields))
+        Some(Self::property_overlay(
+            pane.mirror.clone(),
+            &pane.live.1,
+            fields,
+        ))
     }
 
     fn follow_split_property(
-        &mut self, target: PaneTarget, jump: &Jump, w: &mut Window, cx: &mut Context<Self>,
+        &mut self,
+        target: PaneTarget,
+        jump: &Jump,
+        w: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        let Ok((tab, pane)) = self.split_note(target, cx) else { return };
-        if pane.state.reading || pane.live.1.property_rows.get() == 0
-            || self.v.changed(&tab.n.path, &tab.n.rev) { return; }
-        let Some(command) = jump.command(self, tab, &pane.mirror, cx) else { return };
+        let Ok((tab, pane)) = self.split_note(target, cx) else {
+            return;
+        };
+        if pane.state.reading
+            || pane.live.1.property_rows.get() == 0
+            || self.v.changed(&tab.n.path, &tab.n.rev)
+        {
+            return;
+        }
+        let Some(command) = jump.command(self, tab, &pane.mirror, cx) else {
+            return;
+        };
         if let Err(message) = jump.check_movement() {
             self.status = message;
             cx.notify();
             return;
         }
-        if !target.focus(self, w, cx) || self.special_view() || self.preview()
-            || self.graph.is_some() || self.selected_link(false).is_some() { return; }
-        let Some(tab) = self.tabs.get(self.active) else { return };
-        if tab.e.entity_id() != jump.owner || tab.n.path != jump.path
-            || tab.n.rev != jump.revision || tab.opening || tab.conflict.is_some()
-            || tab.e.read(cx).is_composing() || tab.e.read(cx).committed_text() != &jump.source
-            || self.v.changed(&tab.n.path, &tab.n.rev) { return; }
+        if !target.focus(self, w, cx)
+            || self.special_view()
+            || self.preview()
+            || self.graph.is_some()
+            || self.selected_link(false).is_some()
+        {
+            return;
+        }
+        let Some(tab) = self.tabs.get(self.active) else {
+            return;
+        };
+        if tab.e.entity_id() != jump.owner
+            || tab.n.path != jump.path
+            || tab.n.rev != jump.revision
+            || tab.opening
+            || tab.conflict.is_some()
+            || tab.e.read(cx).is_composing()
+            || tab.e.read(cx).committed_text() != &jump.source
+            || self.v.changed(&tab.n.path, &tab.n.rev)
+        {
+            return;
+        }
         if matches!(command, Cmd::Property(..)) {
             self.open_writer_property(jump, w, cx);
         } else {

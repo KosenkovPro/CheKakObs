@@ -221,6 +221,10 @@ impl Vault {
         Self::update_columns(path, doc, index, keys, titles, rev)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the document snapshot, target coordinates and edit parameters separate in the Bases API"
+    )]
     pub fn plan_embedded_columns(
         &self,
         path: &str,
@@ -247,7 +251,7 @@ impl Vault {
         index: &usize,
         keys: &[String],
         titles: &BTreeMap<String, String>,
-        rev: &String,
+        rev: &str,
     ) -> Result<RenamePlan> {
         let raw = &doc.source;
         if raw.replace("\r\n", "\n").contains(['\r', '\0'])
@@ -359,7 +363,7 @@ impl Vault {
                 PositionChange::Titles
             }),
             path: path.into(),
-            rev: rev.clone(),
+            rev: rev.to_owned(),
             original: raw.clone(),
             replacement,
             old: before,

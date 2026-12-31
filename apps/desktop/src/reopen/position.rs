@@ -6,12 +6,16 @@ enum Anchor {
     File(String),
     Link(u64),
     Graph(EntityId),
+    Page(std::rc::Weak<()>),
 }
 
 pub(crate) struct Place {
     group: Arc<()>,
     split: Option<Side>,
     pub(crate) visual: usize,
+    // Page headers count for selection after close, but not for determining
+    // the insertion point among documents after the page list has changed.
+    pub(super) document_slot: usize,
     pub(super) file_pinned: bool,
     left: Option<Anchor>,
     right: Option<Anchor>,
@@ -40,6 +44,7 @@ impl Place {
             split: None,
             file_pinned: false,
             visual,
+            document_slot: visual,
             left: left.map(|p| Anchor::Note(p.to_owned())),
             right: right.map(|p| Anchor::Note(p.to_owned())),
         }
@@ -76,6 +81,9 @@ impl Place {
             .filter(|&k| k != row.notes)
             .collect();
         let visual = keys.iter().position(|&k| k == key).unwrap_or(keys.len());
+        let is_document = |id: usize| row.document(id) || row.file(id).is_some();
+        let document_slot = keys[..visual].iter().filter(|&&id| is_document(id)).count();
+        let keys: Vec<_> = keys.into_iter().filter(|&id| is_document(id)).collect();
         let anchor = |k: &usize| {
             if let Some(t) = notes.get(*k) {
                 return Some(Anchor::Note(t.n.path.clone()));
@@ -105,26 +113,77 @@ impl Place {
             }),
             file_pinned: false,
             visual,
-            left: visual
+            document_slot,
+            left: document_slot
                 .checked_sub(1)
                 .and_then(|i| keys.get(i))
                 .and_then(anchor),
-            right: keys.get(visual + 1).and_then(anchor),
+            right: keys.get(document_slot + 1).and_then(anchor),
         }
     }
 
     // WindowRow follows a group through swaps, including grid branches. A
     // vanished side of a two-way split can be restored without cloning a note.
+    pub(crate) fn page(d: &Desk, index: usize) -> Self {
+        let group = d.page_owner(index);
+        let same = |&i: &usize| Arc::ptr_eq(d.page_owner(i), group);
+        let visual = (0..index).filter(same).count();
+        let mut place = Self::from_window(d, visual, None, None);
+        place.group = group.clone();
+        let key = |i| d.web.key(i).map(Anchor::Page);
+        place.left = (0..index).rev().find(same).and_then(key);
+        place.right = (index + 1..d.web.items.len()).find(same).and_then(key);
+        place
+    }
+
+    pub(super) fn visual_group(&self, d: &Desk) -> Option<usize> {
+        d.graph_groups()
+            .iter()
+            .position(|g| Arc::ptr_eq(g, &self.group))
+            .map(|i| i + 1)
+    }
+
+    // Only the reopened instance moves. Other groups can be interleaved in
+    // storage and the exact same URL can occur on either side of the gap.
+    pub(super) fn page_slot(&self, d: &Desk, appended: usize) -> usize {
+        let peers: Vec<_> = (0..appended)
+            .filter(|&i| Arc::ptr_eq(d.page_owner(i), &d.main_links[0].group))
+            .collect();
+        let find = |anchor: &Anchor| {
+            let Anchor::Page(key) = anchor else {
+                return None;
+            };
+            d.web.locate(key).filter(|i| peers.contains(i))
+        };
+        if Arc::ptr_eq(&self.group, &d.main_links[0].group) {
+            if let Some(i) = self.right.as_ref().and_then(find) {
+                return i;
+            }
+            if let Some(i) = self.left.as_ref().and_then(find) {
+                return i + 1;
+            }
+        }
+        peers.get(self.visual).copied().unwrap_or(appended)
+    }
+
     pub(crate) fn graph(d: &Desk, g: &graph::Graph) -> Self {
         let group = d.graph_owner(g);
-        let ids: Vec<_> = d.graph_tabs()
+        let ids: Vec<_> = d
+            .graph_tabs()
             .filter(|tab| Arc::ptr_eq(&d.graph_owner(tab), &group))
             .map(|tab| tab.query.entity_id())
             .collect();
-        let visual = ids.iter().position(|id| *id == g.query.entity_id()).unwrap_or(ids.len());
+        let visual = ids
+            .iter()
+            .position(|id| *id == g.query.entity_id())
+            .unwrap_or(ids.len());
         let mut place = Self::from_window(d, visual, None, None);
         place.group = group;
-        place.left = visual.checked_sub(1).and_then(|i| ids.get(i)).copied().map(Anchor::Graph);
+        place.left = visual
+            .checked_sub(1)
+            .and_then(|i| ids.get(i))
+            .copied()
+            .map(Anchor::Graph);
         place.right = ids.get(visual + 1).copied().map(Anchor::Graph);
         place
     }
@@ -133,19 +192,38 @@ impl Place {
     /// participate in resolving its place, even if the old group disappeared.
     pub(super) fn graph_slot(&self, d: &Desk) -> usize {
         let group = &d.main_links[0].group;
-        let peers: Vec<_> = d.extra_graphs.iter().enumerate()
+        let peers: Vec<_> = d
+            .extra_graphs
+            .iter()
+            .enumerate()
             .filter(|(_, g)| Arc::ptr_eq(&d.graph_owner(g), group))
             .map(|(slot, g)| (slot, g.query.entity_id()))
             .collect();
         let find = |anchor: &Anchor| {
-            let Anchor::Graph(id) = anchor else { return None };
-            peers.iter().find(|(_, other)| id == other).map(|(slot, _)| *slot)
+            let Anchor::Graph(id) = anchor else {
+                return None;
+            };
+            peers
+                .iter()
+                .find(|(_, other)| id == other)
+                .map(|(slot, _)| *slot)
         };
-        self.right.as_ref().and_then(find)
+        self.right
+            .as_ref()
+            .and_then(find)
             .or_else(|| self.left.as_ref().and_then(find).map(|slot| slot + 1))
             .or_else(|| peers.get(self.visual).map(|(slot, _)| *slot))
             .or_else(|| peers.last().map(|(slot, _)| slot + 1))
             .unwrap_or(d.extra_graphs.len())
+    }
+
+    pub(super) fn can_restore_split(&self, d: &Desk) -> bool {
+        self.split.is_some()
+            && d.split.is_none()
+            && !Arc::ptr_eq(&self.group, &d.main_links[0].group)
+            && !(d.tabs.is_empty()
+                && d.empty_tabs.is_empty()
+                && d.group_file_slots(false).is_empty())
     }
 
     pub(super) fn focus(
@@ -167,17 +245,17 @@ impl Place {
                     .find(|(_, p)| Arc::ptr_eq(&self.group, &p.branch_links.group))
                     .map(|(_, p)| PaneTarget::Branch(p.mirror.entity_id()))
             };
-            if let Some(target) = target {
-                if !target.focus(d, w, cx) || !Arc::ptr_eq(&self.group, &d.main_links[0].group) {
-                    return Err("Не удалось активировать группу вкладок".into());
-                }
+            if let Some(target) = target
+                && (!target.focus(d, w, cx) || !Arc::ptr_eq(&self.group, &d.main_links[0].group))
+            {
+                return Err("Не удалось активировать группу вкладок".into());
             }
             return Ok(());
         }
         let Some(side) = &self.split else {
             return Ok(());
         };
-        if d.tabs.is_empty() && d.empty_tabs.is_empty() && d.group_file_slots(false).is_empty() {
+        if !self.can_restore_split(d) {
             return Ok(());
         }
         let state = Split {
@@ -251,7 +329,7 @@ impl Place {
         let row = d.pane_row(n, false);
         let find = |a: &Anchor| {
             let key = match a {
-                Anchor::Graph(_) => return None,
+                Anchor::Graph(_) | Anchor::Page(_) => return None,
                 Anchor::Note(path) => notes.iter().position(|t| t.n.path == *path)?,
                 Anchor::File(path) => n + 1 + row.files.iter().position(|(p, _)| *p == path)?,
                 Anchor::Blank(slot) => {
@@ -282,8 +360,8 @@ impl Place {
                 row.order
                     .iter()
                     .enumerate()
-                    .filter(|(_, k)| **k != n)
-                    .nth(self.visual)
+                    .filter(|(_, k)| row.document(**k) || row.file(**k).is_some())
+                    .nth(self.document_slot)
                     .map(|(i, _)| i)
             })
             .unwrap_or(row.order.len())

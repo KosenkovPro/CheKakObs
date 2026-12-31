@@ -30,18 +30,19 @@ fn find(
 }
 
 #[cfg(windows)]
-pub(super) fn at(source: &Window, pos: Point<Pixels>, cx: &mut App) -> Option<Hit> {
-    use windows_sys::Win32::{
-        Foundation::{HWND, POINT},
-        Graphics::Gdi::{ClientToScreen, ScreenToClient},
-        UI::WindowsAndMessaging::WindowFromPoint,
+fn hwnd(w: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    let RawWindowHandle::Win32(h) = HasWindowHandle::window_handle(w).ok()?.as_raw() else {
+        return None;
     };
-    fn hwnd(w: &Window) -> Option<HWND> {
-        let RawWindowHandle::Win32(h) = HasWindowHandle::window_handle(w).ok()?.as_raw() else {
-            return None;
-        };
-        Some(h.hwnd.get() as HWND)
-    }
+    Some(h.hwnd.get() as _)
+}
+
+#[cfg(windows)]
+pub(super) fn screen_position(
+    source: &Window,
+    pos: Point<Pixels>,
+) -> Option<windows_sys::Win32::Foundation::POINT> {
+    use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::ClientToScreen};
     let physical = |v: Pixels| (f32::from(v) * source.scale_factor()).round() as i32;
     let mut screen = POINT {
         x: physical(pos.x),
@@ -51,6 +52,15 @@ pub(super) fn at(source: &Window, pos: Point<Pixels>, cx: &mut App) -> Option<Hi
     if unsafe { ClientToScreen(hwnd(source)?, &mut screen) } == 0 {
         return None;
     }
+    Some(screen)
+}
+
+#[cfg(windows)]
+pub(super) fn at(source: &Window, pos: Point<Pixels>, cx: &mut App) -> Option<Hit> {
+    use windows_sys::Win32::{
+        Graphics::Gdi::ScreenToClient, UI::WindowsAndMessaging::WindowFromPoint,
+    };
+    let screen = screen_position(source, pos)?;
     // SAFETY: the returned HWND is only used for identity comparison.
     let top = unsafe { WindowFromPoint(screen) };
     find(source, cx, |w| {

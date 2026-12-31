@@ -126,32 +126,52 @@ impl Popout {
     }
 
     pub(crate) fn promote_link_for_action(
-        &mut self, index: usize, id: EntityId, w: &mut Window, cx: &mut Context<Self>,
+        &mut self,
+        index: usize,
+        id: EntityId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
     ) -> bool {
-        if self.blank.active != Some(index) || !self.can_transfer(cx)
-            || self.pending_property.is_some() || self.search.input.read(cx).is_composing() {
+        if self.blank.active != Some(index)
+            || !self.can_transfer(cx)
+            || self.pending_property.is_some()
+            || self.search.input.read(cx).is_composing()
+        {
             return false;
         }
         let h = w.window_handle();
-        if !self.desk.read_with(cx, |d, _| {
-            d.linked_tab(h, index).is_some_and(|link| link.source == id)
-        }).unwrap_or(false) {
+        if !self
+            .desk
+            .read_with(cx, |d, _| {
+                d.linked_tab(h, index).is_some_and(|link| link.source == id)
+            })
+            .unwrap_or(false)
+        {
             return false;
         }
         self.edit_linked(index, w, cx);
-        if self.format_error.is_some() { return false; }
-        let Ok(Some(editor)) = self.desk.read_with(cx, |d,cx| {
+        if self.format_error.is_some() {
+            return false;
+        }
+        let Ok(Some(editor)) = self.desk.read_with(cx, |d, cx| {
             let t = d.window_tab(h)?;
-            (t.e.entity_id() == id && !t.opening && !t.e.read(cx).is_composing()
-                && !d.window_blanks.get(&h.window_id()).is_some_and(|b| b.contains(&true)))
-                .then(|| t.e.clone())
-        }) else { return false };
+            (t.e.entity_id() == id
+                && !t.opening
+                && !t.e.read(cx).is_composing()
+                && !d
+                    .window_blanks
+                    .get(&h.window_id())
+                    .is_some_and(|b| b.contains(&true)))
+            .then(|| t.e.clone())
+        }) else {
+            return false;
+        };
         // Synchronize the view before the next render so palette and history
         // actions see the selected writer, including a same-window transfer.
         self.blank_focus(None, false, w, cx);
         self.id = Some(id);
         self.resume_editor = false;
-        editor.update(cx, |e,cx| e.focus(w,cx));
+        editor.update(cx, |e, cx| e.focus(w, cx));
         cx.notify();
         true
     }
@@ -180,7 +200,11 @@ impl Popout {
                     .linked_tab(h, index)
                     .ok_or("Связанная вкладка уже закрыта")?;
                 let id = link.source;
-                if !d.finish_periodic(cx) {
+                if d.linked_base_edit(h, index) {
+                    d.guard_base_blocks(Some(h), cx);
+                    return Err(d.status.clone());
+                }
+                if !d.guard_move_note(id, cx) || !d.finish_periodic(cx) {
                     return Err(d.status.clone());
                 }
                 let t = d.link_source(id).ok_or("Исходная заметка недоступна")?;
@@ -203,7 +227,7 @@ impl Popout {
                     .mirror
                     .borrow()
                     .as_ref()
-                    .map(|m| (m.editor.clone(), m.capture(t,cx)))
+                    .map(|m| (m.editor.clone(), m.capture(t, cx)))
                     .ok_or("Дождитесь открытия связанного вида")?;
                 let (mirror, mut here) = mirror;
                 groups::track_ranges(&mut here, mirror.read(cx).text(), state.text());
@@ -237,7 +261,7 @@ impl Popout {
                     };
                 }
                 if let Some(anchor) = reader_anchor {
-                    previous.scroll_anchor = anchor.map(|(at, _)| (at, 0));
+                    previous.set_text_anchor(anchor.map(|(at, _)| (at, 0)));
                     previous.scroll = (0, 0);
                 }
                 let replacement = old.map(|_| {
@@ -291,7 +315,7 @@ impl Popout {
                 target.apply(d, h);
                 if let Some(writer) = d.tabs.iter_mut().find(|t| t.e == editor) {
                     writer.popout_pin = Some(link.pinned.get());
-                    writer.live.queue_folds(&here,editor.read(cx));
+                    writer.live.queue_folds(&here, editor.read(cx));
                 }
                 groups::restore_editor(&editor, &here, cx);
                 d.visit_document(&path);
@@ -321,15 +345,15 @@ impl Tab {
     }
 
     pub(crate) fn return_to_main(&mut self, cx: &mut App) {
-        if let Some((mut view, before)) = self.main_position.take() {
-            if !self.e.read(cx).is_composing() {
-                groups::track_ranges(&mut view, &before, self.e.read(cx).text());
-                if let Some((at, _)) = self.reading_scroll.capture(self.e.read(cx).text()) {
-                    view.scroll_anchor = Some((at, 0));
-                }
-                self.live.queue_folds(&view,self.e.read(cx));
-                groups::restore_editor(&self.e, &view, cx);
+        if let Some((mut view, before)) = self.main_position.take()
+            && !self.e.read(cx).is_composing()
+        {
+            groups::track_ranges(&mut view, &before, self.e.read(cx).text());
+            if let Some((at, _)) = self.reading_scroll.capture(self.e.read(cx).text()) {
+                view.set_text_anchor(Some((at, 0)));
             }
+            self.live.queue_folds(&view, self.e.read(cx));
+            groups::restore_editor(&self.e, &view, cx);
         }
         self.clear_popout();
     }
@@ -398,7 +422,7 @@ impl Desk {
             .ok_or("Нет сохранённого положения")?;
         groups::track_ranges(&mut here, &before, editor.read(cx).text());
         if let Some((at, _)) = tab.reading_scroll.capture(editor.read(cx).text()) {
-            here.scroll_anchor = Some((at, 0));
+            here.set_text_anchor(Some((at, 0)));
         }
         let reader_anchor = handle
             .update(cx, |_, other, cx| {
@@ -414,7 +438,7 @@ impl Desk {
             })
             .map_err(|_| "Окно редактора закрыто")?;
         if let Some(anchor) = reader_anchor {
-            previous.scroll_anchor = anchor.map(|(at, _)| (at, 0));
+            previous.set_text_anchor(anchor.map(|(at, _)| (at, 0)));
             previous.scroll = (0, 0);
         }
         let link = Linked::from_position(id, previous, tab.window_pinned(), editor.read(cx).text());
@@ -425,7 +449,7 @@ impl Desk {
         tab.clear_popout();
         tab.reading = false;
         tab.outline.clear_restore();
-        tab.live.queue_folds(&here,editor.read(cx));
+        tab.live.queue_folds(&here, editor.read(cx));
         groups::restore_editor(&editor, &here, cx);
         cx.notify();
         Ok(())

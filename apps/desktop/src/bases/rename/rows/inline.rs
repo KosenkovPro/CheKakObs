@@ -8,11 +8,34 @@ impl View {
         let table = self.data.as_ref()?.as_ref().ok()?.table.as_ref().ok()?;
         let index = found.indices.get(edit.choice).copied();
         let column = index.and_then(|i| found.columns(table, i).get(found.match_index).copied());
+        let hits = index
+            .zip(column)
+            .map(|(i, c)| found.occurrences(table, i, c))
+            .unwrap_or_default();
+        let occurrence = hits.get(found.occurrence);
+        let matched = occurrence.and_then(|span| {
+            table
+                .rows
+                .get(index?)?
+                .cells
+                .get(column?)?
+                .get(span.clone())
+        });
         let filter = (found.query.chars().count() <= 256).then_some(&found.query);
         Some(
-            serde_json::json!({"filter":filter,"filterTruncated":filter.is_none(),
+            serde_json::json!({"filter":filter,"filterTruncated":filter.is_none(),"filterError":found.parsed.issue.map(find::Issue::code),
             "id":crate::mcp_session::digest_hex(&format!("{field:?}/{}",found.query)),
-            "total":found.indices.len(),"index":index,"column":column}),
+            "total":found.indices.len(),"index":index,"column":column,
+            "occurrenceCount":hits.len(),"occurrence":occurrence.map(|_|found.occurrence),
+            "cellBytes":index.zip(column).and_then(|(i,c)|table.rows.get(i)?.cells.get(c).map(String::len)),
+            "previewPage":found.preview_page,
+            "matched":matched.filter(|s| s.len() <= 1024),
+            "matchedTruncated":matched.is_some_and(|s| s.len() > 1024),
+            "startByte":occurrence.map(|r|r.start),"endByte":occurrence.map(|r|r.end),
+            "copyFormats":if !self.checking && self.external.is_none() && !self.source && !found.indices.is_empty() && found.parsed.issue.is_none() {
+                &["copyResultsTsv","copyResultsMarkdown"][..]
+            } else { &[][..] },
+            "propertyPresent":index.zip(column).and_then(|(i,c)|table.rows.get(i)?.property_present(c))}),
         )
     }
 
@@ -37,11 +60,16 @@ impl View {
 }
 
 impl Desk {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(in crate::bases) fn pick_row_result(
         &mut self,
         field: EntityId,
         index: usize,
         column: Option<usize>,
+        occurrence: Option<usize>,
         commit: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -73,6 +101,14 @@ impl Desk {
                 .ok_or("Choose a matching table cell")?,
             None => 0,
         };
+        if let Some(n) = occurrence {
+            let col = column
+                .filter(|_| !commit)
+                .ok_or("Use occurrence with focusResult and a column")?;
+            if n >= found.occurrences(table, index, col).len() {
+                return Err("Unknown cell occurrence");
+            }
+        }
         if commit {
             self.choose_row(field, index, column, w, cx);
             if self.search_session(field).is_some() {
@@ -80,7 +116,9 @@ impl Desk {
             }
         } else {
             edit.choice = choice;
+            found.preview_page = None;
             found.match_index = ordinal;
+            found.occurrence = occurrence.unwrap_or(0);
             edit.scroll.scroll_to_item(choice % PAGE);
             edit.input.focus_handle(cx).focus(w, cx);
             cx.notify();
@@ -178,6 +216,7 @@ impl Desk {
         view.edit = Some(Edit {
             rows,
             inline_focus: Some((focus, back)),
+            inline_at: Some(at),
             input,
             search: true,
             view_filter: views.then(|| query.to_owned().into()),

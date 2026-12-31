@@ -52,6 +52,7 @@ impl Desk {
                 sizes: Default::default(),
             }
         };
+        self.reveal_linked_dock(&tab);
         self.linked_backlinks.push(tab);
         cx.notify();
     }
@@ -99,12 +100,31 @@ impl Desk {
             .rev()
             .find(|l| self.linked_window(l).is_none() && self.linked_dock(l) == slot)
     }
+    // A group keeps its selected panel even when another group fills
+    // the editor. Explicitly opening that panel must reveal its dock.
+    pub(super) fn reveal_linked_dock(&mut self, tab: &Linked) {
+        if let Some(active) = self.maximized_slot()
+            && self.linked_window(tab).is_none()
+            && self.linked_dock(tab).is_some_and(|slot| slot != active)
+        {
+            self.grid.maximized = false;
+        }
+    }
+
     pub(super) fn visible_linked(&self) -> Vec<EntityId> {
+        let active = self.maximized_slot();
         let mut seen = std::collections::HashSet::new();
         self.linked_backlinks
             .iter()
             .rev()
-            .filter(|l| seen.insert((self.linked_window(l), self.linked_dock(l))))
+            .filter(|l| {
+                let window = self.linked_window(l);
+                let slot = self.linked_dock(l);
+                if window.is_none() && active.zip(slot).is_some_and(|(a, s)| a != s) {
+                    return false;
+                }
+                seen.insert((window, slot))
+            })
             .map(Linked::id)
             .collect()
     }
@@ -143,12 +163,11 @@ impl Desk {
     ) -> Option<AnyElement> {
         let lang = self.appearance.language;
         let selected = self.linked_selected(slot)?;
-        let mut header = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .text_xs()
-            .child(div().text_color(self.accent()).child(lang.text("Обратные ссылки", "Backlinks")));
+        let mut header = div().flex().flex_wrap().items_center().text_xs().child(
+            div()
+                .text_color(self.accent())
+                .child(lang.text("Обратные ссылки", "Backlinks")),
+        );
         if self.linked_slot_count() > 0 && self.web.active.is_none() {
             if slot.is_some() {
                 header = header.child(self.btn(

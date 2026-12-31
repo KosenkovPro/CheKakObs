@@ -2,6 +2,7 @@ use super::*;
 
 pub(super) struct Job {
     vault: Arc<Vault>,
+    lang: vault::UiLanguage,
     scope: board::CanvasHistoryScope,
     owner: Option<EntityId>,
 }
@@ -46,6 +47,7 @@ impl Job {
         let scope = d.canvas_history_scope(path, revision, direction, owner.is_none())?;
         Ok(Self {
             vault: d.v.clone(),
+            lang: d.appearance.language,
             scope,
             owner,
         })
@@ -61,6 +63,7 @@ impl Reviews {
     ) -> Reply {
         let Job {
             vault,
+            lang,
             scope,
             owner,
         } = job;
@@ -82,7 +85,7 @@ impl Reviews {
                         revision,
                         None,
                         &a,
-                        rows.iter().map(|s| (s.id(), s.label())),
+                        rows.iter().map(|s| (s.id(), s.label_in(lang), s.origin())),
                         stop,
                     )?;
                     if stop() {
@@ -100,7 +103,7 @@ impl Reviews {
                     return Err("Canvas history expired");
                 }
                 let plan = if let Some(step) = scope.step() {
-                    v.plan_canvas_step(step)
+                    v.plan_canvas_step_in(step, lang)
                 } else {
                     let rows = v
                         .canvas_history_until(&scope.key, stop)
@@ -109,13 +112,13 @@ impl Reviews {
                         .iter()
                         .find(|row| a["snapshotId"] == row.id())
                         .ok_or("Snapshot unavailable")?;
-                    v.plan_canvas_restore(selected)
+                    v.plan_canvas_restore_in(selected, lang)
                 }
                 .map_err(|_| "Cannot prepare this version. Refresh the Canvas and history.")?;
                 if stop() {
                     return Err("Canvas history expired");
                 }
-                let review = json!({"request":a,"impact":plan.impact(),"report":plan.report()});
+                let review = json!({"request":a,"impact":plan.impact(),"summary":plan.summary(),"reportLanguage":lang.key(),"report":plan.report()});
                 Ok((scope, plan, review))
             })
             .await?;

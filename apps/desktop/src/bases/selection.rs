@@ -6,13 +6,16 @@ mod formula;
 pub(crate) use formula::DefinitionPlan;
 mod drag;
 mod files;
+pub(crate) use files::FileRequest;
 mod history;
 mod pages;
 mod paste;
+mod statistics;
 pub(super) mod summary;
 pub(crate) use history::PropertySteps;
 use pages::Visible;
 pub(crate) use paste::PastePlan;
+pub(super) use paste::PasteReview;
 
 type Location = Option<(Host, usize)>;
 type Cell = (usize, usize);
@@ -22,11 +25,19 @@ pub(super) struct Selection {
     anchor: Cell,
     head: Cell,
     cursor: Cell,
+    statistics: Option<statistics::Stats>,
     editor: Option<cursor::Editor>,
     focus: FocusHandle,
     previous: Option<FocusHandle>,
     geometry: std::rc::Rc<std::cell::RefCell<drag::Geometry>>,
     reveal: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+#[derive(Clone, Copy)]
+enum RangeCopy {
+    Cells,
+    WithHeaders,
+    Markdown,
 }
 
 #[derive(Clone, Copy)]
@@ -36,6 +47,7 @@ enum Change {
     Clear,
     Pick(Cell, bool),
     Rectangle(Cell, Cell),
+    Header(usize, usize),
     All,
     AllResults,
     Group,
@@ -45,8 +57,11 @@ enum Change {
     Traverse(bool, bool),
     Page(bool, bool),
     Edge(bool, bool, bool),
-    Copy,
+    Copy(RangeCopy),
     CopyLists,
+    CopyTyped,
+    ExportCsv,
+    Statistics,
     Files(files::Action),
     Paste(RangeMode),
     History(bool),
@@ -64,8 +79,13 @@ impl Selection {
 
 impl View {
     pub(super) fn range_focused(&self, w: &Window, range_key: bool) -> bool {
-        self.inline_search_focused(w)
-            || self.resize.as_ref().and_then(|d|d.focus.as_ref()).is_some_and(|h|h.is_focused(w))
+        self.paste.as_ref().is_some_and(|plan| plan.focused(w))
+            || self.inline_search_focused(w)
+            || self
+                .resize
+                .as_ref()
+                .and_then(|d| d.focus.as_ref())
+                .is_some_and(|h| h.is_focused(w))
             || self.summary.as_ref().is_some_and(|p| p.focused(w))
             || self.selection.is_none()
                 && range_key
@@ -75,11 +95,107 @@ impl View {
                     || s.editor.as_ref().is_some_and(|e| e.focus.is_focused(w))
             })
     }
+    pub(super) fn selection_csv(
+        &self,
+        table: &Table,
+    ) -> Result<vault::bases::CsvExport, &'static str> {
+        let s = self.selection.as_ref().ok_or("Select a cell first")?;
+        if table.presentation != Presentation::Table
+            || !s.visible.contains(s.anchor.0)
+            || !s.visible.contains(s.head.0)
+        {
+            return Err("Selection changed");
+        }
+        let indices = s
+            .visible
+            .ranks(s.rows())
+            .filter_map(|i| s.visible.get(i))
+            .collect::<Vec<_>>();
+        self.export_rows(table, Some(&indices), Some(s.columns()))
+    }
+
+    pub(super) fn header_selection(&self, column: usize) -> (bool, bool) {
+        let Some(s) = &self.selection else {
+            return (false, false);
+        };
+        let selected = s.columns().contains(&column);
+        let full = selected
+            && s.visible
+                .span(0, usize::MAX)
+                .is_some_and(|(first, last)| s.rows() == (first..=last));
+        (selected, full)
+    }
+
+    pub(super) fn saved_range(&self, doc: &Document) -> Option<vault::bases::SavedRange> {
+        let s = self.selection.as_ref()?;
+        if self.source || s.editor.is_some() || self.paste.is_some() {
+            return None;
+        }
+        vault::bases::SavedRange::capture(
+            doc.table.as_ref().ok()?,
+            s.anchor,
+            s.head,
+            s.cursor,
+            |i| s.visible.contains(i),
+        )
+    }
+
+    pub(super) fn refresh_images_with_range(
+        &mut self,
+        saved: Option<vault::bases::SavedRange>,
+        cx: &mut Context<Desk>,
+    ) {
+        // Keep the focus handles, never the old editor, statistics or geometry.
+        let focus = self.selection.take().map(|s| (s.focus, s.previous));
+        self.refresh_images();
+        if let Some(saved) = saved {
+            self.restore_range(saved, cx);
+            if let (Some((handle, previous)), Some(current)) = (focus, self.selection.as_mut()) {
+                current.focus = handle;
+                current.previous = previous;
+            }
+        }
+    }
+
+    pub(super) fn restore_range(
+        &mut self,
+        saved: vault::bases::SavedRange,
+        cx: &mut Context<Desk>,
+    ) {
+        let Some(Ok(doc)) = &self.data else { return };
+        let Ok(table) = &doc.table else { return };
+        if saved.cursor.0 / PAGE != self.offset / PAGE || self.interrupted_range {
+            return;
+        }
+        let visible = Visible::new(self, table);
+        let current =
+            vault::bases::SavedRange::capture(table, saved.anchor, saved.head, saved.cursor, |i| {
+                visible.contains(i)
+            });
+        if current.as_ref() != Some(&saved) {
+            return;
+        }
+        // Restore the highlight only. A late background load must not take
+        // keyboard focus away from a different pane or scroll past its saved origin.
+        self.selection = Some(Selection {
+            visible,
+            anchor: saved.anchor,
+            head: saved.head,
+            cursor: saved.cursor,
+            statistics: None,
+            editor: None,
+            focus: cx.focus_handle(),
+            previous: None,
+            geometry: Default::default(),
+            reveal: Default::default(),
+        });
+    }
+
     pub(super) fn range_state(&self) -> Option<Value> {
         let s = self.selection.as_ref()?;
         let rows = s.visible.ranks(s.rows()).len();
         Some(
-            json!({"editing":s.editor.is_some(),"anchorRow":s.anchor.0,"anchorColumn":s.anchor.1,"headRow":s.head.0,
+            json!({"statistics":s.statistics.as_ref().map(statistics::Stats::json),"editing":s.editor.is_some(),"anchorRow":s.anchor.0,"anchorColumn":s.anchor.1,"headRow":s.head.0,
             "cursorRow":s.cursor.0,"cursorColumn":s.cursor.1,"cursorPage":s.cursor.0/PAGE,
             "headColumn":s.head.1,"anchorPage":s.anchor.0/PAGE,"headPage":s.head.0/PAGE,"rows":rows,"columns":s.columns().count()}),
         )
@@ -105,11 +221,19 @@ impl View {
         if self.checking || !self.mcp_idle() {
             return Err("Finish editing or refreshing the table first");
         }
-        let table = self.data.as_ref().and_then(|d| d.as_ref().ok())
-            .and_then(|d| d.table.as_ref().ok()).ok_or("Table unavailable")?;
+        let table = self
+            .data
+            .as_ref()
+            .and_then(|d| d.as_ref().ok())
+            .and_then(|d| d.table.as_ref().ok())
+            .ok_or("Table unavailable")?;
         if table.presentation != Presentation::Table
             || cell.1 >= table.headers.len()
-            || !table.rows.get(cell.0).is_some_and(|row| cell.1 < row.cells.len()) {
+            || !table
+                .rows
+                .get(cell.0)
+                .is_some_and(|row| cell.1 < row.cells.len())
+        {
             return Err("Choose a cell in a table view");
         }
         if !self.reveal_row(cell.0, w, cx) {
@@ -189,6 +313,24 @@ impl View {
                 cursor = Some(s.cursor);
                 ((s.anchor.0, 0), (s.head.0, right))
             }
+            Change::Header(start, end) => {
+                if start > right || end > right {
+                    return Err("Unknown column");
+                }
+                let (first, last) = all()?;
+                // Group labels and summaries also occupy children of the grid.
+                let top = self.scroll.top_item();
+                let row = self
+                    .page_targets(t, self.offset)
+                    .into_iter()
+                    .skip(top)
+                    .flatten()
+                    .next()
+                    .or_else(|| page().ok().map(|(_, last)| last))
+                    .unwrap_or(first);
+                cursor = Some((row, end));
+                ((first, start), (last, end))
+            }
             Change::Columns => {
                 let s = current()?;
                 let (first, last) = all()?;
@@ -212,10 +354,13 @@ impl View {
             | Change::Paste(_)
             | Change::Files(_)
             | Change::History(_)
+            | Change::ExportCsv
+            | Change::Statistics
+            | Change::CopyTyped
             | Change::CopyLists => {
                 unreachable!()
             }
-            Change::Copy => {
+            Change::Copy(format) => {
                 let s = current()?;
                 if !visible.contains(s.anchor.0) || !visible.contains(s.head.0) {
                     return Err("Selection changed");
@@ -224,7 +369,14 @@ impl View {
                     .ranks(s.rows())
                     .filter_map(|i| visible.get(i))
                     .collect::<Vec<_>>();
-                let text = t.clipboard_cells(&indices, s.columns())?;
+                let text = match format {
+                    RangeCopy::Cells => t.clipboard_cells(&indices, s.columns()),
+                    RangeCopy::WithHeaders | RangeCopy::Markdown => t.clipboard_range_with_headers(
+                        &indices,
+                        s.columns(),
+                        matches!(format, RangeCopy::Markdown),
+                    ),
+                }?;
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 return Ok(());
             }
@@ -278,13 +430,23 @@ impl View {
         let previous = old
             .map(|s| s.previous.clone())
             .unwrap_or_else(|| w.focused(cx));
+        let statistics = old
+            .filter(|s| s.anchor == anchor && s.head == head)
+            .and_then(|s| s.statistics);
         let cursor = cursor.unwrap_or(head);
         let offset = cursor.0 / PAGE * PAGE;
+        // A header click should not snap a partially visible top row into view.
+        let horizontal_only = matches!(change, Change::Header(..))
+            && offset == self.offset
+            && self.reveal_column(cursor.1).is_ok();
         if offset != self.offset {
             self.move_page(offset);
         }
         focus.focus(w, cx);
+        // An explicit cell target takes precedence over a pending row jump.
+        self.revealing_row.set(false);
         self.selection = Some(Selection {
+            statistics,
             visible,
             anchor,
             head,
@@ -293,7 +455,9 @@ impl View {
             focus,
             previous,
             geometry: Default::default(),
-            reveal: std::rc::Rc::new(std::cell::Cell::new(!matches!(change, Change::All))),
+            reveal: std::rc::Rc::new(std::cell::Cell::new(
+                !horizontal_only && !matches!(change, Change::All),
+            )),
         });
         self.link_page = None;
         cx.notify();
@@ -430,6 +594,25 @@ impl Desk {
         Ok(())
     }
 
+    pub(super) fn header_pick(
+        &self,
+        view: &View,
+        at: Location,
+        column: usize,
+    ) -> impl Fn(&mut Desk, bool, &mut Window, &mut Context<Desk>) + use<> {
+        let act = self.range_handler(view, at);
+        let anchor = view.selection.as_ref().map_or(column, |s| s.anchor.1);
+        move |desk, extend, w, cx| {
+            cx.stop_propagation();
+            act(
+                desk,
+                Change::Header(if extend { anchor } else { column }, column),
+                w,
+                cx,
+            );
+        }
+    }
+
     pub(super) fn shift_selection(
         &self,
         view: &View,
@@ -478,7 +661,7 @@ impl Desk {
                 return;
             }
             if let Change::Files(action) = change {
-                if let Err(message) = desk.range_files(at, &generation, action, w, cx) {
+                if let Err(message) = desk.range_files(at, &generation, action, None, w, cx) {
                     desk.status = message.into();
                     cx.notify();
                 }
@@ -493,9 +676,41 @@ impl Desk {
                 }
                 return;
             }
-            if matches!(change, Change::CopyLists) {
-                desk.status = match desk.copy_base_lists(at, cx) {
-                    Ok(()) => lang.text("Списки скопированы", "Lists copied").into(),
+            if matches!(change, Change::Statistics) {
+                let show = v.selection.as_ref().is_some_and(|s| s.statistics.is_none());
+                if v.selection_statistics(show).is_err() {
+                    desk.status = lang
+                        .text(
+                            "Обновите таблицу и повторите выделение",
+                            "Refresh the table and select cells again",
+                        )
+                        .into();
+                }
+                cx.notify();
+                return;
+            }
+            if matches!(change, Change::ExportCsv) {
+                if let Err(message) = v.start_csv(vault, CsvScope::Selection, cx) {
+                    desk.status = message.into();
+                    cx.notify();
+                }
+                return;
+            }
+            if matches!(change, Change::CopyLists | Change::CopyTyped) {
+                let typed = matches!(change, Change::CopyTyped);
+                desk.status = match desk.base_property_text(at, typed, cx) {
+                    Ok(text) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        if typed {
+                            lang.text(
+                                "Свойства скопированы с типами",
+                                "Property values and types copied",
+                            )
+                        } else {
+                            lang.text("Списки скопированы", "Lists copied")
+                        }
+                        .into()
+                    }
                     Err(e) => e,
                 };
                 cx.notify();
@@ -519,7 +734,7 @@ impl Desk {
                 }
                 return;
             }
-            if matches!(change, Change::Copy)
+            if matches!(change, Change::Copy(_))
                 && v.data
                     .as_ref()
                     .and_then(|r| r.as_ref().ok())
@@ -534,8 +749,19 @@ impl Desk {
                     .into();
             } else {
                 match v.change_range(change, w, cx) {
-                    Ok(()) if matches!(change, Change::Copy) => {
-                        desk.status = lang.text("Ячейки скопированы", "Cells copied").into()
+                    Ok(()) if matches!(change, Change::Copy(_)) => {
+                        desk.status = match change {
+                            Change::Copy(RangeCopy::Markdown) => lang.text(
+                                "Выделение скопировано как таблица Markdown",
+                                "Selection copied as a Markdown table",
+                            ),
+                            Change::Copy(RangeCopy::WithHeaders) => lang.text(
+                                "Ячейки скопированы с заголовками",
+                                "Cells copied with headers",
+                            ),
+                            _ => lang.text("Ячейки скопированы", "Cells copied"),
+                        }
+                        .into()
                     }
                     Ok(()) => return,
                     Err(message) => {
@@ -634,41 +860,93 @@ impl Desk {
         );
         if let Some(selection) = &view.selection {
             if self.workspace.properties {
-                let action = self.range_handler(view, at);
-                let label = lang.text("Копировать списки", "Copy lists");
-                bar = bar.child(
-                    div()
-                        .id("copy-base-lists")
-                        .tooltip(move |w, cx| {
-                            gpui_component::tooltip::Tooltip::new(lang.text(
-                                "Скопировать текстовые списки как JSON для повторной вставки",
-                                "Copy text lists as JSON for pasting into list properties",
-                            ))
-                            .build(w, cx)
-                        })
-                        .role(Role::Button)
-                        .aria_label(label)
-                        .px_2()
-                        .py_1()
-                        .text_sm()
-                        .cursor_pointer()
-                        .rounded_md()
-                        .bg(self.selected())
-                        .child(label)
-                        .on_click(cx.listener(move |desk, _, w, cx| {
-                            cx.stop_propagation();
-                            action(desk, Change::CopyLists, w, cx)
-                        })),
-                );
+                for (id, label, hint, change) in [
+                    (
+                        "copy-base-lists",
+                        lang.text("Копировать списки", "Copy lists"),
+                        lang.text(
+                            "Скопировать текстовые списки как JSON для повторной вставки",
+                            "Copy text lists as JSON for pasting into list properties",
+                        ),
+                        Change::CopyLists,
+                    ),
+                    (
+                        "copy-base-typed",
+                        lang.text("Копировать с типами", "Copy with types"),
+                        lang.text(
+                            "Скопировать сохранённые значения и типы свойств",
+                            "Copy saved property values and types",
+                        ),
+                        Change::CopyTyped,
+                    ),
+                ] {
+                    let action = self.range_handler(view, at);
+                    bar = bar.child(
+                        div()
+                            .id(id)
+                            .tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(hint).build(w, cx)
+                            })
+                            .role(Role::Button)
+                            .aria_label(label)
+                            .px_2()
+                            .py_1()
+                            .text_sm()
+                            .cursor_pointer()
+                            .rounded_md()
+                            .bg(self.selected())
+                            .child(label)
+                            .on_click(cx.listener(move |desk, _, w, cx| {
+                                cx.stop_propagation();
+                                action(desk, change, w, cx)
+                            })),
+                    );
+                }
                 for (id, mode, label, hint) in [
                     (
                         "paste-range",
                         RangeMode::Values,
                         lang.text("Вставить", "Paste"),
                         lang.text(
-                            "Вставить значения. Для списков используйте JSON-массив строк",
-                            "Paste values. Use a JSON string array for lists",
+                            "Вставить значения от выбранной ячейки вправо и вниз. Для списков используйте JSON-массив строк",
+                            "Paste right and down from a single cell. Use a JSON string array for lists",
                         ),
+                    ),
+                    (
+                        "paste-typed",
+                        RangeMode::TypedValues,
+                        lang.text("Вставить с типами", "Paste with types"),
+                        lang.text("Вставить значения, скопированные с типами", "Paste values copied with types"),
+                    ),
+                    (
+                        "repeat-values",
+                        RangeMode::RepeatValues,
+                        lang.text("Повторить образец", "Repeat pattern"),
+                        lang.text("Заполнить выделение целыми копиями таблицы из буфера", "Fill the selection with complete copies of the clipboard table"),
+                    ),
+                    (
+                        "fill-down",
+                        RangeMode::FillDown,
+                        lang.text("Заполнить вниз", "Fill down"),
+                        lang.text("Из верхней раскрытой строки (Ctrl/Cmd+D)", "From the top expanded row (Ctrl/Cmd+D)"),
+                    ),
+                    (
+                        "fill-up",
+                        RangeMode::FillUp,
+                        lang.text("Заполнить вверх", "Fill up"),
+                        lang.text("Из нижней раскрытой строки (Ctrl/Cmd+Shift+D)", "From the bottom expanded row (Ctrl/Cmd+Shift+D)"),
+                    ),
+                    (
+                        "fill-right",
+                        RangeMode::FillRight,
+                        lang.text("Заполнить вправо", "Fill right"),
+                        lang.text("Из левого столбца каждой строки (Ctrl/Cmd+R)", "From each row’s left column (Ctrl/Cmd+R)"),
+                    ),
+                    (
+                        "fill-left",
+                        RangeMode::FillLeft,
+                        lang.text("Заполнить влево", "Fill left"),
+                        lang.text("Из правого столбца каждой строки (Ctrl/Cmd+Shift+R)", "From each row’s right column (Ctrl/Cmd+Shift+R)"),
                     ),
                     (
                         "delete-properties",
@@ -698,6 +976,13 @@ impl Desk {
                         ),
                     ),
                 ] {
+                    if mode == RangeMode::RepeatValues && selection.anchor == selection.head {
+                        continue;
+                    }
+                    if matches!(mode, RangeMode::FillRight | RangeMode::FillLeft)
+                        && selection.columns().count() < 2 {
+                        continue;
+                    }
                     let paste = self.range_handler(view, at);
                     bar = bar.child(
                         div()
@@ -722,6 +1007,7 @@ impl Desk {
                 }
             }
             let copy = self.range_handler(view, at);
+            let markdown = self.range_handler(view, at);
             let all = self.range_handler(view, at);
             let all_hint = lang.text(
                 "Выделить развёрнутые строки на всех страницах",
@@ -731,6 +1017,15 @@ impl Desk {
             let end = selection.rows().end() / PAGE + 1;
             let rows = selection.visible.ranks(selection.rows()).len();
             let columns = selection.columns().count();
+            let statistics = self.range_handler(view, at);
+            let hint = if let Some(stats) = &selection.statistics {
+                for label in stats.labels(lang) {
+                    bar = bar.child(div().text_xs().px_1().child(label));
+                }
+                lang.text("Скрыть статистику выделения", "Hide selection statistics")
+            } else {
+                lang.text("Показать статистику выделения", "Show selection statistics")
+            };
             let mut count = format!("{rows} × {columns}");
             if start != end {
                 count.push_str(&format!(" · {} {start}–{end}", lang.text("стр.", "pp.")));
@@ -739,14 +1034,24 @@ impl Desk {
                 .child(
                     div()
                         .id("base-selection-count")
+                        .role(Role::Button)
+                        .aria_label(format!("{hint} · {count}"))
+                        .cursor_pointer()
+                        .rounded_md()
+                        .px_1()
+                        .bg(self.selected())
+                        .on_click(cx.listener(move |desk, _, w, cx| {
+                            cx.stop_propagation();
+                            statistics(desk, Change::Statistics, w, cx)
+                        }))
                         .text_xs()
-                        .child(count)
+                        .child(format!("{count}  ∑"))
                         .tooltip(move |w, cx| {
-                            let hint = lang.text(
+                            let keys = lang.text(
                                 "Tab · Вперёд. Shift + Tab · Назад. Enter · Открыть ячейку. Ctrl + A · Группа. Ctrl + Shift + стрелка · До края. Shift + пробел · Строки. Ctrl + пробел · Столбцы. Shift + Page Up / Page Down · Расширить по страницам",
                                 "Tab · Next. Shift + Tab · Previous. Enter · Activate cell. Ctrl + A · Group. Ctrl + Shift + arrow · Extend to edge. Shift + Space · Rows. Ctrl + Space · Columns. Shift + Page Up / Page Down · Extend across pages",
                             );
-                            gpui_component::tooltip::Tooltip::new(hint).build(w, cx)
+                            gpui_component::tooltip::Tooltip::new(format!("{hint} · {keys}")).build(w, cx)
                         }),
                 )
                 .child(
@@ -767,13 +1072,25 @@ impl Desk {
                     )
                     .on_click(cx.listener(move |s, _, w, cx| {
                         cx.stop_propagation();
-                        copy(s, Change::Copy, w, cx)
+                        copy(s, Change::Copy(RangeCopy::Cells), w, cx)
+                    })),
+                )
+                .child(
+                    self.base_icon(div().id("copy-range-markdown"), Icon::CodeBlock,
+                        lang.text("Копировать выделение как таблицу Markdown", "Copy selection as Markdown table"))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        markdown(s, Change::Copy(RangeCopy::Markdown), w, cx)
                     })),
                 );
         }
         bar
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(super) fn range_cell(
         &self,
         field: Div,
@@ -802,10 +1119,24 @@ impl Desk {
                 ""
             }
         );
+        let hint = view
+            .data
+            .as_ref()
+            .and_then(|d| d.as_ref().ok())
+            .and_then(|d| d.table.as_ref().ok())
+            .and_then(|t| t.rows.get(row))
+            .and_then(|item| self.empty_property_hint(item, col));
         let field = field
             .id(("base-range-cell", row * 65536 + col))
+            .when_some(hint, |d, hint| {
+                d.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint).build(w, cx))
+            })
             .role(Role::Button)
-            .aria_label(label)
+            .aria_label(if let Some(hint) = hint {
+                format!("{label} · {hint}")
+            } else {
+                label
+            })
             .cursor_pointer()
             .when(selected, |d| d.bg(self.selected()))
             .when(selection.cursor == cell, |d| {
@@ -851,7 +1182,12 @@ impl Desk {
                 let Some(change) = Change::key(e) else { return };
                 cx.stop_propagation();
                 w.prevent_default();
-                if !e.is_held || !matches!(change, Change::History(_)) {
+                if !e.is_held
+                    || !matches!(
+                        change,
+                        Change::History(_) | Change::Copy(_) | Change::Paste(_)
+                    )
+                {
                     act(s, change, w, cx)
                 }
             }))
@@ -859,9 +1195,26 @@ impl Desk {
 }
 
 pub(super) fn valid_range_fields(a: &Value, active: bool) -> bool {
+    if (a.get("typedOffset").is_some() || a.get("typedToken").is_some())
+        && !(active
+            && (a["rangeAction"] == "readTyped"
+                || (a["rangeAction"] == "stageTyped" && a.get("typedOffset").is_none())))
+    {
+        return false;
+    }
+    if active && a["rangeAction"] == "selectColumns" {
+        return a.get("cellColumn").is_some()
+            && ["cellRow", "cellPath", "endRow", "endPath"]
+                .iter()
+                .all(|k| a.get(*k).is_none());
+    }
     let rectangle = active && a["rangeAction"] == "rectangle";
-    let pick =
-        rectangle || active && matches!(a["rangeAction"].as_str(), Some("select" | "extend" | "reveal"));
+    let pick = rectangle
+        || active
+            && matches!(
+                a["rangeAction"].as_str(),
+                Some("select" | "extend" | "reveal")
+            );
     a.get("rangeAction").is_some() == active
         && ["cellRow", "cellColumn", "cellPath"]
             .iter()
@@ -872,7 +1225,7 @@ pub(super) fn valid_range_fields(a: &Value, active: bool) -> bool {
 }
 
 impl Desk {
-    fn copy_base_lists(&self, at: Location, cx: &mut App) -> vault::Result<()> {
+    fn base_property_text(&self, at: Location, typed: bool, cx: &App) -> vault::Result<String> {
         let (v, owner) = self.range_view(at, cx)?;
         let v = Some(v)
             .filter(|v| self.workspace.properties && !v.source && v.mcp_idle() && !v.checking)
@@ -893,39 +1246,89 @@ impl Desk {
         } else {
             &owner.as_ref().ok_or("Откройте заметку")?.origin
         };
-        let text = self
-            .v
-            .clipboard_base_lists(source, doc, &rows, s.columns())?;
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        Ok(())
+        if typed {
+            self.v
+                .clipboard_base_typed(source, doc, &rows, s.columns(), &self.workspace)
+        } else {
+            self.v.clipboard_base_lists(source, doc, &rows, s.columns())
+        }
     }
 
     pub(super) fn mcp_range(
         &mut self,
+        pending: &mut Option<FileRequest>,
         at: Location,
         id: &std::sync::Weak<()>,
         a: &Value,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> chekakobs_mcp::Reply {
+        let vault = self.v.clone();
         let v = self
             .panel_mut(at, id)
             .filter(|v| id.ptr_eq(&Arc::downgrade(&v.generation)))
             .ok_or("Base changed")?;
+        if let Some(action @ ("statistics" | "showStatistics" | "hideStatistics")) =
+            a["rangeAction"].as_str()
+        {
+            if action == "statistics" {
+                return Ok(json!({"statistics": v.compute_statistics()?.json()}));
+            }
+            v.selection_statistics(action == "showStatistics")?;
+            cx.notify();
+            return Ok(json!({"selection":v.range_state()}));
+        }
+        if a["rangeAction"] == "exportCsv" {
+            return v.start_csv(vault, CsvScope::Selection, cx);
+        }
         if let Some(action) = a["rangeAction"].as_str().and_then(files::Action::parse) {
-            return self.range_files(at, id, action, w, cx);
+            return self.range_files(at, id, action, Some(pending), w, cx);
         }
         if a["rangeAction"] == "activate" {
             self.activate_range_cell(at, id, true, w, cx)?;
             return Ok(json!({"dispatched":true}));
         }
-        if a["rangeAction"] == "copyLists" {
+        if matches!(
+            a["rangeAction"].as_str(),
+            Some("copyLists" | "copyTyped" | "readTyped" | "stageTyped")
+        ) {
             let state = v.range_state();
-            self.copy_base_lists(at, cx)
-                .map_err(|_| "Select saved text lists on an idle Base")?;
+            let text = self
+                .base_property_text(at, a["rangeAction"] != "copyLists", cx)
+                .map_err(
+                    |_| "Select saved editable properties with supported values on an idle Base",
+                )?;
+            if a["rangeAction"] == "stageTyped" {
+                // Consumed by the session before sending the bounded transfer receipt.
+                return Ok(Value::String(text));
+            }
+            if a["rangeAction"] == "readTyped" {
+                let token = crate::mcp_session::digest_hex(&text);
+                let offset = a["typedOffset"].as_u64().unwrap_or(0) as usize;
+                if (offset > 0 || a.get("typedToken").is_some()) && a["typedToken"] != token {
+                    return Err("Supply typedToken from the first page of the current selection");
+                }
+                let tail = text.get(offset..).ok_or("Expected a UTF-8 byte boundary")?;
+                let end = offset + tail.floor_char_boundary(8192.min(tail.len()));
+                return Ok(
+                    json!({"typedToken":token,"typedOffset":offset,"totalBytes":text.len(),
+                    "nextOffset":(end < text.len()).then_some(end),"tsv":&text[offset..end]}),
+                );
+            }
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
             return Ok(json!({"copied":true,"dispatched":true,"selection":state}));
         }
         let change = match a["rangeAction"].as_str() {
+            Some("selectColumns") => {
+                let index = |v: &Value| {
+                    v.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or("Expected zero-based column index")
+                };
+                let start = index(&a["cellColumn"])?;
+                let end = a.get("endColumn").map(index).transpose()?.unwrap_or(start);
+                Change::Header(start, end)
+            }
             Some("select" | "extend" | "rectangle" | "reveal") => {
                 let number = |key: &str| {
                     a[key]
@@ -950,8 +1353,10 @@ impl Desk {
                 };
                 let start = endpoint("cellRow", "cellColumn", "cellPath")?;
                 if a["rangeAction"] == "reveal" {
-                    v.reveal_cell(start,w,cx)?;
-                    return Ok(json!({"dispatched":true,"selection":v.range_state(),"found":v.found,"copied":false}));
+                    v.reveal_cell(start, w, cx)?;
+                    return Ok(
+                        json!({"dispatched":true,"selection":v.range_state(),"found":v.found,"copied":false}),
+                    );
                 }
                 if a["rangeAction"] == "rectangle" {
                     Change::Rectangle(start, endpoint("endRow", "endColumn", "endPath")?)
@@ -993,12 +1398,21 @@ impl Desk {
             Some("extendNext") => Change::Page(true, true),
             Some("extendPrevious") => Change::Page(false, true),
             Some("clear") => Change::Clear,
-            Some("copy") => Change::Copy,
+            Some("copy") => Change::Copy(RangeCopy::Cells),
+            Some("copyWithHeaders") => Change::Copy(RangeCopy::WithHeaders),
+            Some("copyMarkdown") => Change::Copy(RangeCopy::Markdown),
             _ => return Err("Choose a range action"),
         };
         v.change_range(change, w, cx)?;
-        Ok(
-            json!({"dispatched":true,"selection":v.range_state(),"copied":matches!(change,Change::Copy)}),
-        )
+        let mut reply = json!({"dispatched":true,"selection":v.range_state(),"copied":matches!(change,Change::Copy(_))});
+        if let Change::Copy(format) = change {
+            reply["format"] = json!(if matches!(format, RangeCopy::Markdown) {
+                "markdown"
+            } else {
+                "tsv"
+            });
+            reply["headers"] = json!(!matches!(format, RangeCopy::Cells));
+        }
+        Ok(reply)
     }
 }

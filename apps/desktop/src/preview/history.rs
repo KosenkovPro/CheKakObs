@@ -26,6 +26,9 @@ fn fingerprint(data: &Content) -> [u8; 32] {
     add(&data.path);
     add(&data.pages.start.to_string());
     add(&data.text);
+    if let Some(canvas) = &data.canvas {
+        add(&canvas.revision);
+    }
     for line in &data.lines {
         add(&line.text);
         add(&line.source_row.to_string());

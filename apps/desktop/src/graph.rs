@@ -1,14 +1,24 @@
+type ControlBounds = Rc<Cell<Option<(bool, Bounds<Pixels>)>>>;
+
 use super::*;
 mod colors;
 mod connections;
+mod defaults;
+mod dots;
+mod edge;
 pub(crate) mod editor;
 mod gesture;
 mod group_order;
+mod issues;
+mod labels;
+mod menu;
+mod viewport;
 pub(crate) use group_order::dragging_group;
 pub(super) mod mcp;
 pub(crate) mod missing;
 mod navigation;
 mod sliders;
+pub(crate) mod style;
 mod tab;
 pub(crate) mod window;
 use std::{
@@ -47,6 +57,7 @@ struct Applied {
     selection: Arc<Selection>,
     counts: Vec<usize>,
     connections: Arc<connections::Connections>,
+    timeline: Arc<vault::graph::Timeline>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,11 +71,13 @@ pub(super) enum Control {
     Outgoing,
     NeighborLinks,
     ClearFocus,
+    Highlight(vault::GraphHighlight),
     Directions,
     Local,
     FollowNote(bool),
     Depth(i32),
     Fit,
+    CenterNode,
     Zoom(f32),
     Value(usize, f32),
     ResetParameters(bool),
@@ -76,10 +89,12 @@ pub(super) enum Control {
     ClearPins,
 }
 pub(super) struct Graph {
+    panel_open: bool,
     pub(crate) tab_pinned: bool,
     pub(crate) group: std::sync::Weak<()>,
     pub index: Option<Arc<Index>>,
     snapshot: Option<Arc<vault::graph::Snapshot>>,
+    rewritten: Arc<std::collections::BTreeSet<String>>,
     dirty: bool,
     pub layout: Arc<Layout>,
     pub options: Options,
@@ -87,29 +102,39 @@ pub(super) struct Graph {
     follow_editor: Option<usize>,
     cancel: Arc<AtomicBool>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    painted: Rc<std::cell::RefCell<dots::Painted>>,
+    controls: ControlBounds,
     pub query: Entity<InputState>,
     inputs: Vec<GroupInput>,
     group_scroll: ScrollHandle,
+    reveal_filter: Rc<Cell<Option<EntityId>>>,
+    last_filter: Option<EntityId>,
     group_motion: drag_scroll::Motion,
     color_edit: Option<colors::ColorEdit>,
     requested: Vec<Group>,
     applied: Option<Arc<Applied>>,
     error: Option<String>,
+    filter_issues: Vec<vault::graph::FilterIssue>,
     sections: [bool; 4],
     sliders: sliders::Sliders,
+    before_reset: Option<Box<vault::GraphState>>,
     zoom: f32,
     pan: Point<Pixels>,
     drag: Option<gesture::Drag>,
     pending: Option<(usize, Point<Pixels>)>,
     focused: Option<usize>,
+    moved_focus: Option<String>,
+    move_pending: bool,
     link_offset: Option<usize>,
     arrows: bool,
+    highlight: vault::GraphHighlight,
     radius: f32,
     thickness: f32,
     fade: f32,
     hover: Option<usize>,
     loading: bool,
     frame: usize,
+    playback: Arc<()>,
 }
 impl Drop for Graph {
     fn drop(&mut self) {
@@ -117,6 +142,47 @@ impl Drop for Graph {
     }
 }
 impl Graph {
+    fn invalidate_after_move(&mut self, moves: &[(String, String)]) {
+        // Detach the old layout and index together. Neither indices nor a late
+        // result from the old job may be used for a click after relocation.
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::default();
+        if let Some(i) = self.focused.take() {
+            self.moved_focus = self
+                .layout
+                .nodes
+                .get(i)
+                .and_then(|n| self.index.as_ref()?.nodes.get(n.id))
+                .map(|n| n.path.clone());
+        }
+        for (old, new) in moves {
+            self.options.relocate(old, new);
+            if let Some(saved) = &mut self.before_reset {
+                saved.options.relocate(old, new);
+            }
+            if let Some(next) = self
+                .moved_focus
+                .as_deref()
+                .and_then(|path| vault::relocated(path, old, new))
+            {
+                self.moved_focus = Some(next);
+            }
+        }
+        self.hover = None;
+        self.drag = None;
+        self.pending = None;
+        self.playback = Arc::default();
+        self.frame = usize::MAX;
+        self.painted = Rc::default();
+        self.index = None;
+        self.layout = Arc::default();
+        self.applied = None;
+        self.error = None;
+        self.dirty = true;
+        self.loading = true;
+        self.move_pending = true;
+    }
+
     fn set_follow_note(&mut self, enabled: bool, cx: &App) -> bool {
         if self.options.local.is_none() || self.busy(cx) {
             return false;
@@ -136,6 +202,7 @@ impl Graph {
             return false;
         }
         self.options.local = Some(path.to_owned());
+        self.moved_focus = None;
         self.focused = None;
         self.link_offset = None;
         self.hover = None;
@@ -147,10 +214,27 @@ impl Graph {
         format!("tab-{:?}", self.query.entity_id())
     }
 
+    fn current_issues(&self, cx: &App) -> &[vault::graph::FilterIssue] {
+        if self.filter_issues.is_empty()
+            || self.loading
+            || self.query.read(cx).value().as_ref() != self.options.query
+            || self.inputs.len() != self.requested.len()
+            || self
+                .inputs
+                .iter()
+                .zip(&self.requested)
+                .any(|(row, old)| row.input.read(cx).value().as_ref() != old.query)
+        {
+            return &[];
+        }
+        &self.filter_issues
+    }
+
     pub(super) fn state(&self, active: bool, cx: &App) -> vault::GraphState {
         let mut options = self.options.clone();
         options.query = self.query.read(cx).value().to_string();
         vault::GraphState {
+            panel_open: Some(self.panel_open),
             tab_pinned: self.tab_pinned,
             active,
             follow_note: self.follow_note,
@@ -162,6 +246,7 @@ impl Graph {
             zoom: self.zoom,
             pan: [self.pan.x.into(), self.pan.y.into()],
             arrows: self.arrows,
+            highlight: self.highlight,
             radius: self.radius,
             thickness: self.thickness,
             fade: self.fade,
@@ -182,31 +267,24 @@ impl Graph {
         (self.hit(point) == Some(i)).then_some(point)
     }
     fn position(&self, b: Bounds<Pixels>, i: usize) -> Point<Pixels> {
-        let node = &self.layout.nodes[i];
-        let (x, y) = self
-            .layout
-            .frames
-            .get(self.frame)
-            .map_or((node.x, node.y), |f| f[i]);
-        let scale = self.scale(b);
-        b.center() + self.pan + point(px(x * scale), px(y * scale))
+        self.projection().position(&self.layout, b, i)
     }
     fn scale(&self, b: Bounds<Pixels>) -> f32 {
-        self.zoom * 0.39 * f32::from(b.size.width.min(b.size.height)) / self.layout.extent.max(1.)
+        self.projection().scale(&self.layout, b)
     }
+    fn frame_count(&self) -> usize {
+        self.applied.as_ref().map_or(0, |p| p.timeline.frames)
+    }
+
+    fn playing(&self) -> bool {
+        self.frame < self.frame_count()
+    }
+
     fn hit(&self, pos: Point<Pixels>) -> Option<usize> {
-        let bounds = self.bounds.get();
-        let mut nearest = None;
-        let mut best = 14. * self.radius;
-        for i in 0..self.layout.nodes.len() {
-            let d = self.position(bounds, i) - pos;
-            let distance = f32::from(d.x).hypot(f32::from(d.y));
-            if distance < best {
-                nearest = Some(i);
-                best = distance
-            }
+        if self.playing() {
+            return None;
         }
-        nearest
+        self.painted.borrow().hit(self, pos)
     }
 }
 impl Desk {
@@ -242,6 +320,12 @@ impl Desk {
     pub(crate) fn row_graph(&self, row: &tabs::WindowRow) -> Option<&Graph> {
         let g = self.graph_by_id(row.graph?)?;
         g.group.ptr_eq(&Arc::downgrade(&row.group)).then_some(g)
+    }
+
+    // Keep selection for saved layouts and tab navigation even when the
+    // selected graph is temporarily covered by a maximized sibling.
+    pub(crate) fn graph_shown(&self, id: EntityId) -> bool {
+        self.graph_active(id) || (!self.group_zoomed() && self.graph_visible(id))
     }
 
     pub(crate) fn graph_visible(&self, id: EntityId) -> bool {
@@ -292,6 +376,7 @@ impl Desk {
         let mut g = self.graph.take()?;
         let id = g.query.entity_id();
         g.group = Arc::downgrade(&self.main_links[0].group);
+        g.controls.set(None);
         g.hover = None;
         g.drag = None;
         g.color_edit = None;
@@ -382,17 +467,20 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(g) = self.graph_by_id(id) else { return false };
+        let Some(g) = self.graph_by_id(id) else {
+            return false;
+        };
         let active = self.graph_active(id);
         let visible = self.graph_visible(id);
         let owner = self.graph_owner(g);
         let place = remember.then(|| reopen::Place::graph(self, g));
         let neighbor = if visible {
-            let mut ids = self.graph_tabs()
+            let mut ids = self
+                .graph_tabs()
                 .filter(|item| Arc::ptr_eq(&self.graph_owner(item), &owner))
                 .map(|item| item.query.entity_id());
             let mut previous = None;
-            while let Some(candidate) = ids.next() {
+            for candidate in ids.by_ref() {
                 if candidate == id {
                     break;
                 }
@@ -402,7 +490,9 @@ impl Desk {
         } else {
             None
         };
-        let Some(graph) = self.take_graph(id) else { return false };
+        let Some(graph) = self.take_graph(id) else {
+            return false;
+        };
         if let Some(place) = place {
             self.remember_closed(reopen::Closed::Graph(
                 Box::new(graph.state(true, cx)),
@@ -418,7 +508,12 @@ impl Desk {
             if let Some(next) = neighbor {
                 self.restore_peer_graph(&owner, next, cx);
             } else if let Some(row) = std::iter::once(&mut self.main_links[1])
-                .chain(self.grid.branches.iter_mut().map(|(_, p)| &mut p.branch_links))
+                .chain(
+                    self.grid
+                        .branches
+                        .iter_mut()
+                        .map(|(_, p)| &mut p.branch_links),
+                )
                 .find(|row| row.graph == Some(id))
             {
                 row.graph = None;
@@ -448,6 +543,7 @@ impl Desk {
     pub(super) fn leave_graph(&mut self) {
         if let Some(mut g) = self.graph.take() {
             g.cancel.store(true, Ordering::Relaxed);
+            g.controls.set(None);
             g.hover = None;
             g.drag = None;
             g.pending = None;
@@ -461,6 +557,39 @@ impl Desk {
             self.place_graph(g.query.entity_id(), &self.graph_owner(g), w, cx);
         }
     }
+    pub(crate) fn right_panel_open(&self) -> bool {
+        self.graph.as_ref().map_or(self.right, |g| g.panel_open)
+    }
+
+    fn focus_graph_panel(&self, g: &Graph, w: &mut Window, cx: &mut Context<Self>) {
+        if g.panel_open && g.sections[0] {
+            g.query.update(cx, |q, cx| q.focus(w, cx));
+        } else {
+            self.view_focus.focus(w, cx);
+        }
+    }
+
+    pub(crate) fn toggle_graph_panel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(g) = &mut self.graph else { return };
+        if g.panel_open && g.busy(cx) {
+            self.status = self
+                .appearance
+                .language
+                .text(
+                    "Завершите редактирование графа",
+                    "Finish editing the graph first",
+                )
+                .into();
+            return;
+        }
+        g.panel_open = !g.panel_open;
+        g.controls.set(None);
+        if let Some(g) = &self.graph {
+            self.focus_graph_panel(g, w, cx);
+        }
+        cx.notify();
+    }
+
     fn focus_saved_graph(&mut self, visible: bool, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut g) = self.graph_tab.take() {
             let changed = g.follow_center(
@@ -469,7 +598,7 @@ impl Desk {
                 cx,
             );
             g.group = Arc::downgrade(&self.main_links[0].group);
-            g.query.update(cx, |q, cx| q.focus(w, cx));
+            self.focus_graph_panel(&g, w, cx);
             self.graph = Some(g);
             if !visible || changed {
                 self.build_graph(true, cx);
@@ -530,12 +659,12 @@ impl Desk {
             }
             return;
         }
-        self.right = true;
         self.open_graph_tab(Self::initial_graph(anchor, false), w, cx)
     }
 
     fn initial_graph(anchor: Option<String>, follow_note: bool) -> vault::GraphState {
         vault::GraphState {
+            panel_open: Some(false),
             tab_pinned: false,
             active: true,
             follow_note,
@@ -550,6 +679,7 @@ impl Desk {
             zoom: 1.,
             pan: [0.; 2],
             arrows: false,
+            highlight: Default::default(),
             radius: 1.,
             thickness: 1.,
             fade: 0.,
@@ -619,7 +749,7 @@ impl Desk {
         let active = state.active;
         let graph = self.make_graph(state, w, cx);
         if active {
-            graph.query.update(cx, |q, cx| q.focus(w, cx));
+            self.focus_graph_panel(&graph, w, cx);
             self.graph = Some(graph);
             self.build_graph(true, cx)
         } else {
@@ -635,7 +765,11 @@ impl Desk {
     ) -> Graph {
         let query = cx.new(|cx| {
             InputState::new(w, cx)
-                .placeholder(self.appearance.language.text("Путь, tag: или file:", "Path, tag: or file:"))
+                .placeholder(
+                    self.appearance
+                        .language
+                        .text("Путь, tag: или file:", "Path, tag: or file:"),
+                )
                 .default_value(state.options.query.clone())
         });
         let sliders = sliders::Sliders::new(&state, cx);
@@ -666,10 +800,12 @@ impl Desk {
             .map(|group| GroupInput::new(group, self.appearance.language, w, cx))
             .collect();
         Graph {
+            panel_open: state.panel_open.unwrap_or(self.right),
             tab_pinned: state.tab_pinned,
             group: Arc::downgrade(&self.main_links[0].group),
             index: None,
             snapshot: None,
+            rewritten: Arc::default(),
             dirty: true,
             layout: Arc::default(),
             options: state.options,
@@ -677,29 +813,39 @@ impl Desk {
             follow_editor: state.follow_editor,
             cancel: Arc::default(),
             bounds: Rc::default(),
+            painted: Rc::default(),
+            controls: Rc::default(),
             query,
             inputs,
             group_scroll: ScrollHandle::new(),
+            reveal_filter: Rc::default(),
+            last_filter: None,
             group_motion: Default::default(),
             color_edit: None,
             requested: vec![],
             applied: None,
             error: None,
+            filter_issues: Vec::new(),
             sections: state.sections,
             sliders,
+            before_reset: None,
             zoom: state.zoom,
             pan: point(px(state.pan[0]), px(state.pan[1])),
             drag: None,
             pending: None,
             focused: None,
+            moved_focus: None,
+            move_pending: false,
             link_offset: None,
             arrows: state.arrows,
+            highlight: state.highlight,
             radius: state.radius,
             thickness: state.thickness,
             fade: state.fade,
             hover: None,
             loading: true,
             frame: usize::MAX,
+            playback: Arc::new(()),
         }
     }
     pub(super) fn graph_watch(&self) -> Option<Arc<vault::graph::Snapshot>> {
@@ -709,6 +855,114 @@ impl Desk {
             .snapshot
             .clone()
     }
+    // A published, scoped graph has no cached document for excluded sources.
+    // In-flight or parked graphs may still be using earlier rules.
+    #[cfg(windows)]
+    pub(super) fn graph_sources_affected(
+        &self,
+        paths: &std::collections::BTreeSet<String>,
+        cx: &App,
+    ) -> bool {
+        self.graph_tabs()
+            .chain(
+                self.graph_windows
+                    .values()
+                    .filter_map(|link| link.view.read(cx).graph.as_ref()),
+            )
+            .any(|g| {
+                g.loading
+                    || g.dirty
+                    || g.error.is_some()
+                    || g.index
+                        .as_ref()
+                        .is_none_or(|index| paths.iter().any(|path| !index.excludes_source(path)))
+            })
+    }
+
+    pub(crate) fn forget_graph_rewrites(
+        &mut self,
+        paths: &std::collections::BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.discard_graph_sources(Some(paths), cx);
+    }
+
+    pub(super) fn discard_graph_sources(
+        &mut self,
+        paths: Option<&std::collections::BTreeSet<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let invalidate = |graph: &mut Graph| {
+            // Cancel before invalidating. A late job cannot clear newer writes.
+            graph.cancel.store(true, Ordering::Relaxed);
+            graph.dirty = true;
+            graph.move_pending = true;
+            let Some(paths) = paths else {
+                graph.snapshot = None;
+                graph.rewritten = Arc::default();
+                return;
+            };
+            if let Some(snapshot) = graph.snapshot.as_mut().and_then(Arc::get_mut) {
+                snapshot.forget_rewritten(paths);
+            } else if graph.snapshot.is_some() {
+                let pending = Arc::make_mut(&mut graph.rewritten);
+                pending.extend(paths.iter().cloned());
+                if pending.len() > 4096 {
+                    graph.snapshot = None;
+                    graph.rewritten = Arc::default();
+                }
+            }
+        };
+        for graph in self
+            .graph
+            .iter_mut()
+            .chain(&mut self.graph_tab)
+            .chain(&mut self.extra_graphs)
+        {
+            invalidate(graph);
+        }
+        for link in self.graph_windows.values() {
+            link.view.update(cx, |child, _| {
+                if let Some(graph) = &mut child.graph {
+                    invalidate(graph);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn relocate_graph_views(
+        &mut self,
+        moves: &[(String, String)],
+        cx: &mut Context<Self>,
+    ) {
+        if moves.is_empty() {
+            return;
+        }
+        for graph in self
+            .graph
+            .iter_mut()
+            .chain(&mut self.graph_tab)
+            .chain(&mut self.extra_graphs)
+        {
+            graph.invalidate_after_move(moves);
+        }
+        for link in self.graph_windows.values() {
+            link.view.update(cx, |child, cx| {
+                child.v = self.v.clone();
+                if let Some(host) = &mut child.graph_host
+                    && let Some(path) = &host.anchor
+                    && let Some(next) = moves.iter().find_map(|(a, b)| vault::relocated(path, a, b))
+                {
+                    host.anchor = Some(next);
+                }
+                if let Some(graph) = &mut child.graph {
+                    graph.invalidate_after_move(moves);
+                    cx.notify();
+                }
+            });
+        }
+    }
+
     pub(crate) fn refresh_visible_graphs(&mut self, cx: &mut Context<Self>) {
         let ids = self
             .graph_tabs()
@@ -729,11 +983,19 @@ impl Desk {
         let Some(g) = self.graph_by_id_mut(id) else {
             return;
         };
+        if g.move_pending && g.busy(cx) {
+            return;
+        }
+        g.move_pending = false;
         g.options.query = g.query.read(cx).value().to_string();
         g.cancel.store(true, Ordering::Relaxed);
         g.cancel = Arc::default();
         g.sliders.applied();
         g.loading = true;
+        if !g.filter_issues.is_empty() {
+            g.filter_issues.clear();
+            g.error = None;
+        }
         g.drag = None;
         g.frame = usize::MAX;
         g.hover = None;
@@ -746,43 +1008,88 @@ impl Desk {
         let last_layout = g.layout.clone();
         let existing = if g.dirty { None } else { g.index.clone() };
         let snapshot = g.snapshot.clone();
+        let written = g.rewritten.clone();
         let v = self.v.clone();
         if self.graph_active(id) {
-            self.status = "Построение графа…".into();
+            self.status = self
+                .appearance
+                .language
+                .text("Построение графа…", "Building graph…")
+                .into();
         }
         let rules = self.workspace.search.excluded.clone();
         let job = cx.background_executor().spawn(async move {
             let cancelled = || flag.load(Ordering::Relaxed);
+            let mut issues = Vec::new();
             let result = vault::Exclusions::parse(&rules).and_then(|excluded| {
+                // Changing exclusions changes the indexed sources, including
+                // which spelling represents a tag. Reuse only parsed documents.
+                let previous = previous.filter(|p| {
+                    p.rules == rules
+                        && existing
+                            .as_ref()
+                            .is_some_and(|index| p.selection.belongs_to(index, &v))
+                });
+                let existing = existing.filter(|_| previous.is_some());
+                let cached = previous.as_ref().filter(|p| {
+                    p.selection.skipped == 0
+                        && p.options.query == options.query
+                        && p.groups
+                            .iter()
+                            .map(|g| &g.query)
+                            .eq(groups.iter().map(|g| &g.query))
+                });
+                let plan = if cached.is_none() {
+                    Some(
+                        vault::graph::FilterPlan::compile(&options.query, &groups).map_err(
+                            |errors| {
+                                issues = errors;
+                                issues[0].summary()
+                            },
+                        )?,
+                    )
+                } else {
+                    None
+                };
                 let (index, rebuilt) = if let Some(index) = existing {
                     (index, None)
                 } else {
-                    let (index, next) = v.graph_snapshot(snapshot.as_deref(), cancelled)?;
+                    let (index, next) = v.graph_snapshot_after_writes(
+                        snapshot.as_deref(),
+                        &excluded,
+                        &written,
+                        cancelled,
+                    )?;
                     (Arc::new(index), Some(Arc::new(next)))
                 };
-                let previous = previous.filter(|p| p.rules == rules && p.selection.belongs_to(&index, &v));
-                let selection = if let Some(p) = &previous
-                    && p.selection.skipped == 0
-                    && p.options.query == options.query
-                    && p.groups
-                        .iter()
-                        .map(|g| &g.query)
-                        .eq(groups.iter().map(|g| &g.query))
-                {
-                    p.selection.clone()
-                } else {
-                    Arc::new(index.select_cached(
-                        &v, &options.query, &groups, &excluded,
-                        previous.as_ref().map(|p| p.selection.as_ref()), cancelled,
+                let selection = if let Some(plan) = plan {
+                    Arc::new(plan.select_cached(
+                        &index,
+                        &v,
+                        &excluded,
+                        previous.as_ref().map(|p| p.selection.as_ref()),
+                        cancelled,
                     )?)
-                };
-                let (layout, connections) = if let Some(p) = previous.as_ref().filter(|p| p.options == options
-                    && (Arc::ptr_eq(&selection, &p.selection) || p.selection.same_visibility(&selection))) {
-                    (last_layout, p.connections.clone())
                 } else {
-                    let layout = Arc::new(index.layout_selected(&options, &excluded, &selection, cancelled));
-                    let connections = Arc::new(connections::Connections::build(&index, &layout, cancelled)?);
-                    (layout, connections)
+                    cached.expect("unchanged graph filters").selection.clone()
+                };
+                let (layout, connections, timeline) = if let Some(p) =
+                    previous.as_ref().filter(|p| {
+                        p.options == options
+                            && (Arc::ptr_eq(&selection, &p.selection)
+                                || p.selection.same_visibility(&selection))
+                    }) {
+                    (last_layout, p.connections.clone(), p.timeline.clone())
+                } else {
+                    let layout =
+                        Arc::new(index.layout_selected(&options, &excluded, &selection, cancelled));
+                    let connections =
+                        Arc::new(connections::Connections::build(&index, &layout, cancelled)?);
+                    let timeline = match rebuilt.as_ref().or(snapshot.as_ref()) {
+                        Some(s) => s.timeline(&index, &layout, cancelled)?,
+                        None => vault::graph::Timeline::default(),
+                    };
+                    (layout, connections, Arc::new(timeline))
                 };
                 let mut counts = vec![0usize; groups.len()];
                 for n in &layout.nodes {
@@ -796,15 +1103,17 @@ impl Desk {
                     groups,
                     selection,
                     connections,
+                    timeline,
                     counts,
                 });
                 Ok((index, layout, rebuilt, applied))
             });
-            (flag, result)
+            (flag, result, issues)
         });
         cx.spawn(async move |this, cx| {
-            let (flag, result) = job.await;
+            let (flag, result, issues) = job.await;
             let _ = this.update(cx, |s, cx| {
+                let lang = s.appearance.language;
                 let Some(g) = s.graph_by_id_mut(id) else {
                     return;
                 };
@@ -812,6 +1121,7 @@ impl Desk {
                     return;
                 }
                 g.loading = false;
+                g.filter_issues = issues;
                 g.pending = None;
                 let mut status;
                 match result {
@@ -832,6 +1142,12 @@ impl Desk {
                                     .position(|node| index.nodes[node.id].path == *path)
                             });
                         }
+                        if let Some(path) = g.moved_focus.take() {
+                            g.focused = layout
+                                .nodes
+                                .iter()
+                                .position(|node| index.nodes[node.id].path == path);
+                        }
                         if g.focused.is_none() {
                             g.link_offset = None;
                         } else if !Arc::ptr_eq(&layout, &g.layout) && g.link_offset.is_some() {
@@ -839,16 +1155,22 @@ impl Desk {
                         }
                         g.applied = Some(applied);
                         status = format!(
-                            "Узлов · {}    Связей · {}",
+                            "{} · {}    {} · {}",
+                            lang.text("Узлов", "Nodes"),
                             layout.nodes.len(),
+                            lang.text("Связей", "Links"),
                             layout.edges.len()
                         );
                         if let Some(snapshot) = rebuilt {
                             status.push_str(&format!(
-                                "    Прочитано · {}    Из кэша · {}",
-                                snapshot.reads, snapshot.reused
+                                "    {} · {}    {} · {}",
+                                lang.text("Прочитано", "Read"),
+                                snapshot.reads,
+                                lang.text("Из кэша", "Cached"),
+                                snapshot.reused
                             ));
                             g.snapshot = Some(snapshot);
+                            g.rewritten = Arc::default();
                             g.dirty = false;
                         }
                         g.index = Some(index);
@@ -869,7 +1191,39 @@ impl Desk {
         .detach();
         cx.notify();
     }
+    pub(super) fn graph_input_history_key(
+        &mut self,
+        e: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(g) = self.graph.as_ref().filter(|g| g.panel_open)
+            && std::iter::once(&g.query)
+                .chain(g.inputs.iter().map(|row| &row.input))
+                .any(|field| crate::field_history::field_history_key(field, e, w, cx))
+        {
+            self.poll_graph(cx);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn poll_graph(&mut self, cx: &mut Context<Self>) {
+        // The slider can lose its release event when focus moves to a split.
+        // Finish debounced work for any still-visible, parked graph as well.
+        if self.split.is_some() {
+            let due = self
+                .graph_tab
+                .iter()
+                .chain(&self.extra_graphs)
+                .filter(|g| (g.move_pending || g.sliders.due()) && !g.busy(cx))
+                .map(|g| g.query.entity_id())
+                .filter(|&id| self.graph_visible(id))
+                .collect::<Vec<_>>();
+            for id in due {
+                self.build_graph_for(id, false, cx);
+            }
+        }
         let Some(g) = &mut self.graph else { return };
         if g.inputs.iter().any(|g| g.input.read(cx).is_composing())
             || g.query.read(cx).is_composing()
@@ -877,7 +1231,8 @@ impl Desk {
             return;
         }
         let term = g.query.read(cx).value();
-        if g.sliders.due()
+        if g.move_pending
+            || g.sliders.due()
             || term.as_ref() != g.options.query
             || g.inputs.len() != g.requested.len()
             || g.inputs.iter().zip(&g.requested).any(|(row, old)| {
@@ -913,8 +1268,28 @@ impl Desk {
                 g.hover = None;
                 return;
             }
+            Highlight(mode) => {
+                g.highlight = mode;
+                cx.notify();
+                return;
+            }
             Directions => {
                 g.arrows = !g.arrows;
+                return;
+            }
+            CenterNode => {
+                if let Some(i) = g.focused
+                    && !g.center_node(i, true)
+                {
+                    self.status = self
+                        .appearance
+                        .language
+                        .text(
+                            "Дождитесь расчёта графа или сверните настройки",
+                            "Wait for the graph to settle or collapse settings",
+                        )
+                        .into();
+                }
                 return;
             }
             Fit => {
@@ -944,7 +1319,11 @@ impl Desk {
                         .or_else(|| self.tabs.get(self.active).map(|t| t.n.path.clone()))
                 }
             }
-            Depth(d) => o.depth = (o.depth as i32 + d).clamp(1, 10) as usize,
+            Depth(d) => {
+                if !g.adjust_depth(d, w, cx) {
+                    return;
+                }
+            }
             Value(i, delta) => {
                 if !g.adjust(i, delta, w, cx) || i < 3 {
                     return;
@@ -956,34 +1335,50 @@ impl Desk {
                 }
             }
             Animate => {
-                if g.layout.frames.is_empty() {
-                    self.status = "Для анимации оставьте от 1 до 5000 узлов".into();
+                if g.loading || g.pending.is_some() || g.error.is_some() || g.busy(cx) {
                     return;
                 }
-                if g.frame < g.layout.frames.len() {
+                if g.frame_count() == 0 {
+                    self.status = self
+                        .appearance
+                        .language
+                        .text(
+                            "Нет файлов с доступной датой",
+                            "No dated files in this graph",
+                        )
+                        .into();
+                    return;
+                }
+                if g.playing() {
                     g.frame = usize::MAX;
+                    cx.notify();
                     return;
                 }
                 g.frame = 0;
-                let flag = g.cancel.clone();
+                g.focused = None;
+                g.link_offset = None;
+                g.hover = None;
+                // A rapidly stopped and restarted playback must not inherit a timer.
+                g.playback = Arc::new(());
+                let flag = g.playback.clone();
+                let delay = (4000 / g.frame_count() as u64).clamp(33, 500);
+                cx.notify();
                 cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor()
-                            .timer(std::time::Duration::from_millis(20))
+                            .timer(std::time::Duration::from_millis(delay))
                             .await;
                         if !this
                             .update(cx, |s, cx| {
                                 let Some(graph) = &mut s.graph else {
                                     return false;
                                 };
-                                if !Arc::ptr_eq(&flag, &graph.cancel)
-                                    || graph.frame >= graph.layout.frames.len()
-                                {
+                                if !Arc::ptr_eq(&flag, &graph.playback) || !graph.playing() {
                                     return false;
                                 }
                                 graph.frame += 1;
                                 cx.notify();
-                                graph.frame < graph.layout.frames.len()
+                                graph.playing()
                             })
                             .unwrap_or(false)
                         {
@@ -1010,6 +1405,9 @@ impl Desk {
                     w,
                     cx,
                 );
+                g.panel_open = true;
+                g.sections[1] = true;
+                g.reveal_filter.set(Some(new.input.entity_id()));
                 new.input.update(cx, |field, cx| field.focus(w, cx));
                 g.inputs.push(new);
             }
@@ -1026,7 +1424,11 @@ impl Desk {
                 g.inputs.remove(i);
             }
             MoveGroup(from, to) => {
-                if from == to || from >= g.inputs.len() || to >= g.inputs.len() || !g.can_move_group(cx) {
+                if from == to
+                    || from >= g.inputs.len()
+                    || to >= g.inputs.len()
+                    || !g.can_move_group(cx)
+                {
                     return;
                 }
                 let row = g.inputs.remove(from);
@@ -1040,26 +1442,81 @@ impl Desk {
     pub(super) fn graph_view(&self, g: &Graph, cx: &Context<Self>) -> impl IntoElement {
         use Control::*;
         let lang = self.appearance.language;
-        let swapped = self.workspace.swapped_sidebars;
+        let issues = g.current_issues(cx);
+        let hint = |group: Option<usize>| {
+            issues
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.group == group)
+                .map(|(position, e)| {
+                    let tip = lang.text("Перейти к ошибке", "Go to error");
+                    let message = crate::search_panel::query_message(&e.message, lang);
+                    self.graph_issue_button(
+                        g,
+                        position,
+                        "graph-inline-error",
+                        message.to_owned(),
+                        format!("{tip} · {message}"),
+                        cx,
+                    )
+                    .text_xs()
+                    .text_color(self.accent())
+                })
+        };
+        let swapped = self.sidebars_swapped();
         let mut panel = div()
             .id("graph-options")
-            .when(swapped, |p| p.border_r_1()).when(!swapped, |p| p.border_l_1())
-            .border_color(self.chrome_line())
-            .w(px(235.))
-            .max_w_full()
-            .flex_none()
-            .h_full()
-            .bg(self.panel())
+            .min_h_0()
+            .w_full()
             .p_2()
             .overflow_y_scroll();
         panel = g.scroll_groups(panel);
-        let button =
-            |id, label: String, action| self.btn(70000 + id, label, Cmd::GraphControl(action), cx);
+        let button = |id: usize, label: String, action| {
+            self.btn(70000 + id, label, Cmd::GraphControl(action), cx)
+        };
+        let owner = g.query.entity_id();
+        let hover = self.chrome_hover();
+        let row = |id: usize, action: Control| {
+            div()
+                .id(70000 + id)
+                .w_full()
+                .min_h(px(32.))
+                .px_2()
+                .py_1()
+                .flex()
+                .gap_2()
+                .items_center()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(move |d| d.bg(hover))
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    if s.graph_active(owner) && s.right_panel_open() {
+                        s.action(Cmd::GraphControl(action), w, cx);
+                    }
+                }))
+        };
+        let toggle = |id, label: &'static str, on: bool, action| {
+            row(id, action)
+                .child(div().min_w_0().flex_1().text_sm().child(label))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .when(on, |d| d.justify_end())
+                        .w(px(32.))
+                        .h(px(18.))
+                        .px(px(2.))
+                        .rounded_full()
+                        .bg(if on {
+                            self.accent()
+                        } else {
+                            self.muted_text().opacity(0.5)
+                        })
+                        .child(div().size(px(14.)).rounded_full().bg(rgb(0xffffff))),
+                )
+        };
         let o = &g.options;
-        if self.split.is_some() {
-            panel =
-                panel.child(self.btn(70091, lang.text("Скрыть настройки графа", "Hide graph settings").into(), Cmd::ToggleRight, cx));
-        }
         panel = panel.child(button(
             0,
             if o.local.is_some() {
@@ -1070,85 +1527,126 @@ impl Desk {
             .into(),
             Local,
         ));
-        if let Some(path) = &o.local {
-            panel = panel
-                .child(div().px_3().text_xs().child(path.clone()))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(button(1, "−".into(), Depth(-1)))
-                        .child(format!("{} {}", lang.text("Глубина", "Depth"), o.depth))
-                        .child(button(2, "+".into(), Depth(1))),
-                );
-            for (j, (label, on, action)) in [
-                (lang.text("Входящие ссылки", "Incoming links"), o.incoming, Incoming),
-                (lang.text("Исходящие ссылки", "Outgoing links"), o.outgoing, Outgoing),
-                (lang.text("Связи одного уровня", "Neighbor links"), o.neighbor_links, NeighborLinks),
-                (
-                    lang.text("Следовать за заметкой", "Follow active note"),
-                    g.follow_note,
-                    FollowNote(!g.follow_note),
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                panel = panel.child(button(
-                    15 + j,
-                    format!("{}  {label}", if on { "☑" } else { "☐" }),
-                    action,
-                ));
-            }
-            if g.follow_note {
-                panel = panel.child(self.graph_source_menu(g, cx));
-            }
-        }
-        for (i, title) in [lang.text("Фильтры", "Filters"), lang.text("Группы", "Groups"), lang.text("Отображение", "Display"), lang.text("Силы", "Forces")]
-            .iter()
-            .enumerate()
+        for (i, title) in [
+            lang.text("Фильтры", "Filters"),
+            lang.text("Группы", "Groups"),
+            lang.text("Отображение", "Display"),
+            lang.text("Силы", "Forces"),
+        ]
+        .iter()
+        .enumerate()
         {
-            panel = panel.child(div().text_color(self.accent()).child(button(
-                10 + i,
-                format!("{}  {title}", if g.sections[i] { "▾" } else { "▸" }),
-                Section(i),
-            )));
+            let icon = if g.sections[i] {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
+            panel = panel.child(
+                row(10 + i, Section(i))
+                    .mt_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.glyph(icon, 14.))
+                    .child(*title)
+                    .when(i < 2, |d| {
+                        let count = issues
+                            .iter()
+                            .filter(|e| e.group.is_some() == (i == 1))
+                            .count();
+                        d.when(count > 0, |d| {
+                            d.child(div().text_color(self.accent()).child(format!("⚠ {count}")))
+                        })
+                    }),
+            );
             if !g.sections[i] {
                 continue;
             }
             if i == 0 {
-                panel = panel.child(Input::new(&g.query));
+                if let Some(path) = &o.local {
+                    panel = panel
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .child(button(1, "−".into(), Depth(-1)))
+                                .child(format!("{} {}", lang.text("Глубина", "Depth"), o.depth))
+                                .child(button(2, "+".into(), Depth(1))),
+                        )
+                        .child(g.depth_slider(lang))
+                        .child(div().px_3().text_xs().truncate().child(path.clone()));
+                    for (j, (label, on, action)) in [
+                        (
+                            lang.text("Входящие ссылки", "Incoming links"),
+                            o.incoming,
+                            Incoming,
+                        ),
+                        (
+                            lang.text("Исходящие ссылки", "Outgoing links"),
+                            o.outgoing,
+                            Outgoing,
+                        ),
+                        (
+                            lang.text("Связи одного уровня", "Neighbor links"),
+                            o.neighbor_links,
+                            NeighborLinks,
+                        ),
+                        (
+                            lang.text("Следовать за заметкой", "Follow active note"),
+                            g.follow_note,
+                            FollowNote(!g.follow_note),
+                        ),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        panel = panel.child(toggle(15 + j, label, on, action));
+                    }
+                    if g.follow_note {
+                        panel = panel.child(self.graph_source_menu(g, cx));
+                    }
+                }
+                panel = panel
+                    .child(self.graph_filter_field(g, &g.query, cx))
+                    .children(hint(None));
                 for (j, (label, on, c)) in [
                     (lang.text("Теги", "Tags"), o.tags, Tags),
                     (lang.text("Вложения", "Attachments"), o.attachments, Assets),
-                    (lang.text("Только созданные", "Existing files only"), o.existing_only, Existing),
+                    (
+                        lang.text("Только созданные", "Existing files only"),
+                        o.existing_only,
+                        Existing,
+                    ),
                     (lang.text("Изолированные", "Orphans"), o.orphans, Orphans),
                 ]
                 .into_iter()
                 .enumerate()
                 {
-                    panel = panel.child(button(
-                        20 + j,
-                        format!("{}  {label}", if on { "☑" } else { "☐" }),
-                        c,
-                    ))
+                    panel = panel.child(toggle(20 + j, label, on, c));
                 }
             } else if i == 1 {
-                panel =
-                    panel.child(div().px_2().text_xs().child(
-                        lang.text("Первое совпадение задаёт цвет. Нажмите на круг, чтобы сменить цвет.", "The first matching group sets the color. Click the circle to change it."),
-                    ));
+                panel = panel.child(div().px_2().text_xs().child(lang.text(
+                    "Первое совпадение задаёт цвет. Нажмите на круг, чтобы сменить цвет.",
+                    "The first matching group sets the color. Click the circle to change it.",
+                )));
                 let rows = g.group_order();
                 let movable = g.can_move_group(cx);
                 for (j, group) in g.inputs.iter().enumerate() {
                     let count = g
                         .applied
                         .as_ref()
-                        .filter(|a| a.groups == g.requested)
+                        .filter(|a| {
+                            !g.loading
+                                && g.error.is_none()
+                                && a.groups == g.requested
+                                && a.options == g.options
+                        })
                         .and_then(|a| a.counts.get(j))
                         .map_or_else(|| "…".into(), |n| n.to_string());
                     let group_id = group.input.entity_id();
-                    let hex = format!("{} · #{:06X}", lang.text("Цвет группы", "Group color"), group.color);
+                    let hex = format!(
+                        "{} · #{:06X}",
+                        lang.text("Цвет группы", "Group color"),
+                        group.color
+                    );
                     panel = panel.child(
                         self.graph_group_row(g, &rows, j, movable, cx)
                             .child(
@@ -1181,24 +1679,38 @@ impl Desk {
                                     })
                                     .child(self.graph_group_button(&rows, j, 0, cx)),
                             )
+                            .children(hint(Some(j)))
                             .children(self.graph_color_editor(g, group_id, cx)),
                     );
                 }
                 if g.inputs.len() < Group::LIMIT {
-                    panel = panel.child(button(90, lang.text("+ Добавить группу", "+ Add group").into(), AddGroup))
+                    panel = panel.child(button(
+                        90,
+                        lang.text("+ Добавить группу", "+ Add group").into(),
+                        AddGroup,
+                    ))
                 }
             } else {
                 if i == 2 {
-                    panel = panel.child(div().px_2().text_xs().child(lang.text("Перетащите узел, чтобы закрепить. Правая кнопка меняет закрепление. Shift + клик выделяет соседей.", "Drag a node to pin it. Right-click to toggle pinning. Shift-click to highlight neighbors.")))
+                    panel = panel.child(div().px_2().text_xs().child(lang.text("Перетащите узел, чтобы закрепить. Правая кнопка открывает меню узла. Shift + клик выделяет соседей. Стрелки двигают граф, +/− меняют масштаб. Shift ускоряет движение. Alt + стрелки выбирают узел, Home — ближайший к центру, Enter открывает его.", "Drag a node to pin it. Right-click for node actions. Shift-click to highlight neighbors. Arrows pan, +/− zoom. Hold Shift to speed up. Use Alt + arrows to select, Home for the node nearest the center and Enter to open.")))
 
-                        .child(button(
-                            3,
-                            format!("{}  {}", if g.arrows { "☑" } else { "☐" }, lang.text("Стрелки", "Arrows")),
-                            Directions,
-                        ))
+                        .child(toggle(3, lang.text("Стрелки", "Arrows"), g.arrows, Directions))
+                        .child(div().px_2().mt_1().text_xs().text_color(self.muted_text())
+                            .child(lang.text("Подсветка связей", "Highlight connections")))
+                        .children([
+                            (vault::GraphHighlight::Both, lang.text("Все направления", "Both directions")),
+                            (vault::GraphHighlight::Incoming, lang.text("Только входящие", "Incoming only")),
+                            (vault::GraphHighlight::Outgoing, lang.text("Только исходящие", "Outgoing only")),
+                        ].into_iter().enumerate().map(|(index, (mode, label))| {
+                            let selected = mode == g.highlight;
+                            row(850 + index, Highlight(mode))
+                                .role(Role::Button).aria_label(label)
+                                .when(selected, |d| d.bg(self.selected()).text_color(self.accent()))
+                                .child(if selected { "●" } else { "○" }).child(label)
+                        }))
                         .child(button(
                             8,
-                            if g.frame < g.layout.frames.len() {
+                            if g.playing() {
                                 lang.text("Остановить", "Stop")
                             } else {
                                 lang.text("Запустить анимацию", "Start animation")
@@ -1206,43 +1718,76 @@ impl Desk {
                             .into(),
                             Animate,
                         ))
+                        .when(g.playing(), |panel| panel.child(div().px_2().text_xs().child(
+                            format!("{} · {} / {}", lang.text("История графа", "Graph history"), g.frame + 1, g.frame_count())
+                        )))
+                        .when_some(g.applied.as_ref().map(|a| &a.timeline)
+                            .filter(|t| t.modified_fallbacks + t.undated > 0), |panel, t| {
+                            panel.child(div().px_2().text_xs().child(format!("{} · {}   {} · {}",
+                                lang.text("По дате изменения", "Using modification time"), t.modified_fallbacks,
+                                lang.text("Без даты", "Undated"), t.undated)))
+                        })
                 }
                 panel = g.parameter_panel(panel, i == 3, self, cx);
             }
         }
-        let mut content = div().flex().flex_col().flex_1().min_w_0().h_full().child(
-            div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .when(self.split.is_some() && !self.right, |d| {
-                    d.child(self.btn(70092, lang.text("Настройки графа", "Graph settings").into(), Cmd::ToggleRight, cx))
-                })
-                .child(button(4, "−".into(), Zoom(0.8)))
-                .child(button(5, "+".into(), Zoom(1.25)))
-                .child(button(6, lang.text("Вписать", "Fit to view").into(), Fit))
-                .child(button(7, lang.text("Обновить", "Refresh").into(), Refresh))
-                .when(!o.pins.is_empty(), |d| {
-                    d.child(button(
-                        9,
-                        format!("{} ({})", lang.text("Открепить все", "Unpin all"), o.pins.len()),
-                        ClearPins,
-                    ))
-                }),
-        );
+        let toolbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .flex_wrap()
+            .child(button(4, "−".into(), Zoom(0.8)))
+            .child(button(5, "+".into(), Zoom(1.25)))
+            .child(button(6, lang.text("Вписать", "Fit to view").into(), Fit))
+            .child(button(7, lang.text("Обновить", "Refresh").into(), Refresh))
+            .when(g.focused.is_some(), |d| {
+                d.child(button(
+                    96,
+                    lang.text("К узлу", "Center node").into(),
+                    CenterNode,
+                ))
+            })
+            .when(!o.pins.is_empty(), |d| {
+                d.child(button(
+                    9,
+                    format!(
+                        "{} ({})",
+                        lang.text("Открепить все", "Unpin all"),
+                        o.pins.len()
+                    ),
+                    ClearPins,
+                ))
+            });
+        let mut content = div().flex().flex_col().flex_1().min_w_0().h_full();
         if let Some(i) = g.focused
             && let Some(n) = g.layout.nodes.get(i)
             && let Some(node) = g.index.as_ref().and_then(|index| index.nodes.get(n.id))
         {
+            let summary = format!(
+                "{} · {} {} · {} {}",
+                node.path,
+                lang.text("Входящие", "Incoming"),
+                n.incoming,
+                lang.text("Исходящие", "Outgoing"),
+                n.degree - n.incoming
+            );
             content = content.child(
                 div()
                     .flex()
                     .items_center()
                     .px_3()
-                    .child(button(95, lang.text("Снять выделение", "Clear selection").into(), ClearFocus))
-                    .when(node.kind == Kind::Note && !g.loading, |row| {
-                        row.child(self.graph_note_menu(g, i, node.path.clone(), cx))
-                    })
+                    .child(button(
+                        95,
+                        lang.text("Снять выделение", "Clear selection").into(),
+                        ClearFocus,
+                    ))
+                    .when(
+                        !g.loading
+                            && (node.kind == Kind::Note
+                                || matches!(node.kind, Kind::Canvas | Kind::Attachment)
+                                    && self.tree_window_available(&node.path)),
+                        |row| row.child(self.graph_document_menu(g, i, node.path.clone(), cx)),
+                    )
                     .when(node.kind == Kind::Missing && !g.loading, |row| {
                         let job = Arc::downgrade(&g.cancel);
                         row.child(
@@ -1253,7 +1798,9 @@ impl Desk {
                                 .cursor_pointer()
                                 .rounded_sm()
                                 .role(Role::Button)
-                                .aria_label(lang.text("Создать заметку по ссылке", "Create note from link"))
+                                .aria_label(
+                                    lang.text("Создать заметку по ссылке", "Create note from link"),
+                                )
                                 .text_color(self.accent())
                                 .child(lang.text("Создать заметку…", "Create note…"))
                                 .on_click(cx.listener(move |s, _, w, cx| {
@@ -1268,33 +1815,66 @@ impl Desk {
                     })
                     .child(
                         div()
+                            .id(("graph-node-counts", i))
+                            .aria_label(summary.clone())
                             .text_xs()
+                            .min_w_0()
                             .truncate()
-                            .child(format!("{} {} · {}", lang.text("Связей", "Links"), n.degree, node.path)),
+                            .child(format!(
+                                "{}↓ {} · ↑ {} · {}",
+                                n.hops
+                                    .map(|hops| format!(
+                                        "{} {hops} · ",
+                                        lang.text("Уровень", "Level")
+                                    ))
+                                    .unwrap_or_default(),
+                                n.incoming,
+                                n.degree - n.incoming,
+                                node.path
+                            ))
+                            .tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(summary.clone()).build(w, cx)
+                            }),
                     ),
             );
         }
         content = content.children(self.graph_links(g, cx));
         if g.loading {
-            content = content.child(div().px_3().text_color(self.accent()).child(lang.text("Расчёт…", "Calculating…")))
-        } else if g.layout.nodes.is_empty() {
-            content = content.child(div().p_3().child(lang.text("Нет узлов для отображения", "No nodes to display")))
-        }
-        if let Some(error) = &g.error {
             content = content.child(
                 div()
                     .px_3()
-                    .text_xs()
                     .text_color(self.accent())
-                    .child(error.clone()),
-            );
+                    .child(lang.text("Расчёт…", "Calculating…")),
+            )
+        } else if g.error.is_none() && g.layout.nodes.is_empty() {
+            content = content.child(
+                div()
+                    .p_3()
+                    .child(lang.text("Нет узлов для отображения", "No nodes to display")),
+            )
         }
+        content = content.children(self.graph_error_message(g, cx));
         if let Some(active) = &g.applied
             && active.selection.skipped > 0
         {
             content = content.child(div().px_3().text_xs().child(format!(
-                "{} · {}", lang.text("Фильтр не смог прочитать файлов", "Files the filter could not read"),
+                "{} · {}",
+                lang.text(
+                    "Фильтр не смог прочитать файлов",
+                    "Files the filter could not read"
+                ),
                 active.selection.skipped
+            )));
+        }
+        if let Some(snapshot) = &g.snapshot
+            && snapshot.excluded_sources > 0
+            && !g.loading
+            && g.error.is_none()
+        {
+            content = content.child(div().px_3().text_xs().child(format!(
+                "{} · {}",
+                lang.text("Исключено заметок и холстов", "Excluded notes and canvases"),
+                snapshot.excluded_sources
             )));
         }
         if let Some(snapshot) = &g.snapshot
@@ -1302,8 +1882,16 @@ impl Desk {
         {
             let warning = format!(
                 "{} {} · {}. {}",
-                lang.text("Граф неполный · пропущено файлов", "Incomplete graph · files skipped"), snapshot.skipped, message,
-                lang.text("После исправления нажмите «Обновить».", "Click Refresh after resolving the issue.")
+                lang.text(
+                    "Граф неполный · пропущено файлов",
+                    "Incomplete graph · files skipped"
+                ),
+                snapshot.skipped,
+                message,
+                lang.text(
+                    "После исправления нажмите «Обновить».",
+                    "Click Refresh after resolving the issue."
+                )
             );
             content = content.child(
                 div()
@@ -1317,20 +1905,80 @@ impl Desk {
         if let Some(index) = &g.index {
             content = content.child(self.graph_canvas(g, index.clone(), cx));
         }
-        // Avoid reducing a narrow split's graph canvas to zero. Overlay
-        // controls in a split, leaving pan and zoom anchored to the canvas.
+        // Floating settings leave the canvas transform unchanged in every pane.
+        let measured = g.controls.clone();
+        let open = g.panel_open;
+        let controls =
+            div()
+                .on_children_prepainted(move |children, _, _| {
+                    measured.set(children.first().copied().map(|b| (open, b)));
+                })
+                .absolute()
+                .inset_0()
+                .p_2()
+                .flex()
+                .flex_col()
+                .when(swapped, |d| d.items_start())
+                .when(!swapped, |d| d.items_end())
+                .child(
+                    div()
+                        .occlude()
+                        .flex()
+                        .flex_col()
+                        .max_h_full()
+                        .max_w_full()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(self.chrome_line())
+                        .bg(self.panel())
+                        .shadow_md()
+                        .when(g.panel_open, |d| {
+                            d.w(px(self
+                                .appearance
+                                .theme_colors
+                                .tasks(self.appearance.light)
+                                .graph_width()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .px_2()
+                                        .py_1()
+                                        .border_b_1()
+                                        .border_color(self.chrome_line())
+                                        .child(
+                                            div().flex_1().min_w_0().truncate().child(
+                                                lang.text("Настройки графа", "Graph settings"),
+                                            ),
+                                        )
+                                        .child(self.graph_defaults_button(g, cx))
+                                        .child(self.tool(70091, Icon::Close, Cmd::ToggleRight, cx)),
+                                )
+                                .children(self.graph_issue_bar(g, cx))
+                                .child(panel)
+                        })
+                        .when(!g.panel_open, |d| {
+                            d.p_1()
+                                .child(self.tool(70092, Icon::Settings, Cmd::ToggleRight, cx))
+                        }),
+                );
         div()
-            .relative()
             .flex()
+            .flex_col()
             .size_full()
             .overflow_hidden()
-            .when(swapped, |d| d.flex_row_reverse())
-            .child(content)
-            .when(self.right, |d| {
-                d.child(panel.when(self.split.is_some(), |p| {
-                    p.absolute().top_0().when(swapped, |p| p.left_0()).when(!swapped, |p| p.right_0()).occlude()
-                }))
-            })
+            .child(toolbar)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(content)
+                    .child(controls),
+            )
     }
 }
 const COLORS: [u32; 6] = [0xf5bd6b, 0x68dccc, 0xe68cba, 0xbca3ff, 0x8bc5fc, 0xc0e27c];
@@ -1351,9 +1999,7 @@ impl Desk {
             .min_w_0()
             .min_h_0()
             .overflow_hidden();
-        if let Some(message) = g.error.as_ref() {
-            area = area.child(div().px_3().py_1().child(message.clone()));
-        }
+        area = area.children(self.graph_error_message(g, cx));
         if let Some(index) = &g.index {
             area.child(self.graph_canvas(g, index.clone(), cx))
         } else {
@@ -1364,7 +2010,13 @@ impl Desk {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(g.loading, |d| d.child("Построение графа…"))
+                    .when(g.loading, |d| {
+                        d.child(
+                            self.appearance
+                                .language
+                                .text("Построение графа…", "Building graph…"),
+                        )
+                    })
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.activate_graph_canvas(id, w, cx);
                     })),
@@ -1397,24 +2049,24 @@ impl Desk {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let id = g.query.entity_id();
+        let desk = cx.weak_entity();
         let bounds = g.bounds.clone();
+        let painted = g.painted.clone();
+        let controls = self.graph_active(id).then(|| g.controls.clone());
         let data = g.layout.clone();
-        let light = self.appearance.light;
-        let accent = self.accent();
-        let frame = g.frame;
-        let (zoom, pan, hover, arrows, radius, thickness, fade) = (
-            g.zoom,
-            g.pan,
-            g.hover,
-            g.arrows,
-            g.radius,
-            g.thickness,
-            g.fade,
-        );
+        let style = style::Style::resolve(&self.appearance);
+        let projection = g.projection();
+        let (zoom, arrows, radius, thickness, fade) =
+            (g.zoom, g.arrows, g.radius, g.thickness, g.fade);
         let moving = g.moving_node().or(g.pending);
-        let hover = moving.map(|(i, _)| i).or(g.focused).or(hover);
+        let hover = g.highlight_center();
+        let highlight = g.highlight;
         let applied = g.applied.clone();
-        let preview = if self.right { g.color_preview(cx) } else { None };
+        let preview = if g.panel_open {
+            g.color_preview(cx)
+        } else {
+            None
+        };
         div()
             .id(("network", id))
             .flex_1()
@@ -1427,30 +2079,30 @@ impl Desk {
                     }
                     let delta = f32::from(e.delta.pixel_delta(px(24.)).y);
                     let next = (g.zoom * (delta * 0.004).exp()).clamp(0.1, 150.);
-                    let offset = e.position - g.bounds.get().center();
-                    g.pan = offset - (offset - g.pan) * (next / g.zoom);
-                    g.zoom = next;
+                    g.zoom_at(next, e.position);
                     cx.notify()
                 }
             }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
-                    if s.activate_graph_canvas(id, w, cx)
-                        && let Some(g) = s.graph_by_id_mut(id)
-                    {
-                        g.begin(e.position)
-                    }
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                     if s.activate_graph_canvas(id, w, cx) {
-                        s.graph_pin(e.position, cx)
+                        s.view_focus.focus(w, cx);
+                        if let Some(g) = s.graph_by_id_mut(id) {
+                            g.begin(e.position)
+                        }
                     }
                 }),
             )
+            .on_hover(cx.listener(move |s, over: &bool, _, cx| {
+                if !*over
+                    && let Some(g) = s.graph_by_id_mut(id)
+                    && g.drag.is_none()
+                    && g.hover.take().is_some()
+                {
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
                 if let Some(g) = s.graph_by_id_mut(id) {
                     if e.dragging() && g.drag.is_some() {
@@ -1490,90 +2142,86 @@ impl Desk {
                     |_, _, _| (),
                     move |b, _, w, cx| {
                         bounds.set(b);
-                        let scale =
-                            zoom * 0.39 * f32::from(b.size.width.min(b.size.height)) / data.extent;
-                        let origin = b.center() + pan;
-                        let points = data
-                            .nodes
-                            .iter()
-                            .enumerate()
-                            .map(|(i, n)| {
-                                let (x, y) = data.frames.get(frame).map_or((n.x, n.y), |f| f[i]);
-                                let pos = origin + point(px(x * scale), px(y * scale));
-                                if let Some((id, delta)) = moving
-                                    && id == i
-                                {
-                                    pos + delta
-                                } else {
-                                    pos
-                                }
-                            })
+                        let scale = projection.scale(&data, b);
+                        let points = (0..data.nodes.len())
+                            .map(|i| projection.position(&data, b, i))
                             .collect::<Vec<_>>();
-                        let node_radius = |i: usize, hot: bool| {
-                            let size_factor = if data.nodes.len() > 1000 && !hot {
-                                0.42
-                            } else {
-                                1.
-                            };
-                            px((5. + (data.nodes[i].degree as f32).sqrt().min(9.))
-                                * radius
-                                * size_factor)
+                        let revealed = |i: usize| {
+                            applied
+                                .as_ref()
+                                .and_then(|a| a.timeline.reveal.get(i))
+                                .is_none_or(|&start| start <= projection.frame)
                         };
-                        let mut highlighted = vec![false; points.len()];
-                        if let Some(focus) = hover {
-                            for &(a, z, _) in &data.edges {
-                                if a == focus || z == focus {
-                                    highlighted[a] = true;
-                                    highlighted[z] = true;
+                        // During playback only already revealed documents contribute.
+                        let historical = applied
+                            .as_ref()
+                            .filter(|a| projection.frame < a.timeline.frames)
+                            .map(|_| {
+                                let mut counts = vec![0usize; data.nodes.len()];
+                                for &(a, z, _) in &data.edges {
+                                    if revealed(a) && revealed(z) {
+                                        counts[z] += 1;
+                                    }
                                 }
-                            }
+                                counts
+                            });
+                        let sources = |i: usize| {
+                            historical
+                                .as_ref()
+                                .map_or(data.nodes[i].incoming, |counts| counts[i])
+                        };
+                        let node_radius = |i: usize, hot: bool| {
+                            dots::radius(sources(i), radius, data.nodes.len() > 1000, hot)
+                        };
+                        let mut painted = painted.borrow_mut();
+                        if historical.is_none() {
+                            painted.begin(&data, projection, radius, hover, highlight, fade);
                         }
+                        let highlighted = style::neighbors(&data, hover, highlight);
                         let mut edges = PathBuilder::stroke(px(thickness));
                         let mut active = PathBuilder::stroke(px(thickness + 0.7));
                         let mut drawn = 0;
-                        for &(a, z, _) in &data.edges {
-                            let hot = hover == Some(a) || hover == Some(z);
+                        for (edge_index, &(a, z, _)) in data.edges.iter().enumerate() {
+                            if !revealed(a) || !revealed(z) {
+                                continue;
+                            }
+                            let hot = highlight.includes(hover, a, z);
                             let (p, q) = (points[a], points[z]);
                             if !hot && (drawn >= 25000 || (!b.contains(&p) && !b.contains(&q))) {
                                 continue;
                             }
                             let line = if hot { &mut active } else { &mut edges };
-                            line.move_to(p);
-                            line.line_to(q);
-                            drawn += 1;
-                            if arrows {
-                                let d = q - p;
-                                let len = f32::from(d.x).hypot(f32::from(d.y)).max(1.);
-                                let u = d * (1. / len);
-                                let perp = point(-u.y, u.x);
-                                let tip = f32::from(node_radius(z, hot || highlighted[z]));
-                                if len
-                                    <= tip + 7. + f32::from(node_radius(a, hot || highlighted[a]))
-                                {
-                                    continue;
-                                }
-                                let end = q - u * tip;
-                                line.move_to(end - u * 7. + perp * 4.);
-                                line.line_to(end);
-                                line.line_to(end - u * 7. - perp * 4.);
+                            let bend = edge::separate(arrows, highlight, hover, a, z)
+                                && applied
+                                    .as_ref()
+                                    .and_then(|v| v.connections.reverse(edge_index))
+                                    .is_some();
+                            if arrows || bend {
+                                let radii = [a, z].map(|i| node_radius(i, highlighted[i]));
+                                edge::Stroke::project(p, q, radii, bend, arrows, thickness)
+                                    .draw(line);
+                            } else {
+                                line.move_to(p);
+                                line.line_to(q);
                             }
+                            drawn += 1;
                         }
                         if let Ok(path) = edges.build() {
-                            let color = match (light, hover.is_some()) {
-                                (true, false) => 0xc8c8cc,
-                                (true, true) => 0xe9e9eb,
-                                (false, false) => 0x48484c,
-                                (false, true) => 0x303034,
-                            };
-                            w.paint_path(path, rgb(color))
+                            w.paint_path(path, style.edge(false, hover.is_some()))
                         }
                         if let Ok(path) = active.build() {
-                            w.paint_path(path, accent)
+                            w.paint_path(path, style.edge(true, false))
                         }
-                        let mut labels = 0;
+                        // Draw all dots before text. Bound shaping work even on dense graphs.
+                        let overlay = controls
+                            .as_ref()
+                            .and_then(|c| c.get())
+                            .map(|(_, rect)| rect);
+                        let opacity = labels::opacity(zoom, scale, fade);
+                        let mut candidates = labels::Candidates::default();
                         let mut occupied = std::collections::HashSet::new();
-                        for (i, p) in points.into_iter().enumerate() {
-                            if !b.contains(&p) {
+                        for (i, p) in points.iter().copied().enumerate() {
+                            if !revealed(i) || !b.contains(&p) {
                                 continue;
                             }
                             let n = &data.nodes[i];
@@ -1589,57 +2237,12 @@ impl Desk {
                             {
                                 continue;
                             }
-                            let color = if hot {
-                                accent
-                            } else if let Some(active) = &applied
-                                && let Some(j) = active.selection.group_ids[n.id]
-                            {
-                                rgb(preview.filter(|(i, _)| *i == j)
-                                    .map_or(active.groups[j].color, |(_, color)| color))
-                            } else {
-                                rgb(match node.kind {
-                                    Kind::Note => {
-                                        if light {
-                                            0x66666b
-                                        } else {
-                                            0xb3b3b8
-                                        }
-                                    }
-                                    Kind::Missing => {
-                                        if light {
-                                            0xb0b0b4
-                                        } else {
-                                            0x646469
-                                        }
-                                    }
-                                    Kind::Tag => {
-                                        if light {
-                                            0x208377
-                                        } else {
-                                            0x68dccc
-                                        }
-                                    }
-                                    Kind::Canvas => {
-                                        if light {
-                                            0xa6691b
-                                        } else {
-                                            0xf2bc74
-                                        }
-                                    }
-                                    Kind::Attachment => {
-                                        if light {
-                                            0x3479ac
-                                        } else {
-                                            0x83b9ef
-                                        }
-                                    }
-                                })
-                            };
-                            let mut color = color;
-                            if hover.is_some() && !hot {
-                                color.a = 0.36;
-                            }
+                            let group = applied.as_ref().and_then(|a| a.group_color(n.id, preview));
+                            let color = style.node_color(node.kind, group, hot, hover.is_some());
                             let r = node_radius(i, hot);
+                            if historical.is_none() {
+                                painted.insert(i, p, r);
+                            }
                             w.paint_quad(
                                 fill(Bounds::new(p - point(r, r), size(r * 2., r * 2.)), color)
                                     .corner_radii(r),
@@ -1649,51 +2252,90 @@ impl Desk {
                                 w.paint_quad(
                                     fill(
                                         Bounds::new(p - point(dot, dot), size(dot * 2., dot * 2.)),
-                                        rgb(if light { 0xffffff } else { 0x19191c }),
+                                        style.pin,
                                     )
                                     .corner_radii(dot),
                                 );
                             }
-                            if (hover.is_some() && !hot)
-                                || (hover != Some(i)
-                                    && (labels >= 160 || (!hot && (zoom < fade || scale < 0.24))))
-                            {
-                                continue;
+                            if hot || (hover.is_none() && opacity > 0.01) {
+                                candidates.offer(i, hover == Some(i), n.pinned, sources(i));
                             }
-                            let label = if hover == Some(i) || node.kind == Kind::Tag {
-                                node.path.as_str()
-                            } else {
-                                node.path.rsplit('/').next().unwrap_or(&node.path)
+                        }
+                        let mut placed = Vec::new();
+                        for i in candidates.ordered() {
+                            let hot = hover == Some(i) || highlighted[i];
+                            let focused = hover == Some(i);
+                            let node = &index.nodes[data.nodes[i].id];
+                            let original = labels::name(node, focused);
+                            let mut name = original.clone();
+                            let mut color = if hot { style.hot_text } else { style.text };
+                            if !hot {
+                                color.a *= opacity;
+                            }
+                            let shape = |text: &str| {
+                                let mut run = w.text_style().to_run(text.len());
+                                run.color = color.into();
+                                w.text_system().shape_line(
+                                    text.to_owned().into(),
+                                    px(12.),
+                                    &[run],
+                                    None,
+                                )
                             };
-                            let name = label.trim_end_matches(".md").replace(['\n', '\r'], " ");
-                            let mut run = w.text_style().to_run(name.len());
-                            run.color = rgb(if light {
-                                0x353538
-                            } else if hot {
-                                0xffffff
-                            } else {
-                                0xcacacd
-                            })
-                            .into();
-                            let line =
-                                w.text_system()
-                                    .shape_line(name.into(), px(12.), &[run], None);
-                            let x = (p.x - line.width * 0.5)
-                                .max(b.origin.x)
-                                .min((b.origin.x + b.size.width - line.width).max(b.origin.x));
-                            let _ = line.paint(
-                                point(x, p.y + r + px(3.)),
-                                px(16.),
-                                TextAlign::Left,
-                                None,
-                                w,
-                                cx,
-                            );
-                            labels += 1;
+                            let mut line = shape(&name);
+                            let full_width = f32::from(line.width).max(1.);
+                            let height = px(16.);
+                            let mut rect = None;
+                            let mut available = f32::from(b.size.width);
+                            for attempt in 0..=4 {
+                                if line.width <= px(available) {
+                                    rect = labels::place(
+                                        b,
+                                        overlay,
+                                        points[i],
+                                        node_radius(i, hot),
+                                        line.width,
+                                        height,
+                                        &placed,
+                                        historical.is_none().then_some(&*painted),
+                                    );
+                                    if rect.is_some() || !focused {
+                                        break;
+                                    }
+                                }
+                                if attempt == 4 || available < 12. || name == "…" {
+                                    break;
+                                }
+                                if line.width <= px(available) {
+                                    available = f32::from(line.width) * 0.7;
+                                } else if attempt > 0 {
+                                    available *= 0.85;
+                                }
+                                name = labels::shorten(&original, available / full_width);
+                                line = shape(&name);
+                            }
+                            let Some(rect) = rect else { continue };
+                            if line
+                                .paint(rect.origin, height, TextAlign::Left, None, w, cx)
+                                .is_ok()
+                            {
+                                placed.push(rect);
+                                if historical.is_none() {
+                                    painted.labels.insert(
+                                        i,
+                                        labels::Label {
+                                            text: name,
+                                            bounds: rect,
+                                            opacity: color.a,
+                                        },
+                                    );
+                                }
+                            }
                         }
                     },
                 )
                 .size_full(),
             )
+            .context_menu(move |menu, w, cx| Self::graph_context_menu(&desk, id, menu, w, cx))
     }
 }

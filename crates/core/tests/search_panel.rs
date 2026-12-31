@@ -34,7 +34,7 @@ fn global_order_and_copy_across_pages() {
             .unwrap()
     }
     let v = Vault::open(dir).unwrap();
-    for order in SearchOrder::ALL {
+    for order in SearchOrder::SEARCH {
         let p = SearchPreferences {
             order,
             ..Default::default()
@@ -58,7 +58,7 @@ fn global_order_and_copy_across_pages() {
         assert_eq!(wiki.lines().count(), 211);
         assert!(wiki.contains("- [[Б/Маяк210]]"));
         match order {
-            SearchOrder::Name | SearchOrder::ModifiedNewest => {
+            SearchOrder::Relevance | SearchOrder::Name | SearchOrder::ModifiedNewest => {
                 assert_eq!(first.paths[0], "Б/Маяк000.md")
             }
             SearchOrder::NameDescending | SearchOrder::ModifiedOldest => {
@@ -126,4 +126,36 @@ fn private_history_and_workspace_roundtrip() {
     assert_eq!(Vault::open(tmp.path()).unwrap().workspace().unwrap(), next);
     assert!(v.save_workspace(&old, &old).is_err());
     assert_eq!(tmp.path().read_dir().unwrap().count(), 0)
+}
+
+#[test]
+fn relevance_ranks_before_paging_and_preserves_explicit_name_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = [
+        "Река.md",
+        "Река рядом.md",
+        "Где Река.md",
+        "Я.md",
+        "Б.md",
+        "А.md",
+    ];
+    for (path, body) in paths.iter().zip([
+        "Река",
+        "Река",
+        "Река",
+        "Река Река Река",
+        "Река",
+        "поздно Река",
+    ]) {
+        fs::write(tmp.path().join(path), body).unwrap();
+    }
+    let v = Vault::open(tmp.path()).unwrap();
+    let mut prefs = SearchPreferences::default();
+    let first = panel(&v, &prefs, "Река", 0);
+    assert_eq!(first.paths, paths);
+    let tail = panel(&v, &prefs, "Река", 3);
+    assert_eq!(tail.path_digest, first.path_digest);
+    assert_eq!(tail.groups, first.groups[3..]);
+    prefs.order = SearchOrder::Name;
+    assert_eq!(panel(&v, &prefs, "Река", 0).paths[0], "А.md");
 }

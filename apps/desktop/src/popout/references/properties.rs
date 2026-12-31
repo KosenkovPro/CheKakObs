@@ -26,6 +26,7 @@ impl Desk {
         src: Rc<fields::Snapshot>,
         key: String,
         op: Op,
+        check: Option<bool>,
         cx: &mut Context<Self>,
     ) {
         // The form belongs to the child. Release the Desk borrow before it
@@ -38,11 +39,74 @@ impl Desk {
                 let Ok(view) = Root::read(w, cx).view().clone().downcast::<Popout>() else {
                     return;
                 };
-                view.update(cx, |p, cx| p.edit_rail_property(src, key, op, w, cx));
+                view.update(cx, |p, cx| p.edit_rail_property(src, key, op, check, w, cx));
             });
         });
     }
 
+    pub(crate) fn defer_rail_property_navigation(
+        &self,
+        h: AnyWindowHandle,
+        token: Arc<()>,
+        route: crate::properties::rows::Navigation,
+        cx: &mut Context<Self>,
+    ) {
+        // Release Desk before the child reads workspace settings.
+        let desk = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = h.update(cx, |_, w, cx| {
+                use crate::properties::rows::Navigation;
+                if !w.is_window_active() {
+                    return;
+                }
+                let Ok(Some(path)) = desk.read_with(cx, |d, cx| {
+                    let t = d.rail_source(h, &token, cx)?;
+                    (!d.mcp_dialog_open()
+                        && !d.jump_busy(cx)
+                        && t.conflict.is_none()
+                        && route.available(d, &t.n.path)
+                        && d.window_mentions
+                            .get(&h.window_id())
+                            .is_some_and(|r| !r.catalog.active))
+                    .then(|| t.n.path.clone())
+                }) else {
+                    return;
+                };
+                let Ok(view) = Root::read(w, cx).view().clone().downcast::<Popout>() else {
+                    return;
+                };
+                view.update(cx, |p, cx| match route {
+                    Navigation::Query(query) => {
+                        p.try_property_or_tag_search("", false, Some(query), w, cx);
+                    }
+                    Navigation::Tag {
+                        name,
+                        toggle,
+                        exact,
+                    } => {
+                        p.try_panel_tag(&name, toggle, exact, w, cx);
+                    }
+                    Navigation::Web(url) => {
+                        p.route_from(Cmd::Link(path, url), None, Some(token), w, cx);
+                    }
+                    Navigation::Link(link, modifiers) => {
+                        p.route_from(
+                            Cmd::property_link(path, link, modifiers),
+                            None,
+                            Some(token),
+                            w,
+                            cx,
+                        );
+                    }
+                });
+            });
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(super) fn property_rows(
         &self,
         h: AnyWindowHandle,
@@ -67,8 +131,11 @@ impl Desk {
             && Target::current(self, h) == Some(Target::Editor(s.id));
         let source = src.clone();
         let token = s.token.clone();
+        let position = (index.link_start, index.limit, index.expanded);
+        let filter = index.input.read(cx).value();
         self.render_properties(
             &src.fields,
+            &s.path,
             writable.then_some((src.id, &src.text)),
             false,
             &index.link_cursor,
@@ -77,12 +144,35 @@ impl Desk {
             q,
             index.limit,
             index.expanded,
-            move |d, event, _, cx| {
-                if d.rail_source(h, &token, cx).is_none() {
+            move |d, event, w, cx| {
+                let Some(rail) = d.window_mentions.get(&h.window_id()) else {
+                    return;
+                };
+                let idx = &rail.index[RightTab::Properties];
+                if d.mcp_dialog_open()
+                    || d.jump_busy(cx)
+                    || rail.catalog.active
+                    || d.rail_source(h, &token, cx).is_none()
+                    || idx.input.read(cx).value() != filter
+                    || (idx.link_start, idx.limit, idx.expanded) != position
+                {
                     return;
                 }
                 match event {
-                    Event::Edit(key, op) => d.edit_window_property(h, source.clone(), key, op, cx),
+                    Event::Navigate(route) => {
+                        d.defer_rail_property_navigation(h, token.clone(), route, cx)
+                    }
+                    Event::Inspect(request) => {
+                        let intent = source
+                            .fields
+                            .as_ref()
+                            .ok()
+                            .and_then(|fs| request.resolve(fs));
+                        let _ = d.inspect_panel_property(intent, Some((h, token.clone())), w, cx);
+                    }
+                    Event::Edit(key, op, check) => {
+                        d.edit_window_property(h, source.clone(), key, op, check, cx)
+                    }
                     Event::Source(row, duplicate) => {
                         if let Some(s) = d
                             .window_mentions

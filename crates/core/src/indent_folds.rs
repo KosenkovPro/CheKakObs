@@ -40,12 +40,17 @@ pub(crate) fn projected(text: &str, original: &str, tab_size: u8) -> Vec<IndentR
             }
             Event::End(_) => nesting = nesting.saturating_sub(1),
             Event::Code(_) | Event::InlineMath(_) | Event::DisplayMath(_) | Event::Html(_)
-                if body[span.clone()].contains('\n') => protected.push(span),
+                if body[span.clone()].contains('\n') =>
+            {
+                protected.push(span)
+            }
             _ => {}
         }
     }
 
-    if paragraphs.is_empty() { return Vec::new(); }
+    if paragraphs.is_empty() {
+        return Vec::new();
+    }
     let mut paragraphs = paragraphs.into_iter().peekable();
     let mut protected = protected.into_iter().peekable();
     let mut rows = Vec::<IndentRow>::new();
@@ -71,7 +76,9 @@ pub(crate) fn projected(text: &str, original: &str, tab_size: u8) -> Vec<IndentR
             && !content.starts_with("![");
         let columns = crate::list_edit::width(&line[..prefix], usize::from(tab_size.clamp(1, 8)));
         while let Some(&i) = open.last() {
-            if plain && rows[i].columns < columns { break; }
+            if plain && rows[i].columns < columns {
+                break;
+            }
             rows[i].end = last + 1;
             open.pop();
             if open.is_empty() && rows[i].row == last {
@@ -86,13 +93,20 @@ pub(crate) fn projected(text: &str, original: &str, tab_size: u8) -> Vec<IndentR
                 p.guides | if p.columns < 48 { 1u64 << p.columns } else { 0 }
             });
             open.push(rows.len());
-            rows.push(IndentRow { row: last, columns, guides, end: last + 1 });
+            rows.push(IndentRow {
+                row: last,
+                columns,
+                guides,
+                end: last + 1,
+            });
         }
     }
     if open.len() == 1 && rows[open[0]].row == last {
         rows.pop();
     } else {
-        for i in open { rows[i].end = last + 1; }
+        for i in open {
+            rows[i].end = last + 1;
+        }
     }
     rows
 }

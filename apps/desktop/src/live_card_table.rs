@@ -52,12 +52,12 @@ impl Columns {
         rows: &[Arc<vault::LiveRow>],
         first: usize,
         table: &vault::ReadingRow,
-        lh: Pixels,
+        unit: Pixels,
         style: &TextStyle,
         light: bool,
         w: &Window,
     ) -> Self {
-        let mut desired = vec![lh * 2.5; table.cells.len()];
+        let mut desired = vec![unit * 2.5; table.cells.len()];
         let mut end = first;
         for row in &rows[first..] {
             let Some(current) = &row.table else { break };
@@ -73,13 +73,15 @@ impl Columns {
                 base.font_weight = FontWeight::SEMIBOLD;
             }
             let runs = runs(row, base, light);
-            let shaped = w
-                .text_system()
-                .shape_line(row.text.clone().into(), lh * 0.6, &runs, None);
-            for (target, r) in desired.iter_mut().zip(&current.cells) {
-                let width = shaped.x_for_index(r.end) - shaped.x_for_index(r.start);
-                *target = (*target).max(width + px(12.));
-            }
+            reading::tables::measure_row(
+                w.text_system(),
+                &row.text,
+                unit * 0.6,
+                &runs,
+                current,
+                px(12.),
+                &mut desired,
+            );
         }
         Self { end, desired }
     }
@@ -97,6 +99,7 @@ pub(super) fn layout(
     row: &vault::LiveRow,
     table: &vault::ReadingRow,
     columns: &Columns,
+    unit: Pixels,
     anchor: Region,
     light: bool,
     style: &TextStyle,
@@ -131,7 +134,7 @@ pub(super) fn layout(
     }
     let count = table.cells.len();
     let cols = count
-        .min((f32::from(width) / (f32::from(lh) * 2.5)) as usize)
+        .min((f32::from(width) / (f32::from(unit) * 2.5)) as usize)
         .max(1);
     let desired: Vec<_> = (0..cols)
         .map(|i| {
@@ -155,56 +158,67 @@ pub(super) fn layout(
             let col_width = edges[slot + 1] - edges[slot];
             let pad = px(5.).min(col_width * 0.15);
             let inner = (col_width - pad * 2.).max(px(1.));
-            let (cell, links, markers) = project(row, span);
-            let runs = runs(&cell, base.clone(), light);
-            let Ok(shaped) = w.text_system().shape_text(
-                cell.text.clone().into(),
-                lh * 0.6,
-                &runs,
-                Some(inner),
-                None,
-            ) else {
-                continue;
-            };
             let left = x + edges[slot] + pad;
             let mut top = y + px(3.);
-            for mut line in shaped {
-                let before = placed.len();
-                if !cell.assets.is_empty() && line.len() == cell.text.len() {
-                    place_inline(
-                        &mut line,
-                        &runs,
-                        &cell,
-                        images,
-                        Bounds::new(point(left, top), size(inner, lh)),
-                        w,
-                        placed,
-                    );
+            let mut offset = span.start;
+            // Each hard line has its own byte origin. Project the original
+            // links, markers and inline assets before GPUI wraps that line.
+            for part in row.text[span.clone()].split('\n') {
+                let segment = offset..offset + part.len();
+                offset = segment.end + 1;
+                if part.is_empty() {
+                    top += lh;
+                    continue;
                 }
-                let spare = (inner - line.unwrapped_layout.width).max(px(0.));
-                let shift = match table.original.align[column] {
-                    vault::ColumnAlignment::Right => spare,
-                    vault::ColumnAlignment::Center => spare * 0.5,
-                    _ => px(0.),
+                let (cell, links, markers) = project(row, &segment);
+                let runs = runs(&cell, base.clone(), light);
+                let Ok(shaped) = w.text_system().shape_text(
+                    cell.text.clone().into(),
+                    unit * 0.6,
+                    &runs,
+                    Some(inner),
+                    None,
+                ) else {
+                    continue;
                 };
-                for (tile, _) in &mut placed[before..] {
-                    tile.origin.x += shift;
-                }
-                let origin = point(left + shift, top);
-                for (item, area) in link_areas(&line, origin, lh, &cell) {
-                    let item = match item {
-                        Item::Link(i) => Item::Link(links[i]),
-                        Item::Marker(i) => Item::Marker(markers[i]),
-                        _ => continue,
+                for mut line in shaped {
+                    let before = placed.len();
+                    if !cell.assets.is_empty() && line.len() == cell.text.len() {
+                        place_inline(
+                            &mut line,
+                            &runs,
+                            &cell,
+                            images,
+                            Bounds::new(point(left, top), size(inner, lh)),
+                            w,
+                            placed,
+                        );
+                    }
+                    let spare = (inner - line.unwrapped_layout.width).max(px(0.));
+                    let shift = match table.original.align[column] {
+                        vault::ColumnAlignment::Right => spare,
+                        vault::ColumnAlignment::Center => spare * 0.5,
+                        _ => px(0.),
                     };
-                    regions.push(Region {
-                        item,
-                        area,
-                        ..anchor.clone()
-                    });
+                    for (tile, _) in &mut placed[before..] {
+                        tile.origin.x += shift;
+                    }
+                    let origin = point(left + shift, top);
+                    for (item, area) in link_areas(&line, origin, lh, &cell) {
+                        let item = match item {
+                            Item::Link(i) => Item::Link(links[i]),
+                            Item::Marker(i) => Item::Marker(markers[i]),
+                            _ => continue,
+                        };
+                        regions.push(Region {
+                            item,
+                            area,
+                            ..anchor.clone()
+                        });
+                    }
+                    top += line.size(lh).height;
+                    lines.push((origin, line, lh));
                 }
-                top += line.size(lh).height;
-                lines.push((origin, line, lh));
             }
             bottom = bottom.max(top + px(3.));
         }

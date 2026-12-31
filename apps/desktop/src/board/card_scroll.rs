@@ -16,7 +16,200 @@ pub(super) struct Position {
 }
 pub(super) type Positions = RefCell<HashMap<String, Rc<Cell<Position>>>>;
 
+pub(super) struct Drag {
+    id: String,
+    cell: std::rc::Weak<Cell<Position>>,
+    origin: Pixels,
+    start: Position,
+    factor: f32,
+}
+
+pub(super) fn scroll_source(card: &vault::board::CardPreview) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    card.fold_source
+        .unwrap_or_else(|| Sha256::digest(card.text.as_bytes()).into())
+}
+
+pub(super) fn offsets(positions: &Positions) -> HashMap<String, Position> {
+    positions
+        .borrow()
+        .iter()
+        .filter_map(|(id, cell)| {
+            let position = cell.get();
+            (position.y > 0.).then(|| (id.clone(), position))
+        })
+        .collect()
+}
+
+/// Positions in the same folded text returned by desktop_canvas previewFor.
+pub(super) struct Displayed {
+    pub text: String,
+    pub token: String,
+    documents: Value,
+    starts: Vec<Option<usize>>,
+    tasks: HashMap<usize, usize>,
+}
+
+impl Displayed {
+    fn hidden_by(&self, card: &CardPreview, index: usize) -> Option<usize> {
+        if self.starts[index].is_some() {
+            return None;
+        }
+        let mut parent = card.blocks[index].parent;
+        while let Some(p) = parent {
+            if self.starts[p].is_some() {
+                return Some(p);
+            }
+            parent = card.blocks[p].parent;
+        }
+        None
+    }
+
+    pub fn action(&self, card: &CardPreview, span: std::ops::Range<usize>) -> Value {
+        if card.blocks.is_empty() {
+            return json!({"block":null,"inPreview":true,"hiddenByBlock":null,
+                "startByte":span.start,"endByte":span.end});
+        }
+        let index = card.blocks.partition_point(|b| b.text.end <= span.start);
+        let Some(block) = card
+            .blocks
+            .get(index)
+            .filter(|b| b.text.start <= span.start && span.end <= b.text.end)
+        else {
+            return Value::Null;
+        };
+        let start = self.starts[index]
+            .filter(|_| span.end - block.text.start <= block.displayed(&card.text).len())
+            .map(|at| at + span.start - block.text.start);
+        let mut info = json!({"block":index,"inPreview":start.is_some(),"hiddenByBlock":self.hidden_by(card,index),
+            "startByte":start,"endByte":start.map(|at|at+span.len())});
+        if let vault::board::CardStyle::Table { cells, .. } = &block.style
+            && let Some(col) = cells
+                .iter()
+                .position(|c| c.start <= span.start && span.end <= c.end)
+        {
+            info["tableBlock"] = json!(index);
+            info["column"] = json!(col);
+        } else if let Some(owner) = card.cell_at(&span) {
+            info["tableBlock"] = json!(owner.table_block);
+            info["column"] = json!(owner.column);
+        }
+        info
+    }
+
+    fn excerpt_report(&self, card: &CardPreview) -> Vec<Value> {
+        card.excerpts
+            .iter()
+            .map(|e| {
+                let mut item = json!(e);
+                if e.depth > 1 {
+                    let parent = card.excerpts.iter().rev().find(|outer| {
+                        outer.depth + 1 == e.depth
+                            && outer.start_byte < e.start_byte
+                            && e.end_byte <= outer.end_byte
+                    });
+                    item["parentStartByte"] = json!(parent.map(|outer| outer.start_byte));
+                }
+                let mut first = None;
+                let mut last = None;
+                let mut hidden = None;
+                for (i, b) in card.blocks.iter().enumerate() {
+                    if b.text.start > e.end_byte {
+                        break;
+                    }
+                    if b.text.start < e.start_byte || b.text.end > e.end_byte {
+                        continue;
+                    }
+                    if let Some(at) = self.starts[i] {
+                        first.get_or_insert(at);
+                        last = Some(at + b.displayed(&card.text).len());
+                    } else if first.is_none() && hidden.is_none() {
+                        hidden = self.hidden_by(card, i);
+                    }
+                }
+                item["display"] = json!({
+                    "inPreview":first.is_some(), "startByte":first, "endByte":last,
+                    "hiddenByBlock":if first.is_none() { hidden } else { None }
+                });
+                item
+            })
+            .collect()
+    }
+
+    pub fn task(&self, card: &CardPreview, line: usize, index: Option<usize>) -> Value {
+        let block = index.or_else(|| self.tasks.get(&line).copied());
+        let Some(i) = block else {
+            return json!({"block":null,"inPreview":false,"hiddenByBlock":null,
+                "startByte":null,"endByte":null,"captionStartByte":null});
+        };
+        let b = &card.blocks[i];
+        let start = self.starts[i];
+        let hidden = self.hidden_by(card, i);
+        json!({"block":i,"inPreview":start.is_some(),"hiddenByBlock":hidden,
+            "startByte":start,"endByte":start.map(|at|at+b.text.len()),
+            "captionStartByte":start.map(|at|at+b.marker)})
+    }
+}
+
 impl View {
+    pub(super) fn stale_card(&self, node: &Node, vault: &Vault) -> bool {
+        (matches!(node.kind, Kind::File { .. })
+            || self
+                .previews
+                .get(&node.id)
+                .is_some_and(|p| !p.excerpts.is_empty()))
+            && self.stale_sources(vault)
+    }
+
+    pub(super) fn displayed_card(&self, id: &str, card: &CardPreview) -> Displayed {
+        let mut starts = vec![None; card.blocks.len()];
+        let mut text = String::new();
+        if card.blocks.is_empty() {
+            text.push_str(&card.text)
+        } else {
+            for (position, (index, b)) in card.visible_blocks().enumerate() {
+                if position > 0 {
+                    text.push('\n');
+                }
+                starts[index] = Some(text.len());
+                text.push_str(b.displayed(&card.text));
+            }
+        }
+        let tasks = card
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                if let vault::board::CardStyle::Task { line, .. } = b.style {
+                    (line != 0).then_some((line, i))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let documents = self.document_report(card);
+        let token = mcp_session::digest_hex(
+            &json!([
+                self.path,
+                self.data.file_revision(),
+                id,
+                text,
+                card.truncated,
+                card.excerpts,
+                documents,
+                starts
+            ])
+            .to_string(),
+        );
+        Displayed {
+            text,
+            token,
+            documents,
+            starts,
+            tasks,
+        }
+    }
+
     pub(super) fn markdown_node(&self, n: &Node) -> bool {
         matches!(&n.kind,Kind::File{file,..} if file.to_ascii_lowercase().ends_with(".md"))
             && self
@@ -75,6 +268,8 @@ impl View {
             content = content.child(div().text_color(rgb(0x98939e)).child("…"));
         }
         let measured = position.clone();
+        let reveal = self.preview_layout(&n.id);
+        let target = position.clone();
         let content = content.absolute().left_0().right_0().top(px(-y)).child(
             canvas(
                 move |area, w, _| {
@@ -90,7 +285,23 @@ impl View {
                         w.refresh()
                     }
                 },
-                |_, _, _, _| (),
+                move |area, _, w, _| {
+                    let Some((layout, at, pending)) = reveal else {
+                        return;
+                    };
+                    if let Some(pos) = layout.position_for_index(at)
+                        && pending.replace(false)
+                    {
+                        let mut p = target.get();
+                        let top = f32::from(pos.y - area.top());
+                        let height = 23. * p.scale;
+                        if top < p.y || top + height > p.y + p.viewport {
+                            p.y = (top - (p.viewport - height).max(0.) * 0.4).clamp(0., p.max);
+                            target.set(p);
+                            w.refresh();
+                        }
+                    }
+                },
             )
             .absolute()
             .inset_0(),
@@ -145,20 +356,42 @@ impl View {
             .max(10.)
             .min(track);
         let travel = track - thumb;
+        if travel <= 0. || !(p.max / travel).is_finite() {
+            return false;
+        }
         let top = travel * p.y / p.max;
         if y < top || y > top + thumb {
             p.y = ((y - thumb * 0.5) / travel).clamp(0., 1.) * p.max;
             cell.set(p);
         }
-        self.scroll_drag = Some((point.y, p.y, p.max / travel));
+        self.scroll_drag = Some(Drag {
+            id: n.id.clone(),
+            cell: Rc::downgrade(&cell),
+            origin: point.y,
+            start: p,
+            factor: p.max / travel,
+        });
         true
     }
 
-    pub(super) fn drag_card_scroll(&self, y: Pixels) -> bool {
-        let Some((origin, start, factor)) = self.scroll_drag else {
+    pub(super) fn drag_card_scroll(&mut self, y: Pixels) -> bool {
+        let Some(drag) = self.scroll_drag.as_ref() else {
             return false;
         };
-        self.move_card_text(|_| start + f32::from(y - origin) * factor)
+        if let Some(cell) = self.active_position(&drag.id)
+            && drag.cell.ptr_eq(&Rc::downgrade(&cell))
+            && cell.get().max == drag.start.max
+            && cell.get().viewport == drag.start.viewport
+            && cell.get().scale == drag.start.scale
+        {
+            let mut position = cell.get();
+            position.y =
+                (drag.start.y + f32::from(y - drag.origin) * drag.factor).clamp(0., position.max);
+            cell.set(position);
+        } else {
+            self.scroll_drag = None;
+        }
+        true
     }
 
     pub(super) fn wheel_card(&self, point: Point<Pixels>, delta: Point<Pixels>) -> bool {
@@ -295,31 +528,10 @@ impl View {
             .get(id)
             .filter(|p| !p.text.is_empty() || !p.blocks.is_empty())
             .ok_or("No Markdown preview")?;
-        let mut text = String::new();
-        if card.blocks.is_empty() {
-            text.push_str(&card.text)
-        } else {
-            let mut first = true;
-            for (_, b) in card.visible_blocks() {
-                if !first {
-                    text.push('\n')
-                }
-                first = false;
-                text.push_str(b.displayed(&card.text));
-            }
-        }
-        let token = mcp_session::digest_hex(
-            &json!([
-                self.path,
-                self.data.file_revision(),
-                id,
-                text,
-                card.truncated
-            ])
-            .to_string(),
-        );
+        let display = self.displayed_card(id, card);
+        let token = &display.token;
         if (scroll || a.get("itemOffset").is_some() || a.get("previewToken").is_some())
-            && a["previewToken"] != token
+            && a["previewToken"] != *token
         {
             return Err("Refresh desktop_canvas previewFor");
         }
@@ -334,9 +546,16 @@ impl View {
             self.move_card_text(|_| requested as f32);
             return Ok(json!({"node":id,"scroll":self.card_scroll_state(id)}));
         }
-        let (items, _) = mcp_session::record_page(a, 0, 1, std::iter::once(json!({"text":text})))?;
+        let (items, _) = mcp_session::record_page(
+            a,
+            0,
+            1,
+            std::iter::once(
+                json!({"text":display.text, "excerpts":display.excerpt_report(card), "documents":display.documents}),
+            ),
+        )?;
         Ok(
-            json!({"path":self.path,"revision":self.data.file_revision(),"previewFor":id,"previewToken":token,"truncated":card.truncated,"scroll":self.card_scroll_state(id),"items":items}),
+            json!({"path":self.path,"revision":self.data.file_revision(),"previewFor":id,"previewToken":token,"embeddedNote":card.embedded_note,"truncated":card.truncated,"scroll":self.card_scroll_state(id),"items":items}),
         )
     }
 }

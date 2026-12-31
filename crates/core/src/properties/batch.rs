@@ -269,8 +269,8 @@ impl Vault {
         let dir = self.property_journal()?;
         let _guard = Vault::writer(&dir.join("operation"))?;
         let journal = Some(plan.clone());
-        if !undo && self.pending_base_range()?{
-            return Err("Проверьте прерванную вставку в Bases".into())
+        if !undo && self.pending_base_range()? {
+            return Err("Проверьте прерванную вставку в Bases".into());
         }
         if self.pending_property_rename()?.as_ref() != undo.then_some(plan) {
             return Err("Состояние операции изменилось. Обновите список".into());

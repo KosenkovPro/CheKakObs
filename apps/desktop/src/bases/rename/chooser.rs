@@ -189,7 +189,7 @@ impl Desk {
         }
         let repeated = repeated_views(doc);
         for (pos, i) in rows.into_iter().enumerate() {
-            let (icon, kind) = view_style(doc.view_kind(i), lang);
+            let (icon, kind) = view_label(doc, i, lang);
             let name = &doc.views[i];
             let number = repeated
                 .contains(name.as_str())
@@ -217,6 +217,9 @@ impl Desk {
                     .hover(move |d| d.bg(tint))
                     .child(if i == view.index { "✓" } else { "　" })
                     .child(self.glyph(icon, 16.))
+                    .when(doc.view_issue(i).is_some(), |d| {
+                        d.child(div().flex_none().text_color(self.accent()).child("!"))
+                    })
                     .child(
                         div()
                             .min_w_0()

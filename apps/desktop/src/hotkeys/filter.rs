@@ -4,19 +4,22 @@ use vault::UiLanguage;
 mod caption;
 pub(crate) use caption::PalettePage;
 
-const OPTIONS: [(&str, &str, &str); 5] = [
+const OPTIONS: [(&str, &str, &str); 6] = [
     ("is:pinned", "Закреплённые", "Pinned"),
     ("is:recent", "Недавние", "Recent"),
     ("has:key", "С клавишами", "With shortcut"),
     ("is:unbound", "Без клавиш", "No shortcut"),
     ("is:custom", "Изменённые", "Customized"),
+    ("is:conflict", "Конфликты", "Conflicts"),
 ];
 
 #[derive(Default, Clone)]
 pub(crate) struct CommandQuery {
     flags: [bool; OPTIONS.len()],
+    conflicts: std::collections::BTreeSet<String>,
     key: Option<String>,
     id: Option<String>,
+    module: Option<String>,
     text: String,
 }
 
@@ -33,6 +36,8 @@ impl CommandQuery {
                 result.flags[i] = true;
             } else if let Some(key) = lower.strip_prefix("key:").filter(|s| !s.is_empty()) {
                 result.key = Some(key.into());
+            } else if let Some(module) = lower.strip_prefix("module:").filter(|s| !s.is_empty()) {
+                result.module = Some(module.into());
             } else if let Some(id) = lower.strip_prefix("id:").filter(|s| !s.is_empty()) {
                 result.id = Some(id.into());
             } else {
@@ -42,6 +47,24 @@ impl CommandQuery {
         }
         result.text = input.to_owned();
         result
+    }
+
+    pub(super) fn resolve_conflicts(&mut self, p: &Workspace, layouts: &vault::Layouts) {
+        if self.flags[5] {
+            self.conflicts = super::conflicts(p, layouts)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+
+    pub(super) fn accepts_module(
+        &self,
+        owner: impl FnOnce() -> Option<crate::command_modules::Owner>,
+    ) -> bool {
+        self.module.as_deref().is_none_or(|key| {
+            owner().is_some_and(|module| module.setting().eq_ignore_ascii_case(key))
+        })
     }
 
     pub(super) fn has_id(&self) -> bool {
@@ -59,6 +82,9 @@ impl CommandQuery {
                 result.push_str(key);
                 result.push(' ');
             }
+        }
+        if let Some(module) = &self.module {
+            result.push_str(&format!("module:{module} "));
         }
         if let Some(id) = &self.id {
             result.push_str(&format!("id:{id} "));
@@ -79,7 +105,11 @@ impl CommandQuery {
                 next.flags[5 - i] = false;
                 if i == 3 {
                     next.key = None;
+                    next.flags[5] = false;
                 }
+            }
+            if next.flags[i] && i == 5 {
+                next.flags[3] = false;
             }
             buttons.push((lang.text(ru, en), self.flags[i], next.render()));
         }
@@ -93,7 +123,16 @@ impl CommandQuery {
             next.key = None;
             buttons.push((lang.text("Сочетание", "Shortcut"), true, next.render()));
         }
-        if self.flags.contains(&true) || self.id.is_some() || self.key.is_some() {
+        if self.module.is_some() {
+            let mut next = self.clone();
+            next.module = None;
+            buttons.push((lang.text("Модуль", "Module"), true, next.render()));
+        }
+        if self.flags.contains(&true)
+            || self.id.is_some()
+            || self.key.is_some()
+            || self.module.is_some()
+        {
             buttons.push((lang.text("Сбросить", "Reset"), false, self.text.clone()));
         }
         buttons.retain(|(_, _, next)| {
@@ -117,19 +156,25 @@ impl CommandQuery {
         keys: &[impl AsRef<str>],
         custom: bool,
     ) -> bool {
-        let [pinned, recent, bound, unbound, changed] = self.flags;
+        let [pinned, recent, bound, unbound, changed, conflict] = self.flags;
         (!pinned || p.pinned_commands.iter().any(|s| Some(s.as_str()) == id))
             && (!recent || p.recent_commands.iter().any(|s| Some(s.as_str()) == id))
             && (!bound || !keys.is_empty())
             && (!unbound || keys.is_empty())
             && (!changed || custom)
-            && self.id.as_deref().is_none_or(|wanted| Some(wanted) == id)
-            && self.key.as_ref().is_none_or(|wanted| {
-                keys.iter().any(|k| {
-                    let key = k.as_ref();
-                    key.to_lowercase() == *wanted || display_chord(key).to_lowercase() == *wanted
-                })
+            && self.id.as_deref().is_none_or(|wanted| {
+                Some(wanted) == id
+                    || id.is_some_and(|id| super::import::matches_source(id, wanted, true))
             })
+            && ((!conflict && self.key.is_none())
+                || keys.iter().any(|k| {
+                    let key = k.as_ref();
+                    (!conflict || self.conflicts.contains(key))
+                        && self.key.as_ref().is_none_or(|wanted| {
+                            key.to_lowercase() == *wanted
+                                || display_chord(key).to_lowercase() == *wanted
+                        })
+                }))
     }
 
     pub(crate) fn score(
@@ -144,7 +189,7 @@ impl CommandQuery {
         if !self.accepts(p, Some(c.id), &c.keys(p), p.hotkeys.contains_key(c.id)) {
             return None;
         }
-        if query.is_empty() || query == c.id {
+        if query.is_empty() || query == c.id || super::import::matches_source(c.id, query, true) {
             return Some((0, 0, 0));
         }
         let alternate = c.view_title(lang.other(), view);
@@ -163,6 +208,7 @@ impl CommandQuery {
                     .filter_map(|s| match_score(s, query)),
             )
             .chain(canonical.as_deref().and_then(|s| match_score(s, query)))
+            .chain(super::import::matches_source(c.id, query, false).then_some((2, c.id.len(), 0)))
             .chain(
                 c.id.find(query)
                     .map(|pos| (if pos == 0 { 1 } else { 2 }, c.id.len(), pos)),
@@ -237,9 +283,22 @@ pub(crate) fn command_parts(
     show_control: bool,
     input: &str,
     view: CommandView,
-) -> (gpui::AnyElement, gpui::AnyElement) {
+    conflicts: &std::collections::BTreeSet<&str>,
+) -> (gpui::AnyElement, gpui::AnyElement, String) {
     use gpui::{div, prelude::*, px};
-    let caption = caption::Caption::new(desk, cmd, label, input, view);
+    let caption = caption::Caption::new(desk, cmd, label, input, view, conflicts);
+    let lang = desk.appearance.language;
+    let mut hint = super::palette_hint(cmd, label, lang);
+    let duplicate = caption
+        .keys
+        .iter()
+        .filter(|k| k.conflict)
+        .map(|k| k.display.as_str())
+        .collect::<Vec<_>>();
+    if !duplicate.is_empty() {
+        hint.push_str(lang.text("\nНесколько назначений · ", "\nMultiple assignments · "));
+        hint.push_str(&duplicate.join(" · "));
+    }
     let (title, details) = crate::picker::QuickLabel::paint_fields(
         caption.title,
         &caption.alternate,
@@ -293,13 +352,44 @@ pub(crate) fn command_parts(
                 .when(key.matched, |d| {
                     d.bg(desk.selected()).text_color(desk.accent())
                 })
-                .child(key.display),
+                .when(key.conflict, |d| d.border_color(gpui::rgb(0xdf647b)))
+                .child(if key.conflict {
+                    format!("! {}", key.display)
+                } else {
+                    key.display
+                }),
         );
     }
-    (name.into_any_element(), shortcuts.into_any_element())
+    (name.into_any_element(), shortcuts.into_any_element(), hint)
 }
 
 impl super::Desk {
+    pub(crate) fn palette_hotkey_button(&self, i: usize) -> gpui::Stateful<gpui::Div> {
+        use gpui::{MouseButton, Role, div, prelude::*, px, rgba};
+        let title = self
+            .appearance
+            .language
+            .text("Настроить сочетание клавиш", "Customize hotkey");
+        div()
+            .id(("hotkey-palette-row", i))
+            .role(Role::Button)
+            .aria_label(title)
+            .size(px(22.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .opacity(0.55)
+            .hover(|d| d.opacity(1.).bg(rgba(0x98989a44)))
+            .child(self.glyph(crate::Icon::Settings, 14.))
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(title).build(w, cx))
+            .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                w.prevent_default();
+                cx.stop_propagation()
+            })
+    }
+
     pub(crate) fn palette_pin_button(&self, i: usize, pinned: bool) -> gpui::Stateful<gpui::Div> {
         use gpui::{MouseButton, Role, div, prelude::*, px, rgba};
         let lang = self.appearance.language;

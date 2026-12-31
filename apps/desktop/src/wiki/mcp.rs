@@ -74,7 +74,8 @@ impl Desk {
             let total = p.list.choices.len();
             let visible = p.visible(capacity);
             out["term"] = json!(p.query.search_term());
-            out["acceptKey"] = json!((total > 0).then(|| if p.enter_in_editor() { "tab" } else { "enter" }));
+            out["acceptKey"] =
+                json!((total > 0).then(|| if p.enter_in_editor() { "tab" } else { "enter" }));
             out["page"] = json!({"start":visible.start,"end":visible.end,"capacity":capacity,
                 "previous":visible.start>0,"next":visible.end<total});
             if offset > total {
@@ -84,6 +85,7 @@ impl Desk {
             let rows = p.list.choices.iter().enumerate().skip(offset).take(limit).map(|(index,c)| {
                 let caption = page::Caption::new(c, &p.query, self.appearance.language);
                 json!({"index":index,"label":c.label,"destination":c.path,"target":c.link,
+                    "firstLine":c.target_rows.as_ref().map(|r|r.start+1),"lastLine":c.target_rows.as_ref().map(|r|r.end),
                     "visible":visible.contains(&index),"detail":caption.detail,"match":caption.ranges(),
                     "tagNoteCount":c.tag_count,"targetRevision":c.source_revision(),"baseView":c.base_view(),"excluded":c.excluded,"createsId":c.needs_id(),
                     "writesPair":c.needs_id() && c.path!=*path})
@@ -132,8 +134,12 @@ impl Desk {
             if p.list.choices.is_empty() {
                 return Err("No completion rows");
             }
-            if matches!(op,"first"|"last") {
-                p.highlight(if op=="first" {0} else {p.list.choices.len()-1});
+            if matches!(op, "first" | "last") {
+                p.highlight(if op == "first" {
+                    0
+                } else {
+                    p.list.choices.len() - 1
+                });
             } else if !p.turn(op == "nextPage", capacity) {
                 return Err("No further completion page in that direction");
             }
@@ -152,7 +158,11 @@ impl Desk {
             .filter(|c| a["destination"] == c.path && a["target"] == c.link)
             .ok_or(STALE)?;
         if op == "select" {
-            self.wiki.slot(owner).as_mut().ok_or(STALE)?.highlight(index);
+            self.wiki
+                .slot(owner)
+                .as_mut()
+                .ok_or(STALE)?
+                .highlight(index);
             cx.notify();
             return Ok(json!({"selected":index}));
         }

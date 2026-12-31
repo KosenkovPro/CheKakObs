@@ -204,6 +204,7 @@ impl CatalogPanel {
                 self.input.as_ref().map(|q| field_selection(q, cx)),
                 q,
                 self.by_count,
+                self.reverse,
                 self.expanded,
                 self.page,
                 self.unused_limit,
@@ -246,7 +247,7 @@ impl CatalogPanel {
                 .ok_or(INVALID)?;
             let key = &data.keys[i];
             let n = key.files.len();
-            let preferred=workspace.property_type(&key.name);
+            let preferred = workspace.property_type(&key.name);
             let rows = key
                 .files
                 .iter()
@@ -282,7 +283,7 @@ impl CatalogPanel {
             "mismatchCount":self.mismatches,"selection":selection,"page":self.page/PAGE,"pages":self.indices.len().div_ceil(PAGE),
             "displayStart":self.page,"pageSize":PAGE,"filesPerPage":FILES,"unusedVisible":if self.page==0{self.unused_limit.min(self.unused.len())}else{0},
             "scrollY":-f32::from(self.scroll.offset().y),"maxScrollY":f32::from(self.scroll.max_offset().y),
-            "query":query,"inputSelection":self.input.as_ref().map(|q|field_selection(q,cx)),"order":if self.by_count{"count"}else{"name"},"unusedCount":self.unused.len(),
+            "query":query,"inputSelection":self.input.as_ref().map(|q|field_selection(q,cx)),"order":if self.by_count{"count"}else{"name"},"reverse":self.reverse,"unusedCount":self.unused.len(),
             "items":items,"nextOffset":next,"total":total}),
         )
     }
@@ -498,7 +499,7 @@ impl Desk {
             "page" => &["page"],
             "scroll" => &["pixels"],
             "beginRename" | "copyName" => &["property"],
-            "sort" => &["order"],
+            "sort" => &["order", "reverse"],
             "expand" => &["property", "offset"],
             "open" | "collapse" | "search" | "resetType" => &["property"],
             "setType" => &["property", "format"],
@@ -509,7 +510,7 @@ impl Desk {
         check_parameters(a, allowed)?;
         match op {
             "nextMismatch" | "previousMismatch" => {
-                if !p.jump_mismatch(&data,&self.workspace,op=="previousMismatch"){
+                if !p.jump_mismatch(&data, &self.workspace, op == "previousMismatch") {
                     return Err("No type mismatches in the filtered catalog");
                 }
             }
@@ -552,7 +553,11 @@ impl Desk {
                     Some("name") => false,
                     _ => return Err(INVALID),
                 };
-                p.resort(by_count, &self.workspace, cx);
+                let reverse = match a.get("reverse") {
+                    None => false,
+                    Some(value) => value.as_bool().ok_or(INVALID)?,
+                };
+                p.resort((by_count, reverse), &self.workspace, cx);
             }
             "recover" if data.recovery.is_some() => self.begin_batch(None, None, w, cx),
             _ => {

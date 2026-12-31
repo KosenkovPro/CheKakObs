@@ -23,6 +23,30 @@ impl Snapshot {
             "failed":loaded.iter().filter_map(|(path,r)|r.is_err().then_some(path)).collect::<Vec<_>>()})
     }
 
+    pub(super) fn image_strip(&self, paths: &[String]) -> Div {
+        let mut strip = div().flex().flex_wrap().gap_1().max_w_full().items_center();
+        for path in paths.iter().take(4) {
+            let frame = div()
+                .w(px(56.))
+                .h(px(42.))
+                .max_w_full()
+                .rounded_md()
+                .overflow_hidden();
+            strip = strip.child(match self.covers.loaded.get(path) {
+                Some(Ok(image)) => frame.child(
+                    img(image.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                ),
+                _ => frame.text_xs().truncate().child(path.clone()),
+            });
+        }
+        if paths.len() > 4 {
+            strip = strip.child(format!("+{}", paths.len() - 4));
+        }
+        strip
+    }
+
     pub(super) fn cover_frame(
         &self,
         cover: &Cover,
@@ -69,15 +93,26 @@ impl Desk {
             return;
         };
         base.clear_covers(cx);
-        if !matches!(base.style, Presentation::Cards { .. }) {
-            return;
-        }
         let mut paths = Vec::new();
         for row in data.pages.indices() {
             if let Some(Cover::Image(path)) = &base.rows[row].cover
                 && !paths.contains(path)
             {
                 paths.push(path.clone());
+            }
+        }
+        for row in data.pages.indices() {
+            for path in base.rows[row]
+                .images
+                .values()
+                .flat_map(|items| items.iter().take(4))
+            {
+                if paths.len() >= 32 {
+                    break;
+                }
+                if !paths.contains(path) {
+                    paths.push(path.clone());
+                }
             }
         }
         if paths.is_empty() {

@@ -89,7 +89,18 @@ impl Popout {
             .upgrade()
             .map(|d| d.read(cx).appearance.language)
             .unwrap_or_default();
-        let response = self.explorer_request(op, a, w, cx);
+        let response = if op == "requestTreeCopy"
+            || crate::tree_menu::note_command(op).is_some()
+            || crate::tree_menu::attachment_command(op).is_some()
+        {
+            self.prepare_entry_action(a["path"].as_str().unwrap_or_default(), op, w, cx)
+                .map(|request| {
+                    self.defer_delivery(request, cx);
+                    Value::Null
+                })
+        } else {
+            self.explorer_request(op, a, w, cx)
+        };
         self.files.message = match response {
             Ok(_) if op == "copy" => {
                 Some(l.text("Скопировано в буфер обмена", "Copied to clipboard"))
@@ -105,6 +116,10 @@ impl Popout {
             Err(_) if op == "copy" => Some(l.text(
                 "Проверьте выделение. Ссылки можно копировать только для заметок",
                 "Check your selection. Only note links can be copied.",
+            )),
+            Err(_) if op == "revealSystem" => Some(l.text(
+                "Файл или папка недоступны. Обновите дерево файлов",
+                "File or folder unavailable. Refresh the explorer",
             )),
             Err(_) if op == "rename" => Some(l.text(
                 "Проверьте выделение и завершите действие в главном окне",
@@ -141,11 +156,14 @@ impl Popout {
             op == "rename" && selected.len() > 1 && path.is_some_and(|p| selected.contains(p));
         let paths = match (selection, path) {
             (false, Some("/")) if op == "create" => Vec::new(),
-            (true, None) if matches!(op, "bookmark" | "copy") && !selected.is_empty() => rows
-                .iter()
-                .filter(|p| selected.contains(*p))
-                .cloned()
-                .collect::<Vec<_>>(),
+            (true, None)
+                if matches!(op, "bookmark" | "copy" | "previewCopy") && !selected.is_empty() =>
+            {
+                rows.iter()
+                    .filter(|p| selected.contains(*p))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            }
             (false, Some(p)) if rows.iter().any(|r| r == p) => {
                 if group {
                     selected.iter().cloned().collect()
@@ -164,6 +182,11 @@ impl Popout {
             return Err("Selection changed");
         }
         let source = path.unwrap_or_default().to_owned();
+        if !matches!(op, "copy" | "previewCopy" | "revealSystem")
+            && paths.iter().any(|p| d.v.is_other_file(p))
+        {
+            return Err("Only reveal and path copying are available for this file type");
+        }
         let destination = a
             .get("destination")
             .map(|v| v.as_str().ok_or("Specify destination folder"))
@@ -171,29 +194,19 @@ impl Popout {
         let mut target = None;
         let mut create = None;
         match op {
-            "copy" => {
-                let format = crate::tree_menu::TreeCopy::parse(a["format"].as_str(), d.workspace.links.markdown)?;
-                let entries: Vec<_> = paths
-                    .iter()
-                    .map(|p| {
-                        if !selection && format == crate::tree_menu::TreeCopy::Path {
-                            p.trim_end_matches('/')
-                        } else {
-                            p.as_str()
-                        }
-                    })
-                    .collect();
+            "revealSystem" => {
+                let vault = d.v.clone();
+                return crate::tree_menu::reveal_system(&vault, &source, cx);
+            }
+            "copy" | "previewCopy" => {
+                let entries: Vec<_> = paths.iter().map(String::as_str).collect();
                 return parent.update(cx, |d, cx| {
-                    if d.copy_tree_entries(&entries, format, cx) {
-                        Ok(json!({"state":"copied","count":entries.len()}))
-                    } else {
-                        Err("Could not copy selection in this format")
-                    }
+                    d.mcp_tree_copy(&entries, op == "previewCopy", a, cx)
                 });
             }
             "bookmark" if d.workspace.bookmarks_enabled => {}
             "window" if d.tree_window_available(&source) => {}
-            "openRight" | "openDown" if d.v.contains_note(&source) => {}
+            "openRight" | "openDown" if d.can_split_document(&source) => {}
             "quickFolder" => {
                 let query = d
                     .quick_tree_query(&source)
@@ -254,7 +267,23 @@ impl Popout {
         let index = f.source.clone();
         let snapshot = Rc::downgrade(rows);
         let version = f.selection_version;
-        let bookmark = op == "bookmark";
+        if op == "bookmark" {
+            if !d.workspace.bookmarks_enabled || d.mcp_dialog_open() || d.jump_busy(cx) {
+                return Err("Finish current operation first");
+            }
+            let items = paths
+                .into_iter()
+                .map(|p| {
+                    if p.ends_with('/') {
+                        vault::MarkItem::Target(vault::Bookmark::Folder(p))
+                    } else {
+                        vault::MarkItem::File(p)
+                    }
+                })
+                .collect();
+            parent.update(cx, |d, cx| d.place_marks(items, w, cx));
+            return Ok(serde_json::json!({"state":"dispatched"}));
+        }
         let window = op == "window";
         let split = matches!(op, "openRight" | "openDown").then_some(op == "openDown");
         cx.defer(move |cx| {
@@ -288,27 +317,12 @@ impl Popout {
                         cx.notify();
                         return;
                     } else if let Some(down) = split {
-                        if !d.v.contains_note(&source) {
+                        if !d.can_split_document(&source) {
                             return;
                         }
-                        if let Err(message) = d.note_in_split(&source, down, main, cx) {
+                        if let Err(message) = d.split_document(&source, down, main, cx) {
                             d.status = message;
                         }
-                    } else if bookmark {
-                        if !d.workspace.bookmarks_enabled {
-                            return;
-                        }
-                        let items = paths
-                            .into_iter()
-                            .map(|p| {
-                                if p.ends_with('/') {
-                                    vault::MarkItem::Target(vault::Bookmark::Folder(p))
-                                } else {
-                                    vault::MarkItem::File(p)
-                                }
-                            })
-                            .collect();
-                        d.place_marks(items, main, cx);
                     } else if let Some(cmd) = create {
                         d.create_in_folder(
                             if source == "/" { "" } else { &source },
@@ -351,13 +365,34 @@ impl Drag {
         let Some(parent) = desk.upgrade() else {
             return menu;
         };
+        menu = transfer_menu(menu, &desk, &self.path, Some(self), w, cx);
         let d = parent.read(cx);
         let l = d.appearance.language;
-        let note = d.v.contains_note(&self.path);
-        let all_notes = note && (self.count == 1 || view.read(cx).files.selection.files.iter().all(|p| d.v.contains_note(p)));
+        let can_split = d.can_split_document(&self.path);
+        let all_documents = d.v.document_uri(&self.path, false).is_some()
+            && (self.count == 1
+                || view
+                    .read(cx)
+                    .files
+                    .selection
+                    .files
+                    .iter()
+                    .all(|p| d.v.document_uri(p, false).is_some()));
         let quick = self.path.ends_with('/') && d.quick_tree_query(&self.path).is_some();
         let markdown = d.workspace.links.markdown;
-        menu = transfer_menu(menu, &desk, &self.path, Some(self), w, cx);
+        let note_actions = self.count == 1 && d.tree_note_target(&self.path);
+        let composer = d.workspace.composer;
+        let trash_label = l.text("Переместить в корзину…", "Move to trash…");
+        let editor = d.tree_editor(&self.path);
+        let paths_only = d.v.is_other_file(&self.path)
+            || (self.count > 1
+                && view
+                    .read(cx)
+                    .files
+                    .selection
+                    .files
+                    .iter()
+                    .any(|p| d.v.is_other_file(p)));
         let item = |title: &'static str, op: &'static str, args: Value| {
             let drag = self.clone();
             PopupMenuItem::new(title).on_click(move |_, w, cx| {
@@ -365,8 +400,39 @@ impl Drag {
                     if !drag.matches(p, cx) {
                         return;
                     }
-                    if op == "openDuplicate" {
-                        let _ = p.file_action("open", Some(&drag.path), true, w, cx);
+                    if crate::tree_menu::note_command(op).is_some()
+                        && p.desk.read_with(cx, |d, _| d.tree_editor(&drag.path)).ok()
+                            != Some(editor)
+                    {
+                        p.files.message = Some(l.text(
+                            "Вкладка изменилась. Откройте меню заново",
+                            "Tab changed. Reopen the menu",
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                    if matches!(
+                        op,
+                        "open" | "openDuplicate" | "collapseBranch" | "expandBranch"
+                    ) {
+                        let kind = if op == "openDuplicate" { "open" } else { op };
+                        if p.file_action(kind, Some(&drag.path), op == "openDuplicate", w, cx)
+                            .is_err()
+                        {
+                            p.files.message = Some(l.text(
+                                "Список изменился. Откройте меню заново",
+                                "List changed. Reopen the menu",
+                            ));
+                            cx.notify();
+                        }
+                    } else if tree_selection::FolderAction::parse(op).is_some() {
+                        if p.file_action(op, Some(&drag.path), false, w, cx).is_err() {
+                            p.files.message = Some(l.text(
+                                "В этой папке нет подходящих файлов",
+                                "No matching files in this folder",
+                            ));
+                            cx.notify();
+                        }
                     } else if matches!(op, "toggle" | "selectAll" | "clear") {
                         let _ = p.file_action(
                             op,
@@ -387,7 +453,47 @@ impl Drag {
         } else {
             single.clone()
         };
+        if paths_only {
+            if self.count == 1 {
+                menu = menu.item(item(
+                    crate::tree_menu::system_label(l),
+                    "revealSystem",
+                    single.clone(),
+                ));
+            }
+            batch["format"] = json!("path");
+            menu = menu.item(item(
+                l.text("Копировать путь", "Copy path"),
+                "copy",
+                batch.clone(),
+            ));
+            batch["format"] = json!("absolute");
+            menu = menu.item(item(
+                l.text("Копировать полный путь", "Copy absolute path"),
+                "copy",
+                batch,
+            ));
+            if self.count > 1 {
+                menu = menu.item(item(
+                    l.text("Снять выделение", "Clear selection"),
+                    "clear",
+                    Value::Null,
+                ));
+            }
+            return menu;
+        }
+        if self.path.ends_with('/') || self.count > 1 {
+            let title = if self.path.ends_with('/') {
+                l.text("Дублировать папку…", "Duplicate folder…")
+            } else {
+                l.text("Дублировать в новую папку…", "Duplicate into new folder…")
+            };
+            menu = menu.item(item(title, "requestTreeCopy", single.clone()));
+        }
         if self.path.ends_with('/') {
+            for action in tree_selection::FolderAction::ALL {
+                menu = menu.item(item(action.title(l), action.op, single.clone()));
+            }
             if quick {
                 menu = menu.item(item(
                     l.text("Быстрый переход в папке…", "Quick switch in folder…"),
@@ -395,21 +501,37 @@ impl Drag {
                     single.clone(),
                 ));
             }
-            menu = menu.item(item(
-                l.text("Искать в папке", "Search in folder"),
-                "searchFolder",
-                single.clone(),
-            ));
-            for (title, kind) in [
-                (l.text("Новая заметка", "New note"), "note"),
-                (l.text("Новая папка", "New folder"), "folder"),
-                (l.text("Новый холст", "New canvas"), "canvas"),
-                (l.text("Новая база", "New base"), "base"),
-            ] {
-                menu = menu.item(item(title, "create", json!({"kind":kind,"path":self.path})));
+            if d.workspace.search_enabled && d.v.folder_query(&self.path).is_some() {
+                menu = menu.item(item(
+                    l.text("Искать в папке…", "Search in folder…"),
+                    "searchFolder",
+                    single.clone(),
+                ));
             }
-        } else {
-            if note {
+            for (title, kind, cmd) in crate::tree_menu::creation_items(l) {
+                if d.enabled(&cmd) {
+                    menu = menu.item(item(title, "create", json!({"kind":kind,"path":self.path})));
+                }
+            }
+            for (title, op) in [
+                (
+                    l.text("Свернуть ветку", "Collapse branch"),
+                    "collapseBranch",
+                ),
+                (l.text("Развернуть ветку", "Expand branch"), "expandBranch"),
+            ] {
+                menu = menu.item(item(title, op, single.clone()));
+            }
+        } else if self.count == 1 {
+            if d.v.contains_note(&self.path) {
+                menu = menu.item(item(l.text("Открыть", "Open"), "open", single.clone()));
+                menu = menu.item(item(
+                    l.text("Открыть в новой вкладке", "Open in new tab"),
+                    "openDuplicate",
+                    single.clone(),
+                ));
+            }
+            if can_split {
                 menu = menu
                     .item(item(
                         l.text(
@@ -425,16 +547,13 @@ impl Drag {
                         single.clone(),
                     ));
             }
-            menu = menu.item(item(
-                l.text("Открыть в отдельном окне", "Open in new window"),
-                "window",
-                single.clone(),
-            ));
-            menu = menu.item(item(
-                l.text("Открыть в новой вкладке", "Open in new tab"),
-                "openDuplicate",
-                single.clone(),
-            ));
+            if d.tree_window_available(&self.path) {
+                menu = menu.item(item(
+                    l.text("Открыть в отдельном окне", "Open in new window"),
+                    "window",
+                    single.clone(),
+                ));
+            }
         }
         menu = menu
             .item(item(
@@ -451,17 +570,31 @@ impl Drag {
                 l.text("Снять выделение", "Clear selection"),
                 "clear",
                 Value::Null,
-            ))
-            .item(item(
+            ));
+        let can_move = |p: &str| d.v.contains_note(p) || d.v.movable_entry(p);
+        if !d.special_view()
+            && can_move(&self.path)
+            && (self.count == 1
+                || view
+                    .read(cx)
+                    .files
+                    .selection
+                    .files
+                    .iter()
+                    .all(|p| can_move(p)))
+        {
+            menu = menu.item(item(
                 if self.count > 1 {
                     l.text("Переместить выбранные…", "Move selected items…")
                 } else {
                     l.text("Переименовать или переместить…", "Rename or move…")
                 },
                 "rename",
-                single,
-            ))
-            .item(item(
+                single.clone(),
+            ));
+        }
+        if d.workspace.bookmarks_enabled {
+            menu = menu.item(item(
                 if self.count > 1 {
                     l.text("Добавить выбранные в закладки…", "Bookmark selection…")
                 } else {
@@ -470,6 +603,14 @@ impl Drag {
                 "bookmark",
                 batch.clone(),
             ));
+        }
+        if self.count == 1 {
+            menu = menu.item(item(
+                crate::tree_menu::system_label(l),
+                "revealSystem",
+                single.clone(),
+            ));
+        }
         batch["format"] = json!("path");
         menu = menu.item(item(
             if self.count > 1 {
@@ -481,11 +622,21 @@ impl Drag {
             batch.clone(),
         ));
         batch["format"] = json!("absolute");
-        menu = menu.item(item(l.text("Копировать полный путь", "Copy absolute path"), "copy", batch.clone()));
-        if all_notes {
+        menu = menu.item(item(
+            l.text("Копировать полный путь", "Copy absolute path"),
+            "copy",
+            batch.clone(),
+        ));
+        if all_documents {
             for (format, title) in [
-                ("uri", l.text("Скопировать URI CheKakObs", "Copy CheKakObs URI")),
-                ("obsidianUri", l.text("Скопировать URI Obsidian", "Copy Obsidian URI")),
+                (
+                    "uri",
+                    l.text("Скопировать URI CheKakObs", "Copy CheKakObs URI"),
+                ),
+                (
+                    "obsidianUri",
+                    l.text("Скопировать URI Obsidian", "Copy Obsidian URI"),
+                ),
             ] {
                 batch["format"] = json!(format);
                 menu = menu.item(item(title, "copy", batch.clone()));
@@ -511,6 +662,28 @@ impl Drag {
                 };
                 menu = menu.item(item(title, "copy", batch.clone()));
             }
+        }
+        if self.count == 1 {
+            for (title, op, duplicate) in crate::tree_menu::attachment_items(l) {
+                if d.can_review_attachment(&self.path, duplicate) {
+                    menu = menu.item(item(title, op, single.clone()));
+                }
+            }
+        }
+        if note_actions {
+            menu = menu.item(item(
+                l.text("Создать дубликат", "Duplicate"),
+                "duplicateNote",
+                single.clone(),
+            ));
+            if composer {
+                menu = menu.item(item(
+                    l.text("Объединить с другой заметкой…", "Merge with another note…"),
+                    "mergeNote",
+                    single.clone(),
+                ));
+            }
+            menu = menu.item(item(trash_label, "requestTrash", single.clone()));
         }
         menu
     }

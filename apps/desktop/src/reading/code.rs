@@ -189,8 +189,10 @@ impl Blocks {
             width
         } else {
             let system = gpui::WindowTextSystem::new(cx.text_system().clone());
-            let mut base = TextStyle::default();
-            base.font_family = family.into();
+            let base = TextStyle {
+                font_family: family.into(),
+                ..TextStyle::default()
+            };
             let mut width = px(1.);
             for row in &rows[block.first..] {
                 let Some(code) = &row.code else { break };
@@ -216,6 +218,10 @@ impl Blocks {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn request(
         &self,
         id: EntityId,

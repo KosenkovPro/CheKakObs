@@ -53,7 +53,7 @@ impl Vault {
         index: &usize,
         keys: &[String],
         descending: &BTreeSet<String>,
-        rev: &String,
+        rev: &str,
     ) -> Result<RenamePlan> {
         let raw = &doc.source;
         if descending.iter().any(|key| !keys.contains(key)) {
@@ -125,7 +125,7 @@ impl Vault {
         Ok(RenamePlan {
             remap: Some(PositionChange::Sort(*index)),
             path: path.into(),
-            rev: rev.clone(),
+            rev: rev.to_owned(),
             original: raw.clone(),
             replacement,
             extra,

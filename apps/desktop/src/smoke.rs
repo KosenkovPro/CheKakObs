@@ -864,7 +864,10 @@ fn restart_window(desk: Entity<Desk>, dir: PathBuf, w: &mut Window, stage: Strin
 }
 
 #[cfg_attr(windows, test)]
-#[cfg_attr(windows, ignore = "Requires a second display and a native Windows desktop")]
+#[cfg_attr(
+    windows,
+    ignore = "Requires a second display and a native Windows desktop"
+)]
 pub(super) fn native_editor() {
     assert_eq!(std::env::var("CK_SECOND").as_deref(), Ok("1"));
     #[cfg(windows)]
@@ -892,7 +895,11 @@ pub(super) fn native_editor() {
                 | "expiry"
         ));
         let dir = std::env::current_dir().unwrap();
-        assert!(dir.canonicalize().unwrap().starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        assert!(
+            dir.canonicalize()
+                .unwrap()
+                .starts_with(std::env::temp_dir().canonicalize().unwrap())
+        );
         assert_eq!(
             fs::read(dir.join("Доска.canvas")).unwrap(),
             RESTART_BOARD.as_bytes()
@@ -1191,7 +1198,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
             s.action(Cmd::Read, w, cx);
             s.action(Cmd::Split(false),w,cx);
             let i=s.page.iter().position(|r|r.callout.is_some()).unwrap();
-            s.fold_callout(i,crate::PaneTarget::Secondary,cx);
+            s.fold_callout(i,crate::PaneTarget::Secondary,false,cx);
             s.action(Cmd::SwitchGroup,w,cx);
             assert_eq!(s.page[i].callout.as_ref().unwrap().fold,Some(false));
             assert_eq!(s.split.as_ref().unwrap().page[i].callout.as_ref().unwrap().fold,Some(true));
@@ -2262,6 +2269,16 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                         s.audio.allow=true;
                                         s.action(Cmd::StartRecording,w,cx);
                                         assert!(s.audio.busy());
+                                        let capture = s.audio.capture_stamp();
+                                        assert!(s.enabled(&Cmd::PauseRecording(true)));
+                                        s.action(Cmd::PauseRecording(true),w,cx);
+                                        assert!(capture.upgrade().is_none());
+                                        assert_eq!(s.audio.recording_info(true)["phase"], "paused");
+                                        assert!(!s.enabled(&Cmd::PauseRecording(true)));
+                                        assert!(s.enabled(&Cmd::PauseRecording(false)));
+                                        s.action(Cmd::PauseRecording(false),w,cx);
+                                        assert_eq!(s.audio.recording_info(true)["phase"], "recording");
+                                        assert!(clips().is_empty());
                                         assert!(s.change_setting(Setting::Recorder,w,cx).is_err());
                                         s.action(Cmd::Folder,w,cx);
                                         assert!(s.status.contains("перед выходом"));
@@ -3371,7 +3388,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  assert_eq!(s.audio.transport().unwrap(),(song.into(),true,if codecs{88200}else{16000}));
  s.action(Cmd::StopPlayback,w,cx);
  s.close_board(w,cx);
- s.restore_graph(vault::GraphState{groups:Default::default(),
+ s.restore_graph(vault::GraphState{groups:Default::default(),panel_open:None,tab_pinned:false,follow_note:false,follow_editor:None,highlight:Default::default(),
  active:true,options:vault::graph::Options{attachments:true,query:"MediaCheck/Map".into(),..Default::default()},colors:String::new(),sections:[false;4],zoom:1.,pan:[0.;2],arrows:false,radius:1.,thickness:1.,fade:0.
  },w,cx);
  }
@@ -5130,7 +5147,7 @@ A[Вход] --> B[Выход]
     let path="План.md";
     let moved="Папка/Внутри/Итог.md";
     let raw="# Обзор\n## Раздел\nПервый\n## Раздел\nТочныйЗапрос ^line";
-    let graph_state=||vault::GraphState{groups:Default::default(),
+    let graph_state=||vault::GraphState{groups:Default::default(),panel_open:None,tab_pinned:false,follow_note:false,follow_editor:None,highlight:Default::default(),
         active:true,options:vault::graph::Options{query:"План".into(),tags:true,attachments:true,..Default::default()},
         colors:"План,Другой".into(),sections:[true,true,false,true],zoom:1.75,pan:[-30.,16.],arrows:true,radius:1.25,thickness:2.,fade:1.
     };

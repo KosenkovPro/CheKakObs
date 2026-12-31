@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::{BTreeMap, HashMap};
 
-// Only explicit decisions survive switching files. Do not retain local text,
+// Only the cursor and explicit decisions survive switching files. Do not retain local text,
 // output previews, link rewrites, or authorizations to save a copy.
 #[derive(Default)]
 pub(super) struct Choices {
@@ -12,6 +12,7 @@ struct Selection {
     identity: [u8; 32],
     decisions: BTreeMap<usize, bool>,
     page: usize,
+    selected_block: Option<usize>,
 }
 
 impl Review {
@@ -48,12 +49,13 @@ impl Review {
             self.choices.saved.remove(&key);
         } else if let Some(data) = self.data.as_mut()
             && let Some(identity) = data.identity
-            && !data.decisions.is_empty()
+            && (!data.decisions.is_empty() || self.selected_block.is_some())
         {
             self.choices.saved.insert(
                 key,
                 Selection {
                     identity,
+                    selected_block: self.selected_block,
                     decisions: std::mem::take(&mut data.decisions),
                     page: if self.preview.is_some() {
                         self.previous_page
@@ -72,6 +74,9 @@ impl Review {
             return;
         };
         if Some(saved.identity) != data.identity {
+            if saved.decisions.is_empty() {
+                return;
+            }
             self.notice.push_str(lang.text(
                 " Выбор блоков сброшен, версии или границы блоков изменились.",
                 " Choices cleared because versions or blocks changed.",
@@ -88,7 +93,15 @@ impl Review {
         }
         data.decisions = saved.decisions;
         self.page = saved.page.min(data.pages.len().saturating_sub(1));
-        self.notice
-            .push_str(lang.text(" Выбор блоков восстановлен.", " Block choices restored."));
+        if let Some(index) = saved.selected_block
+            && let Some((_, child)) = data.block_position(self.page, index)
+        {
+            self.selected_block = Some(index);
+            self.comparison_scroll.scroll_to_top_of_item(child);
+        }
+        if !data.decisions.is_empty() {
+            self.notice
+                .push_str(lang.text(" Выбор блоков восстановлен.", " Block choices restored."));
+        }
     }
 }

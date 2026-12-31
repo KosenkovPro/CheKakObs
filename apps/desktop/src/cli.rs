@@ -1,6 +1,15 @@
+mod cli_bases;
+mod cli_bookmarks;
+mod cli_capture;
+mod cli_files;
+mod cli_history;
 mod cli_inventory;
+mod cli_journal;
+mod cli_move;
+mod cli_open;
 mod cli_properties;
 mod mcp_config;
+mod sync_server;
 mod updates;
 use serde_json::{Value, json};
 use std::{
@@ -15,24 +24,91 @@ use vault::{
 };
 
 const HELP: &str = r#"ckobs --vault <абсолютный путь> <команда> [параметры] [format=json]
-  mcp:config       вывести JSON для MCP-клиента без запуска сервера
-  files            [folder=папка] [ext=md] [total]
+  mcp:config       JSON для чтения без запуска сервера
+  mcp:config --desktop   JSON для управления отдельным окном с правами пользователя
+                         (запись файлов, буфер обмена, внешние приложения)
+  open             [file=имя | path=документ | daily [date=ГГГГ-ММ-ДД]] [newtab | paneType=tab|split|window]
+  random           [folder=папка] [newtab | paneType=tab|split|window]
+  search:open      query=запрос [case]
+  uri              (file=имя | path=документ | daily [date=ГГГГ-ММ-ДД]) [obsidian] [paneType=tab|split|window]
+  search:uri       query=запрос [case] [obsidian]
+                   Для open и uri можно задать fragment=заголовок, ^блок,
+                   page=номер, t=секунды или имя представления Bases без начального #.
+                   open, random и search:open запускают CheKakObs из папки ckobs.
+                   uri и search:uri только печатают ссылку.
+  random:path      [folder=папка] путь случайной заметки
+  random:read      [folder=папка] содержимое случайной заметки
+  daily:path       [date=ГГГГ-ММ-ДД]
+  daily:read       [date=ГГГГ-ММ-ДД]
+  unique           [confirm=токен]  создать уникальную заметку по шаблону
+  daily            [date=ГГГГ-ММ-ДД] [confirm=токен]  создать по шаблону
+  daily:append, daily:prepend [date=ГГГГ-ММ-ДД] (content=текст | stdin)
+                   [heading=раздел] [spacing=newline|inline|auto] [confirm=токен]
+  templates        [total]
+  template:read    path=шаблон.md [target=заметка.md для подстановки переменных]
+  template:insert  template=путь_шаблона.md (file=имя | path=путь.md) [prepend]
+                   [heading=раздел] [spacing=newline|inline|auto] [confirm=токен]
+  files            [folder=папка] [ext=md | ext=pdf | ext=*] [total]
+  file             file=заметка | path=путь_файла
+  move             (file=заметка | path=путь) to=новый_путь [links=update|skip] [confirm=код]
+  rename           (file=заметка | path=путь) name=новое_имя [links=update|skip] [confirm=код]
+  delete           (file=заметка | path=путь.md) [confirm=код]  в корзину CheKakObs
+  move:undo        [confirm=код]  отменить последний перенос или переименование
+  folders          [folder=папка] [total]
+  folder           [path=папка] [recursive]
+  bookmarks        [type=file|folder|group|search|link|heading|block|graph] [query=текст]
+                   [total] [format=tree|json|tsv]  закладки и группы CheKakObs
+  bases            [folder=папка] [total] [format=text|json]
+  base:views       (file=имя | path=путь.base) [total] [format=text|json]
+  base:query       (file=имя | path=путь.base) [view=имя | index=N с единицы]
+                   [total | limit=N] [format=json|csv|tsv|md|paths]
+                   [separator=comma|semicolon только для CSV]
+  trash            [query=имя] [total]  записи корзины CheKakObs
+  history:paths    [query=имя] [total]  пути заметок в локальном архиве
+  history          (file=имя | path=путь.md) [total]  версии от новых к старым
+  history:read     (file=имя | path=путь.md) version=N с единицы
+  history:diff     (file=имя | path=путь.md) version=N [against=M вместо файла на диске]
+  history:restore  (file=имя | path=путь.md) version=N to=новый.md [confirm=токен]
   read             file=имя | path=путь.md
   outline          file=имя | path=путь.md [format=tree|md|json] [total]
   links, backlinks file=имя | path=путь.md [counts] [total]
-  tasks            [file=имя | path=путь.md] [todo | done | status=символ] [verbose] [total] [format=text|json|tsv|csv]
-  task             ref=путь.md:строка | (file=имя | path=путь.md) line=N [format=text|json|tsv|csv]
-  unresolved       [counts] [verbose] [total] [format=tsv|json|csv]
+  tasks            [file=имя | path=путь.md | daily [date=ГГГГ-ММ-ДД]] [todo | done | status=символ] [verbose] [total] [format=text|json|tsv|csv]
+  task             ref=путь.md:строка | (file=имя | path=путь.md | daily [date=ГГГГ-ММ-ДД]) line=N [format=text|json|tsv|csv]
+                   [toggle | done | todo | status=символ] [confirm=токен]
+  unresolved       [counts] [verbose] [fragments] [total] [format=tsv|json|csv]
   orphans, deadends [total]
   wordcount        file=имя | path=путь.md [words] [characters]
   properties       [file=имя | path=путь.md] [name=ключ] [sort=count] [counts] [total] [format=yaml|json|tsv]
   property:read    name=ключ file=имя | path=путь.md [format=text|json|yaml]
+  property:set     name=ключ (file=имя | path=путь.md) value=значение [type=тип]
+  property:append  name=ключ (file=имя | path=путь.md) value=элемент
+  property:remove  name=ключ (file=имя | path=путь.md) [index=N с единицы]
+  property:rename  name=ключ (file=имя | path=путь.md) to=новый_ключ
+  property:convert name=ключ (file=имя | path=путь.md) type=тип
+                   text, number, date, datetime, checkbox, list (JSON-массив строк)
+                   Для записи свойства повторите команду с confirm=токен
+  aliases          [file=имя | path=путь.md] [verbose] [total]
+  tag              name=метка [nested] [files] [total]
   tags             [file=имя | path=путь.md] [sort=count] [counts] [total]
   search           query=запрос [path=папка] [case] [limit=N] [total]
   search:context   query=запрос [path=папка] [case] [limit=N]
-Только чтение Markdown. Укажите относительные пути через /.
+  create           path=путь.md [content=текст | stdin] [confirm=токен]
+  append, prepend  (file=имя | path=путь.md) (content=текст | stdin)
+                   [heading=раздел] [spacing=newline|inline|auto] [confirm=токен]
+Вместо file или path можно указать daily [date=ГГГГ-ММ-ДД] для file, read, outline,
+links, backlinks, task, tasks, wordcount, properties, property:*, aliases и tags.
+Пути относительно хранилища через /. Запись Markdown только с confirm из предпросмотра.
 Без открытия хранилища:
   ckobs --version
+  ckobs publish:init <новая папка сайта>
+  ckobs publish:serve <папка сайта> <сертификат.pem> <ключ.pem> [IP:порт]
+  ckobs sync:key   создать случайный ключ шифрования содержимого
+  ckobs sync:init <новая папка базы>
+  ckobs sync:serve <папка базы> <сертификат.pem> <ключ.pem> [IP:порт]
+  ckobs sync:backup <папка базы> <новая папка копии>
+  ckobs sync:history <папка базы> <путь файла> [до номера версии]
+  ckobs sync:restore <папка базы> <путь файла> <версия> <текущая версия>
+  ckobs install:check [format=json|text]  (локальный комплект Windows x64)
   ckobs update:check [preview] [verify=путь]  (запрос к GitHub)
   ckobs extension:check <пакет.json>
   ckobs plugin:inspect <manifest.json>"#;
@@ -45,7 +121,52 @@ struct Args {
 impl Args {
     fn parse(cmd: String, args: impl Iterator<Item = String>) -> Result<Self> {
         let (values, flags, formats) = match cmd.as_str() {
+            "open" => ("file path paneType fragment", "newtab", "text json"),
+            "random" => ("folder paneType", "newtab", "text json"),
+            "search:open" => ("query", "case", "text json"),
+            "uri" => ("file path paneType fragment", "obsidian", "text json"),
+            "search:uri" => ("query", "case obsidian", "text json"),
+            "random:path" | "random:read" => ("folder", "", "text json"),
+            "unique" => ("confirm", "", "text json"),
+            "daily" => ("date confirm", "", "text json"),
+            "daily:path" | "daily:read" => ("date", "", "text json"),
+            "daily:append" | "daily:prepend" => {
+                ("date content heading spacing confirm", "stdin", "text json")
+            }
+            "templates" => ("", "total", "text json"),
+            "template:read" => ("path target", "", "text json"),
+            "template:insert" => (
+                "template file path heading spacing confirm",
+                "prepend",
+                "text json",
+            ),
+            "create" => ("path content confirm", "stdin", "text json"),
+            "append" | "prepend" => (
+                "file path content heading spacing confirm",
+                "stdin",
+                "text json",
+            ),
             "files" => ("folder ext", "total", "text json"),
+            "file" => ("file path", "", "text json"),
+            "move" => ("file path to links confirm", "", "text json"),
+            "rename" => ("file path name links confirm", "", "text json"),
+            "move:undo" => ("confirm", "", "text json"),
+            "delete" => ("file path confirm", "", "text json"),
+            "folders" => ("folder", "total", "text json"),
+            "folder" => ("path", "recursive", "text json"),
+            "bases" => ("folder", "total", "text json"),
+            "base:views" => ("file path", "total", "text json"),
+            "base:query" => (
+                "file path view index limit separator",
+                "total",
+                "json csv tsv md paths",
+            ),
+            "bookmarks" => ("type query", "total", "tree json tsv"),
+            "trash" | "history:paths" => ("query", "total", "text json"),
+            "history" => ("file path", "total", "text json"),
+            "history:read" => ("file path version", "", "text json"),
+            "history:diff" => ("file path version against", "", "text json"),
+            "history:restore" => ("file path version to confirm", "", "text json"),
             "read" => ("file path", "", "text json"),
             "outline" => ("file path", "total", "tree md json"),
             "tasks" => (
@@ -53,32 +174,81 @@ impl Args {
                 "todo done verbose total",
                 "text json tsv csv",
             ),
-            "task" => ("ref file path line", "", "text json tsv csv"),
-            "unresolved" => ("", "counts verbose total", "tsv json csv"),
+            "task" => (
+                "ref file path line status confirm",
+                "toggle done todo",
+                "text json tsv csv",
+            ),
+            "unresolved" => ("", "counts verbose fragments total", "tsv json csv"),
             "orphans" | "deadends" => ("", "total", "text json"),
             "links" | "backlinks" => ("file path", "counts total", "tsv json"),
             "wordcount" => ("file path", "words characters", "text json"),
             "properties" => ("file path name sort", "counts total", "yaml json tsv"),
             "property:read" => ("file path name", "", "text json yaml"),
+            "property:set" => ("file path name value type confirm", "", "text json"),
+            "property:append" => ("file path name value confirm", "", "text json"),
+            "property:remove" => ("file path name index confirm", "", "text json"),
+            "property:rename" => ("file path name to confirm", "", "text json"),
+            "property:convert" => ("file path name type confirm", "", "text json"),
+            "aliases" => ("file path", "verbose total", "tsv json"),
+            "tag" => ("name", "nested files total", "text json"),
             "tags" => ("file path sort", "counts total", "tsv json"),
             "search" => ("query path limit", "case total", "text json"),
             "search:context" => ("query path limit", "case", "text json"),
             _ => return Err("Неизвестная команда. Справка — ckobs --help".into()),
         };
+        let journal_target = matches!(
+            cmd.as_str(),
+            "open"
+                | "uri"
+                | "file"
+                | "read"
+                | "outline"
+                | "links"
+                | "backlinks"
+                | "task"
+                | "tasks"
+                | "wordcount"
+                | "properties"
+                | "aliases"
+                | "tags"
+                | "history"
+                | "history:read"
+                | "history:restore"
+                | "history:diff"
+        ) || cmd.starts_with("property:");
         let mut params = BTreeMap::new();
         for arg in args {
             let (key, value) = match arg.split_once('=') {
                 Some((k, v))
-                    if !v.is_empty()
-                        && (k == "format" || values.split_whitespace().any(|name| name == k)) =>
+                    if (!v.is_empty() || (cmd == "property:set" && k == "value"))
+                        && (k == "format"
+                            || (journal_target && k == "date")
+                            || values.split_whitespace().any(|name| name == k)) =>
                 {
                     (k, v)
                 }
-                None if flags.split_whitespace().any(|name| name == arg) => (arg.as_str(), ""),
+                None if (journal_target && arg == "daily")
+                    || flags.split_whitespace().any(|name| name == arg) =>
+                {
+                    (arg.as_str(), "")
+                }
                 _ => return Err(format!("Неверный параметр команды {cmd}")),
             };
             if params.insert(key.to_owned(), value.to_owned()).is_some() {
                 return Err(format!("Повторный параметр {key}"));
+            }
+        }
+        if journal_target {
+            if params.contains_key("date") && !params.contains_key("daily") {
+                return Err("Для выбора даты добавьте параметр daily".into());
+            }
+            if params.contains_key("daily")
+                && ["file", "path", "ref"]
+                    .iter()
+                    .any(|k| params.contains_key(*k))
+            {
+                return Err("Параметр daily уже задаёт заметку".into());
             }
         }
         let format = params
@@ -99,7 +269,7 @@ impl Args {
     fn has(&self, key: &str) -> bool {
         self.params.contains_key(key)
     }
-    fn note(&self, r: &mut VaultReader) -> Result<(String, String)> {
+    fn note_path(&self, r: &mut VaultReader) -> Result<String> {
         let path = match (self.get("file"), self.get("path")) {
             (Some(name), None) => {
                 r.refresh(|| false)?;
@@ -111,6 +281,10 @@ impl Args {
             }
             _ => return Err("Нужен один параметр file или path".into()),
         };
+        Ok(path)
+    }
+    fn note(&self, r: &mut VaultReader) -> Result<(String, String)> {
+        let path = self.note_path(r)?;
         let (body, _) = r.read(&path)?;
         Ok((path, body))
     }
@@ -162,38 +336,15 @@ impl Output<'_> {
 }
 
 fn scan(a: &Args, r: &mut VaultReader, out: &mut Output<'_>) -> Result<()> {
-    let files = a.cmd == "files";
     let context = a.cmd == "search:context";
-    let query = if files {
-        None
-    } else {
-        Some(NoteQuery::parse(
-            a.get("query").ok_or("Укажите query")?,
-            a.has("case"),
-        )?)
-    };
+    let q = NoteQuery::parse(a.get("query").ok_or("Укажите query")?, a.has("case"))?;
     let limit = a
         .get("limit")
         .map(str::parse::<usize>)
         .transpose()
         .map_err(|_| "Неверный limit")?
         .unwrap_or(usize::MAX);
-    let folder = a
-        .get(if files { "folder" } else { "path" })
-        .unwrap_or("")
-        .trim_end_matches('/');
-    if !folder.is_empty()
-        && folder
-            .split('/')
-            .any(|p| p.is_empty() || p.starts_with('.') || p.contains('\\'))
-    {
-        return Err("Укажите относительную папку через /".into());
-    }
-    let prefix = if folder.is_empty() {
-        String::new()
-    } else {
-        format!("{folder}/")
-    };
+    let prefix = cli_files::prefix(a.get("path"))?;
     let mut matched = 0;
     let mut count = 0;
     r.refresh(|| false)?;
@@ -201,21 +352,7 @@ fn scan(a: &Args, r: &mut VaultReader, out: &mut Output<'_>) -> Result<()> {
         if matched >= limit {
             break;
         }
-        if !path.starts_with(&prefix)
-            || a.get("ext").is_some_and(|ext| {
-                !path
-                    .rsplit_once('.')
-                    .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext))
-            })
-        {
-            continue;
-        }
-        let Some(q) = &query else {
-            count += 1;
-            out.row(path, || json!(path))?;
-            continue;
-        };
-        if !q.possible(path) {
+        if !path.starts_with(&prefix) || !q.possible(path) {
             continue;
         }
         let (text, _) = r.read(path).map_err(|e| format!("{path} · {e}"))?;
@@ -248,7 +385,10 @@ fn scan(a: &Args, r: &mut VaultReader, out: &mut Output<'_>) -> Result<()> {
 
 fn execute(a: &Args, r: &mut VaultReader, out: &mut Output<'_>) -> Result<()> {
     match a.cmd.as_str() {
-        "search" | "search:context" | "files" => return scan(a, r, out),
+        "bookmarks" => return cli_bookmarks::run(a, r, out),
+        "search" | "search:context" => return scan(a, r, out),
+        "file" | "files" | "folder" | "folders" => return cli_files::run(a, r, out),
+        "bases" | "base:views" | "base:query" => return cli_bases::run(a, r, out),
         "task" | "tasks" => return cli_inventory::tasks(a, r, out),
         "unresolved" => return cli_inventory::unresolved(a, r, out),
         "backlinks" | "orphans" | "deadends" => {
@@ -290,6 +430,60 @@ fn execute(a: &Args, r: &mut VaultReader, out: &mut Output<'_>) -> Result<()> {
             return out.finish(count);
         }
         "properties" | "property:read" => return cli_properties::execute(a, r, out),
+        "aliases" => {
+            let mut count = 0;
+            let mut emit = |path: &str, text: &str| -> Result<()> {
+                for alias in vault::properties::aliases(text) {
+                    if a.has("verbose") {
+                        out.row(
+                            &format!("{alias}\t{path}"),
+                            || json!({"alias":alias,"path":path}),
+                        )?;
+                    } else {
+                        out.row(&alias, || json!(alias))?;
+                    }
+                    count += 1;
+                }
+                Ok(())
+            };
+            if a.has("file") || a.has("path") {
+                let (path, text) = a.note(r)?;
+                emit(&path, &text)?;
+            } else {
+                r.refresh(|| false)?;
+                for path in r.paths() {
+                    let (text, _) = r.read(path).map_err(|e| format!("{path} · {e}"))?;
+                    emit(path, &text)?;
+                }
+            }
+            return out.finish(count);
+        }
+        "tag" => {
+            let name = a
+                .get("name")
+                .and_then(|v| vault::tags::property_tag("tags", v))
+                .ok_or("Укажите допустимую метку name")?;
+            r.refresh(|| false)?;
+            let mut count = 0;
+            for path in r.paths() {
+                let (text, _) = r.read(path).map_err(|e| format!("{path} · {e}"))?;
+                if NoteTags::parse(&text).contains(name, a.has("nested")) {
+                    if a.has("files") {
+                        out.row(path, || json!(path))?;
+                    }
+                    count += 1;
+                }
+            }
+            if out.total || a.has("files") {
+                return out.finish(count);
+            }
+            let summary = if out.json {
+                json!({"name":name,"count":count,"nested":a.has("nested")}).to_string()
+            } else {
+                format!("#{name}\t{count}")
+            };
+            return out.write(&format!("{summary}\n"));
+        }
         "tags" => {
             let mut catalog = Catalog::default();
             let frequency = match a.get("sort") {
@@ -369,6 +563,35 @@ fn run() -> Result<()> {
         return writeln!(io::stdout().lock(), "ckobs {}", env!("CARGO_PKG_VERSION"))
             .map_err(|e| e.to_string());
     }
+    if let Some(cmd) = first
+        .to_str()
+        .filter(|cmd| cmd.starts_with("sync:") || cmd.starts_with("publish:"))
+    {
+        return sync_server::run(cmd, args.collect());
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if first == "install:check" {
+        let format = args.next();
+        let text = match format.as_deref().map(|arg| arg.to_str()) {
+            None | Some(Some("format=json")) => false,
+            Some(Some("format=text")) => true,
+            _ => return Err("Использование — ckobs install:check [format=json|text]".into()),
+        };
+        if args.next().is_some() {
+            return Err("Лишний аргумент install:check".into());
+        }
+        let report = updates::installation::inspect();
+        let output = if text {
+            report.summary(vault::UiLanguage::default())
+        } else {
+            report.state().to_string()
+        };
+        writeln!(io::stdout().lock(), "{output}").map_err(|e| e.to_string())?;
+        if !report.problems.is_empty() || !report.missing.is_empty() {
+            return Err("Проверьте состав комплекта Windows и системные библиотеки".into());
+        }
+        return Ok(());
+    }
     if first == "update:check" {
         let mut preview = false;
         let mut verify = None;
@@ -446,15 +669,51 @@ fn run() -> Result<()> {
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if args.first().is_some_and(|s| s == "mcp:config") {
-        if args.len() != 1 {
-            return Err("Использование — ckobs --vault <папка> mcp:config".into());
-        }
-        let config = mcp_config::for_folder(Path::new(&root))?;
+        let config = match &args[1..] {
+            [] => mcp_config::for_folder(Path::new(&root))?,
+            [flag] if flag == "--desktop" => mcp_config::for_window(Path::new(&root))?,
+            _ => return Err("Использование — ckobs --vault <папка> mcp:config [--desktop]".into()),
+        };
         return writeln!(io::stdout().lock(), "{config}").map_err(|e| e.to_string());
     }
     let mut args = args.into_iter();
-    let a = Args::parse(args.next().ok_or("Нет команды")?, args)?;
+    let mut a = Args::parse(args.next().ok_or("Нет команды")?, args)?;
     let mut reader = VaultReader::open(Path::new(&root))?;
+    if a.has("daily") {
+        // Resolve once per invocation, before a list command can fall back to
+        // the whole vault. Write confirmations bind the exact resolved path.
+        let path = reader.daily_path(a.get("date"))?;
+        a.params.insert("path".into(), path);
+    }
+    if matches!(
+        a.cmd.as_str(),
+        "open" | "random" | "search:open" | "uri" | "search:uri"
+    ) {
+        return cli_open::run(Path::new(&root), &a, &mut reader);
+    }
+    if matches!(
+        a.cmd.as_str(),
+        "daily" | "unique" | "templates" | "template:read" | "random:path" | "random:read"
+    ) || a.cmd.starts_with("daily:")
+    {
+        return cli_journal::run(Path::new(&root), &a, &mut reader);
+    }
+    if a.cmd.starts_with("property:") && a.cmd != "property:read" {
+        return cli_properties::write_property(&a, &mut reader);
+    }
+    if a.cmd == "task"
+        && ["toggle", "done", "todo", "status", "confirm"]
+            .iter()
+            .any(|k| a.has(k))
+    {
+        return cli_capture::task(Path::new(&root), &a, &mut reader);
+    }
+    if matches!(
+        a.cmd.as_str(),
+        "create" | "append" | "prepend" | "template:insert"
+    ) {
+        return cli_capture::run(Path::new(&root), &a, &mut reader);
+    }
     let mut stream = io::BufWriter::new(io::stdout().lock());
     let mut out = Output {
         stream: &mut stream,
@@ -462,7 +721,15 @@ fn run() -> Result<()> {
         total: a.has("total"),
         first: true,
     };
-    execute(&a, &mut reader, &mut out)?;
+    if a.cmd == "delete" {
+        cli_history::recycle(Path::new(&root), &a, &mut reader, &mut out)?;
+    } else if matches!(a.cmd.as_str(), "move" | "rename" | "move:undo") {
+        cli_move::run(Path::new(&root), &a, &mut reader, &mut out)?;
+    } else if matches!(a.cmd.as_str(), "trash" | "history") || a.cmd.starts_with("history:") {
+        cli_history::run(Path::new(&root), &a, &mut reader, &mut out)?;
+    } else {
+        execute(&a, &mut reader, &mut out)?;
+    }
     stream.flush().map_err(|e| e.to_string())
 }
 fn main() -> ExitCode {

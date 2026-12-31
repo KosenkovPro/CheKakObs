@@ -89,6 +89,10 @@ pub(super) struct Blocks {
 }
 
 impl Blocks {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The source and destination coordinate systems have separate offsets during note composition"
+    )]
     pub(super) fn new(
         source: &str,
         dest: &str,

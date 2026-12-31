@@ -173,7 +173,7 @@ impl Vault {
         doc: &Document,
         name: &str,
         new: &str,
-        rev: &String,
+        rev: &str,
     ) -> Result<RenamePlan> {
         let raw = &doc.source;
         if new.is_empty()
@@ -271,7 +271,7 @@ impl Vault {
         Ok(RenamePlan {
             remap: Some(PositionChange::FormulaViews(change.views)),
             path: path.into(),
-            rev: rev.clone(),
+            rev: rev.to_owned(),
             original: raw.clone(),
             replacement,
             extra,

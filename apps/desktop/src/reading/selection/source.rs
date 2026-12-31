@@ -48,21 +48,23 @@ impl Source {
         Some(Self { anchor, head })
     }
 
-    pub(crate) fn apply(self, editor: &Entity<EditorState>, cx: &mut App) {
+    pub(crate) fn apply(self, editor: &Entity<EditorState>, cx: &mut App) -> bool {
         let range = self.range();
         let state = editor.read(cx);
         if state.is_composing()
             || state.selection_summary().0 != 1
             || !state.text().is_char_boundary(range.start)
             || !state.text().is_char_boundary(range.end)
+            || (range.is_empty() && state.selected_range() == range)
             || Self::from_editor(state) == Some(self)
         {
-            return;
+            return false;
         }
         editor.update(cx, |field, cx| {
             crate::groups::reveal_selection(field, &range, cx);
             field.set_selected_range_with_direction(range, self.anchor > self.head, cx);
         });
+        true
     }
 }
 
@@ -91,7 +93,7 @@ impl Selection {
         rows: &[vault::ReadingLine],
         hidden: &[bool],
     ) -> Option<(usize, Source)> {
-        if self.dragging {
+        if self.dragging || !self.multiple.is_empty() {
             return None;
         }
         let ((first, left), (last, right)) = self.bounds(page)?;
@@ -119,10 +121,10 @@ impl Selection {
                 return None;
             }
             let range = line.literal_source(a..b)?;
-            if let Some(prev) = end {
-                if prev + 1 != range.start || previous != Some(line.source_row) {
-                    return None;
-                }
+            if let Some(prev) = end
+                && (prev + 1 != range.start || previous != Some(line.source_row))
+            {
+                return None;
             }
             start.get_or_insert(range.start);
             end = Some(range.end);
@@ -246,6 +248,75 @@ impl Selection {
         Some(())
     }
 
+    // Display formatting and link captions without widening the literal
+    // ranges exposed by find, replacement, source navigation or MCP.
+    pub(super) fn formatted_bounds(
+        editor: &EditorState,
+        rows: &[vault::ReadingLine],
+        hidden: &[bool],
+    ) -> Option<(PointInText, PointInText)> {
+        let source = Source::from_editor(editor)?;
+        Self::markdown_bounds(source, editor.committed_text(), rows, hidden)
+    }
+
+    pub(super) fn markdown_bounds(
+        source: Source,
+        text: &gpui_component::input::Rope,
+        rows: &[vault::ReadingLine],
+        hidden: &[bool],
+    ) -> Option<(PointInText, PointInText)> {
+        let range = source.range();
+        if range.is_empty()
+            || range.end > text.len()
+            || range.len() > 64 * 1024
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            return None;
+        }
+        let raw = text.slice(range.clone()).to_string();
+        let parts = vault::ReadingLine::project_markdown(rows, range.start, &raw)?;
+        let mut last: Option<PointInText> = None;
+        for (row, span) in &parts {
+            let line = rows.get(*row)?;
+            if *hidden.get(*row)?
+                || !selectable(line)
+                || span.start < prefix(line)
+                || line.table.as_ref().is_some_and(|table| {
+                    parts.len() != 1
+                        || !table
+                            .cells
+                            .iter()
+                            .any(|c| c.start <= span.start && span.end <= c.end)
+                })
+            {
+                return None;
+            }
+            if let Some((prev, end)) = last {
+                if prev == *row {
+                    // A soft line break can become one synthetic space.
+                    if !matches!(line.text.get(end..span.start), Some("" | " ")) {
+                        return None;
+                    }
+                } else if prev + 1 != *row
+                    || end != rows[prev].text.len()
+                    || span.start != prefix(line)
+                    || !Arc::ptr_eq(rows[prev].origin.as_ref()?, line.origin.as_ref()?)
+                {
+                    return None;
+                }
+            }
+            last = Some((*row, span.end));
+        }
+        let (row, span) = parts.first()?;
+        let first = (*row, span.start);
+        Some(if source.anchor > source.head {
+            (last?, first)
+        } else {
+            (first, last?)
+        })
+    }
+
     fn restore_cells(
         &mut self,
         source: Source,
@@ -283,19 +354,69 @@ impl Selection {
 
     pub(crate) fn show_editor_selection(
         &mut self,
+        remembered: Option<ReadingReturn>,
         editor: &EditorState,
         page: &Arc<Page>,
         rows: &[vault::ReadingLine],
         hidden: &[bool],
         scroll: &Viewport,
-    ) {
+    ) -> bool {
+        if remembered
+            .and_then(|hint| hint.restore(self, editor, page, rows, hidden))
+            .is_some()
+        {
+            return if self.cells.is_some() {
+                self.reveal_cell_head(scroll, page)
+            } else {
+                self.reveal_endpoint(scroll, page, hidden, self.head > self.anchor)
+                    .is_ok()
+            };
+        }
+        if self.project_multiple(editor, page, rows, hidden).is_some() {
+            return self
+                .reveal_endpoint(scroll, page, hidden, self.head > self.anchor)
+                .is_ok();
+        }
         if let Some(source) = Source::from_editor(editor)
             && self
                 .select_source(source, page, rows, hidden)
                 .or_else(|| self.restore_cells(source, page, rows, hidden))
                 .is_some()
         {
-            let _ = self.reveal_endpoint(scroll, page, hidden, source.head > source.anchor);
+            return self
+                .reveal_endpoint(scroll, page, hidden, source.head > source.anchor)
+                .is_ok();
+        }
+        if let Some((anchor, head)) = Self::formatted_bounds(editor, rows, hidden) {
+            *self = Self {
+                page: Arc::downgrade(page),
+                anchor,
+                head,
+                layouts: self.layouts.clone(),
+                ..Default::default()
+            };
+            return self
+                .reveal_endpoint(scroll, page, hidden, head > anchor)
+                .is_ok();
+        }
+        false
+    }
+
+    // Keep carets and nonliteral selections in the editor. Transfer the
+    // visible line when no complete text projection is available.
+    fn enter_from_editor(
+        &mut self,
+        remembered: Option<ReadingReturn>,
+        editor: &EditorState,
+        page: &Arc<Page>,
+        rows: &[vault::ReadingLine],
+        hidden: &[bool],
+        scroll: &Viewport,
+    ) {
+        if !self.show_editor_selection(remembered, editor, page, rows, hidden, scroll)
+            && let Some(top) = crate::reading::viewport::EditorTop::capture(editor)
+        {
+            top.enter(editor, rows, hidden, scroll);
         }
     }
 }
@@ -307,14 +428,36 @@ impl Desk {
         editor: &Entity<EditorState>,
         cx: &mut App,
     ) {
-        let (selection, rows, embeds) = if let Some(p) = target.pane(self) {
-            (&p.selection, &p.page, &p.embeds)
+        self.reading_returns.take(editor);
+        let (selection, rows, embeds, scroll, finding) = if let Some(p) = target.pane(self) {
+            (
+                &p.selection,
+                &p.page,
+                &p.embeds,
+                &p.scroll,
+                p.reader_find.is_some(),
+            )
         } else if target == PaneTarget::Active {
-            (&self.reader_selection, &self.page, &self.embeds)
+            let Some(tab) = self.tabs.get(self.active).filter(|t| t.e == *editor) else {
+                return;
+            };
+            (
+                &self.reader_selection,
+                &self.page,
+                &self.embeds,
+                &tab.reading_scroll,
+                self.reader_find.is_some(),
+            )
         } else {
             return;
         };
-        if !selection.active(&embeds.sources) || embeds.draft_render.is_some() {
+        if embeds.draft_render.is_some() {
+            return;
+        }
+        if !selection.active(&embeds.sources) {
+            if !finding {
+                crate::sync_scroll::Surface::return_to_editor(scroll, editor, cx);
+            }
             return;
         }
         let Some(map) = &embeds.viewport else { return };
@@ -322,9 +465,16 @@ impl Desk {
         if !map.matches_source(text) && &map.source != text {
             return;
         }
-        if let Some(source) = selection.source(&embeds.sources, rows, &self.selection_hidden(rows))
-        {
-            source.apply(editor, cx);
+        let moved = selection.apply_to_editor(
+            &self.reading_returns,
+            editor,
+            &embeds.sources,
+            rows,
+            &self.selection_hidden(rows),
+            cx,
+        );
+        if !moved && !finding {
+            crate::sync_scroll::Surface::return_to_editor(scroll, editor, cx);
         }
     }
 
@@ -335,9 +485,6 @@ impl Desk {
         cx: &App,
     ) {
         let state = editor.read(cx);
-        if Source::from_editor(state).is_none() {
-            return;
-        }
         if target == PaneTarget::Active {
             let Some(t) = self
                 .tabs
@@ -347,7 +494,8 @@ impl Desk {
                 return;
             };
             let hidden = self.selection_hidden(&self.page);
-            self.reader_selection.show_editor_selection(
+            self.reader_selection.enter_from_editor(
+                self.reading_returns.take(editor),
                 state,
                 &self.embeds.sources,
                 &self.page,
@@ -356,15 +504,13 @@ impl Desk {
             );
         } else if let Some(p) = target
             .pane(self)
-            .filter(|p| p.state.reading && p.mirror == *editor)
-            && p.embeds
-                .viewport
-                .as_ref()
-                .is_some_and(|map| &map.source == state.committed_text())
+            .filter(|p| p.state.reading && p.mirror == *editor && p.embeds.split_ready(state))
         {
             let hidden = self.selection_hidden(&p.page);
+            let remembered = self.reading_returns.take(editor);
             if let Some(p) = target.pane_mut(self) {
-                p.selection.show_editor_selection(
+                p.selection.enter_from_editor(
+                    remembered,
                     state,
                     &p.embeds.sources,
                     &p.page,
@@ -409,6 +555,16 @@ mod tests {
         let rows = table_rows(src);
         let t = rows[1].table.as_ref().unwrap();
         assert!(table::part_action(t, "copyColumn", None).is_none());
+        assert!(table::part_action(t, "copyColumnHtml", None).is_none());
+        assert!(matches!(
+            table::part_action(t, "copyColumnHtml", Some(1)),
+            Some(Action::TablePart(
+                _,
+                _,
+                vault::TableCopy::Column,
+                table::Output::Html
+            ))
+        ));
         assert!(table::part_action(t, "selectRow", Some(0)).is_none());
         assert!(table::part_action(t, "selectColumn", Some(2)).is_none());
         for (key, column, expected) in [
@@ -416,7 +572,7 @@ mod tests {
             ("copyColumn", Some(1), "B\nD\nF"),
             ("copyTable", None, "A\tB\nC\tD\nE\tF"),
         ] {
-            let Some(Action::TablePart(start, end, scope, true)) =
+            let Some(Action::TablePart(start, end, scope, table::Output::Tsv)) =
                 table::part_action(t, key, column)
             else {
                 panic!("Missing table action")
@@ -465,6 +621,51 @@ mod tests {
             selected.rectangle(&page).unwrap().corners(),
             [(2, 0), (3, 0)]
         );
+    }
+
+    #[test]
+    fn html_rectangle_uses_visible_cells_and_rejects_stale_pages() {
+        let page = Arc::new(Page::default());
+        let dir = tempfile::tempdir().unwrap();
+        let src = "| Other | A | B |\n| --- | ---: | --- |\n| Hidden | **é** |   |\n| Z | x | y |";
+        std::fs::write(dir.path().join("table.md"), src).unwrap();
+        let rows = vault::Vault::open(dir.path())
+            .unwrap()
+            .reading("table.md")
+            .unwrap()
+            .into_iter()
+            .filter(|line| line.table.is_some())
+            .collect::<Vec<_>>();
+        let hidden = [false; 3];
+        let mut selected = Selection::default();
+        selected
+            .select_cells(&page, &rows, &hidden, (1, 2), (0, 1))
+            .unwrap();
+        let data = selected.html_cells(&page, &rows, &hidden).unwrap();
+        assert_eq!(data.tsv, "A\tB\né\t");
+        assert!(data.html.contains("<thead>"));
+        assert!(
+            data.html
+                .contains("<td style=\"text-align:right\"><strong>é</strong></td><td></td>")
+        );
+        assert!(!data.html.contains("Other") && !data.html.contains("Hidden"));
+        assert!(
+            selected
+                .html_cells(&page, &rows, &[false, true, false])
+                .is_none()
+        );
+        assert!(
+            selected
+                .html_cells(&Arc::new(Page::default()), &rows, &hidden)
+                .is_none()
+        );
+        selected
+            .select_cells(&page, &rows, &hidden, (1, 1), (2, 1))
+            .unwrap();
+        let body = selected.html_cells(&page, &rows, &hidden).unwrap();
+        assert!(body.html.starts_with("<table><tbody>"));
+        assert!(!body.html.contains("<th"));
+        assert!(vault::reading_cells_html(&rows[1..], 1..=1, body.html.len() - 1).is_none());
     }
 
     #[test]

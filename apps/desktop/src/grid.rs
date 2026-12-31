@@ -1,14 +1,16 @@
 use super::*;
 mod dividers;
+mod quick_files;
+pub(crate) use dividers::{Divider, saved_dividers};
 mod movement;
 mod navigation;
+pub(super) use self::navigation::{Direction, visual_slots};
 use file_window::FileState;
 use groups::Pane;
 pub(super) use movement::BranchDrag;
-pub(super) use self::navigation::{Direction, visual_slots};
 use vault::{FileView, Split};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PaneTarget {
     Active,
     Secondary,
@@ -74,6 +76,7 @@ impl PaneTarget {
 pub(super) struct Grid {
     pub branches: Vec<(usize, Pane)>,
     order: Vec<usize>,
+    pub(super) maximized: bool,
 }
 impl Grid {
     pub fn contains(&self, path: &str) -> bool {
@@ -90,7 +93,9 @@ impl Grid {
     pub(super) fn widths(&self, base: &Split, width: f32) -> Vec<f32> {
         let mut slots = vec![width];
         let cuts = std::iter::once((0, base)).chain(
-            self.branches.iter().map(|(parent, pane)| (*parent, &pane.state))
+            self.branches
+                .iter()
+                .map(|(parent, pane)| (*parent, &pane.state)),
         );
         for (parent, state) in cuts {
             let span = slots[parent];
@@ -263,6 +268,7 @@ impl Desk {
     }
 
     fn append_branch(&mut self, side: usize, pane: Pane, cx: &mut Context<Self>) {
+        self.grid.maximized = false;
         self.file_slots = self.group_file_slots(false);
         if self.grid.order.is_empty() {
             self.grid.order = vec![0, 1];
@@ -274,6 +280,89 @@ impl Desk {
         self.reload_reader(target, cx);
         cx.notify();
     }
+    // The initial start page has no slot until a second pane needs to
+    // retain it. Without a real tab restore_split drops the outgoing pane.
+    fn keep_start_page_for_split(&mut self) {
+        if self.split.is_none()
+            && self.tabs.is_empty()
+            && self.empty_tabs.is_empty()
+            && self.graph.is_none()
+            && self.web.active.is_none()
+            && self.group_file_slots(false).is_empty()
+        {
+            self.empty_tabs.push(true);
+        }
+    }
+
+    // A web-only pane needs a fallback tab when its last page closes.
+    // Create the group before requesting the URL. Do not copy the current
+    // file into it or rotate the source group out of the active role.
+    pub(crate) fn new_page_group(
+        &mut self,
+        down: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneTarget> {
+        self.new_page_group_for(self.main_links[0].group.clone(), down, w, cx)
+    }
+
+    pub(crate) fn new_page_group_for(
+        &mut self,
+        owner: Arc<()>,
+        down: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneTarget> {
+        if self.review.is_some()
+            || self.move_progress.is_some()
+            || self.deleting.is_some()
+            || self.graph.is_some()
+            || self.group_input_pending(cx)
+            || !self.guard_file_edit(cx)
+            || !self.sync(w, cx)
+        {
+            return None;
+        }
+        let mut state = Split {
+            current: vec![],
+            other: vec![],
+            selected: String::new(),
+            shared: vec![],
+            selected_file: None,
+            file_slots: vec![],
+            empty_tabs: vec![true],
+            empty_slots: Default::default(),
+            stacked: false,
+            reading: false,
+            ratio: 500,
+            down,
+            second_active: false,
+            back: vec![],
+            ahead: vec![],
+        };
+        if self.split.is_some() {
+            // Resolve the originating group after sync, including nested groups.
+            let index = self
+                .graph_groups()
+                .iter()
+                .position(|g| Arc::ptr_eq(g, &owner))?;
+            let side = *self.grid.group_order().get(index)?;
+            let pane = self.make_pane(state, w, cx);
+            let target = PaneTarget::Branch(pane.mirror.entity_id());
+            self.append_branch(side, pane, cx);
+            Some(target)
+        } else {
+            if !Arc::ptr_eq(&owner, &self.main_links[0].group) {
+                return None;
+            }
+            self.keep_start_page_for_split();
+            state.current = self.tabs.iter().map(|t| t.n.path.clone()).collect();
+            self.file_slots = self.group_file_slots(false);
+            self.restore_split(state, w, cx);
+            self.split.as_ref().map(|_| PaneTarget::Secondary)
+        }
+    }
+
     pub(super) fn note_to_right(
         &mut self,
         path: &str,
@@ -290,13 +379,19 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
-        self.split_search_result(path, down, None, w, cx)
+        self.place_search_result(
+            path,
+            crate::search_panel::SearchPlace::Split { down },
+            None,
+            w,
+            cx,
+        )
     }
 
-    pub(crate) fn split_search_result(
+    pub(crate) fn place_search_result(
         &mut self,
         path: &str,
-        down: bool,
+        place: crate::search_panel::SearchPlace,
         checked: Option<search_navigation::WindowHit>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -309,7 +404,8 @@ impl Desk {
             let (destination, range) = hit.resolve(self, cx)?;
             let mut view = match destination {
                 search_navigation::Destination::Existing(id) => {
-                    self.duplicate_view(id, None, cx).ok_or("Источник заметки недоступен")?
+                    self.duplicate_view(id, None, cx)
+                        .ok_or("Источник заметки недоступен")?
                 }
                 search_navigation::Destination::Fresh(note) => {
                     // Use the exact snapshot verified by the worker, without a second read.
@@ -319,8 +415,9 @@ impl Desk {
                     view
                 }
             };
+            view.table_anchor_right = None;
             view.selections = vec![(range.start, range.end, false)];
-            view.scroll_anchor = Some((range.start, 0));
+            view.set_text_anchor(Some((range.start, 0)));
             view.reading = Some(false);
             vault::Visit::At(Box::new(view))
         } else if let Some(t) = self
@@ -339,6 +436,22 @@ impl Desk {
             let tab = self.tab(self.v.read(path)?, w, cx);
             self.linked_sources.insert(tab.e.entity_id(), tab);
             vault::Visit::Path(path.to_owned())
+        };
+        self.place_note_visit(path, place, visit, w, cx)
+    }
+
+    pub(crate) fn place_note_visit(
+        &mut self,
+        path: &str,
+        place: crate::search_panel::SearchPlace,
+        visit: vault::Visit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let crate::search_panel::SearchPlace::Split { down } = place else {
+            self.dismiss_picker(w, cx);
+            self.open_visit_window(visit, w, cx);
+            return Ok(());
         };
         let link = self
             .restore_mirrors([(0, visit)].into(), 1)
@@ -370,6 +483,7 @@ impl Desk {
             self.append_branch(side, pane, cx);
             self.pick_branch(i, Pick::Current, w, cx);
         } else {
+            self.keep_start_page_for_split();
             state.current = self.tabs.iter().map(|t| t.n.path.clone()).collect();
             self.file_slots = self.group_file_slots(false);
             self.main_links[1].links.insert(0, link.clone());
@@ -490,14 +604,21 @@ impl Desk {
         parked.down = incoming.down;
         parked.ratio = incoming.ratio;
         let mut replacement = self.make_pane(parked, w, cx);
-        replacement.restore_find(self.split.as_mut().and_then(|p|p.reader_find.take()));
+        replacement.restore_find(self.split.as_mut().and_then(|p| p.reader_find.take()));
         replacement.branch_links = std::mem::take(&mut self.main_links[1]);
+        if let Some(pane_file::Preview::Board(view)) = &mut replacement.file {
+            self.canvas_cache
+                .resume_preview(view, &replacement.branch_links.group);
+        }
         let target = PaneTarget::Branch(replacement.mirror.entity_id());
         let previous = std::mem::replace(&mut self.grid.branches[i].1, replacement);
         self.reload_reader(target, cx);
         if let Some(p) = &self.split {
             reading::retain_folds(&p.page, &mut self.grid.branches[i].1.page);
-            self.grid.branches[i].1.scroll.remember_folds(&self.grid.branches[i].1.page);
+            self.grid.branches[i]
+                .1
+                .scroll
+                .remember_folds(&self.grid.branches[i].1.page);
         }
         let (a, b) = (self.grid.position(side), self.grid.position(i + 2));
         self.grid.order.swap(a, b);
@@ -553,7 +674,7 @@ impl Desk {
         }
         if self.review.is_some()
             || self.move_progress.is_some()
-            || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
+            || self.group_input_pending(cx)
             || !self.sync(w, cx)
         {
             return;
@@ -571,7 +692,9 @@ impl Desk {
                 if let Some(g) = self.row_graph(&self.main_links[1]) {
                     let id = g.query.entity_id();
                     self.switch_to_graph(w, cx);
-                    if !self.graph_active(id) { return; }
+                    if !self.graph_active(id) {
+                        return;
+                    }
                 } else if let Some(page) = self.peer_web() {
                     self.action(Cmd::SwitchGroup, w, cx);
                     if self.web.active != Some(page) {
@@ -620,7 +743,10 @@ impl Desk {
                     ));
                 } else {
                     items.push((
-                        self.appearance.language.text("Новая вкладка", "New tab").into(),
+                        self.appearance
+                            .language
+                            .text("Новая вкладка", "New tab")
+                            .into(),
                         s.empty_tabs[j - notes],
                         Pick::Blank(j - notes),
                     ));
@@ -637,9 +763,20 @@ impl Desk {
         let graph = self.row_graph(&p.branch_links);
         let pages = self.group_pages(&p.branch_links);
         let graph_start = items.len() + pages.len();
-        let selected = self.selected_graph_header(&p.branch_links, graph_start)
-            .map(|(_, pos)| pos).or_else(|| pages.iter().position(|&i| Some(i) == web).map(|pos| items.len() + pos)).or_else(|| items.iter()
-                .position(|(_, active, _)| *active && web.is_none()));
+        let selected = self
+            .selected_graph_header(&p.branch_links, graph_start)
+            .map(|(_, pos)| pos)
+            .or_else(|| {
+                pages
+                    .iter()
+                    .position(|&i| Some(i) == web)
+                    .map(|pos| items.len() + pos)
+            })
+            .or_else(|| {
+                items
+                    .iter()
+                    .position(|(_, active, _)| *active && web.is_none())
+            });
         let range = self.labels.branches.get(i).cloned().flatten();
         let horizontal = selected.map(|index| if range.is_some() { 0 } else { index });
         let mut tabs = self.branch_strip(i, p, horizontal, None, cx);
@@ -648,44 +785,69 @@ impl Desk {
         let mut positions = Vec::new();
         let closable = |pick: &Pick| match pick {
             Pick::File(path) => !self.files_out.contains_key(path),
-            Pick::Note(path) => self.tabs.iter().any(|t| t.n.path == *path && t.popout.is_none()),
+            Pick::Note(path) => self
+                .tabs
+                .iter()
+                .any(|t| t.n.path == *path && t.popout.is_none()),
             Pick::Blank(_) => true,
             _ => false,
         };
-        let button = |id: usize, title: String, active: bool, pick: Pick| {
+        let button = |id: usize, title: String, active: bool, conflict: bool, pick: Pick| {
             let pinned = match &pick {
                 Pick::Note(path) => s.other.iter().any(|v| v.path == *path && v.pinned),
                 Pick::File(path) => p.branch_links.file_pins.contains(path),
-                Pick::Blank(slot) => p.branch_links.links.get(slot).is_some_and(|l| l.pinned.get()),
+                Pick::Blank(slot) => p
+                    .branch_links
+                    .links
+                    .get(slot)
+                    .is_some_and(|l| l.pinned.get()),
                 _ => false,
             };
             div()
                 .id(("branch-tab", id))
-                .map(|d| if matches!(pick, Pick::New | Pick::Close) {
-                    let highlight = self.chrome_hover();
-                    let lang = self.appearance.language;
-                    let label = if matches!(pick, Pick::New) {
-                        lang.text("Новая вкладка", "New tab")
+                .map(|d| {
+                    if matches!(pick, Pick::New | Pick::Close) {
+                        let highlight = self.chrome_hover();
+                        let lang = self.appearance.language;
+                        let label = if matches!(pick, Pick::New) {
+                            lang.text("Новая вкладка", "New tab")
+                        } else {
+                            lang.text("Закрыть вкладку", "Close tab")
+                        };
+                        d.role(Role::Button)
+                            .aria_label(label)
+                            .cursor_pointer()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.))
+                            .rounded_md()
+                            .hover(move |d| d.bg(highlight))
+                            .tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(label).build(w, cx)
+                            })
                     } else {
-                        lang.text("Закрыть вкладку", "Close tab")
-                    };
-                    d.role(Role::Button).aria_label(label).cursor_pointer().flex_none()
-                        .flex().items_center().justify_center().size(px(28.)).rounded_md()
-                        .hover(move |d| d.bg(highlight))
-                        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label).build(w, cx))
-                } else {
-                    self.horizontal_tab(d, active)
+                        self.horizontal_tab(d, active, false)
+                    }
                 })
                 .when(pinned, |d| d.child(self.glyph(Icon::PinView, 14.)))
+                .when(conflict, |d| d.child(self.tab_warning()))
                 .child(match &pick {
                     Pick::File(path) => file_tabs::file_label(self, path),
                     Pick::New => div().child(self.glyph(Icon::Add, 16.)),
                     Pick::Close => div().child(self.glyph(Icon::Close, 16.)),
                     _ => div().flex_1().min_w_0().truncate().child(title),
                 })
-                .when(closable(&pick), |d| d.child(self.group_close_button(
-                    div().id(("close-branch-tab", id)), &p.branch_links, pick.clone(), active, cx,
-                )))
+                .when(closable(&pick), |d| {
+                    d.child(self.group_close_button(
+                        div().id(("close-branch-tab", id)),
+                        &p.branch_links,
+                        pick.clone(),
+                        active,
+                        cx,
+                    ))
+                })
                 .on_click(
                     cx.listener(move |desk, _, w, cx| desk.pick_branch(i, pick.clone(), w, cx)),
                 )
@@ -694,7 +856,13 @@ impl Desk {
         let headers = (0..count)
             .filter(|&index| range.is_none() || selected == Some(index))
             .map(|index| (index, false))
-            .chain(range.clone().unwrap_or_default().take_while(|&n| n < count).map(|index| (index, true)));
+            .chain(
+                range
+                    .clone()
+                    .unwrap_or_default()
+                    .take_while(|&n| n < count)
+                    .map(|index| (index, true)),
+            );
         for (index, vertical) in headers {
             let (title, active, pick) = items[index].clone();
             let active = active && graph.is_none() && web.is_none();
@@ -704,10 +872,7 @@ impl Desk {
             };
             let title = linked.map_or(title, |l| l.path(self).to_owned());
             let name = if linked.is_some() {
-                format!(
-                    "↗ {}",
-                    self.labels.captions.title(&title)
-                )
+                format!("↗ {}", self.labels.captions.title(&title))
             } else if matches!(pick, Pick::File(_)) {
                 file_tabs::file_title(&title)
             } else {
@@ -717,14 +882,20 @@ impl Desk {
             let drag = BranchDrag::new(i, p, index, pick.clone(), name.clone());
             let desk = cx.weak_entity();
             let blank = match &pick {
-                Pick::Blank(slot) => Some((*slot, popout::linked::SlotIdentity::at(&p.branch_links, *slot))),
+                Pick::Blank(slot) => Some((
+                    *slot,
+                    popout::linked::SlotIdentity::at(&p.branch_links, *slot),
+                )),
                 _ => None,
             };
-            let note = match &pick {
-                Pick::Note(path) => self.tabs.iter().find(|t| t.n.path == *path)
-                    .map(|t| (path.clone(), t.e.entity_id())),
+            let note_tab = match &pick {
+                Pick::Note(path) => self.tabs.iter().find(|t| t.n.path == *path),
                 _ => None,
             };
+            let note = note_tab.map(|t| (t.n.path.clone(), t.e.entity_id()));
+            let source = note_tab.or_else(|| linked.and_then(|l| self.link_source(l.source)));
+            let conflict = source.is_some_and(|t| t.conflict.is_some());
+            let tip = source.map_or_else(|| title.clone(), |t| self.save_tooltip(t, cx));
             let attachment = if let Pick::File(path) = &pick {
                 Some(path.clone())
             } else {
@@ -741,30 +912,51 @@ impl Desk {
                     .id(("branch-spine", index))
                     .role(Role::Button)
                     .aria_label(name)
-                    .flex().flex_none().flex_col().items_center()
-                    .w(px(32.)).h_full().pt_3().gap_2()
-                    .map(|d| self.labels.palette.spine(d,active))
-                    .overflow_hidden().cursor_pointer()
+                    .flex()
+                    .flex_none()
+                    .flex_col()
+                    .items_center()
+                    .h_full()
+                    .pt_3()
+                    .gap_2()
+                    .map(|d| self.labels.palette.spine(d, active, false))
+                    .overflow_hidden()
+                    .cursor_pointer()
                     .when(!active, |d| d.hover(move |d| d.bg(highlight)))
                     .when(pinned, |d| d.child(self.glyph(Icon::PinView, 14.)))
+                    .when(conflict, |d| d.child(self.tab_warning()))
                     .when(linked.is_some(), |d| d.child("↗"))
-                    .when(closable(&pick), |d| d.child(self.group_close_button(
-                        div().id(("close-branch-spine", index)), &p.branch_links, pick.clone(),
-                        active && graph.is_none() && web.is_none(), cx,
-                    )))
-                    .child(self.labels.title(&title, index, active))
-                    .on_click(cx.listener(move |desk, _, w, cx| {
-                        desk.pick_branch(i, pick.clone(), w, cx)
-                    }));
+                    .when(closable(&pick), |d| {
+                        d.child(self.group_close_button(
+                            div().id(("close-branch-spine", index)),
+                            &p.branch_links,
+                            pick.clone(),
+                            active && graph.is_none() && web.is_none(),
+                            cx,
+                        ))
+                    })
+                    .child(self.labels.title(&title, index, active, false))
+                    .on_click(
+                        cx.listener(move |desk, _, w, cx| desk.pick_branch(i, pick.clone(), w, cx)),
+                    );
                 tabs::spine_hint(spine, &p.branch_links.spines, self.accent(), true)
             } else {
-                button(index, name, active && graph.is_none() && web.is_none(), pick)
+                button(
+                    index,
+                    name,
+                    active && graph.is_none() && web.is_none(),
+                    conflict,
+                    pick,
+                )
             };
-            let header = header.aria_label(title.clone()).on_mouse_down(MouseButton::Middle, close).on_drag(drag, move |d, _, w, cx| {
+            let header = header
+                .aria_label(tip.clone())
+                .on_mouse_down(MouseButton::Middle, close)
+                .on_drag(drag, move |d, _, w, cx| {
                     tabs::begin_drag(d, desk.clone(), w.window_handle(), w, cx)
                 })
                 .tooltip(move |w, cx| {
-                    gpui_component::tooltip::Tooltip::new(title.clone()).build(w, cx)
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                 });
             #[cfg(all(test, windows))]
             let header = if !vertical && index == 0 {
@@ -775,45 +967,52 @@ impl Desk {
             let header = if let Some(path) = attachment {
                 let owner = cx.weak_entity();
                 let id = p.mirror.entity_id();
-                let group=Arc::downgrade(&p.branch_links.group);
-                header.context_menu(move |menu, w, cx| {
-                    let menu=Self::file_pin_menu(menu,&owner,&group,&path, w, cx);
-                    let Some(desk) = owner.upgrade() else {
-                        return menu;
-                    };
-                    let linked = desk.read(cx).files_out.contains_key(&path);
-                    let label = if linked {
-                        "Перейти в отдельное окно"
-                    } else {
-                        "Открыть в новом окне"
-                    };
-                    let path = path.clone();
-                    menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
-                        desk.update(cx, |s, cx| {
-                            if s.review.is_none()
-                                && s.move_progress.is_none()
-                                && s.grid.branches.get(i).is_some_and(|(_, p)| {
-                                    p.mirror.entity_id() == id
-                                        && p.state.shared_view(&path).is_some()
-                                })
-                                && s.sync(w, cx)
-                            {
-                                s.detach_file(path.clone(), None, w, cx);
-                            }
-                        });
-                    }))
-                }).into_any_element()
+                let group = Arc::downgrade(&p.branch_links.group);
+                header
+                    .context_menu(move |menu, w, cx| {
+                        let menu = Self::file_pin_menu(menu, &owner, &group, &path, w, cx);
+                        let Some(desk) = owner.upgrade() else {
+                            return menu;
+                        };
+                        let linked = desk.read(cx).files_out.contains_key(&path);
+                        let lang = desk.read(cx).appearance.language;
+                        let label = if linked {
+                            lang.text("Перейти в отдельное окно", "Focus separate window")
+                        } else {
+                            lang.text("Открыть в новом окне", "Open in new window")
+                        };
+                        let path = path.clone();
+                        menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                            desk.update(cx, |s, cx| {
+                                if s.review.is_none()
+                                    && s.move_progress.is_none()
+                                    && s.grid.branches.get(i).is_some_and(|(_, p)| {
+                                        p.mirror.entity_id() == id
+                                            && p.state.shared_view(&path).is_some()
+                                    })
+                                    && s.sync(w, cx)
+                                {
+                                    s.detach_file(path.clone(), None, w, cx);
+                                }
+                            });
+                        }))
+                    })
+                    .into_any_element()
             } else if let Some((index, slot)) = blank {
                 let owner = cx.weak_entity();
-                header.context_menu(move |menu, w, cx| {
-                    Self::blank_tab_menu(menu, &owner, index, &slot, w, cx)
-                }).into_any_element()
+                header
+                    .context_menu(move |menu, w, cx| {
+                        Self::blank_tab_menu(menu, &owner, index, &slot, w, cx)
+                    })
+                    .into_any_element()
             } else if let Some((path, editor)) = note {
                 let owner = cx.weak_entity();
                 let group = Arc::downgrade(&p.branch_links.group);
-                header.context_menu(move |menu, w, cx| {
-                    Self::note_tab_menu(menu, &owner, &group, &path, editor, w, cx)
-                }).into_any_element()
+                header
+                    .context_menu(move |menu, w, cx| {
+                        Self::note_tab_menu(menu, &owner, &group, &path, editor, w, cx)
+                    })
+                    .into_any_element()
             } else {
                 header.into_any_element()
             };
@@ -844,13 +1043,17 @@ impl Desk {
                 } else {
                     trailing.push(header);
                 }
-                if selected == Some(pos) { positions.push(None); }
+                if selected == Some(pos) {
+                    positions.push(None);
+                }
             }
         }
         if let Some(visible) = &range {
             for (offset, (index, g)) in self.group_graphs(&p.branch_links.group).enumerate() {
                 let pos = graph_start + offset;
-                if !visible.contains(&pos) { continue; }
+                if !visible.contains(&pos) {
+                    continue;
+                }
                 let header = self.graph_header(index, g, Some(pos), cx);
                 positions.push(Some(pos));
                 if Some(pos) <= selected {
@@ -858,7 +1061,9 @@ impl Desk {
                 } else {
                     trailing.push(header);
                 }
-                if Some(pos) == selected { positions.push(None); }
+                if Some(pos) == selected {
+                    positions.push(None);
+                }
             }
         }
         let tabs = self.graph_strip(tabs, range.is_some(), &p.branch_links.group, cx);
@@ -874,14 +1079,22 @@ impl Desk {
             .child(tabs)
             .map(|d| self.stack_edge(d, i + 2, true, cx))
             .when(
-                !self.workspace.header && graph.is_none() && web.is_none() && !blank && p.file.is_none(),
+                !self.workspace.header
+                    && graph.is_none()
+                    && web.is_none()
+                    && !blank
+                    && p.file.is_none(),
                 |d| d.child(self.note_actions(target, s.reading, cx)),
             )
             .child(self.stack_button(&p.branch_links.group, s.stacked, cx))
-            .child(button(count, "＋".into(), false, Pick::New))
+            .child(button(count, "＋".into(), false, false, Pick::New))
             .child(self.pane_tool(target, 97, Icon::TabList, Cmd::FindTabs, cx))
-            .when(graph.is_none() && web.is_none() && selected.is_some_and(|k| !closable(&items[k].2)),
-                |d| d.child(button(count + 1, "×".into(), false, Pick::Close)));
+            .when(
+                graph.is_none()
+                    && web.is_none()
+                    && selected.is_some_and(|k| !closable(&items[k].2)),
+                |d| d.child(button(count + 1, "×".into(), false, false, Pick::Close)),
+            );
         let body = div()
             .flex()
             .min_w_0()

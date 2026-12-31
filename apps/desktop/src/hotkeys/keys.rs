@@ -24,14 +24,21 @@ pub(super) fn event(name: &str, mut modifiers: Modifiers) -> Option<String> {
                 return super::named_chord(&base, modifiers);
             }
         }
-        let shifted = "!@#$%^&*()_+{}|:\"<>?~";
-        let base = "1234567890-=[]\\;',./\x60";
-        if let Some(index) = shifted.chars().position(|v| v == ch) {
+        if let Some(base) = shifted_base(ch) {
             modifiers.shift = true;
-            return super::named_chord(&base[index..index + 1], modifiers);
+            return super::named_chord(base, modifiers);
         }
     }
     super::named_chord(name, modifiers)
+}
+
+// Shared fallback for shifted US symbols. Imported settings must not query
+// the active OS layout, which can change between preview and commit.
+pub(super) fn shifted_base(ch: char) -> Option<&'static str> {
+    let shifted = "!@#$%^&*()_+{}|:\"<>?~";
+    let base = "1234567890-=[]\\;',./\x60";
+    let index = shifted.chars().position(|v| v == ch)?;
+    Some(&base[index..index + 1])
 }
 
 #[cfg(windows)]

@@ -35,6 +35,9 @@ impl RecoveryVersion {
             Source::Media(m) => m.modified,
         }
     }
+    pub fn interrupted(&self) -> bool {
+        matches!(&self.0, Source::History(s) if s.interrupted())
+    }
     pub fn kind(&self) -> &'static str {
         match &self.0 {
             Source::History(s) if s.draft => "draft",
@@ -53,6 +56,7 @@ impl RecoveryVersion {
     }
     pub fn label_in(&self, lang: crate::UiLanguage) -> String {
         let kind = match self.kind() {
+            "draft" if self.interrupted() => lang.text("Прерванная запись", "Interrupted draft"),
             "draft" => lang.text("Черновик", "Draft"),
             "snapshot" => lang.text("Снимок", "Snapshot"),
             "trash" => lang.text("Корзина", "Trash"),
@@ -73,11 +77,21 @@ pub struct RecoveryPreview {
     source: RecoveryVersion,
     revision: String,
     dest: String,
+    original_available: bool,
+    pub comparison: Option<DraftComparison>,
     pub text: String,
 }
 impl RecoveryPreview {
     pub fn attachment(&self) -> bool {
         matches!(self.source.0, Source::Media(_))
+    }
+    pub fn can_restore_attachment(&self) -> bool {
+        self.attachment() && self.original_available
+    }
+    pub fn trash_copy_required(&self) -> bool {
+        matches!(self.source.0, Source::Trash(_))
+            && self.original_folder()
+            && !self.original_available
     }
     pub fn original_folder(&self) -> bool {
         self.dest == self.source.path()
@@ -136,6 +150,7 @@ impl Vault {
         let dir = self.recovery_dir("history-paths", &self.root)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(err)?;
         write_data(tmp.as_file_mut(), path.as_bytes()).map_err(err)?;
+        tmp.as_file().sync_all().map_err(err)?;
         tmp.persist_noclobber(dir.join(name))
             .map_err(|e| err(e.error))?;
         Ok(())
@@ -190,7 +205,9 @@ impl Vault {
                     catalog.skipped += 1;
                     continue;
                 }
-                let Ok(path) = fs::read_to_string(entry.path()) else {
+                let Ok(path) = crate::access::read_copy_limited(&entry.path(), 32768)
+                    .and_then(|bytes| String::from_utf8(bytes).map_err(err))
+                else {
                     catalog.skipped += 1;
                     continue;
                 };
@@ -306,7 +323,7 @@ impl Vault {
             )
         } else {
             // Exact path lookup also works for old archives with no path hint.
-            let drafts = self.scan_drafts(Some(path), HistoryQuery::All, &cancelled)?;
+            let drafts = self.scan_drafts(Some(path), HistoryQuery::All, &cancelled, u64::MAX)?;
             let trash = self.trash_listing(&cancelled)?;
             (
                 drafts.entries,
@@ -327,16 +344,191 @@ impl Vault {
         entries.sort_by_key(|r| std::cmp::Reverse(r.modified()));
         Ok(RecoveryListing { entries, skipped })
     }
-    fn recovery_raw(&self, item: &RecoveryVersion) -> Result<String> {
+    // Destinations of recovered copies are absent from the live index, so
+    // history_dir (which requires a known note) cannot answer this question.
+    #[cfg(not(windows))]
+    fn checkpoint_reserves(&self, path: &str) -> Result<bool> {
+        crate::pair::has_draft(self, path)
+    }
+
+    #[cfg(windows)]
+    fn checkpoint_reserves(&self, path: &str) -> Result<bool> {
+        let dir = self.draft_dir()?;
+        if !dir.try_exists().map_err(err)? {
+            return Ok(false);
+        }
+        let wanted = hash(path.as_bytes());
+        let key = crate::pair::path_key(path);
+        for entry in fs::read_dir(dir).map_err(err)? {
+            let entry = entry.map_err(err)?;
+            let source = entry.path();
+            if source.extension().is_none_or(|ext| ext != "json") {
+                if self
+                    .legacy_staging_note(&source)
+                    .is_some_and(|p| crate::pair::path_key(&p) == key)
+                {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&wanted) {
+                return Ok(true);
+            }
+            if !entry.file_type().map_err(err)?.is_file() {
+                continue;
+            }
+            // StoredDraft writes path first. Read only the header, even for
+            // multi-megabyte buffers. Older layouts use the verified reader.
+            let stored = Self::draft_path_hint(access::pinned_copy(&source)?);
+            if let Some(other) = stored.or_else(|| self.read_draft(&source).ok().map(|d| d.path))
+                && name.starts_with(&hash(other.as_bytes()))
+                && crate::pair::path_key(&other) == key
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn recovery_draft_exists(&self, path: &str) -> Result<bool> {
+        if self.checkpoint_reserves(path)? {
+            return Ok(true);
+        }
+        self.legacy_draft_exists(path)
+    }
+
+    pub(crate) fn legacy_draft_exists(&self, path: &str) -> Result<bool> {
+        let dir = self.archive_for_recovery(path)?;
+        let (legacy, _) =
+            self.scan_archive(path, dir, HistoryQuery::FirstDraft, || false, Vec::new())?;
+        Ok(!legacy.is_empty())
+    }
+
+    fn recovery_name_syntax(&self, path: &str) -> Result<()> {
+        self.validate_note_path(path)?;
+        if path.len() > 4096 || !path.split('/').all(crate::new_vault::windows_name) {
+            return Err("Недопустимый путь для восстановления в Windows".into());
+        }
+        Ok(())
+    }
+
+    /// The trash index can still contain the original after an interrupted
+    /// removal. A missing editor, a draft or any live directory entry reserves
+    /// its name independently of the cached list of files.
+    pub(crate) fn recovery_name_free(&self, path: &str) -> Result<bool> {
+        self.recovery_name_syntax(path)?;
+        let dest = self.destination(path)?;
+        let mut parent = self.root.clone();
+        let mut components = path.split('/');
+        components.next_back();
+        for part in components {
+            parent.push(part);
+            if !access::plain_directory(&parent)? {
+                return Err("Выберите существующую папку без перенаправлений".into());
+            }
+        }
+        match dest.symlink_metadata() {
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err(e)),
+        }
+        self.note_reservation_free(path)
+    }
+
+    // Journal previews may precede creation of the target directory.
+    pub(crate) fn note_reservation_free(&self, path: &str) -> Result<bool> {
+        if self.missing.contains(path) {
+            return Ok(false);
+        }
+        #[cfg(windows)]
+        if !self.missing.is_empty() {
+            let key = crate::pair::path_key(path);
+            if self
+                .missing
+                .iter()
+                .any(|name| crate::pair::path_key(name) == key)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(!self.recovery_draft_exists(path)?)
+    }
+
+    pub(crate) fn require_recovery_name(&self, path: &str) -> Result<()> {
+        if !self.recovery_name_free(path)? {
+            return Err("Путь занят или связан с черновиком. Выберите новое имя .md".into());
+        }
+        Ok(())
+    }
+
+    /// Scan reservations after staging, before the final source check.
+    /// Keep the reviewed file open through no-clobber publication.
+    pub(crate) fn create_recovery_checked<T>(
+        &mut self,
+        path: &str,
+        raw: &str,
+        guard: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        self.create_checked(path, raw, None, |v, _| {
+            v.require_recovery_name(path)?;
+            let claim = guard(v)?;
+            if !v.note_reservation_free(path)? {
+                return Err("Во время записи появился черновик".into());
+            }
+            Ok(claim)
+        })
+    }
+
+    pub(crate) fn recovery_raw(&self, item: &RecoveryVersion) -> Result<(String, fs::File)> {
         let path = item.path();
         let dir = self.archive_for_recovery(path)?;
         match &item.0 {
             Source::Media(_) => Err("Вложение не является текстом".into()),
-            Source::Trash(t) => self.deleted_bytes(t),
+            Source::Trash(t) => self.pinned_deleted_bytes(t),
             Source::History(s) => self.verified_archive_entry(path, s, &dir),
         }
     }
+    pub fn undelete_preview_report(
+        &mut self,
+        item: &Deleted,
+        preview: &RecoveryPreview,
+    ) -> Result<((String, Option<Note>), bool)> {
+        if !matches!(&preview.source.0, Source::Trash(shown) if shown == item)
+            || !preview.original_folder()
+        {
+            return Err("Повторно выберите запись в корзине".into());
+        }
+        self.undelete_report_to(item, preview.trash_copy_required(), None)
+    }
+
+    /// Restore a reviewed trash record to an exact unused Markdown path.
+    /// The original parent can be missing. Cleanup follows verified creation.
+    pub fn undelete_preview_as(
+        &mut self,
+        preview: &RecoveryPreview,
+        path: &str,
+    ) -> Result<((String, Option<Note>), bool)> {
+        let Source::Trash(item) = &preview.source.0 else {
+            return Err("Повторно выберите запись в корзине".into());
+        };
+        self.undelete_report_to(item, false, Some(path))
+    }
+
     pub fn preview_recovery(&self, item: &RecoveryVersion) -> Result<RecoveryPreview> {
+        self.preview_recovery_inner(item, false)
+    }
+
+    pub fn preview_recovery_with_disk(&self, item: &RecoveryVersion) -> Result<RecoveryPreview> {
+        self.preview_recovery_inner(item, true)
+    }
+
+    fn preview_recovery_inner(
+        &self,
+        item: &RecoveryVersion,
+        compare: bool,
+    ) -> Result<RecoveryPreview> {
         if let Source::Media(m) = &item.0 {
             let (revision, text) = m.preview(self)?;
             let dest = if self.entry_destination(&m.path).is_ok() {
@@ -349,10 +541,12 @@ impl Vault {
                 source: item.clone(),
                 revision,
                 dest: dest.to_owned(),
+                original_available: m.original_available(self),
+                comparison: None,
                 text,
             });
         }
-        let raw = self.recovery_raw(item)?;
+        let (raw, _) = self.recovery_raw(item)?;
         let path = item.path();
         let dest = if self.destination(path).is_ok() {
             path
@@ -369,9 +563,46 @@ impl Vault {
             source: item.clone(),
             revision,
             dest: dest.to_owned(),
+            comparison: if compare && matches!(&item.0, Source::History(s) if s.draft) {
+                self.compare_draft(path, &raw, &text)
+            } else {
+                None
+            },
+            original_available: matches!(item.0, Source::Trash(_))
+                && dest == path
+                && self.recovery_name_free(path).unwrap_or(false),
             text,
         })
     }
+    pub fn restore_attachment(&mut self, preview: &RecoveryPreview) -> Result<String> {
+        if let Source::Media(m) = &preview.source.0
+            && preview.can_restore_attachment()
+        {
+            return m.restore_original(self);
+        }
+        Err("Для восстановления по исходному пути выберите отсутствующее вложение".into())
+    }
+    /// Syntax and cached names only. Publication rechecks the live filesystem.
+    pub fn validate_preview_copy(&self, preview: &RecoveryPreview, path: &str) -> Result<()> {
+        match &preview.source.0 {
+            Source::Media(m) => m.validate_copy(self, path),
+            _ => self.validate_recovery_copy(path),
+        }
+    }
+
+    pub fn recover_preview_copy_as(
+        &mut self,
+        preview: &RecoveryPreview,
+        path: &str,
+    ) -> Result<String> {
+        match &preview.source.0 {
+            Source::Media(m) => m.restore_as(self, path),
+            _ => self
+                .recover_note_copy_as(preview, path)
+                .map(|(name, _)| name),
+        }
+    }
+
     pub fn recover_preview_copy(&mut self, preview: &RecoveryPreview) -> Result<String> {
         if let Source::Media(m) = &preview.source.0 {
             return m.restore(self, &preview.dest);
@@ -379,14 +610,44 @@ impl Vault {
         self.recover_note_copy_prepared(preview)
             .map(|(name, _)| name)
     }
+    fn verified_recovery_text(&self, preview: &RecoveryPreview) -> Result<(String, fs::File)> {
+        let (raw, file) = self.recovery_raw(&preview.source)?;
+        if self.revision(preview.source.path(), raw.as_bytes()) != preview.revision {
+            return Err("Версия изменилась. Откройте её заново".into());
+        }
+        Ok((raw, file))
+    }
+
+    /// Check only the index and syntax on the UI thread. The writer also
+    /// validates the parent directory and publishes without overwriting.
+    pub fn validate_recovery_copy(&self, path: &str) -> Result<()> {
+        self.recovery_name_syntax(path)?;
+        if self.paths.contains(path) || self.missing.contains(path) {
+            return Err("Путь уже занят или связан с пропавшей заметкой".into());
+        }
+        Ok(())
+    }
+
+    pub fn recover_note_copy_as(
+        &mut self,
+        preview: &RecoveryPreview,
+        path: &str,
+    ) -> Result<(String, Option<Note>)> {
+        self.validate_recovery_copy(path)?;
+        self.require_recovery_name(path)?;
+        let (raw, _source) = self.verified_recovery_text(preview)?;
+        self.create_recovery_checked(path, &raw, |v| {
+            // Recheck the selected version after writing the temporary file.
+            v.verified_recovery_text(preview).map(|_| ())
+        })?;
+        Ok(self.prepare_recovered_note(path.to_owned(), &raw))
+    }
+
     pub fn recover_note_copy_prepared(
         &mut self,
         preview: &RecoveryPreview,
     ) -> Result<(String, Option<Note>)> {
-        let raw = self.recovery_raw(&preview.source)?;
-        if self.revision(preview.source.path(), raw.as_bytes()) != preview.revision {
-            return Err("Версия изменилась. Откройте её заново".into());
-        }
+        let (raw, _source) = self.verified_recovery_text(preview)?;
         self.destination(&preview.dest)?;
         let name = self.free_copy(&preview.dest, &raw)?;
         Ok(self.prepare_recovered_note(name, &raw))

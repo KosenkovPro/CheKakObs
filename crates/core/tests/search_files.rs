@@ -194,3 +194,78 @@ fn reader_stays_markdown_only() {
     }
     assert_eq!(reader.search("OnlyNote", 0, false, || false).files, 1);
 }
+
+#[test]
+fn canvas_markdown_scopes_end_at_the_field_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = "Пример.canvas";
+    let card = |id: usize, text: &str| {
+        serde_json::json!({
+            "type":"text", "id":format!("n{id}"), "x":id*200, "y":0,
+            "width":180, "height":140, "text":text
+        })
+    };
+    let mut nodes = vec![
+        card(0, "\u{feff}# Alpha\r\n🚦\r\n~~~md\r\n#hidden [[Hidden]]"),
+        card(
+            1,
+            "---\r\nstatus: Draft\r\n---\r\nOmega\r\n- [ ] записать [[Цель]]",
+        ),
+    ];
+    for id in 2..12 {
+        nodes.push(card(id, "🚲 Путь\r\n#маяк"));
+    }
+    let raw = serde_json::to_string(&serde_json::json!({"nodes":nodes, "edges":[]})).unwrap();
+    fs::write(dir.path().join(path), &raw).unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let index = SearchIndex::default();
+    for (query, expected) in [
+        ("Alpha Omega", 1),
+        ("section:(Alpha Omega)", 0),
+        ("content:section:(Alpha Omega)", 0),
+        ("block:(Alpha Omega)", 0),
+        ("tag:#hidden", 0),
+        ("[[Hidden]]", 0),
+        ("[[Цель]]", 1),
+        ("tag:#маяк [[Цель]]", 1),
+        ("tag:#маяк -[[Цель]]", 0),
+        ("task-todo:записать", 1),
+        ("[status:Draft]", 1),
+    ] {
+        let r = v.find(query, 0, false, || false);
+        assert!(r.error.is_none(), "{query} {:?}", r.error);
+        assert_eq!(r.files, expected, "{query}");
+        assert_eq!(
+            r,
+            index.find_request(&v, SearchRequest::new(query, 0, false), || false, |_| {}),
+            "{query}"
+        );
+    }
+    let q = "tag:#маяк";
+    let r = v.find(q, 0, false, || false);
+    assert_eq!(r.total, 10);
+    let next = r.groups[0].turn_page(&v, q, false, true, true).unwrap();
+    assert_eq!(next.lines.len(), 2);
+    for (i, hit) in next.lines.iter().enumerate() {
+        let target = hit.canvas.as_ref().unwrap();
+        assert_eq!(*target, CanvasMatch::Node(format!("n{}", 10 + i)));
+        let (board, range) = v.board_for_hit_with_range(path, hit).unwrap();
+        let (_, field) = target.editable_field(&board).unwrap();
+        assert_eq!(&field[range.unwrap()], hit.matched.as_str());
+    }
+    let graph = v.link_index().unwrap();
+    let groups = ["section:(Alpha Omega)", "tag:#маяк"].map(|query| vault::graph::Group {
+        query: query.to_owned(),
+        color: 0xabcdef,
+    });
+    let selection = graph
+        .select(&v, "[[Цель]]", &groups, &Default::default(), || false)
+        .unwrap();
+    let pos = graph
+        .nodes
+        .iter()
+        .position(|node| node.path == path)
+        .unwrap();
+    assert_eq!(selection.group_ids[pos], Some(1));
+    assert_eq!(fs::read_to_string(dir.path().join(path)).unwrap(), raw);
+}

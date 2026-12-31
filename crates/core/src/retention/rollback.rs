@@ -81,21 +81,41 @@ impl Vault {
         sync_file(tmp.as_file())?;
         let journal = stage.join(format!("{}.rollback", hash.finalize().to_hex()));
         tmp.persist_noclobber(&journal).map_err(err)?;
+        #[cfg(not(windows))]
         self.read_backup(plan.path(), &journal, |_| Ok(()))?;
         Ok(journal)
+    }
+
+    // Read the sealed journal from the same handle that will commit the batch.
+    // No other writer can truncate it while snapshots are being retired.
+    #[cfg(windows)]
+    pub(super) fn guard_history_journal(&self, path: &str, file: &Path) -> Result<fs::File> {
+        let handle = access::draft_handle(file)?;
+        self.read_backup_handle(path, file, &handle, |_| Ok(()))?;
+        Ok(handle)
     }
 
     fn read_backup(
         &self,
         path: &str,
         file: &Path,
-        mut visit: impl FnMut(Record) -> Result<()>,
+        visit: impl FnMut(Record) -> Result<()>,
     ) -> Result<()> {
         if !file.symlink_metadata().map_err(err)?.is_file()
             || file.canonicalize().map_err(err)? != file
         {
             return Err(BAD.into());
         }
+        self.read_backup_handle(path, file, &fs::File::open(file).map_err(err)?, visit)
+    }
+
+    fn read_backup_handle(
+        &self,
+        path: &str,
+        file: &Path,
+        mut handle: &fs::File,
+        mut visit: impl FnMut(Record) -> Result<()>,
+    ) -> Result<()> {
         let check = |row: &Record| -> Result<()> {
             if version_id(&row.name) != Some(&self.revision(path, row.raw.as_bytes())) {
                 return Err(BAD.into());
@@ -104,15 +124,17 @@ impl Vault {
         };
         if file.extension().is_some_and(|e| e == "md") {
             // Also support snapshots left by versions predating the journal.
+            let mut raw = String::new();
+            std::io::Read::read_to_string(&mut handle, &mut raw).map_err(err)?;
             let row = Record {
                 name: file.file_name().and_then(|n| n.to_str()).ok_or(BAD)?.into(),
-                modified: file.metadata().map_err(err)?.modified().map_err(err)?,
-                raw: fs::read_to_string(file).map_err(err)?,
+                modified: handle.metadata().map_err(err)?.modified().map_err(err)?,
+                raw,
             };
             check(&row)?;
             return visit(row);
         }
-        let mut input = BufReader::new(fs::File::open(file).map_err(err)?);
+        let mut input = BufReader::new(handle);
         let mut hash = blake3::Hasher::new();
         let mut line = Vec::new();
         let mut names = BTreeSet::new();
@@ -172,14 +194,22 @@ impl Vault {
             })?;
         }
         for file in files {
-            self.read_backup(path, &file, |row| {
+            let restored = |row: Record| -> Result<()> {
                 if already_present(&dir, &row)? {
                     Ok(())
                 } else {
                     Err(BAD.into())
                 }
+            };
+            #[cfg(windows)]
+            access::remove_verified(&file, |handle| {
+                self.read_backup_handle(path, &file, handle, restored)
             })?;
-            fs::remove_file(&file).map_err(err)?;
+            #[cfg(not(windows))]
+            {
+                self.read_backup(path, &file, restored)?;
+                fs::remove_file(&file).map_err(err)?;
+            }
             if let Some(stage) = file.parent() {
                 let _ = fs::remove_dir(stage);
             }

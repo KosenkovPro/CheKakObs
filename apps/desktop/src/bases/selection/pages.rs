@@ -137,8 +137,22 @@ impl Change {
         let command = m.control || m.platform;
         Some(match (command, k) {
             (true, "z") => Self::History(m.shift),
-            (true, "c") if !m.shift => Self::Copy,
+            (true, "c") => Self::Copy(if m.shift {
+                RangeCopy::Markdown
+            } else {
+                RangeCopy::Cells
+            }),
             (true, "v") if !m.shift => Self::Paste(RangeMode::Values),
+            (true, "r") => Self::Paste(if m.shift {
+                RangeMode::FillLeft
+            } else {
+                RangeMode::FillRight
+            }),
+            (true, "d") => Self::Paste(if m.shift {
+                RangeMode::FillUp
+            } else {
+                RangeMode::FillDown
+            }),
             (true, "a") if m.shift => Self::AllResults,
             (true, "a") => Self::Group,
             (true, "up" | "down" | "left" | "right") if m.shift => {

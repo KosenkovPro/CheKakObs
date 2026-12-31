@@ -9,8 +9,10 @@ struct Probe {
     embed: Option<Embed>,
     definition: Option<String>,
     rows: Option<Arc<RowWatch>>,
+    writes: Arc<vault::bases::RowWrites>,
     tree_changed: bool,
     editing: bool,
+    cell: Option<Arc<vault::bases::CellDraft>>,
     view_name: Option<String>,
     position: Option<Position>,
     sort: Option<(usize, bool)>,
@@ -32,8 +34,10 @@ impl Probe {
             embed: embed.cloned(),
             definition: doc.and_then(|d| d.file_revision()).map(str::to_owned),
             rows: doc.map(|d| d.rows_watch.clone()),
+            writes: v.row_writes.clone(),
             tree_changed,
             editing: v.edit.is_some() || v.cell.is_some(),
+            cell: v.cell.as_ref().map(|editor| editor.draft.clone()),
             view_name: doc.and_then(Document::saved_view_name).map(str::to_owned),
             position,
             sort: v.sort,
@@ -54,7 +58,7 @@ impl Probe {
             && self
                 .rows
                 .as_ref()
-                .is_some_and(|r| !r.changed(vault, cancelled))
+                .is_some_and(|r| !r.changed_after_writes(vault, &self.writes, cancelled))
         {
             return None;
         }
@@ -146,15 +150,7 @@ impl Desk {
             .watched_bases(false)
             .find(|(v, embed)| embed.is_none() && token.ptr_eq(&Arc::downgrade(&v.generation)))
             .ok_or("Base view changed")?;
-        if v.checking
-            || v.data.is_none()
-            || v.cell.is_some()
-            || v.paste.is_some()
-            || v.edit.is_some()
-            || v.empty.is_some()
-            || v.cell_load.is_some()
-            || v.resize.is_some()
-        {
+        if v.checking || v.data.is_none() || !v.can_reload() {
             return Err("Finish editing or wait for the base refresh");
         }
         let probe = Probe::capture(v, None, true);
@@ -179,29 +175,55 @@ impl Desk {
     }
 
     pub(crate) fn poll_bases(&mut self, cx: &mut Context<Self>) {
+        self.poll_base_inputs(None, cx);
+    }
+
+    pub(crate) fn poll_base_inputs(
+        &mut self,
+        changed: Option<SourceChanges>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.workspace.bases || self.move_progress.is_some() {
             return;
+        }
+        if let Some(paths) = &changed {
+            // Queue even on hidden panes, draft forms and views being loaded.
+            for (v, _) in self.watched_bases(false) {
+                paths.enqueue(&mut v.row_writes);
+            }
+            self.invalidate_canvas_bases(paths, cx);
         }
         let vault = self.v.clone();
         let tree = Arc::downgrade(&vault);
         for (path, link) in &self.files_out {
-            if !path.to_ascii_lowercase().ends_with(".base") {
+            let canvas = self.v.is_board(path);
+            if !(path.to_ascii_lowercase().ends_with(".base") || canvas && changed.is_some()) {
                 continue;
             }
+            let writes = changed.clone();
             let view = link.view.downgrade();
             let current = vault.clone();
             cx.defer(move |cx| {
                 let _ = view.update(cx, |s, cx| {
                     if s.file_host.is_some() {
                         s.v = current;
-                        s.poll_bases(cx);
+                        s.poll_base_inputs(writes, cx);
                     }
                 });
             });
         }
         let mut probes = Vec::new();
         for (v, embed) in self.watched_bases(true) {
-            if v.checking || v.paste.is_some() {
+            // The inline cursor owns a draft, including a possible formula
+            // preview. Rebuilding the table drops the entire selection object.
+            if v.checking
+                || v.paste.is_some()
+                || v.summary.is_some()
+                || v.editing_cursor()
+                || v.resize.is_some()
+                || v.cell_load.is_some()
+                || v.empty.is_some()
+            {
                 continue;
             }
             let Some(_) = v.data.as_ref() else {
@@ -228,10 +250,14 @@ impl Desk {
                     .background_executor()
                     .spawn(async move {
                         if probe.editing {
-                            let conflict = probe
-                                .definition
-                                .as_ref()
-                                .is_none_or(|rev| current.base_changed(&probe.path, rev));
+                            let conflict = if let Some(cell) = &probe.cell {
+                                cell.verify(&current).is_err()
+                            } else {
+                                probe
+                                    .definition
+                                    .as_ref()
+                                    .is_none_or(|rev| current.base_changed(&probe.path, rev))
+                            };
                             let redirected = match &probe.embed {
                                 Some(Embed::File { from, link }) if probe.tree_changed => !current
                                     .base_target(from, link)
@@ -267,7 +293,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         let valid =
-            Arc::ptr_eq(&self.v, &vault) && self.workspace.bases && self.move_progress.is_none();
+            Arc::ptr_eq(&self.v, vault) && self.workspace.bases && self.move_progress.is_none();
         let Some((v, _)) = self
             .watched_bases(false)
             .find(|(v, _)| probe.token.ptr_eq(&Arc::downgrade(&v.generation)))
@@ -275,14 +301,31 @@ impl Desk {
             return;
         };
         v.checking = false;
-        if !valid || v.paste.is_some() || (v.edit.is_some() || v.cell.is_some()) != probe.editing {
+        // Incoming writes detach the queue via Arc::make_mut. Never accept
+        // a result or clear paths added while its worker was running.
+        if !Arc::ptr_eq(&v.row_writes, &probe.writes) {
+            cx.notify();
+            return;
+        }
+        if !valid
+            || v.paste.is_some()
+            || v.summary.is_some()
+            || v.editing_cursor()
+            || v.resize.is_some()
+            || v.cell_load.is_some()
+            || v.empty.is_some()
+            || v.cell.is_some() != probe.cell.is_some()
+            || (v.edit.is_some() || v.cell.is_some()) != probe.editing
+        {
             return;
         }
         if let Some(cell) = &mut v.cell {
-            if conflict {
-                cell.reviewed = false;
-                cell.error =
-                    Some("База изменилась. Скопируйте ввод и обновите представление".into());
+            if probe
+                .cell
+                .as_ref()
+                .is_some_and(|draft| Arc::ptr_eq(draft, &cell.draft))
+                && cell.set_conflict(conflict)
+            {
                 cx.notify();
             }
             return;
@@ -299,6 +342,10 @@ impl Desk {
             return;
         }
         let Some(update) = update else {
+            if v.row_writes.pending() {
+                v.row_writes = Arc::default();
+                cx.notify();
+            }
             if v.external.take().is_some() {
                 cx.notify()
             }
@@ -327,6 +374,7 @@ impl Desk {
             }
             return;
         }
+        v.row_writes = Arc::default();
         v.external = None;
         v.resize = None;
         v.cell_load = None;
@@ -343,16 +391,40 @@ impl Desk {
         if offset != v.offset || (v.sort.is_some() && update.position.is_none()) {
             v.scroll = ScrollHandle::default();
         }
+        // Capture at installation time. The user may have changed the range
+        // since this worker started. A redirected embed must start unselected.
+        let same_definition = update.path.as_ref().is_none_or(|path| path == &v.path)
+            && matches!((&v.data, &update.data), (Some(Ok(old)), Ok(new))
+                if old.display_revision() == new.display_revision());
+        if !same_definition {
+            v.formats.clear();
+            v.formatted_csv.clear();
+            v.embedded_separators.clear();
+            v.csv_separator = Default::default();
+        }
+        let saved = match (&v.data, &update.data) {
+            (Some(Ok(old)), Ok(_))
+                if same_definition
+                    && update.index == v.index
+                    && offset == v.offset
+                    && v.sort == update.position.as_ref().and_then(|p| p.sort) =>
+            {
+                v.saved_range(old)
+            }
+            _ => None,
+        };
         v.offset = offset;
         v.sort = update.position.and_then(|p| p.sort);
         // Use the live fold selection, including clicks made after the probe started.
         // Never reuse numeric offsets from the previous result set.
         v.folds = match (&v.data, &update.data) {
-            (Some(Ok(old)), Ok(new)) if update.index == v.index
-                && update.path.as_ref().is_none_or(|path| path == &v.path)
-                && old.views.get(v.index) == new.views.get(update.index) => {
-                    folds::Folds::restore(new, v.folds.capture(old).as_ref())
-                }
+            (Some(Ok(old)), Ok(new))
+                if update.index == v.index
+                    && update.path.as_ref().is_none_or(|path| path == &v.path)
+                    && old.views.get(v.index) == new.views.get(update.index) =>
+            {
+                folds::Folds::restore(new, v.folds.capture(old).as_ref())
+            }
             _ => Default::default(),
         };
         v.index = update.index;
@@ -361,9 +433,10 @@ impl Desk {
         }
         v.tree = Arc::downgrade(vault);
         v.found = None;
+        v.revealing_row.set(false);
         v.data = Some(update.data);
         v.generation = Arc::new(());
-        v.refresh_images();
+        v.refresh_images_with_range(saved, cx);
         cx.notify()
     }
 }

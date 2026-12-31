@@ -8,6 +8,18 @@ pub(super) struct Excerpt {
     pub(super) matched: String,
     pub(super) after: String,
 }
+impl Excerpt {
+    pub(super) fn around(text: &str, range: &std::ops::Range<usize>) -> Self {
+        let start = range.start.saturating_sub(180);
+        let end = (range.end + 180).min(text.len());
+        Self {
+            location: None,
+            before: text[text.ceil_char_boundary(start)..range.start].to_owned(),
+            matched: text[range.clone()].to_owned(),
+            after: text[range.end..text.floor_char_boundary(end)].to_owned(),
+        }
+    }
+}
 impl From<vault::SearchHit> for Excerpt {
     fn from(hit: vault::SearchHit) -> Self {
         Self {
@@ -173,6 +185,7 @@ impl View {
         self.options_open = false;
         self.multi.clear();
         self.selected_node = None;
+        self.explicit_layer = None;
         self.selected_edge = Some(index);
         if cycle {
             self.selected_edge = self.edge_at(p, true, true);

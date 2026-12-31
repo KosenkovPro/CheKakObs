@@ -172,6 +172,7 @@ impl Sweep {
             return false;
         }
         if let Some(shift) = start {
+            s.statistics = None;
             if !shift {
                 s.anchor = self.origin
             }
@@ -211,6 +212,7 @@ impl Sweep {
         if let Some(head) = s.geometry.borrow().hit(point_in_grid - next)
             && head != s.head
         {
+            s.statistics = None;
             s.head = head;
             s.cursor = head;
             cx.notify();
@@ -249,6 +251,7 @@ impl Sweep {
             // Keep the drag identity, but discard all positions from the old layout.
             *geometry = Geometry::default();
             drop(geometry);
+            s.statistics = None;
             s.head.0 = row;
             s.cursor = s.head;
             let selected = view.selection.take();

@@ -1,26 +1,33 @@
 use super::*;
 use crate::search_navigation::{Destination, WindowHit};
 use palette::Target;
-use std::sync::{
-    Weak,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Weak;
 
+mod canvas;
 mod groups;
+pub(crate) use canvas::WindowSearchDrag;
 mod history;
 mod mcp;
 mod options;
 const PAGE: usize = vault::WindowSearch::PAGE;
 
 // Rebuild results from the current index. Never persist excerpts or open a saved path directly.
-pub(crate) fn snapshot_search(h: AnyWindowHandle, cx: &mut App) -> Option<vault::WindowSearch> {
+pub(crate) fn snapshot_search(
+    h: AnyWindowHandle,
+    desk: &Desk,
+    cx: &mut App,
+) -> Option<vault::WindowSearch> {
     h.update(cx, |_, w, cx| {
         let view = Root::read(w, cx).view().clone().downcast::<Popout>().ok()?;
         let window = view.read(cx);
         let p = &window.search;
         let query = p.input.read(cx).value().to_string();
         let file_folds = window.files.snapshot_folds();
+        let tree_position = window.files.snapshot_tree(desk);
+        let bookmark_position = window.mark_cursor.snapshot(&window.mark_scroll, desk);
         if !window.files.visible
+            && bookmark_position.is_none()
+            && tree_position.is_none()
             && file_folds.is_empty()
             && !window.marks
             && !p.visible
@@ -33,9 +40,12 @@ pub(crate) fn snapshot_search(h: AnyWindowHandle, cx: &mut App) -> Option<vault:
         let mut state = vault::WindowSearch {
             width: p.width,
             bookmarks_visible: window.marks,
+            bookmark_position,
+            tree_position,
             files_visible: window.files.visible,
             file_folds,
             position: current.then(|| p.position()).flatten(),
+            viewport: current.then(|| p.viewport_snapshot()).flatten(),
             exceptions: if current {
                 p.groups.exceptions.clone()
             } else {
@@ -50,6 +60,7 @@ pub(crate) fn snapshot_search(h: AnyWindowHandle, cx: &mut App) -> Option<vault:
         };
         if !state.valid() {
             state.position = None;
+            state.viewport = None;
             state.exceptions.clear();
             state.collapsed = None;
         }
@@ -59,13 +70,15 @@ pub(crate) fn snapshot_search(h: AnyWindowHandle, cx: &mut App) -> Option<vault:
     .flatten()
 }
 struct Scope {
+    query: Weak<vault::PanelQuery>,
     vault: Weak<Vault>,
     epoch: Weak<()>,
     settings: vault::SearchPreferences,
 }
 impl Scope {
     fn current(&self, d: &Desk) -> bool {
-        self.vault.ptr_eq(&Arc::downgrade(&d.v))
+        self.query.upgrade().is_some_and(|q| !q.cancelled())
+            && self.vault.ptr_eq(&Arc::downgrade(&d.v))
             && self.epoch.ptr_eq(&Arc::downgrade(&d.window_search_epoch))
             && self.settings.order == d.workspace.search.order
             && self.settings.excluded == d.workspace.search.excluded
@@ -78,9 +91,12 @@ pub(super) struct Panel {
     pub(super) width: Option<u16>,
     generation: u64,
     last_query: String,
+    last_case: bool,
     case: bool,
     scope: Option<Scope>,
-    cancel: Arc<AtomicBool>,
+    // Retain the rules even while a hidden panel has no running query.
+    last_exclusions: Option<String>,
+    cancel: Arc<vault::PanelQuery>,
     jump: Arc<()>,
     turning: Option<(usize, Weak<()>)>,
     page: usize,
@@ -95,13 +111,14 @@ pub(super) struct Panel {
     message: Option<String>,
     pending: bool,
     restore_selection: bool,
+    viewport: search_panel::ViewportRestore,
     position: Option<vault::SearchPosition>,
     history: Option<history::Pending>,
     enter: Option<sidebar::Enter<(Target, Option<u64>, search_panel::SearchOpen)>>,
 }
 impl Drop for Panel {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
     }
 }
 impl Panel {
@@ -138,10 +155,15 @@ impl Panel {
             input,
             generation: 0,
             visible: saved.as_ref().is_some_and(|s| s.visible),
-            width: saved.as_ref().and_then(|s|s.width).map(|n|n.clamp(160,600)),
+            width: saved
+                .as_ref()
+                .and_then(|s| s.width)
+                .map(|n| n.clamp(160, 600)),
             last_query,
+            last_case: saved.as_ref().is_some_and(|s| s.case_sensitive),
             case: saved.as_ref().is_some_and(|s| s.case_sensitive),
             scope: None,
+            last_exclusions: None,
             cancel: Default::default(),
             jump: Arc::new(()),
             turning: None,
@@ -150,6 +172,9 @@ impl Panel {
             anchor: None,
             waiting: false,
             restore_selection: saved.is_some(),
+            viewport: search_panel::ViewportRestore::new(
+                saved.as_ref().and_then(|s| s.viewport.clone()),
+            ),
             position: saved.and_then(|s| s.position),
             history: None,
             enter: None,
@@ -170,9 +195,21 @@ impl Panel {
             .as_ref()
             .and_then(|(group, token)| token.ptr_eq(&Arc::downgrade(&self.jump)).then_some(*group))
     }
+    fn viewport_snapshot(&self) -> Option<vault::SearchViewport> {
+        self.viewport.saved().or_else(|| {
+            if self.pending {
+                return None;
+            }
+            search_panel::ResultsScroll::Window(&self.groups.scroll)
+                .snapshot(self.results.as_ref()?, &|p| self.groups.closed(p))
+        })
+    }
+
     fn stop(&mut self) {
+        self.viewport = search_panel::ViewportRestore::new(self.viewport_snapshot());
         self.enter = None;
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.cancel();
+        self.cancel = Arc::default();
         self.jump = Arc::new(());
         self.pending = false;
         self.scope = None;
@@ -194,6 +231,14 @@ impl Panel {
                     .map(|(path, h)| vault::SearchPosition::new(&path, h.as_ref()))
             })
     }
+    fn navigate_to(&mut self, i: usize) {
+        self.viewport = Default::default();
+        self.enter = None;
+        self.jump = Arc::new(());
+        self.select(i);
+        self.groups.reveal(i);
+    }
+
     fn select(&mut self, i: usize) {
         self.position = None;
         self.selected = i;
@@ -209,7 +254,14 @@ impl Panel {
                 .exceptions
                 .retain(|path| rows.groups.iter().any(|g| g.path == *path));
         }
+        let old_row = self.groups.choices.get(self.selected).copied();
         self.groups.build(&rows);
+        let top = if complete {
+            let groups = &self.groups;
+            self.viewport.resolve(&rows, |p| groups.closed(p))
+        } else {
+            None
+        };
         let mut unresolved = false;
         if complete && let Some(position) = self.position.take() {
             self.anchor = position
@@ -241,7 +293,9 @@ impl Panel {
         let index = found
             .unwrap_or(self.selected)
             .min(self.len().saturating_sub(1));
-        let reveal = self.restore_selection || self.selected != index;
+        let reveal = self.restore_selection
+            || self.selected != index
+            || (self.anchor.is_some() && self.groups.choices.get(index).copied() != old_row);
         if self.anchor.is_some() || self.restore_selection {
             let closed = self
                 .item(index)
@@ -257,7 +311,12 @@ impl Panel {
         if complete {
             self.restore_selection = false;
         }
-        if reveal && self.len() > 0 {
+        if let Some(row) = top {
+            self.groups.scroll.scroll_to(ListOffset {
+                item_ix: row,
+                offset_in_item: px(0.),
+            });
+        } else if reveal && self.len() > 0 {
             self.groups.reveal(index);
         }
     }
@@ -286,13 +345,47 @@ impl Popout {
         }
         self.last_left = Some("bookmarks");
         self.marks = !self.marks;
+        if self.marks {
+            self.mark_cursor.focus.focus(w, cx);
+        } else if self.mark_cursor.focus.is_focused(w) {
+            self.close_palette(w, cx);
+        }
         cx.notify();
     }
 
-    pub(super) fn search_in_tree_folder(&mut self,query:String,case:bool,w:&mut Window,cx:&mut Context<Self>){
-        let end=query.len();
-        self.saved_search(query,case,w,cx);
-        self.search.input.update(cx,|field,cx| field.set_selected_range(end..end,cx));
+    pub(super) fn search_in_tree_folder(
+        &mut self,
+        query: String,
+        case: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let end = query.len();
+        self.saved_search(query, case, w, cx);
+        self.search
+            .input
+            .update(cx, |field, cx| field.set_selected_range(end..end, cx));
+    }
+
+    fn after_query_edit(&mut self, cx: &mut Context<Self>) {
+        self.search.enter = None;
+        self.search.menu = None;
+        self.search.suggestions = Default::default();
+        if self.search.input.read(cx).value().trim() != self.search.last_query {
+            self.start_search(0, true, cx);
+        }
+        cx.notify();
+    }
+
+    fn clear_vault_query(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.search.input.read(cx).is_composing() {
+            return;
+        }
+        self.search.input.update(cx, |field, cx| {
+            field.replace_all("", w, cx);
+            field.focus(w, cx);
+        });
+        self.after_query_edit(cx);
     }
 
     pub(super) fn saved_search(
@@ -331,13 +424,23 @@ impl Popout {
                 _ => None,
             };
             let selected = editor
-                .filter(|editor|editor.read(cx).focus_handle(cx).is_focused(w))
-                .and_then(|editor|search_panel::selected_query(&editor,false,cx).map(|s|s.query));
+                .filter(|editor| editor.read(cx).focus_handle(cx).is_focused(w))
+                .and_then(|editor| {
+                    search_panel::selected_query(&editor, false, cx).map(|s| s.query)
+                });
             let selected = selected.or_else(|| {
-                let Target::Editor(id) = Target::current(d,h)? else {return None};
+                let Target::Editor(id) = Target::current(d, h)? else {
+                    return None;
+                };
                 let reader = self.readers.get(&id)?;
-                if !reader.focus.is_focused(w) || !reader.current_for(d.window_tab(h)?,cx) {return None;}
-                self.reader_selection.query(&reader.sources,&reader.rows,&d.selection_hidden(&reader.rows))
+                if !reader.focus.is_focused(w) || !reader.current_for(d.window_tab(h)?, cx) {
+                    return None;
+                }
+                self.reader_selection.query(
+                    &reader.sources,
+                    &reader.rows,
+                    &d.selection_hidden(&reader.rows),
+                )
             });
             (d.case_sensitive, selected)
         }) else {
@@ -347,7 +450,9 @@ impl Popout {
             self.search.case = case;
         }
         self.clear_preview(w, cx);
-        let changed = selected.as_ref().is_some_and(|text| text.trim() != self.search.last_query);
+        let changed = selected
+            .as_ref()
+            .is_some_and(|text| text.trim() != self.search.last_query);
         self.search.visible = true;
         self.search.input.update(cx, |q, cx| {
             if let Some(text) = selected
@@ -408,10 +513,36 @@ impl Popout {
     fn start_search(&mut self, page: usize, reset: bool, cx: &mut Context<Self>) {
         self.load_result_page(page, reset, true, cx);
     }
+    fn accepts_search_page(&self, token: &Arc<vault::PanelQuery>, cx: &App) -> bool {
+        let s = &self.search;
+        s.visible
+            && Arc::ptr_eq(token, &s.cancel)
+            && !token.cancelled()
+            && self.desk.upgrade().is_some_and(|parent| {
+                let d = parent.read(cx);
+                d.workspace.search_enabled && s.scope.as_ref().is_some_and(|scope| scope.current(d))
+            })
+    }
+
     fn load_result_page(&mut self, page: usize, reset: bool, follow: bool, cx: &mut Context<Self>) {
+        let Some(parent) = self.desk.upgrade() else {
+            return;
+        };
+        let rules = &parent.read(cx).workspace.search.excluded;
+        let changed = self
+            .search
+            .last_exclusions
+            .as_ref()
+            .is_some_and(|old| old != rules);
+        self.search.last_exclusions = Some(rules.clone());
+        let page = if changed { 0 } else { page };
+        let reset = reset || changed;
         self.search.stop();
         self.search.generation += 1;
         self.search.page = page;
+        if reset || self.search.input.read(cx).value().trim() != self.search.last_query {
+            self.search.viewport = Default::default();
+        }
         if reset {
             self.search.position = None;
             self.search.anchor = None;
@@ -423,7 +554,8 @@ impl Popout {
         cx.notify();
         let term = self.search.input.read(cx).value().trim().to_owned();
         // Programmatic tag changes can emit Change after this search has started.
-        if term != self.search.last_query {
+        if term != self.search.last_query || self.search.case != self.search.last_case {
+            self.search.last_case = self.search.case;
             self.search.history = self
                 .desk
                 .read_with(cx, |d, _| history::Pending::new(d, &term))
@@ -448,15 +580,16 @@ impl Popout {
             self.search.groups.collapsed = settings.collapsed;
             self.search.groups.exceptions.clear();
         }
+        let cancel = self.search.cancel.clone();
         self.search.scope = Some(Scope {
+            query: Arc::downgrade(&cancel),
             vault: Arc::downgrade(&v),
             settings: settings.clone(),
             epoch,
         });
         let case = self.search.case;
         let position = self.search.position();
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.search.cancel = cancel.clone();
+        let viewport = self.search.viewport.saved();
         self.search.pending = true;
         let (tx, rx) = async_channel::bounded(2);
         let delay = cx
@@ -464,37 +597,44 @@ impl Popout {
             .timer(std::time::Duration::from_millis(130));
         let task = cx.background_executor().spawn(async move {
             delay.await;
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.cancelled() {
                 return None;
             }
-            let result = index.find_request(
+            let result = index.find_panel(
                 &v,
                 vault::SearchRequest::panel(&term, page, case, &settings)
-                    .with_position(position.as_ref()),
-                || cancel.load(Ordering::Relaxed),
+                    .with_position(position.as_ref())
+                    .with_viewport(viewport.as_ref()),
+                &cancel,
                 |r| {
-                    if !cancel.load(Ordering::Relaxed) {
+                    if !cancel.cancelled() {
                         let _ = tx.try_send(r.clone());
                     }
                 },
             );
-            (!cancel.load(Ordering::Relaxed)).then_some(result)
+            (!cancel.cancelled()).then_some(result)
         });
         let token = self.search.cancel.clone();
         cx.spawn(async move |this, cx| {
             while let Ok(rows) = rx.recv().await {
-                if token.load(Ordering::Relaxed) {
+                if token.cancelled() {
                     return;
                 }
                 let _ = this.update(cx, |p, cx| {
+                    if !p.accepts_search_page(&token, cx) {
+                        return;
+                    }
                     p.search.install(rows, false);
                     cx.notify();
                 });
             }
             if let Some(rows) = task.await
-                && !token.load(Ordering::Relaxed)
+                && !token.cancelled()
             {
                 let _ = this.update(cx, |p, cx| {
+                    if !p.accepts_search_page(&token, cx) {
+                        return;
+                    }
                     if rows.error.is_none() {
                         // At most one page correction, even if the vault changes mid-search.
                         let destination = if follow
@@ -503,7 +643,8 @@ impl Popout {
                             p.search.position().and_then(|pos| pos.page(&rows))
                         } else {
                             None
-                        };
+                        }
+                        .or_else(|| p.search.viewport.saved()?.position.page(&rows));
                         let last = rows.files.saturating_sub(1) / PAGE * PAGE;
                         let next = destination.unwrap_or(page.min(last));
                         if next != page && follow {
@@ -550,12 +691,19 @@ impl Popout {
         }
         let key = e.keystroke.key.as_str();
         let ctrl = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
+        if crate::field_history::field_history_key(&self.search.input, e, w, cx) {
+            self.after_query_edit(cx);
+            return true;
+        }
         if self.search.menu.is_some() || e.keystroke.modifiers.alt {
             use search_panel::MenuKey;
             let s = &self.search;
             let term = s.input.read(cx).value();
-            let complete = !s.pending && term.trim() == s.last_query && s.results.as_ref()
-                .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
+            let complete = !s.pending
+                && term.trim() == s.last_query
+                && s.results
+                    .as_ref()
+                    .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
             if let Ok(Some(key)) = self.desk.read_with(cx, |d, _| {
                 d.search_menu_key(e, &term, s.case, s.menu, complete, &s.menu_cursor)
             }) {
@@ -571,13 +719,14 @@ impl Popout {
                 return true;
             }
         }
-        if self.search.menu.is_none() && self.search.input.read(cx).value().trim().is_empty()
-            && let Ok(rows) = self.desk.read_with(cx, |d,_|d.search_suggestion_rows())
-            && let Some(pick) = self.search.suggestions.key(e,&rows)
+        if self.search.menu.is_none()
+            && self.search.input.read(cx).value().trim().is_empty()
+            && let Ok(rows) = self.desk.read_with(cx, |d, _| d.search_suggestion_rows())
+            && let Some(pick) = self.search.suggestions.key(e, &rows)
         {
             w.prevent_default();
             cx.stop_propagation();
-            self.pick_search_suggestion(pick,w,cx);
+            self.pick_search_suggestion(pick, w, cx);
             return true;
         }
         let n = self.search.len();
@@ -594,13 +743,22 @@ impl Popout {
                     if let Some((target, serial)) = self.search_target(w.window_handle(), cx) {
                         self.search.enter = Some(sidebar::Enter::new(
                             &self.search.input,
-                            (target, serial, search_panel::SearchOpen::from_modifiers(e.keystroke.modifiers)),
+                            (
+                                target,
+                                serial,
+                                search_panel::SearchOpen::from_modifiers(e.keystroke.modifiers),
+                            ),
                             w,
                             cx,
                         ));
                     }
                 } else {
-                    self.activate_result(self.search.selected, search_panel::SearchOpen::from_modifiers(e.keystroke.modifiers), w, cx);
+                    self.activate_result(
+                        self.search.selected,
+                        search_panel::SearchOpen::from_modifiers(e.keystroke.modifiers),
+                        w,
+                        cx,
+                    );
                 }
             }
             "pageup" | "pagedown" if ctrl && e.keystroke.modifiers.shift => {
@@ -618,17 +776,19 @@ impl Popout {
             }
             "pageup" | "pagedown" if ctrl => self.search_page_by(key == "pagedown", cx),
             "up" | "down" | "pageup" | "pagedown" if n > 0 => {
-                let by = if key.starts_with("page") { 8 } else { 1 };
-                let i = if key.ends_with("up") {
-                    self.search.selected.min(n - 1).saturating_sub(by)
-                } else {
-                    (self.search.selected + by).min(n - 1)
-                };
-                self.search.enter = None;
-                self.search.jump = Arc::new(());
-                self.search.select(i);
-                self.search.groups.reveal(i);
-                cx.notify();
+                let panel = &self.search;
+                if panel.input.read(cx).value().trim() != panel.last_query {
+                    self.start_search(0, true, cx);
+                } else if let Some(results) = &panel.results {
+                    let nav =
+                        search_panel::Navigation::new(results, Some(panel.selected), |path| {
+                            panel.groups.closed(path)
+                        });
+                    if let Some(i) = nav.keyboard(key, ctrl, e.keystroke.modifiers.shift) {
+                        self.search.navigate_to(i);
+                        cx.notify();
+                    }
+                }
             }
             _ if ctrl => {
                 let Some(chord) = hotkeys::chord(&e.keystroke) else {
@@ -647,6 +807,7 @@ impl Popout {
                     | Cmd::Bookmarks
                     | Cmd::RandomNote
                     | Cmd::Today
+                    | Cmd::DailyDate
                     | Cmd::Nearby(_)
                     | Cmd::UniqueNote
                     | Cmd::Cycle(_)
@@ -745,7 +906,7 @@ impl Popout {
                 .as_ref()
                 .filter(|_| d.v.contains_note(&path))
                 .map(|hit| WindowHit::start(d, path.clone(), hit.clone(), cx));
-            let group = matches!(opening, search_panel::SearchOpen::Split { .. })
+            let group = matches!(opening, search_panel::SearchOpen::Place(_))
                 .then(|| Arc::downgrade(&d.main_links[0].group));
             Some((target, serial, task, group))
         }) else {
@@ -809,7 +970,10 @@ struct Jump {
 impl Jump {
     fn current(&self, this: &WeakEntity<Popout>, d: &Desk, cx: &mut App) -> bool {
         let h = self.h;
-        if self.group.as_ref().is_some_and(|group| !group.ptr_eq(&Arc::downgrade(&d.main_links[0].group)))
+        if self
+            .group
+            .as_ref()
+            .is_some_and(|group| !group.ptr_eq(&Arc::downgrade(&d.main_links[0].group)))
             || !d.has_window(h)
             || !d.workspace.search_enabled
             || d.jump_busy(cx)
@@ -854,18 +1018,46 @@ impl Jump {
             opening,
             ..
         } = self;
-        if let search_panel::SearchOpen::Split { down } = opening && d.v.contains_note(&path) {
+        if d.place_file_result(
+            &path,
+            hit.as_ref(),
+            opening,
+            crate::search_navigation::ResultOrigin::Search(None, Arc::downgrade(&self.token)),
+            main,
+            cx,
+        ) {
+            return Ok(());
+        }
+        if let search_panel::SearchOpen::Place(place) = opening
+            && d.v.contains_note(&path)
+        {
             if hit.is_some() && checked.is_none() {
                 return Err("Результат поиска изменился".into());
             }
-            d.split_search_result(&path, down, checked, main, cx)?;
-            main.activate_window();
+            d.place_search_result(&path, place, checked, main, cx)?;
+            if opening != search_panel::SearchOpen::WINDOW {
+                main.activate_window();
+            }
             return Ok(());
         }
-        open_result(d, h, path, hit, checked, opening != search_panel::SearchOpen::Current, true, main, cx)
+        open_result(
+            d,
+            h,
+            path,
+            hit,
+            checked,
+            opening != search_panel::SearchOpen::Current,
+            true,
+            main,
+            cx,
+        )
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GPUI window and entity contexts are passed separately from view state"
+)]
 pub(crate) fn open_result(
     d: &mut Desk,
     h: AnyWindowHandle,
@@ -1016,13 +1208,19 @@ impl Popout {
         let accent = d.accent();
         let r = panel.results.as_ref();
         let info = if let Some(error) = r.and_then(|r| r.error) {
-            error.to_string()
+            search_panel::query_message(error, lang).to_owned()
         } else if let Some(r) = r {
             format!(
                 "{}{} {} · {} {}",
-                if panel.pending { lang.text("Поиск…  ", "Searching…  ") } else { "" },
-                lang.text("Совпадений", "Matches"), r.total,
-                lang.text("Файлов", "Files"), r.files
+                if panel.pending {
+                    lang.text("Поиск…  ", "Searching…  ")
+                } else {
+                    ""
+                },
+                lang.text("Совпадений", "Matches"),
+                r.total,
+                lang.text("Файлов", "Files"),
+                r.files
             )
         } else if panel.pending {
             lang.text("Поиск…", "Searching…").into()
@@ -1056,26 +1254,70 @@ impl Popout {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(div().flex_1().text_color(accent).child(lang.text("ПОИСК", "SEARCH")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(accent)
+                            .child(lang.text("ПОИСК", "SEARCH")),
+                    )
                     .child(
                         button("search-close", "×")
                             .aria_label(lang.text("Закрыть поиск", "Close search"))
                             .on_click(cx.listener(|p, _, w, cx| p.hide_search(w, cx))),
                     ),
             )
-            .child(Input::new(&panel.input))
+            .child(d.vault_search_input(&panel.input, cx, |button| {
+                button.on_click(cx.listener(|p, _, w, cx| {
+                    cx.stop_propagation();
+                    p.clear_vault_query(w, cx);
+                }))
+            }))
             .child(self.search_options(d, cx))
-            .child(div().flex().items_center().gap_1()
-                .child(div().min_w_0().flex_1().py_1().child(info))
-                .when(!panel.pending && r.is_some_and(|r|r.files > 0 && r.files == r.paths.len()), |b| {
-                    b.child(d.search_copy_button(panel.menu == Some(search_panel::Menu::Copy))
-                        .on_click(cx.listener(|p,_,w,cx| {
-                            if !p.search.input.read(cx).is_composing() {
-                                p.search.input.update(cx, |q,cx|q.focus(w,cx));
-                                p.option(search_panel::Action::Toggle(search_panel::Menu::Copy),w,cx);
-                            }
-                        })))
-                }));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .py_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(info)
+                            .when_some(
+                                r.filter(|_| !panel.pending && !panel.waiting)
+                                    .and_then(|rows| {
+                                        search_panel::error_link(&panel.input, rows, lang, cx)
+                                    }),
+                                |d, link| d.child(link.text_color(accent)),
+                            ),
+                    )
+                    .children(self.search_canvas_targets(d, cx))
+                    .when(
+                        !panel.pending
+                            && r.is_some_and(|r| r.files > 0 && r.files == r.paths.len()),
+                        |b| {
+                            b.child(
+                                d.search_copy_button(panel.menu == Some(search_panel::Menu::Copy))
+                                    .on_click(cx.listener(|p, _, w, cx| {
+                                        if !p.search.input.read(cx).is_composing() {
+                                            p.search.input.update(cx, |q, cx| q.focus(w, cx));
+                                            p.option(
+                                                search_panel::Action::Toggle(
+                                                    search_panel::Menu::Copy,
+                                                ),
+                                                w,
+                                                cx,
+                                            );
+                                        }
+                                    })),
+                            )
+                        },
+                    ),
+            );
         if panel.input.read(cx).value().trim().is_empty() && panel.menu.is_none() {
             body = body.child(self.search_suggestions(d, cx));
         }
@@ -1093,23 +1335,20 @@ impl Popout {
         if let Some(message) = &panel.message {
             body = body.child(div().text_color(accent).child(message.clone()));
         }
-        let marker = if d.appearance.light {
-            rgb(0xe4c6ff)
-        } else {
-            rgb(0x684980)
-        };
+        let style = search_panel::Style::resolve(&d.appearance);
         if n > 0 {
             body = body.child(
                 list(
                     panel.groups.scroll.clone(),
                     cx.processor(move |p, i: usize, _, cx| {
-                        p.result_row(lang, i, hover, accent, marker, cx)
+                        p.result_row(lang, i, hover, accent, style, cx)
                     }),
                 )
                 .flex_1()
                 .min_h_0()
                 .w_full(),
             );
+            body = panel.viewport.window(body, &panel.groups.scroll);
         }
         if panel.page > 0 || r.is_some_and(|r| r.files > PAGE) {
             body = body.child(
@@ -1122,7 +1361,11 @@ impl Popout {
                             .aria_label(lang.text("Назад", "Previous"))
                             .on_click(cx.listener(|p, _, _, cx| p.search_page_by(false, cx))),
                     )
-                    .child(format!("{} {}", lang.text("Страница", "Page"), panel.page / PAGE + 1))
+                    .child(format!(
+                        "{} {}",
+                        lang.text("Страница", "Page"),
+                        panel.page / PAGE + 1
+                    ))
                     .child(
                         button("search-next", "→")
                             .aria_label(lang.text("Далее", "Next"))
@@ -1130,7 +1373,10 @@ impl Popout {
                     ),
             );
         }
-        Some(body)
+        Some(
+            body.capture_any_mouse_up(tabs::search_outside)
+                .on_mouse_up_out(MouseButton::Left, tabs::search_outside),
+        )
     }
 }
 
@@ -1139,6 +1385,7 @@ impl Desk {
         &self,
         name: &str,
         toggle: bool,
+        exact: bool,
         stamp: Arc<()>,
         w: &Window,
         cx: &mut Context<Self>,
@@ -1157,7 +1404,7 @@ impl Desk {
                 let Ok(view) = Root::read(w, cx).view().clone().downcast::<Popout>() else {
                     return;
                 };
-                view.update(cx, |p, cx| p.search_tag(&name, toggle, w, cx));
+                view.update(cx, |p, cx| p.try_panel_tag(&name, toggle, exact, w, cx));
             });
         });
     }
@@ -1172,6 +1419,17 @@ impl Popout {
     ) {
         self.try_search_tag(name, toggle, w, cx);
     }
+    pub(super) fn try_panel_tag(
+        &mut self,
+        name: &str,
+        toggle: bool,
+        exact: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let term = crate::tags::tag_query(&self.search.input.read(cx).value(), name, toggle, exact);
+        self.try_property_or_tag_search(name, toggle, Some(term), w, cx)
+    }
     pub(super) fn try_search_tag(
         &mut self,
         name: &str,
@@ -1179,9 +1437,16 @@ impl Popout {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.try_property_or_tag_search(name,toggle,None,w,cx)
+        self.try_property_or_tag_search(name, toggle, None, w, cx)
     }
-    pub(super) fn try_property_or_tag_search(&mut self,name:&str,toggle:bool,property_query:Option<String>,w:&mut Window,cx:&mut Context<Self>)->bool{
+    pub(super) fn try_property_or_tag_search(
+        &mut self,
+        name: &str,
+        toggle: bool,
+        property_query: Option<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let h = w.window_handle();
         if self.search.input.read(cx).is_composing()
             || self.blank.input.read(cx).is_composing()
@@ -1217,8 +1482,10 @@ impl Popout {
             self.format_error = None;
         }
         let raw = self.search.input.read(cx).value();
-        let term = if let Some(query)=property_query{query}else{
-            crate::tags::tag_query(&raw, name, toggle)
+        let term = if let Some(query) = property_query {
+            query
+        } else {
+            crate::tags::tag_query(&raw, name, toggle, false)
         };
         if !self.search.visible && raw.is_empty() {
             self.search.case = case;
@@ -1283,11 +1550,11 @@ impl Popout {
             .map_err(|_| "Workspace closed")??;
         match reply {
             TagResult::Reply(value) => Ok(value),
-            TagResult::Search(tag, toggle) => {
-                if !self.try_search_tag(&tag, toggle, w, cx) {
+            TagResult::Search(tag, toggle, exact) => {
+                if !self.try_panel_tag(&tag, toggle, exact, w, cx) {
                     return Err("Window search unavailable");
                 }
-                Ok(serde_json::json!({"dispatched":true,"tag":tag}))
+                Ok(serde_json::json!({"dispatched":true,"tag":tag,"exact":exact}))
             }
         }
     }
@@ -1295,7 +1562,11 @@ impl Popout {
 
 impl Desk {
     pub(crate) fn validate_catalog_slot(
-        &self, i: usize, source: Option<EntityId>, w: &Window, cx: &App,
+        &self,
+        i: usize,
+        source: Option<EntityId>,
+        w: &Window,
+        cx: &App,
     ) -> Result<(), &'static str> {
         if self.mcp_dialog_open() || !selected_link_editor(self, w, cx, i) {
             return Err("Focus the requested tab and finish input first");
@@ -1305,7 +1576,8 @@ impl Desk {
             return Err("Tab changed. Refresh desktop_views");
         }
         if let Some(link) = link {
-            self.linked_input(&link, cx).map_err(|_| "Finish linked input first")?;
+            self.linked_input(&link, cx)
+                .map_err(|_| "Finish linked input first")?;
         }
         Ok(())
     }

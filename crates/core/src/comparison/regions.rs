@@ -78,7 +78,7 @@ pub fn change_regions(before: &str, after: &str) -> Vec<ChangeRegion> {
             right += lines;
             continue;
         }
-        let region = current.get_or_insert_with(|| ChangeRegion {
+        let region = current.get_or_insert(ChangeRegion {
             before: a..a,
             after: b..b,
             before_line: left,

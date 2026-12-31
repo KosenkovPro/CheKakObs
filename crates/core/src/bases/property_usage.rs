@@ -22,7 +22,7 @@ impl Check<'_> {
     fn property(&self, raw: &str) -> bool {
         let name = raw.strip_prefix("this.").unwrap_or(raw);
         if name.starts_with("file.") || name.starts_with("formula.") {
-            return name == "file.tags" && self.touches_tags();
+            return name == "file.properties" || (name == "file.tags" && self.touches_tags());
         }
         self.keys.contains(
             &name
@@ -40,13 +40,23 @@ impl Check<'_> {
             Expr::Call(op, args) => {
                 let mut hit = false;
                 match op.as_str() {
-                    "file.hasProperty" | "this.file.hasProperty" => match args.as_slice() {
-                        [Expr::Const(Value::String(s))] => {
-                            hit = self.keys.contains(&s.to_lowercase().as_str())
+                    "file.hasProperty" | "this.file.hasProperty" | "hasProperty" => {
+                        match args.last() {
+                            Some(Expr::Const(Value::String(s))) => {
+                                hit = self.keys.contains(&s.to_lowercase().as_str())
+                            }
+                            _ => self.incomplete = true,
                         }
+                    }
+                    "file.hasTag" | "this.file.hasTag" | "hasTag" => hit = self.touches_tags(),
+                    "field" | "index" => match args.last() {
+                        Some(Expr::Const(Value::String(s))) if s == "properties" => hit = true,
+                        Some(Expr::Const(Value::String(s))) if s == "tags" => {
+                            hit = self.touches_tags()
+                        }
+                        Some(Expr::Const(_)) => {}
                         _ => self.incomplete = true,
                     },
-                    "file.hasTag" | "this.file.hasTag" => hit = self.touches_tags(),
                     _ => {}
                 }
                 for arg in args {

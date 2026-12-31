@@ -345,3 +345,18 @@ fn task_and_property_pages_and_live_links() {
         );
     }
 }
+
+#[test]
+fn search_relevance_and_utf8_limit() {
+    let mut c = Client::start();
+    let long = "я".repeat(600);
+    fs::write(c.root.join("А.md"), format!("Река {long}")).unwrap();
+    fs::write(c.root.join("Река.md"), "Река").unwrap();
+    let ranked = c.data("search_notes", json!({"query":"Река"}));
+    assert_eq!(ranked["groups"][0]["path"], "Река.md");
+    let named = c.data("search_notes", json!({"query":"Река","order":"Name"}));
+    assert_eq!(named["groups"][0]["path"], "А.md");
+    assert_eq!(c.data("search_notes", json!({"query":long}))["files"], 1);
+    let error = c.call("search_notes", json!({"query":"я".repeat(2049)}));
+    assert_eq!(error["isError"], true);
+}

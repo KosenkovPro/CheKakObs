@@ -20,6 +20,10 @@ fn binding(path: &str, revision: &str, query: &str) -> String {
     crate::mcp_session::digest_hex(&format!("outgoing/v1\0{path}\0{revision}\0{query}"))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep cursor position, filter and navigation scope explicit"
+)]
 pub(crate) fn snapshot(
     path: &str,
     revision: &str,
@@ -64,9 +68,9 @@ pub(crate) fn restore(
 ) -> Option<Step> {
     if !saved.valid()
         || saved.binding != binding(path, revision, query)
-        || saved.limit % super::PAGE != 0
+        || !saved.limit.is_multiple_of(super::PAGE)
         || (paged && saved.limit != super::PAGE)
-        || saved.start % super::PAGE != 0
+        || !saved.start.is_multiple_of(super::PAGE)
     {
         return None;
     }
@@ -194,6 +198,10 @@ impl Cursor {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep cursor position, filter and navigation scope explicit"
+    )]
     pub fn step(
         &self,
         rows: &[vault::Outgoing],
@@ -209,6 +217,10 @@ impl Cursor {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep cursor position, filter and navigation scope explicit"
+    )]
     pub(crate) fn tree_step(
         &self,
         indices: &[usize],
@@ -317,6 +329,10 @@ impl Cursor {
 }
 
 impl Cursor {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep cursor position, filter and navigation scope explicit"
+    )]
     pub(crate) fn group_step(
         &self,
         total: usize,
@@ -408,7 +424,7 @@ impl Cursor {
         };
         let expanded = occ
             .map(|j| (id, j / EXCERPTS * EXCERPTS))
-            .or_else(|| if next_start == start { expanded } else { None });
+            .or(if next_start == start { expanded } else { None });
         Some(Step {
             start: next_start,
             expanded,

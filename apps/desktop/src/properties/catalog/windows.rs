@@ -50,6 +50,7 @@ impl Desk {
         if !r.catalog.active || !r.shows(RightTab::Properties) || !self.workspace.properties {
             if r.catalog.data.is_some() {
                 r.catalog.invalidate();
+                r.catalog.parked = r.catalog.snapshot_position();
                 r.catalog.data = None;
                 r.catalog.shared_epoch = 0;
                 r.catalog.indices.clear();
@@ -63,7 +64,11 @@ impl Desk {
         if p.input.is_none() {
             let input = cx.new(|cx| {
                 InputState::new(w, cx)
-                    .placeholder(self.appearance.language.text("Найти свойство в хранилище", "Find property in vault"))
+                    .placeholder(
+                        self.appearance
+                            .language
+                            .text("Найти свойство в хранилище", "Find property in vault"),
+                    )
                     .default_value(std::mem::take(&mut p.initial_query))
             });
             cx.subscribe(

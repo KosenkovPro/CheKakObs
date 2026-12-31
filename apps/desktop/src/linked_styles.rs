@@ -16,7 +16,12 @@ impl Index {
         ropes_are_instances(editor.text(), &snapshot.source).then_some(snapshot.projected)
     }
 
-    pub(crate) fn linked_source(&self, writer: &Entity<EditorState>, light: bool, em: u8) -> LinkedSource {
+    pub(crate) fn linked_source(
+        &self,
+        writer: &Entity<EditorState>,
+        light: bool,
+        em: u8,
+    ) -> LinkedSource {
         LinkedSource {
             writer: writer.downgrade(),
             model: Rc::downgrade(&self.0),
@@ -53,7 +58,12 @@ impl LinkedForm {
     }
 }
 
+#[path = "linked_fold_pointer.rs"]
+mod fold_pointer;
+
 struct Cache {
+    pressed: Option<fold_pointer::Press>,
+    hovered_list: Option<usize>,
     yaml: Rc<std::cell::Cell<Option<usize>>>,
     initial: bool,
     // Preserve an explicit source/preview choice across asynchronous reparses.
@@ -61,6 +71,8 @@ struct Cache {
     hidden: bool,
     source: LinkedSource,
     layer: TextDecorationCollection,
+    brackets: BracketLayer,
+    matches: MatchLayer,
     media: Rc<live_media::Media>,
     aligned: RefCell<live_table::Layout>,
     visuals_changed: bool,
@@ -72,6 +84,7 @@ struct Cache {
 }
 
 struct Rendered {
+    hovered_list: Option<usize>,
     model: std::sync::Weak<Vec<vault::EditorCode>>,
     mirror: Rope,
     window: Range<usize>,
@@ -102,8 +115,12 @@ impl LinkedStyles {
             state.create_decorations_collection(vec![], cx)
         });
         let cache = Rc::new(RefCell::new(Cache {
+            pressed: None,
+            hovered_list: None,
             source,
             layer,
+            brackets: BracketLayer::new(editor, cx),
+            matches: MatchLayer::new(editor, cx),
             yaml,
             initial: true,
             yaml_choice: None,
@@ -119,6 +136,16 @@ impl LinkedStyles {
         }));
         let weak = Rc::downgrade(&cache);
         editor.update(cx, |field, cx| {
+            let selection_cache = weak.clone();
+            field.set_selection_fragments(move |text, selected, visible| {
+                let cache = selection_cache.upgrade()?;
+                let cache = cache.try_borrow().ok()?;
+                let view = cache
+                    .last
+                    .as_ref()
+                    .filter(|v| v.active.is_some() && ropes_are_instances(text, &v.mirror))?;
+                grips::highlight(text, &view.tables, &selected, visible)
+            });
             field.set_spacer_provider(Some(cache.borrow().media.clone()), cx);
             let refresh = cx.weak_entity();
             let scheduled = Rc::new(std::cell::Cell::new(false));
@@ -134,10 +161,17 @@ impl LinkedStyles {
                     {
                         let blocks = cache.media.blocks.borrow();
                         if let Ok(i) = blocks.binary_search_by_key(&start, |b| b.header.start) {
-                            projection::project(&[(blocks[i].header.clone(), Some(' '))], &[], None, start, line, w);
+                            projection::project_block(&blocks[i].header, &rendered.parts, line, w);
                         } else {
-                            projection::project_lists(&rendered.parts, &cache.media.inline.borrow(), &cache.media.markers.borrow(),
-                                rendered.label.as_deref(), start, line, w);
+                            projection::project_lists(
+                                &rendered.parts,
+                                &cache.media.inline.borrow(),
+                                &cache.media.markers.borrow(),
+                                rendered.label.as_deref(),
+                                start,
+                                line,
+                                w,
+                            );
                         }
                         let mut redraw = start < text.len() && !rendered.window.contains(&start);
                         if !rendered.tables.is_empty()
@@ -168,6 +202,7 @@ impl LinkedStyles {
         });
         let handle = cache.clone();
         let scroll = cx.observe(editor, move |editor, cx| {
+            editor.update(cx, |state, _| state.record_selection_step());
             handle.borrow_mut().refresh(&editor, cx);
         });
         Self {
@@ -184,21 +219,40 @@ impl LinkedStyles {
         let cache = self.cache.borrow();
         let view = cache.last.as_ref()?;
         let active = view.active.as_ref()?;
-        if field.is_composing() || !ropes_are_instances(field.text(), &view.mirror) { return None; }
+        if field.is_composing() || !ropes_are_instances(field.text(), &view.mirror) {
+            return None;
+        }
         let hit = field.hit_test(position)?;
-        let gpui_component::input::InputHitArea::Text { offset, .. } = hit.area else { return None };
-        if hit.spacer { return None; }
+        let gpui_component::input::InputHitArea::Text { offset, .. } = hit.area else {
+            return None;
+        };
+        if hit.spacer {
+            return None;
+        }
         let start = view.parts.partition_point(|(r, _)| r.end < offset);
-        view.parts[start..].iter().take_while(|(r, _)| r.start <= offset)
-            .find(|(r, glyph)| *glyph == Some('▶') && r.len() == 1
-                && !active.iter().any(|a| a.contains(&r.start))
-                && field.range_to_bounds(r).is_some_and(|b| b.contains(&position)))
+        view.parts[start..]
+            .iter()
+            .take_while(|(r, _)| r.start <= offset)
+            .find(|(r, glyph)| {
+                *glyph == Some('▶')
+                    && r.len() == 1
+                    && !active.iter().any(|a| a.contains(&r.start))
+                    && field
+                        .range_to_bounds(r)
+                        .is_some_and(|b| b.contains(&position))
+            })
             .map(|(r, _)| r.start)
     }
 
     pub(crate) fn marker_at(&self, state: &EditorState, ev: &MouseDownEvent) -> Option<Hit> {
-        if ev.button != MouseButton::Left || ev.click_count != 1 || ev.modifiers.alt
-            || ev.modifiers.shift || state.is_composing() { return None; }
+        if ev.button != MouseButton::Left
+            || ev.click_count != 1
+            || ev.modifiers.alt
+            || ev.modifiers.shift
+            || state.is_composing()
+        {
+            return None;
+        }
         self.inline_at(state, ev.position, |style, start, view| {
             inline_marker_hit(style, start, view.active.as_ref()?, true, ev.modifiers)
         })
@@ -211,25 +265,49 @@ impl LinkedStyles {
         })
     }
 
-    fn inline_at<T>(&self, state: &EditorState, position: Point<Pixels>,
-        resolve: impl Fn(&LiveStyle, usize, &Rendered) -> Option<T>) -> Option<T> {
+    fn inline_at<T>(
+        &self,
+        state: &EditorState,
+        position: Point<Pixels>,
+        resolve: impl Fn(&LiveStyle, usize, &Rendered) -> Option<T>,
+    ) -> Option<T> {
         use gpui_component::input::InputHitArea;
         let cache = self.cache.borrow();
         let view = cache.last.as_ref()?;
-        if !ropes_are_instances(state.text(), &view.mirror) { return None; }
+        if !ropes_are_instances(state.text(), &view.mirror) {
+            return None;
+        }
         let hit = state.hit_test(position)?;
-        let InputHitArea::Text { offset, .. } = hit.area else { return None };
-        if hit.spacer || offset > view.mirror.len() ||
-            hit.row? != view.mirror.byte_to_line_idx(offset, LineType::LF) { return None; }
+        let InputHitArea::Text { offset, .. } = hit.area else {
+            return None;
+        };
+        if hit.spacer
+            || offset > view.mirror.len()
+            || hit.row? != view.mirror.byte_to_line_idx(offset, LineType::LF)
+        {
+            return None;
+        }
         let owner = cache.source.model.upgrade()?;
         let model = owner.borrow();
         let s = model.as_ref()?;
-        if view.active.is_some() && !s.projected || !view.model.ptr_eq(&Arc::downgrade(&s.code)) { return None; }
-        let line = view.mirror.line_to_byte_idx(hit.row?,LineType::LF);
-        let end = s.spans.partition_point(|(range,_)| range.start <= offset);
-        for (r,style) in s.spans[..end].iter().rev().take_while(|(r,_)|r.start>=line) {
-            if offset > r.end || ((offset == r.start || offset == r.end)
-                && !state.range_to_bounds(r).is_some_and(|b|b.contains(&position))) { continue; }
+        if view.active.is_some() && !s.projected || !view.model.ptr_eq(&Arc::downgrade(&s.code)) {
+            return None;
+        }
+        let line = view.mirror.line_to_byte_idx(hit.row?, LineType::LF);
+        let end = s.spans.partition_point(|(range, _)| range.start <= offset);
+        for (r, style) in s.spans[..end]
+            .iter()
+            .rev()
+            .take_while(|(r, _)| r.start >= line)
+        {
+            if offset > r.end
+                || ((offset == r.start || offset == r.end)
+                    && !state
+                        .range_to_bounds(r)
+                        .is_some_and(|b| b.contains(&position)))
+            {
+                continue;
+            }
             if let Some(action) = resolve(style, r.start, view) {
                 return Some(action);
             }
@@ -238,15 +316,22 @@ impl LinkedStyles {
     }
 
     pub(crate) fn task_at(&self, state: &EditorState, position: Point<Pixels>) -> Option<usize> {
-        if self.preview(state) != Some(true) || state.is_composing() { return None; }
+        if self.preview(state) != Some(true) || state.is_composing() {
+            return None;
+        }
         let hit = state.hit_test(position)?;
-        if hit.spacer || !matches!(hit.area, gpui_component::input::InputHitArea::Text { .. }) { return None; }
+        if hit.spacer || !matches!(hit.area, gpui_component::input::InputHitArea::Text { .. }) {
+            return None;
+        }
         let row = hit.row?;
         let cache = self.cache.borrow();
         let tasks = cache.media.tasks.borrow();
         let task = &tasks[tasks.binary_search_by_key(&row, |t| t.row).ok()?];
         let range = task.marker..task.marker + 3;
-        state.range_to_bounds(&range)?.contains(&position).then_some(task.marker+1)
+        state
+            .range_to_bounds(&range)?
+            .contains(&position)
+            .then_some(task.marker + 1)
     }
 
     pub(crate) fn media(&self) -> Rc<live_media::Media> {
@@ -282,9 +367,18 @@ impl LinkedStyles {
         (field.selections().len() == 1 && bounds().is_some()).then_some(selected)
     }
 
-    pub(crate) fn table_keys(&self, editor: WeakEntity<EditorState>, owner: WeakEntity<Desk>) -> Div {
+    pub(crate) fn table_keys(
+        &self,
+        editor: WeakEntity<EditorState>,
+        owner: WeakEntity<Desk>,
+    ) -> Div {
         use gpui_component::input::{IndentInline, OutdentInline};
         let weak = Rc::downgrade(&self.cache);
+        let arrow_editor = editor.clone();
+        let arrow_cache = weak.clone();
+        let enter_cache = weak.clone();
+        let enter_editor = editor.clone();
+        let enter_owner = owner.clone();
         let step = move |back: bool, w: &mut Window, cx: &mut App| {
             let Some(editor) = editor.upgrade() else {
                 return;
@@ -306,17 +400,35 @@ impl LinkedStyles {
                 }) else {
                     return;
                 };
-                live_table::next(state.text(), &view.tables, state.selected_range(), back)
+                live_table::editor_next(state, &view.tables, &cache.media, back)
             };
             if let Some(step) = target {
                 match step {
-                    live_table::Step::Select(range) => editor.update(cx, |field, cx| field.set_selected_range(range, cx)),
-                    live_table::Step::Append => {
-                        let edit = vault::edit_table(&state.value(), &state.selections(), vault::TableAction::AppendRow);
-                        let _ = owner.update(cx, |d,cx| {
-                            match edit {
-                                Ok(edit) => { d.queue_link_table(cx.weak_entity(), &editor,edit,None,w,cx); }
-                                Err(e) => { d.status=e; cx.notify(); }
+                    live_table::Step::Select(range) => {
+                        let media = cache.borrow().media.clone();
+                        live_table::select_target(&editor, (range, false, false), &media, w, cx);
+                    }
+                    live_table::Step::Append(span) => {
+                        let edit = vault::edit_table(
+                            &state.value(),
+                            &[(span, false)],
+                            vault::TableAction::AppendRow,
+                        );
+                        let _ = owner.update(cx, |d, cx| match edit {
+                            Ok(edit) => {
+                                d.queue_link_table(
+                                    cx.weak_entity(),
+                                    &editor,
+                                    edit,
+                                    None,
+                                    None,
+                                    w,
+                                    cx,
+                                );
+                            }
+                            Err(e) => {
+                                d.status = e;
+                                cx.notify();
                             }
                         });
                     }
@@ -327,6 +439,116 @@ impl LinkedStyles {
         };
         let reverse = step.clone();
         div()
+            .capture_key_down(move |ev, w, cx| {
+                let Some(key) = live_table::cell_key(ev) else {
+                    return;
+                };
+                let Some(editor) = arrow_editor.upgrade() else {
+                    return;
+                };
+                let Some(cache) = arrow_cache.upgrade() else {
+                    return;
+                };
+                let target = {
+                    let cache = cache.borrow();
+                    let state = editor.read(cx);
+                    let Some(view) = cache.last.as_ref().filter(|v| {
+                        v.active.is_some() && ropes_are_instances(state.text(), &v.mirror)
+                    }) else {
+                        return;
+                    };
+                    live_table::cell_target(state, &view.tables, key, &cache.media, w, cx)
+                };
+                if let Some(range) = target {
+                    let media = cache.borrow().media.clone();
+                    live_table::select_target(&editor, range, &media, w, cx);
+                }
+            })
+            .capture_action(move |ev: &gpui_component::input::Enter, w, cx| {
+                if ev.secondary {
+                    return;
+                }
+                let Some(editor) = enter_editor.upgrade() else {
+                    return;
+                };
+                let Some(cache) = enter_cache.upgrade() else {
+                    return;
+                };
+                let state = editor.read(cx);
+                if !state.focus_handle(cx).is_focused(w)
+                    || state.is_composing()
+                    || state.selection_summary().0 != 1
+                {
+                    return;
+                }
+                let media = {
+                    let cache = cache.borrow();
+                    let Some(view) = cache.last.as_ref().filter(|v| {
+                        v.active.is_some() && ropes_are_instances(state.text(), &v.mirror)
+                    }) else {
+                        return;
+                    };
+                    if !vault::in_cell(&view.tables, state.selected_range().start) {
+                        return;
+                    }
+                    cache.media.clone()
+                };
+                let _ = enter_owner.update(cx, |d, cx| {
+                    if d.review.is_some()
+                        || d.move_progress.is_some()
+                        || !d
+                            .mirror_for(&editor)
+                            .and_then(|link| link.table_editor(d, cx))
+                            .is_some_and(|field| field == editor)
+                    {
+                        return;
+                    }
+                    let state = editor.read(cx);
+                    let op = if ev.shift {
+                        vault::TableAction::CellBreak
+                    } else {
+                        vault::TableAction::NextCellDown
+                    };
+                    let corner = live_table::Corner::capture(state, &media);
+                    match corner.edit(&state.value(), state.selected_range(), op) {
+                        Ok(edit) if edit.range.is_empty() && edit.text.is_empty() => {
+                            if let [(span, _)] = edit.selections.as_slice() {
+                                live_table::select_target(
+                                    &editor,
+                                    (span.clone(), false, false),
+                                    &media,
+                                    w,
+                                    cx,
+                                );
+                            }
+                        }
+                        Ok(edit) => {
+                            if !d.queue_link_table(
+                                cx.weak_entity(),
+                                &editor,
+                                edit,
+                                None,
+                                None,
+                                w,
+                                cx,
+                            ) {
+                                d.status = d
+                                    .appearance
+                                    .language
+                                    .text("Выберите ячейки заново", "Select the cells again")
+                                    .into();
+                                cx.notify();
+                            }
+                        }
+                        Err(message) => {
+                            d.status = message;
+                            cx.notify();
+                        }
+                    }
+                });
+                cx.stop_propagation();
+                w.prevent_default();
+            })
             .capture_action(move |_: &IndentInline, w, cx| step(false, w, cx))
             .capture_action(move |_: &OutdentInline, w, cx| reverse(true, w, cx))
     }
@@ -371,16 +593,30 @@ impl LinkedStyles {
                     tables: &view.tables,
                     aligned: &cache.aligned,
                     width: cache.media.width(),
+                    anchor_right: cache.media.table_anchor.right(state),
                 };
-                let mut handles = owner.read_with(cx, |desk,_| {
-                    let tab = desk.link_source(writer)?;
-                    Some(grid.mirror_handles(&owner,bounds,view.light,lang,&tab.n.rev,child,report.clone()))
-                }).ok().flatten().unwrap_or_default();
+                let mut handles = owner
+                    .read_with(cx, |desk, _| {
+                        let tab = desk.link_source(writer)?;
+                        Some(grid.mirror_handles(
+                            &owner,
+                            bounds,
+                            view.light,
+                            lang,
+                            &tab.n.rev,
+                            child,
+                            report.clone(),
+                        ))
+                    })
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
                 let shades = grips::grid_shades(
                     state,
                     &view.tables,
                     &cache.aligned,
                     cache.media.width(),
+                    cache.media.table_anchor.right(state),
                     view.light,
                     surface,
                 );
@@ -405,6 +641,7 @@ impl LinkedStyles {
 
     pub(crate) fn queue(&self, view: &vault::View, field: &EditorState) {
         let mut cache = self.cache.borrow_mut();
+        cache.media.table_anchor.queue(view, field);
         cache.initial = false;
         cache.yaml_choice = None;
         cache.waiting = Default::default();
@@ -428,6 +665,45 @@ impl LinkedStyles {
         index.mirror_folds(editor, &self.cache.borrow().waiting)
     }
 
+    // The writer's parsed model may already describe a later revision.
+    // Read the mirror's own display map before replacing its source.
+    pub(crate) fn before_reload(
+        &self,
+        editor: &EditorState,
+        old: &str,
+    ) -> Option<vault::EditorFolds> {
+        let cache = self.cache.borrow();
+        let display = editor.display_map();
+        if let Some((reset, saved)) = &cache.pending
+            && *reset == display.fold_reset()
+        {
+            return Some(saved.clone());
+        }
+        let visible = display.folded_ranges();
+        let waiting = cache.waiting.current(editor);
+        if !(1..=vault::EditorFolds::MAX).contains(&(visible.len() + waiting.len())) {
+            return None;
+        }
+        let mut ranges: Vec<_> = visible
+            .iter()
+            .map(|r| (r.start_line, r.end_line))
+            .chain(waiting.iter().copied())
+            .map(|(a, b)| Some((u32::try_from(a).ok()?, u32::try_from(b).ok()?, true)))
+            .collect::<Option<_>>()?;
+        ranges.sort_unstable();
+        ranges.dedup();
+        Some(vault::EditorFolds {
+            digest: vault::outline_digest(old),
+            ranges,
+        })
+    }
+
+    pub(crate) fn after_reload(&self, field: &EditorState, folds: Option<vault::EditorFolds>) {
+        let mut cache = self.cache.borrow_mut();
+        cache.waiting = Default::default();
+        cache.pending = folds.map(|s| (field.display_map().fold_reset(), s));
+    }
+
     pub(crate) fn deferred_count(&self, editor: &EditorState) -> usize {
         self.cache.borrow().waiting.current(editor).len()
     }
@@ -445,7 +721,13 @@ impl LinkedStyles {
         self.cache.borrow().pending.is_some()
     }
 
-    pub(crate) fn sync_visuals(&self, editor: &Entity<EditorState>, d: &Desk, location: live_media::PlayerHost, cx: &mut Context<Desk>) {
+    pub(crate) fn sync_visuals(
+        &self,
+        editor: &Entity<EditorState>,
+        d: &Desk,
+        location: live_media::PlayerHost,
+        cx: &mut Context<Desk>,
+    ) {
         let mut cache = self.cache.borrow_mut();
         cache.visual_owner = Some(cx.weak_entity());
         let mut blocks = vec![];
@@ -456,7 +738,7 @@ impl LinkedStyles {
             live_media::PlayerHost::Pane(pane) => bases::Host::Pane(pane),
             live_media::PlayerHost::Window(_) => bases::Host::Window(editor.entity_id()),
         };
-        if d.workspace.live
+        if d.live_in_host(host)
             && let Some(view) = &cache.last
             && let Some(active) = &view.active
             && !editor.read(cx).is_composing()
@@ -470,7 +752,8 @@ impl LinkedStyles {
         }
         blocks.sort_by_key(|b| b.header.start);
         inline.sort_by_key(|i| i.range.start);
-        let changed = cache.media.replace_blocks(blocks) | cache.media.replace_inline(inline)
+        let changed = cache.media.replace_blocks(blocks)
+            | cache.media.replace_inline(inline)
             | cache.media.replace(tiles);
         cache.media.bases.replace(panels);
         if changed {
@@ -505,6 +788,10 @@ impl Cache {
     }
 
     fn clear(&mut self, editor: &Entity<EditorState>, cx: &mut App) {
+        self.matches.clear(cx);
+        self.brackets.clear(cx);
+        self.pressed = None;
+        self.hovered_list = None;
         if let Some(old) = self.last.take() {
             self.media.replace_blocks(vec![]);
             self.media.replace_inline(vec![]);
@@ -551,6 +838,10 @@ impl Cache {
         let previous = self.last.as_ref().filter(|last| {
             last.model.ptr_eq(&Arc::downgrade(&s.code)) && ropes_are_instances(text, &last.mirror)
         });
+        if previous.is_none() {
+            self.pressed = None;
+            self.hovered_list = None;
+        }
         if previous.is_none() && text != &s.source {
             self.clear(editor, cx);
             return;
@@ -682,6 +973,8 @@ impl Cache {
                 }
             });
         }
+        self.matches.refresh(editor, self.source.light, cx);
+        self.brackets.refresh(s, editor, self.source.light, cx);
         let state = editor.read(cx);
         if ready {
             self.yaml_choice = yaml.map(|_| state.display_map().is_folded_at(0));
@@ -704,9 +997,17 @@ impl Cache {
                 .map(|(r, _)| lines(text, r))
                 .collect::<Vec<_>>()
         });
+        if previous.is_some_and(|r| {
+            r.active != active
+                || r.window != window
+                || r.folded != state.display_map().folded_ranges()
+        }) {
+            self.pressed = None;
+            self.hovered_list = None;
+        }
         let table_selection = active
             .as_ref()
-            .filter(|a| a.len() == 1 && !s.tables.is_empty())
+            .filter(|a| a.len() == 1 && !s.tables.is_empty() && !state.is_composing())
             .map(|_| state.selected_range())
             .filter(|r| !r.is_empty());
         let folded = if s.projected {
@@ -732,12 +1033,17 @@ impl Cache {
         if previous.is_none_or(|v| v.active != active) {
             // A popout can update its local projection without rendering Desk.
             // Rebuild media even when the note has no nested Markdown cards.
-            if (!s.media.pictures.is_empty() || !s.media.figures.is_empty() || !s.media.standalone.is_empty() || !s.media.queries.is_empty() || !s.media.bases.is_empty())
+            if (!s.media.pictures.is_empty()
+                || !s.media.figures.is_empty()
+                || !s.media.standalone.is_empty()
+                || !s.media.queries.is_empty()
+                || !s.media.bases.is_empty())
                 && let Some(owner) = self.visual_owner.as_ref().and_then(|owner| owner.upgrade())
             {
                 notify_visuals = Some(owner.entity_id());
             }
-            resized |= self.media.replace_blocks(vec![]) | self.media.replace_inline(vec![])
+            resized |= self.media.replace_blocks(vec![])
+                | self.media.replace_inline(vec![])
                 | self.media.replace(vec![]);
             self.media.cancel_picture_press();
             self.media.pictures.clear();
@@ -753,6 +1059,7 @@ impl Cache {
                 && r.em == self.source.em
                 && r.ready == s.code_ready
                 && r.active == active
+                && r.hovered_list == self.hovered_list
                 && r.table_selection == table_selection
                 && r.folded == folded
                 && r.open == open
@@ -764,7 +1071,13 @@ impl Cache {
         if previous.is_none() {
             self.aligned = RefCell::new(s.aligned.borrow().for_mirror());
         }
-        let mut styles = markdown_styles(&s.spans, &window, active.as_deref(), light);
+        let mut styles = markdown_styles(
+            &s.spans,
+            &window,
+            active.as_deref(),
+            light,
+            f32::from(self.source.em),
+        );
         let mut parts = vec![];
         let mut titles = vec![];
         if let Some(active) = &active {
@@ -801,7 +1114,7 @@ impl Cache {
                     titles.push(gpui_component::input::FoldRange::new(row - 1, row + 1));
                 }
             }
-            s.style_mirror_lists(&mut styles, state, light);
+            s.style_mirror_lists(&mut styles, state, light, self.hovered_list);
             s.style_table_cells(&mut styles, &window, table_selection.as_ref(), light);
         }
         styles.extend(syntax::editor::decorations(
@@ -813,22 +1126,32 @@ impl Cache {
         let blocks = self.media.blocks.borrow();
         let inline = self.media.inline.borrow();
         parts.retain(|(r, _)| {
-            inline.get(inline.partition_point(|i| i.range.end <= r.start))
+            inline
+                .get(inline.partition_point(|i| i.range.end <= r.start))
                 .is_none_or(|i| i.range.start >= r.end)
-                && blocks.get(blocks.partition_point(|b| b.header.end <= r.start))
+                && blocks
+                    .get(blocks.partition_point(|b| b.header.end <= r.start))
                     .is_none_or(|b| b.header.start >= r.end)
         });
-        titles.extend(blocks.iter().filter(|b| b.first < b.last)
-            .map(|b| gpui_component::input::FoldRange::new(b.first, b.last + 1)));
+        titles.extend(
+            blocks
+                .iter()
+                .filter(|b| b.first < b.last)
+                .map(|b| gpui_component::input::FoldRange::new(b.first, b.last + 1)),
+        );
         titles.sort_by_key(|r| r.start_line);
-        let widths = inline.iter().map(|i| (i.range.clone(), i.advance))
-            .chain(blocks.iter().map(|b| (b.header.clone(), px(4.)))).collect();
+        let widths = inline
+            .iter()
+            .map(|i| (i.range.clone(), i.advance))
+            .chain(blocks.iter().map(|b| (b.header.clone(), px(4.))))
+            .collect();
         drop(blocks);
         drop(inline);
         s.update_rules(&self.media, &parts, light);
         self.media.panels.set(&s.panels, text, light);
         s.style_task_labels(&self.media, &mut styles, light);
         self.last = Some(Rendered {
+            hovered_list: self.hovered_list,
             tables: s.tables.clone(),
             label: s.properties_label.clone(),
             height,
@@ -864,10 +1187,26 @@ impl Cache {
             let rendered = self.last.as_ref().unwrap();
             let style = colors::tasks(light);
             let em = self.source.em as f32;
-            field.set_list_indents(s.indents.clone(), style.editor_step(s.projected, em).map(px), cx);
-            field.set_list_spacing(s.list_rows.clone(), px(reading::lists::spacing(style, em)), cx);
-            s.install_elements(&self.media, measured, &rendered.window, rendered.active.as_deref(),
-                light, self.source.em, field, cx);
+            field.set_list_indents(
+                s.indents.clone(),
+                style.editor_step(s.projected, em).map(px),
+                cx,
+            );
+            field.set_list_spacing(
+                s.list_rows.clone(),
+                px(reading::lists::spacing(style, em)),
+                cx,
+            );
+            s.install_elements(
+                &self.media,
+                measured,
+                &rendered.window,
+                rendered.active.as_deref(),
+                light,
+                self.source.em,
+                field,
+                cx,
+            );
             field.set_preview_blocks(titles, cx);
             field.set_projected_widths(widths, cx);
         });

@@ -43,11 +43,15 @@ impl CatalogKey {
     }
 
     pub fn mismatches(&self, expected: Option<Format>) -> usize {
-        expected.map_or(0, |kind| self.counts.iter().sum::<usize>() - self.counts[kind as usize])
+        expected.map_or(0, |kind| {
+            self.counts.iter().sum::<usize>() - self.counts[kind as usize]
+        })
     }
 
     pub fn file_mismatch(&self, index: usize, expected: Option<Format>) -> bool {
-        self.file_format(index).zip(expected).is_some_and(|(actual, wanted)| actual != wanted)
+        self.file_format(index)
+            .zip(expected)
+            .is_some_and(|(actual, wanted)| actual != wanted)
     }
 
     /// Restrict suggestions to keys the lossless form writer can create.

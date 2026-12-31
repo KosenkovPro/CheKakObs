@@ -1,6 +1,6 @@
 use super::*;
 mod actions;
-pub(crate) use self::transfer::transfer_menu;
+pub(crate) use self::transfer::{TreeDelivery, transfer_menu};
 mod transfer;
 
 pub(crate) fn files_dragging(w: &Window, cx: &App) -> bool {
@@ -16,13 +16,17 @@ pub(super) struct Explorer {
     folds: BTreeSet<String>,
     source: std::sync::Weak<Vault>,
     order: vault::TreeOrder,
+    show_other_files: bool,
     rows: Option<Rc<Vec<String>>>,
     request: Option<Arc<()>>,
+    dates: Option<Arc<vault::TreeDates>>,
+    date_watch: Option<gpui::Task<()>>,
     generation: u64,
     motion: drag_scroll::Motion,
     scroll: UniformListScrollHandle,
     selection: tree_selection::Selection,
     selection_version: u64,
+    pending_tree: Option<vault::TreePosition>,
     message: Option<&'static str>,
     cursor: Option<String>,
     follow: Option<String>,
@@ -40,6 +44,16 @@ fn current(d: &Desk, h: AnyWindowHandle) -> Option<String> {
 }
 
 impl Explorer {
+    pub(super) fn snapshot_tree(&self, d: &Desk) -> Option<vault::TreePosition> {
+        tree_selection::layout::snapshot(
+            &self.pending_tree,
+            self.rows.as_ref().map_or(&[], |rows| rows.as_slice()),
+            &self.scroll,
+            &self.selection,
+            &self.cursor,
+            d,
+        )
+    }
     pub(super) fn snapshot_folds(&self) -> Vec<String> {
         use vault::WindowSearch;
         let mut bytes = 0;
@@ -57,6 +71,7 @@ impl Explorer {
     pub(super) fn new(saved: Option<&vault::WindowSearch>) -> Self {
         Self {
             visible: saved.is_some_and(|s| s.files_visible),
+            pending_tree: saved.and_then(|s| s.tree_position.clone()),
             folds: saved
                 .into_iter()
                 .flat_map(|s| s.file_folds.iter().cloned())
@@ -66,17 +81,88 @@ impl Explorer {
     }
     fn invalidate(&mut self) {
         self.rows = None;
+        self.dates = None;
+        self.date_watch = None;
         self.request = None;
         self.generation += 1;
     }
+    // A detached explorer can expose files hidden by the main window's folds.
+    // Keep its old rows usable while rebuilding the date order off the UI thread.
+    fn watch_dates(&mut self, cx: &mut Context<Popout>) {
+        if self.date_watch.is_some() {
+            return;
+        }
+        let Some(mut baseline) = self.dates.clone() else {
+            return;
+        };
+        let source = self.source.clone();
+        let folds = Arc::new(self.folds.clone());
+        let order = self.order;
+        let show_other_files = self.show_other_files;
+        self.date_watch = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(4))
+                    .await;
+                let Some(vault) = source.upgrade() else { break };
+                let old = baseline.clone();
+                let dirs = folds.clone();
+                let changed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if !old.changed(&vault) {
+                            return None;
+                        }
+                        let (rows, dates) =
+                            vault.explorer_with_dates(&dirs, order, show_other_files, || false);
+                        dates.map(|dates| (rows, Arc::new(dates)))
+                    })
+                    .await;
+                let Some((rows, dates)) = changed else {
+                    continue;
+                };
+                let applied = this.update(cx, |p, cx| {
+                    let Some(owner) = p.desk.upgrade() else {
+                        return false;
+                    };
+                    let f = &mut p.files;
+                    if !f.visible
+                        || !f.fresh(owner.read(cx))
+                        || !f.dates.as_ref().is_some_and(|d| Arc::ptr_eq(d, &baseline))
+                    {
+                        return false;
+                    }
+                    if cx.has_active_drag() {
+                        return true;
+                    }
+                    if f.rows.as_deref() != Some(&rows) {
+                        f.rows = Some(Rc::new(rows));
+                        f.generation += 1;
+                        cx.notify();
+                    }
+                    f.dates = Some(dates.clone());
+                    baseline = dates;
+                    true
+                });
+                if !matches!(applied, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn fresh(&self, d: &Desk) -> bool {
         d.workspace.files_enabled
             && self.source.ptr_eq(&Arc::downgrade(&d.v))
             && self.order == d.workspace.tree_order.unwrap_or_default()
+            && self.show_other_files == d.workspace.show_other_files
     }
     fn reveal_path(&mut self, d: &Desk, path: String) {
         let count = self.folds.len();
-        if d.v.expand_tree_path(&path, &mut self.folds).is_ok() {
+        if d.v
+            .expand_explorer_path(&path, &mut self.folds, d.workspace.show_other_files)
+            .is_ok()
+        {
             if count != self.folds.len() {
                 self.invalidate();
             }
@@ -86,6 +172,34 @@ impl Explorer {
 }
 
 impl Popout {
+    pub(crate) fn reveal_bookmark(
+        &mut self,
+        path: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        self.check_file_input(w, cx)?;
+        let parent = self.desk.upgrade().ok_or("Workspace closed")?;
+        let d = parent.read(cx);
+        if !self.marks || !d.workspace.files_enabled || !d.has_window(w.window_handle()) {
+            return Err("Show bookmarks and enable the file explorer first");
+        }
+        let f = &mut self.files;
+        let before = f.folds.len();
+        d.v.expand_explorer_path(path, &mut f.folds, d.workspace.show_other_files)
+            .map_err(|_| "Bookmark path unavailable")?;
+        if before != f.folds.len() {
+            f.invalidate();
+        }
+        f.pending_tree = None;
+        f.selection = Default::default();
+        f.selection_version += 1;
+        f.message = None;
+        f.reveal = Some(path.to_owned());
+        self.show_files(w, cx);
+        Ok(())
+    }
+
     pub(super) fn show_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.search.input.read(cx).is_composing() {
             return;
@@ -118,6 +232,7 @@ impl Popout {
         let f = &mut self.files;
         f.visible &= d.workspace.files_enabled;
         if !f.visible {
+            f.date_watch = None;
             f.request = None;
             return;
         }
@@ -125,6 +240,11 @@ impl Popout {
             f.invalidate();
             f.source = Arc::downgrade(&d.v);
             f.order = d.workspace.tree_order.unwrap_or_default();
+            f.show_other_files = d.workspace.show_other_files;
+            if !f.show_other_files {
+                f.selection.hide_other_files(&d.v);
+                f.cursor.take_if(|p| d.v.is_other_file(p));
+            }
             f.folds.retain(|p| d.v.all_folder_paths().contains(p));
             f.cursor
                 .take_if(|path| !tree_selection::selectable(&d.v, path, &f.folds));
@@ -134,6 +254,10 @@ impl Popout {
             f.selection.refresh(&d.v, &f.folds, false);
         }
         let active = current(d, h).filter(|_| d.workspace.follow_active_file);
+        // Preserve an explicit reveal while opening or rebuilding the explorer.
+        if f.pending_tree.is_some() || f.reveal.is_some() {
+            f.follow = active.clone();
+        }
         if active != f.follow && f.selection.files.is_empty() && !cx.has_active_drag() {
             f.follow = active.clone();
             if let Some(path) = active {
@@ -141,29 +265,32 @@ impl Popout {
             }
         }
         if f.rows.is_none() && f.request.is_none() {
-            if let Some(cache) = d
-                .tree_cache
-                .as_ref()
-                .filter(|c| c.matches(&d.v, &f.folds) && c.order == f.order)
-            {
+            if let Some(cache) = d.tree_cache.as_ref().filter(|c| {
+                c.matches(&d.v, &f.folds)
+                    && c.order == f.order
+                    && c.show_other_files == f.show_other_files
+            }) {
                 f.rows = Some(cache.paths.clone());
+                f.dates = cache.dates.clone();
             } else {
                 let vault = d.v.clone();
                 let folds = f.folds.clone();
                 let order = f.order;
+                let show_other_files = f.show_other_files;
                 let signal = Arc::downgrade(f.request.insert(Arc::new(())));
                 let cancel = signal.clone();
                 let task = cx.background_executor().spawn(async move {
-                    vault
-                        .tree_with_dates(&folds, order, || cancel.strong_count() == 0)
-                        .0
+                    vault.explorer_with_dates(&folds, order, show_other_files, || {
+                        cancel.strong_count() == 0
+                    })
                 });
                 cx.spawn(async move |this, cx| {
-                    let rows = task.await;
+                    let (rows, dates) = task.await;
                     let _ = this.update(cx, |p, cx| {
                         if signal.strong_count() > 0 {
                             p.files.request = None;
                             p.files.rows = Some(Rc::new(rows));
+                            p.files.dates = dates.map(Arc::new);
                             cx.notify();
                         }
                     });
@@ -172,12 +299,32 @@ impl Popout {
             }
         }
         if let Some(rows) = &f.rows
+            && let Some(saved) = f.pending_tree.take()
+        {
+            tree_selection::layout::restore(
+                saved,
+                rows,
+                &f.scroll,
+                &mut f.selection,
+                &mut f.cursor,
+                tree_style::Style::new(d).row_height,
+            );
+            f.selection_version += 1;
+        }
+        if let Some(rows) = &f.rows
+            && let Some(first) = f.selection.resolve_first_row(rows)
+        {
+            f.reveal = Some(first);
+            f.selection_version += 1;
+        }
+        if let Some(rows) = &f.rows
             && let Some(path) = f.reveal.take()
             && let Some(i) = rows.iter().position(|p| *p == path)
         {
             f.cursor = Some(path);
             f.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
         }
+        f.watch_dates(cx);
     }
 
     pub(super) fn files_key(
@@ -192,12 +339,52 @@ impl Popout {
             return false;
         }
         let key = k.key.as_str();
+        if key == "enter" && m.alt && !m.control && !m.platform && !m.shift {
+            let Some(desk) = self.desk.upgrade() else {
+                return false;
+            };
+            let Some(path) = self
+                .files
+                .cursor
+                .clone()
+                .or_else(|| current(desk.read(cx), w.window_handle()))
+                .filter(|p| {
+                    self.files
+                        .rows
+                        .as_ref()
+                        .is_some_and(|rows| rows.contains(p))
+                })
+            else {
+                return false;
+            };
+            w.prevent_default();
+            cx.stop_propagation();
+            if !e.is_held {
+                self.explorer_click("revealSystem", &json!({"path":path}), w, cx);
+            }
+            return true;
+        }
         if key == "enter" && m.secondary(cx) && (m.alt || !m.shift) {
-            let Some(desk) = self.desk.upgrade() else { return false };
+            let Some(desk) = self.desk.upgrade() else {
+                return false;
+            };
             let d = desk.read(cx);
-            let Some(path) = self.files.cursor.clone().or_else(|| current(d, w.window_handle()))
-                .filter(|p| d.v.contains_note(p) && self.files.rows.as_ref().is_some_and(|rows| rows.contains(p)))
-            else { return false };
+            let Some(path) = self
+                .files
+                .cursor
+                .clone()
+                .or_else(|| current(d, w.window_handle()))
+                .filter(|p| {
+                    (d.v.contains_note(p) || m.alt && d.can_split_quick_file(p))
+                        && self
+                            .files
+                            .rows
+                            .as_ref()
+                            .is_some_and(|rows| rows.contains(p))
+                })
+            else {
+                return false;
+            };
             w.prevent_default();
             cx.stop_propagation();
             if !e.is_held {
@@ -210,7 +397,9 @@ impl Popout {
             }
             return true;
         }
-        if m.alt { return false; }
+        if m.alt {
+            return false;
+        }
         if (m.control || m.platform) && !m.secondary(cx) {
             return false;
         }
@@ -223,9 +412,21 @@ impl Popout {
             if e.is_held {
                 return true;
             }
-            let cursor = self.files.cursor.clone()
-                .or_else(|| self.desk.upgrade().and_then(|d| current(d.read(cx), w.window_handle())))
-                .filter(|path| self.files.rows.as_ref().is_some_and(|rows| rows.contains(path)))
+            let cursor = self
+                .files
+                .cursor
+                .clone()
+                .or_else(|| {
+                    self.desk
+                        .upgrade()
+                        .and_then(|d| current(d.read(cx), w.window_handle()))
+                })
+                .filter(|path| {
+                    self.files
+                        .rows
+                        .as_ref()
+                        .is_some_and(|rows| rows.contains(path))
+                })
                 .or_else(|| self.files.rows.as_ref()?.first().cloned());
             match key {
                 "a" => {
@@ -260,6 +461,7 @@ impl Popout {
                 | "enter"
                 | "space"
                 | "f2"
+                | "delete"
                 | "insert"
         ) {
             return false;
@@ -279,14 +481,20 @@ impl Popout {
         let Some(rows) = self.files.rows.as_ref().filter(|r| !r.is_empty()) else {
             return true;
         };
-        if key == "enter" && !m.shift
-            && let Some(path) = self.files.selection.group_target(rows, self.files.cursor.as_deref())
+        if key == "enter"
+            && !m.shift
+            && let Some(path) = self
+                .files
+                .selection
+                .group_target(rows, self.files.cursor.as_deref())
         {
             if !e.is_held {
                 let args = json!({"operation":"openSelection","path":path});
                 let result = self.send_window_tree(&args, &mut tab_search::Views::default(), w, cx);
                 self.files.message = None;
-                if result.is_err() && let Some(desk) = self.desk.upgrade() {
+                if result.is_err()
+                    && let Some(desk) = self.desk.upgrade()
+                {
                     self.files.message = Some(desk.read(cx).appearance.language.text(
                         "Не удалось открыть группу. Выберите заметки, не занятые в другом окне",
                         "Could not open the group. Select notes not in another window",
@@ -296,14 +504,44 @@ impl Popout {
             }
             return true;
         }
-        let at = self.files.cursor.clone()
-            .or_else(|| self.desk.upgrade().and_then(|d| current(d.read(cx), w.window_handle())))
+        if let Some(nav) = tree_selection::Navigation::keyboard(key, m.shift, m.secondary(cx)) {
+            let _ = self.navigate_files(nav, e.is_held, w, cx);
+            return true;
+        }
+        let at = self
+            .files
+            .cursor
+            .clone()
+            .or_else(|| {
+                self.desk
+                    .upgrade()
+                    .and_then(|d| current(d.read(cx), w.window_handle()))
+            })
             .and_then(|path| rows.iter().position(|r| *r == path));
         let i = at.unwrap_or(0);
         let path = &rows[i];
         let folder = path.ends_with('/');
         let folded = self.files.folds.contains(path);
-        let next = match key {
+        match key {
+            "delete" => {
+                if !m.shift
+                    && !e.is_held
+                    && let Some(target) = crate::tree_menu::delete_target(
+                        &self.files.selection.files,
+                        self.files.cursor.as_deref(),
+                        rows,
+                    )
+                    && let Some(parent) = self.desk.upgrade()
+                {
+                    let op = if parent.read(cx).v.contains_note(target) {
+                        "requestTrash"
+                    } else {
+                        "requestAttachmentTrash"
+                    };
+                    self.explorer_click(op, &json!({"path":target}), w, cx);
+                }
+                true
+            }
             "f2" => {
                 let selected = &self.files.selection.files;
                 let path = if selected.is_empty() || selected.contains(path) {
@@ -314,7 +552,7 @@ impl Popout {
                 if !e.is_held {
                     self.explorer_click("rename", &json!({"path":path}), w, cx);
                 }
-                return true;
+                true
             }
             "insert" => {
                 let parent = path.rfind('/').map_or("/", |i| &path[..=i]);
@@ -322,47 +560,14 @@ impl Popout {
                 if !e.is_held {
                     self.explorer_click("create", &a, w, cx);
                 }
-                return true;
+                true
             }
             "space" if !folder => {
                 let path = path.clone();
                 if !e.is_held {
                     let _ = self.file_action("toggle", Some(&path), false, w, cx);
                 }
-                return true;
-            }
-            key if tree_selection::vertical_key(key) => {
-                let Some(desk) = self.desk.upgrade() else { return true };
-                let layout = crate::tree_style::Style::new(desk.read(cx));
-                let step = tree_selection::page_step(&self.files.scroll, layout.row_height);
-                tree_selection::vertical_target(key, at, rows.len(), step)
-            }
-            "left" | "right" if folder && m.shift => {
-                let op = if key == "left" {
-                    "collapseBranch"
-                } else {
-                    "expandBranch"
-                };
-                let path = path.clone();
-                if !e.is_held {
-                    let _ = self.file_action(op, Some(&path), false, w, cx);
-                }
-                return true;
-            }
-            "left" if !folder || folded => {
-                let Some((parent, _)) = path.trim_end_matches('/').rsplit_once('/') else {
-                    return true;
-                };
-                let parent = format!("{parent}/");
-                rows[..i].iter().rposition(|r| *r == parent).unwrap_or(i)
-            }
-            "right" if !folder => return true,
-            "right" if !folded => {
-                if rows.get(i + 1).is_some_and(|r| r.starts_with(path)) {
-                    i + 1
-                } else {
-                    i
-                }
+                true
             }
             _ => {
                 let op = if !folder {
@@ -376,27 +581,42 @@ impl Popout {
                 if !e.is_held {
                     let _ = self.file_action(op, Some(&path), false, w, cx);
                 }
-                return true;
+                true
             }
-        };
-        let row = rows[next].clone();
-        if m.shift || m.secondary(cx) {
-            self.files.selection.set_anchor_if_missing(path.clone());
         }
-        let op = match (m.secondary(cx), m.shift) {
-            (true, true) => "addRange",
-            (true, false) => "moveCursor",
-            (false, true) => "range",
-            _ => "focus",
+    }
+
+    fn navigate_files(
+        &mut self,
+        nav: tree_selection::Navigation<'_>,
+        held: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        self.check_file_input(w, cx)?;
+        let parent = self.desk.upgrade().ok_or("Workspace closed")?;
+        let d = parent.read(cx);
+        let f = &mut self.files;
+        let h = w.window_handle();
+        if !f.visible || !f.fresh(d) || !d.has_window(h) {
+            return Err("Refresh the window explorer");
+        }
+        let rows = f.rows.as_ref().ok_or("Explorer pending")?;
+        let page = tree_selection::page_step(&f.scroll, tree_style::Style::new(d).row_height);
+        let active = current(d, h);
+        let Some(step) = nav.resolve(
+            rows,
+            &f.folds,
+            f.cursor.as_deref().or(active.as_deref()),
+            page,
+            held,
+        ) else {
+            return Ok(());
         };
-        let _ = self.file_action(
-            op,
-            Some(&row),
-            false,
-            w,
-            cx,
-        );
-        true
+        if let Some(anchor) = step.anchor {
+            f.selection.set_anchor_if_missing(anchor);
+        }
+        self.file_action(step.op, Some(&step.target), false, w, cx)
     }
 
     fn check_file_input(&self, w: &mut Window, cx: &mut Context<Self>) -> Result<(), &'static str> {
@@ -440,6 +660,27 @@ impl Popout {
         }
         let rows = f.rows.as_ref().ok_or("Explorer pending")?;
         f.message = None;
+        if let (Some(action), Some(p)) = (tree_selection::FolderAction::parse(op), path) {
+            let before = f.folds.len();
+            let selection = tree_selection::Selection::in_folder(
+                &d.v,
+                p,
+                &mut f.folds,
+                rows,
+                action,
+                f.show_other_files,
+            )?;
+            f.cursor = selection.anchor.clone();
+            f.reveal = f.cursor.clone();
+            f.selection = selection;
+            f.selection_version += 1;
+            if f.folds.len() != before {
+                f.invalidate();
+            }
+            self.file_focus.focus(w, cx);
+            cx.notify();
+            return Ok(());
+        }
         match (op, path) {
             ("collapseAll" | "expandAll", None) => {
                 f.cursor = None;
@@ -455,7 +696,9 @@ impl Popout {
                     .map(str::to_owned)
                     .or_else(|| current(d, h))
                     .ok_or("No active file")?;
-                if !tree_selection::selectable(&d.v, &target, &Default::default()) {
+                if !tree_selection::selectable(&d.v, &target, &Default::default())
+                    || (d.v.is_other_file(&target) && !f.show_other_files)
+                {
                     return Err("Path is not indexed");
                 }
                 f.selection = Default::default();
@@ -485,7 +728,8 @@ impl Popout {
                     f.selection.set_anchor_if_missing(p.to_owned());
                 }
                 if op == "moveCursor" {
-                    f.selection.set_anchor_if_missing(f.cursor.clone().unwrap_or_else(|| p.to_owned()));
+                    f.selection
+                        .set_anchor_if_missing(f.cursor.clone().unwrap_or_else(|| p.to_owned()));
                 } else if op != "focus" {
                     f.selection.select_rows(
                         rows,
@@ -534,6 +778,10 @@ impl Popout {
                     f.folds.insert(p.to_owned());
                 }
                 f.invalidate();
+            }
+            ("open", Some(p)) if d.v.is_other_file(p) && rows.iter().any(|r| r == p) => {
+                let vault = d.v.clone();
+                crate::tree_menu::reveal_system(&vault, p, cx)?;
             }
             ("open", Some(p)) if !p.ends_with('/') && rows.iter().any(|r| r == p) => {
                 f.selection
@@ -590,8 +838,27 @@ impl Popout {
         Ok(())
     }
 
+    pub(crate) fn selected_canvas_files(
+        &self,
+        anchor: &str,
+        canvas: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Vec<String>, &'static str> {
+        self.check_file_input(w, cx)?;
+        let parent = self.desk.upgrade().ok_or("Workspace closed")?;
+        let rows = self
+            .files
+            .rows
+            .as_ref()
+            .filter(|_| self.files.visible && self.files.fresh(parent.read(cx)))
+            .ok_or("Refresh the window explorer")?;
+        tree_selection::selected_canvas_files(rows, &self.files.selection.files, anchor, canvas)
+    }
+
     pub(crate) fn window_tree(
         &mut self,
+        delivery: &mut Option<TreeDelivery>,
         name: &str,
         a: &Value,
         views: &mut tab_search::Views,
@@ -610,10 +877,16 @@ impl Popout {
         let order = d.workspace.tree_order.unwrap_or_default();
         let visible = f.visible;
         let pending = visible && f.rows.is_none();
-        let can_open_selection = visible && !pending
-            && d.can_open_tree_selection(&f.selection.files, h, self.owner);
+        let can_open_selection =
+            visible && !pending && d.can_open_tree_selection(&f.selection.files, h, self.owner);
         let layout = crate::tree_style::Style::new(d);
         let page_rows = tree_selection::page_step(&f.scroll, layout.row_height);
+        let scroll = f.scroll.0.borrow().base_handle.clone();
+        let viewport = tree_selection::viewport_range(
+            &f.scroll,
+            layout.row_height,
+            f.rows.as_ref().map_or(0, |rows| rows.len()),
+        );
         let style = layout.describe();
         let token = mcp_session::digest_hex(
             &json!([
@@ -621,6 +894,12 @@ impl Popout {
                 format!("{:?}", cx.entity_id()),
                 f.generation,
                 f.selection_version,
+                d.workspace.composer,
+                d.tree_editor_signature(),
+                d.document_pane_signature(),
+                d.workspace.search_enabled,
+                d.workspace.bookmarks_enabled,
+                d.tree_creation_kinds(),
                 d.workspace.links.markdown,
                 d.enabled(&Cmd::Quick),
                 f.cursor,
@@ -631,8 +910,12 @@ impl Popout {
                 pending,
                 can_open_selection,
                 style,
+                viewport,
+                f32::from(scroll.offset().y),
+                f32::from(scroll.max_offset().y),
                 page_rows,
-                d.workspace.follow_active_file
+                d.workspace.follow_active_file,
+                d.workspace.show_other_files
             ])
             .to_string(),
         );
@@ -645,9 +928,8 @@ impl Popout {
         {
             return Err("Refresh desktop_tree from offset zero");
         }
-        let scroll = f.scroll.0.borrow().base_handle.clone();
         if name == "desktop_tree" {
-            let mut data = json!({"visible":visible,"pending":pending,"token":token,"order":order,"active":active,"followActive":d.workspace.follow_active_file});
+            let mut data = json!({"visible":visible,"pending":pending,"token":token,"order":order,"active":active,"createKinds":d.tree_creation_kinds(),"followActive":d.workspace.follow_active_file,"showOtherFiles":d.workspace.show_other_files});
             data["cursor"] = json!(f.cursor);
             data["pageStep"] = json!(page_rows);
             data["style"] = style;
@@ -668,35 +950,98 @@ impl Popout {
                         .skip(offset)
                         .take(limit)
                         .map(|(index, path)| {
-                            let mut row = d.tree_record(index, path, f.folds.contains(path));
-                            row["selected"] = json!(f.selection.files.contains(path));
-                            row
+                            d.tree_record(index, path, f.folds.contains(path), &f.selection.files)
                         });
                 let (items, next) = mcp_session::record_page(a, offset, total, records)?;
                 data["total"] = json!(total);
                 data["items"] = json!(items);
                 data["nextOffset"] = json!(next);
+                data["viewportRange"] = json!(viewport);
                 data["scrollY"] = json!(-f32::from(scroll.offset().y));
                 data["maxScrollY"] = json!(f32::from(scroll.max_offset().y));
             }
             return Ok(data);
         }
-        let op = a["operation"].as_str().ok_or("Missing operation")?;
+        let op = if name == "desktop_tree_copy_preview" {
+            "previewCopy"
+        } else {
+            a["operation"].as_str().ok_or("Missing operation")?
+        };
+        if a.get("copyToken").is_some() && !matches!(op, "copy" | "previewCopy") {
+            return Err("copyToken requires a clipboard operation");
+        }
+        if matches!(op, "navigate" | "focusPanel" | "returnFocus") {
+            if !a.as_object().is_some_and(|obj| {
+                obj.keys().all(|k| {
+                    matches!(k.as_str(), "view" | "operation" | "token")
+                        || (op == "navigate" && matches!(k.as_str(), "direction" | "mode"))
+                })
+            }) {
+                return Err("Unexpected window explorer parameter");
+            }
+            if !visible || pending || !f.fresh(d) || !d.has_window(h) {
+                return Err("Show the explorer and wait for its rows");
+            }
+            self.check_file_input(w, cx)?;
+            match op {
+                "navigate" => {
+                    let nav = tree_selection::Navigation::command(a)?;
+                    self.file_focus.focus(w, cx);
+                    self.navigate_files(nav, false, w, cx)?;
+                }
+                "returnFocus" => {
+                    if !self.file_focus.is_focused(w) {
+                        return Err("Focus the explorer first");
+                    }
+                    self.close_palette(w, cx);
+                }
+                _ => self.file_focus.focus(w, cx),
+            }
+            cx.notify();
+            return Ok(json!({"state":"dispatched"}));
+        }
+        if op == "requestTreeCopy"
+            || crate::tree_menu::note_command(op).is_some()
+            || crate::tree_menu::attachment_command(op).is_some()
+        {
+            if !a.as_object().is_some_and(|obj| {
+                obj.keys()
+                    .all(|k| matches!(k.as_str(), "view" | "operation" | "token" | "path"))
+            }) {
+                return Err("Unexpected window explorer parameter");
+            }
+            let path = a["path"].as_str().ok_or("Specify a visible note path")?;
+            *delivery = Some(self.prepare_entry_action(path, op, w, cx)?);
+            return Ok(Value::Null);
+        }
         if matches!(op, "send" | "openSelection") {
-            return self.send_window_tree(a, views, w, cx);
+            *delivery = Some(self.prepare_tree_delivery(a, views, w, cx)?);
+            return Ok(Value::Null);
         }
         if a.get("targetView").is_some() {
             return Err("targetView requires send");
         }
         if matches!(
             op,
-            "rename" | "create" | "copy" | "bookmark" | "window" | "searchFolder" | "quickFolder" | "openRight" | "openDown"
+            "rename"
+                | "create"
+                | "copy"
+                | "previewCopy"
+                | "bookmark"
+                | "window"
+                | "searchFolder"
+                | "quickFolder"
+                | "openRight"
+                | "openDown"
+                | "revealSystem"
         ) {
             let fields: &[&str] = match op {
-                "window" | "searchFolder" | "quickFolder" | "openRight" | "openDown" => &["path"],
+                "window" | "searchFolder" | "quickFolder" | "openRight" | "openDown"
+                | "revealSystem" => &["path"],
                 "rename" => &["path", "destination"],
                 "create" => &["path", "kind"],
-                "copy" => &["path", "selection", "format"],
+                "copy" => &["path", "selection", "format", "copyToken"],
+                "previewCopy" => &["path", "selection", "format", "copyToken", "offset"],
                 _ => &["path", "selection"],
             };
             if !a.as_object().is_some_and(|obj| {
@@ -709,7 +1054,13 @@ impl Popout {
             }
             return self.explorer_request(op, a, w, cx);
         }
-        if matches!(op, "show" | "sort" | "followActive" | "scroll") {
+        if op == "openDuplicate" && !a["path"].as_str().is_some_and(|p| d.v.contains_note(p)) {
+            return Err("Only Markdown notes can open in another editor tab");
+        }
+        if matches!(
+            op,
+            "show" | "sort" | "followActive" | "showOtherFiles" | "scroll"
+        ) {
             self.check_file_input(w, cx)?;
         }
         for field in [
@@ -726,8 +1077,9 @@ impl Popout {
                 "reveal" | "select" | "toggle" | "range" | "addRange" | "focus" | "moveCursor"
                 | "collapseBranch" | "expandBranch" | "collapse" | "expand" | "open"
                 | "openDuplicate" => field == "path",
+                op if tree_selection::FolderAction::parse(op).is_some() => field == "path",
                 "sort" => field == "order",
-                "followActive" => field == "enabled",
+                "followActive" | "showOtherFiles" => field == "enabled",
                 "scroll" => field == "pixels",
                 _ => false,
             };
@@ -745,6 +1097,13 @@ impl Popout {
                 }
                 cx.notify();
             }
+            "showOtherFiles" if visible => {
+                let enabled = a["enabled"].as_bool().ok_or("Specify enabled")?;
+                if !parent.update(cx, |d, cx| d.set_other_files(enabled, cx)) {
+                    return Err("Could not save explorer preference");
+                }
+                cx.notify();
+            }
             "followActive" if visible => {
                 let enabled = a["enabled"].as_bool().ok_or("Specify enabled")?;
                 if !parent.update(cx, |d, cx| d.set_follow_file(enabled, cx)) {
@@ -756,6 +1115,12 @@ impl Popout {
                 let y = a["pixels"].as_u64().ok_or("Specify pixels")?;
                 scroll.set_offset(point(px(0.), -px(y as f32).min(scroll.max_offset().y)));
                 cx.notify();
+            }
+            op if tree_selection::FolderAction::parse(op).is_some() => {
+                self.file_action(op, a["path"].as_str(), false, w, cx)?;
+                return Ok(
+                    json!({"state":"dispatched","selectedCount":self.files.selection.files.len()}),
+                );
             }
             "openDuplicate" => self.file_action("open", a["path"].as_str(), true, w, cx)?,
             _ => self.file_action(op, a["path"].as_str(), false, w, cx)?,
@@ -779,7 +1144,11 @@ impl Popout {
             .children(
                 [
                     ("note", lang.text("Новая заметка", "New note"), Icon::New),
-                    ("folder", lang.text("Новая папка", "New folder"), Icon::FolderPlus),
+                    (
+                        "folder",
+                        lang.text("Новая папка", "New folder"),
+                        Icon::FolderPlus,
+                    ),
                 ]
                 .into_iter()
                 .map(|(kind, label, icon)| {
@@ -806,10 +1175,26 @@ impl Popout {
             .child(d.tree_sort_menu(self.desk.clone()))
             .child(d.follow_file_button(self.desk.clone()));
         for (i, (op, label, icon)) in [
-            ("revealActive", lang.text("Показать активный файл", "Reveal active file"), Icon::LocateFile),
-            ("collapseAll", lang.text("Свернуть все папки", "Collapse all folders"), Icon::FoldFolders),
-            ("expandAll", lang.text("Развернуть все папки", "Expand all folders"), Icon::UnfoldFolders),
-            ("hide", lang.text("Скрыть панель", "Hide sidebar"), Icon::Close),
+            (
+                "revealActive",
+                lang.text("Показать активный файл", "Reveal active file"),
+                Icon::LocateFile,
+            ),
+            (
+                "collapseAll",
+                lang.text("Свернуть все папки", "Collapse all folders"),
+                Icon::FoldFolders,
+            ),
+            (
+                "expandAll",
+                lang.text("Развернуть все папки", "Expand all folders"),
+                Icon::UnfoldFolders,
+            ),
+            (
+                "hide",
+                lang.text("Скрыть панель", "Hide sidebar"),
+                Icon::Close,
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -865,7 +1250,11 @@ impl Popout {
                     .child(if self.files.selection.files.is_empty() {
                         lang.text("Корень хранилища", "Vault root").to_owned()
                     } else {
-                        format!("{} {}", lang.text("Корень · Выбрано", "Root · Selected"), self.files.selection.files.len())
+                        format!(
+                            "{} {}",
+                            lang.text("Корень · Выбрано", "Root · Selected"),
+                            self.files.selection.files.len()
+                        )
                     })
                     .drag_over::<actions::Drag>(move |b, _, _, _| b.bg(accent.opacity(0.25)))
                     .on_drop(cx.listener(|_, drag: &actions::Drag, w, cx| {
@@ -899,11 +1288,18 @@ impl Popout {
                             let menu = drag.clone();
                             let dest = path.clone();
                             Some(
-                                style.row(
-                                    div().id(("window-file", index)), &path, vault.contains_note(&path),
-                                    collapsed, p.files.selection.files.is_empty() && current.as_ref() == Some(&path),
-                                    p.files.selection.files.contains(&path), p.files.cursor.as_ref() == Some(&path),
-                                ).cursor_pointer()
+                                style
+                                    .row(
+                                        div().id(("window-file", index)),
+                                        &path,
+                                        vault.contains_note(&path),
+                                        collapsed,
+                                        p.files.selection.files.is_empty()
+                                            && current.as_ref() == Some(&path),
+                                        p.files.selection.files.contains(&path),
+                                        p.files.cursor.as_ref() == Some(&path),
+                                    )
+                                    .cursor_pointer()
                                     .tooltip(move |w, cx| {
                                         gpui_component::tooltip::Tooltip::new(tip.clone())
                                             .build(w, cx)

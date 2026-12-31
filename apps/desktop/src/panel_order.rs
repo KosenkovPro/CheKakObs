@@ -1,5 +1,11 @@
 use super::*;
 mod agent;
+mod headers;
+pub(crate) use headers::{Headers, caption};
+
+pub(crate) fn dragging(w: &Window, cx: &App) -> bool {
+    tabs::active::<Drag>(w, cx)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Side {
@@ -10,29 +16,22 @@ pub(super) enum Side {
 impl Side {
     fn keys(self) -> &'static [&'static str] {
         match self {
-            Self::Left => &["files", "search", "bookmarks"],
-            Self::Right => &[
-                "properties",
-                "outline",
-                "backlinks",
-                "outgoing",
-                "mentions",
-                "tags",
-                "footnotes",
-                "history",
-            ],
+            Self::Left => vault::SidebarTabs::NAVIGATION,
+            Self::Right => vault::SidebarTabs::INSPECTOR,
         }
     }
-    fn order(self, p: &vault::Workspace) -> Vec<&'static str> {
-        let saved = match self {
-            Self::Left => &p.left_tab_order,
-            Self::Right => &p.right_tab_order,
+    fn order(self, desk: &Desk) -> Vec<&'static str> {
+        let saved = match (self, desk.layout_sidebar_tabs.as_ref()) {
+            (Self::Left, Some(tabs)) => &tabs.navigation,
+            (Self::Right, Some(tabs)) => &tabs.inspector,
+            (Self::Left, None) => &desk.workspace.left_tab_order,
+            (Self::Right, None) => &desk.workspace.right_tab_order,
         };
         let mut keys = self.keys().to_vec();
         keys.sort_by_key(|key| saved.iter().position(|k| k == key).unwrap_or(usize::MAX));
         keys
     }
-    pub(super) fn sort<T>(self, p: &vault::Workspace, tabs: &mut [(&'static str, T)]) {
+    pub(super) fn sort<T>(self, p: &Desk, tabs: &mut [(&'static str, T)]) {
         let keys = self.order(p);
         tabs.sort_by_key(|(key, _)| keys.iter().position(|k| k == key).unwrap_or(usize::MAX));
     }
@@ -99,7 +98,7 @@ impl Desk {
 
     pub(crate) fn left_keys(&self) -> Vec<&'static str> {
         Side::Left
-            .order(&self.workspace)
+            .order(self)
             .into_iter()
             .filter(|key| match *key {
                 "files" => self.workspace.files_enabled,
@@ -163,23 +162,30 @@ impl Desk {
             self.right = true;
             return;
         }
-        if let Some(tab) =
-            self.adjacent_right_tab(current, forward, |tab|
-                !self.can_show_companion(tab) && self.enabled(&sidebar::command(tab)))
-        {
+        if let Some(tab) = self.adjacent_right_tab(current, forward, |tab| {
+            !self.can_show_companion(tab) && self.enabled(&sidebar::command(tab))
+        }) {
             self.action(sidebar::command(tab), w, cx);
         }
     }
 
-    fn position_tab(&mut self, source: &Drag, change: Move, w: &mut Window, cx: &mut Context<Self>) {
+    fn position_tab(
+        &mut self,
+        source: &Drag,
+        change: Move,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.v.name().is_none() || !source.vault.ptr_eq(&Arc::downgrade(&self.v)) {
             return;
         }
         if let Move::Dock(docked) = change {
-            if source.side != Side::Right { return; }
+            if source.side != Side::Right {
+                return;
+            }
             if let Some(id) = source.host {
                 let _ = self.place_window_inspector(id, source.key, docked, w, cx);
-            } else if source.docked == self.workspace.navigation_inspectors.contains(source.key) {
+            } else if source.docked == self.navigation_inspectors().contains(source.key) {
                 let _ = self.dock_inspector(source.key, docked, cx);
             }
             return;
@@ -192,7 +198,7 @@ impl Desk {
 
     fn save_panel_order(&mut self, side: Side, key: &str, change: Move) -> vault::Result<()> {
         let mut next = self.workspace.clone();
-        let mut keys = side.order(&next);
+        let mut keys = side.order(self);
         let saved = match side {
             Side::Left => &mut next.left_tab_order,
             Side::Right => &mut next.right_tab_order,
@@ -212,11 +218,20 @@ impl Desk {
             }
             let key = keys.remove(i);
             keys.insert(j, key);
-            saved.extend(keys.into_iter().map(String::from));
+            saved.extend(keys.iter().copied().map(String::from));
+        } else {
+            keys = side.keys().to_vec();
         }
         if next != self.workspace {
             self.v.save_workspace(&self.workspace, &next)?;
             self.workspace = next;
+        }
+        if let Some(tabs) = &mut self.layout_sidebar_tabs {
+            let order = keys.into_iter().map(String::from).collect();
+            match side {
+                Side::Left => tabs.navigation = order,
+                Side::Right => tabs.inspector = order,
+            }
         }
         Ok(())
     }
@@ -231,36 +246,73 @@ impl Desk {
         }
     }
 
-    pub(super) fn navigation_divider(&self, column: Div, host: Option<WindowId>, cx: &Context<Self>) -> Div {
+    pub(super) fn navigation_divider(
+        &self,
+        column: Div,
+        host: Option<WindowId>,
+        cx: &Context<Self>,
+    ) -> Div {
         let accent = self.accent();
         let lang = self.appearance.language;
-        let handle = div().id("navigation-height").h(px(5.)).w_full().flex_none()
-            .bg(self.chrome_line()).hover(move |d| d.bg(accent))
+        let handle = div()
+            .id("navigation-height")
+            .h(px(5.))
+            .w_full()
+            .flex_none()
+            .bg(self.chrome_line())
+            .hover(move |d| d.bg(accent))
             .cursor(CursorStyle::ResizeRow)
-            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(lang.text("Высота панелей · Двойной щелчок для сброса", "Panel height · Double-click to reset")).build(w, cx))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                if e.click_count == 2 {
-                    s.set_navigation_percent(host, 50);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
-            .on_drag(NavigationDivider(Arc::downgrade(&self.v), host), |drag, _, _, cx| cx.new(|_| drag.clone()));
-        column.child(handle).on_drag_move::<NavigationDivider>(
-            cx.listener(move |s, e: &DragMoveEvent<NavigationDivider>, _, cx| {
-                let height = f32::from(e.bounds.size.height);
-                if height > 0. && e.drag(cx).0.ptr_eq(&Arc::downgrade(&s.v)) && e.drag(cx).1 == host {
-                    let y = f32::from(e.event.position.y - e.bounds.origin.y) - 2.5;
-                    s.set_navigation_percent(host, (100. * y / height).round().clamp(20., 80.) as u8);
-                    cx.notify();
-                }
+            .tooltip(move |w, cx| {
+                gpui_component::tooltip::Tooltip::new(lang.text(
+                    "Высота панелей · Двойной щелчок для сброса",
+                    "Panel height · Double-click to reset",
+                ))
+                .build(w, cx)
             })
-        )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    if e.click_count == 2 {
+                        s.set_navigation_percent(host, 50);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_drag(
+                NavigationDivider(Arc::downgrade(&self.v), host),
+                |drag, _, _, cx| cx.new(|_| drag.clone()),
+            );
+        column
+            .child(handle)
+            .on_drag_move::<NavigationDivider>(cx.listener(
+                move |s, e: &DragMoveEvent<NavigationDivider>, _, cx| {
+                    let height = f32::from(e.bounds.size.height);
+                    if height > 0.
+                        && e.drag(cx).0.ptr_eq(&Arc::downgrade(&s.v))
+                        && e.drag(cx).1 == host
+                    {
+                        let y = f32::from(e.event.position.y - e.bounds.origin.y) - 2.5;
+                        s.set_navigation_percent(
+                            host,
+                            (100. * y / height).round().clamp(20., 80.) as u8,
+                        );
+                        cx.notify();
+                    }
+                },
+            ))
     }
 
-    pub(crate) fn dock_inspector(&mut self, key: &str, docked: bool, cx: &mut Context<Self>) -> Result<(), &'static str> {
-        if self.v.name().is_none() || self.resize.is_some() || !Side::Right.keys().contains(&key)
-            || self.workspace.navigation_inspectors.contains(key) == docked
+    pub(crate) fn dock_inspector(
+        &mut self,
+        key: &str,
+        docked: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.v.name().is_none()
+            || self.resize.is_some()
+            || !Side::Right.keys().contains(&key)
+            || self.navigation_inspectors().contains(key) == docked
         {
             return Err("Inspector tab unavailable or already on this side");
         }
@@ -276,7 +328,16 @@ impl Desk {
             return Err("Could not save inspector position");
         }
         self.workspace = next;
-        if docked { self.left = true; }
+        if let Some(tabs) = &mut self.layout_sidebar_tabs {
+            if docked {
+                tabs.docked.insert(key.into());
+            } else {
+                tabs.docked.remove(key);
+            }
+        }
+        if docked {
+            self.left = true;
+        }
         if key == "history" {
             if docked {
                 self.sidebar.saved.companion = Some(RightTab::History);
@@ -290,27 +351,55 @@ impl Desk {
         Ok(())
     }
 
+    pub(crate) fn navigation_inspectors(&self) -> &std::collections::BTreeSet<String> {
+        self.layout_sidebar_tabs
+            .as_ref()
+            .map_or(&self.workspace.navigation_inspectors, |tabs| &tabs.docked)
+    }
+
+    pub(crate) fn sidebar_tabs_snapshot(&self) -> vault::SidebarTabs {
+        let order = |side: Side| side.order(self).into_iter().map(str::to_owned).collect();
+        vault::SidebarTabs {
+            navigation: order(Side::Left),
+            inspector: order(Side::Right),
+            docked: self
+                .navigation_inspectors()
+                .iter()
+                .filter(|key| Side::Right.keys().contains(&key.as_str()))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    pub(crate) fn sidebars_swapped(&self) -> bool {
+        self.layout_swapped
+            .unwrap_or(self.workspace.swapped_sidebars)
+    }
+
     pub(crate) fn swap_sidebars(&mut self, cx: &mut Context<Self>) -> Result<(), &'static str> {
         if self.v.name().is_none() || self.resize.is_some() {
             return Err("Workspace unavailable or divider busy");
         }
         let mut next = self.workspace.clone();
-        next.swapped_sidebars = !next.swapped_sidebars;
-        if let Err(e) = self.v.save_workspace(&self.workspace, &next) {
+        next.swapped_sidebars = !self.sidebars_swapped();
+        if next.swapped_sidebars != self.workspace.swapped_sidebars
+            && let Err(e) = self.v.save_workspace(&self.workspace, &next)
+        {
             self.status = e;
             cx.notify();
             return Err("Could not save sidebar positions");
         }
         self.workspace = next;
+        self.layout_swapped = None;
         cx.notify();
         Ok(())
     }
 
     pub(crate) fn panel_positions(&self, data: &mut serde_json::Value) {
-        data["swapped"] = self.workspace.swapped_sidebars.into();
+        data["swapped"] = self.sidebars_swapped().into();
         data["left"]["group"] = "navigation".into();
         data["right"]["group"] = "inspector".into();
-        if self.workspace.swapped_sidebars {
+        if self.sidebars_swapped() {
             let navigation = data["left"].take();
             data["left"] = data["right"].take();
             data["right"] = navigation;
@@ -323,9 +412,17 @@ impl Desk {
             Some("right") => false,
             _ => return Err("Expected left or right"),
         };
-        Ok(if left != self.workspace.swapped_sidebars { Side::Left } else { Side::Right })
+        Ok(if left != self.sidebars_swapped() {
+            Side::Left
+        } else {
+            Side::Right
+        })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(super) fn panel_tab(
         &self,
         element: Stateful<Div>,
@@ -334,13 +431,18 @@ impl Desk {
         label: &'static str,
         visible: &[&'static str],
         host: Option<WindowId>,
+        vertical: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let lang = self.appearance.language;
-        let docked = side == Side::Right && match host {
-            None => self.workspace.navigation_inspectors.contains(key),
-            Some(id) => self.window_mentions.get(&id).is_some_and(|r| r.docked.contains(key)),
-        };
+        let docked = side == Side::Right
+            && match host {
+                None => self.navigation_inspectors().contains(key),
+                Some(id) => self
+                    .window_mentions
+                    .get(&id)
+                    .is_some_and(|r| r.docked.contains(key)),
+            };
         let source = Drag {
             host,
             docked,
@@ -357,21 +459,46 @@ impl Desk {
             .and_then(|i| visible.get(i))
             .copied();
         let right = index.and_then(|i| visible.get(i + 1)).copied();
+        let first = visible
+            .first()
+            .copied()
+            .filter(|k| *k != key && Some(*k) != left);
+        let last = visible
+            .last()
+            .copied()
+            .filter(|k| *k != key && Some(*k) != right);
+        let preceding = visible[..index.unwrap_or(0)].to_vec();
         let transfer = move |drag: &Drag| {
-            host == drag.host && drag.side == Side::Right &&
-                drag.docked != (side == Side::Left || docked)
+            host == drag.host
+                && drag.side == Side::Right
+                && drag.docked != (side == Side::Left || docked)
         };
+        let owner = desk.clone();
         element
-            .on_drag(source.clone(), |d, _, _, cx| cx.new(|_| d.clone()))
+            .on_drag(source.clone(), move |d, _, w, cx| {
+                tabs::begin_drag(d, owner.clone(), w.window_handle(), w, cx)
+            })
             .drag_over::<Drag>(move |d, drag, _, _| {
-                if transfer(drag) || drag.host == host && drag.side == side && drag.key != key {
+                if transfer(drag) {
                     d.bg(accent.opacity(0.25))
+                } else if drag.host == host && drag.side == side && drag.key != key {
+                    // Removing the source first shifts a later target one slot back.
+                    let after = preceding.contains(&drag.key);
+                    let edge = match (vertical, after) {
+                        (false, false) => d.border_l_2(),
+                        (false, true) => d.border_r_2(),
+                        (true, false) => d.border_t_2(),
+                        (true, true) => d.border_b_2(),
+                    };
+                    edge.border_color(accent)
                 } else {
                     d
                 }
             })
             .on_drop(cx.listener(move |s, drag: &Drag, w, cx| {
-                if drag.host != host { return; }
+                if drag.host != host {
+                    return;
+                }
                 if transfer(drag) {
                     s.position_tab(drag, Move::Dock(!drag.docked), w, cx)
                 } else if drag.side == side {
@@ -387,44 +514,94 @@ impl Desk {
                     })
                 };
                 if let Some(k) = left {
-                    menu = menu.item(item(lang.text("Переместить влево", "Move left"), Move::To(k)))
+                    let title = if vertical {
+                        lang.text("Переместить вверх", "Move up")
+                    } else {
+                        lang.text("Переместить влево", "Move left")
+                    };
+                    menu = menu.item(item(title, Move::To(k)));
                 }
                 if let Some(k) = right {
-                    menu = menu.item(item(lang.text("Переместить вправо", "Move right"), Move::To(k)))
+                    let title = if vertical {
+                        lang.text("Переместить вниз", "Move down")
+                    } else {
+                        lang.text("Переместить вправо", "Move right")
+                    };
+                    menu = menu.item(item(title, Move::To(k)));
+                }
+                if let Some(k) = first {
+                    menu = menu.item(item(
+                        lang.text("Переместить в начало", "Move to start"),
+                        Move::To(k),
+                    ));
+                }
+                if let Some(k) = last {
+                    menu = menu.item(item(
+                        lang.text("Переместить в конец", "Move to end"),
+                        Move::To(k),
+                    ));
                 }
                 if side == Side::Right {
-                    let title = if docked { lang.text("Вернуть на панель заметки", "Return to note sidebar") } else { lang.text("Перенести под навигацию", "Move below navigation") };
+                    let title = if docked {
+                        lang.text("Вернуть на панель заметки", "Return to note sidebar")
+                    } else {
+                        lang.text("Перенести под навигацию", "Move below navigation")
+                    };
                     menu = menu.item(item(title, Move::Dock(!docked)));
                 }
                 let owner = desk.clone();
                 let vault = source.vault.clone();
-                menu.item(item(lang.text("Восстановить порядок вкладок", "Reset tab order"), Move::Reset))
-                    .item(PopupMenuItem::new(lang.text("Поменять панели местами во всех окнах", "Swap sidebars in all windows")).on_click(move |_, _, cx| {
+                menu.item(item(
+                    lang.text("Восстановить порядок вкладок", "Reset tab order"),
+                    Move::Reset,
+                ))
+                .item(
+                    PopupMenuItem::new(lang.text(
+                        "Поменять панели местами во всех окнах",
+                        "Swap sidebars in all windows",
+                    ))
+                    .on_click(move |_, _, cx| {
                         let _ = owner.update(cx, |s, cx| {
                             if vault.ptr_eq(&Arc::downgrade(&s.v)) {
                                 let _ = s.swap_sidebars(cx);
                             }
                         });
-                    }))
+                    }),
+                )
             })
     }
 }
 
 pub(super) fn operation(a: &serde_json::Value) -> Result<&str, &'static str> {
     let op = a["operation"].as_str().ok_or("Missing operation")?;
-    if a.get("group").is_some() && (!matches!(op, "stack" | "unstack") || a.get("view").is_some()) {
-        return Err("group is only for main window stack or unstack");
+    if a.get("group").is_some()
+        && (!matches!(op, "stack" | "unstack" | "stackLeft" | "stackRight")
+            || a.get("view").is_some())
+    {
+        return Err("group is only for main window stack actions");
     }
     let fields: &[&str] = match op {
-        "show" | "hide" | "resetWidth" | "resetOrder" | "swapSides" | "stack" | "unstack" | "allProperties" | "noteProperties" => &[],
+        "show" | "hide" | "resetWidth" | "resetOrder" | "swapSides" | "stack" | "unstack"
+        | "stackLeft" | "stackRight" | "allProperties" | "noteProperties" => &[],
         "pin" | "unpin" => &["tab", "path"],
         "select" | "dock" | "undock" => &["tab"],
+        "headerLeft" | "headerRight" | "headerUp" | "headerDown" => &["header"],
+        "scrollHeader" => &["header", "pixels"],
+        "revealTab" => &["header", "tab"],
         "resize" => &["width"],
         "splitHeight" => &["navigationPercent"],
         "move" => &["tab", "target"],
         _ => return Err("Unknown panel action"),
     };
-    for k in ["tab", "target", "path", "width", "navigationPercent"] {
+    for k in [
+        "tab",
+        "target",
+        "path",
+        "width",
+        "navigationPercent",
+        "header",
+        "pixels",
+    ] {
         if a.get(k).is_some() != fields.contains(&k) {
             return Err("Missing or unrelated panel parameter");
         }

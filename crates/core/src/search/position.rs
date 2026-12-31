@@ -54,6 +54,14 @@ fn field(h: &mut blake3::Hasher, s: &str) {
 }
 
 impl SearchPosition {
+    pub(super) fn has_hit(&self) -> bool {
+        self.hit.is_some()
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     pub(crate) fn path_mut(&mut self) -> &mut String {
         &mut self.path
     }
@@ -72,7 +80,7 @@ impl SearchPosition {
         if self.path == path
             && self.hit.is_some()
             && self.line_offset.is_multiple_of(Group::SIZE)
-            && self.line_offset <= usize::MAX - Group::SIZE - 1
+            && self.line_offset < usize::MAX - Group::SIZE
         {
             self.line_offset
         } else {

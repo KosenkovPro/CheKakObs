@@ -40,7 +40,23 @@ impl Moves<'_> {
         }
     }
 
+    fn tree_position(&self, saved: &mut Option<TreePosition>) {
+        if let Some(position) = saved {
+            self.paths(&mut position.cursor);
+            self.paths(&mut position.anchor);
+            self.paths(&mut position.top);
+            self.set(&mut position.selected);
+            if !position.valid() {
+                *saved = None;
+            }
+        }
+    }
+
     fn search(&self, search: &mut WindowSearch) {
+        self.tree_position(&mut search.tree_position);
+        if let Some(viewport) = &mut search.viewport {
+            self.path(viewport.position.path_mut());
+        }
         if let Some(pos) = &mut search.position {
             self.path(pos.path_mut());
         }
@@ -91,6 +107,7 @@ impl Moves<'_> {
         self.keys(&mut l.media_windows)?;
         self.keys(&mut l.mirror_sources)?;
         self.keys(&mut l.linked_sizes)?;
+        self.keys(&mut l.document_footers)?;
         self.keys(&mut l.linked_slots)?;
         self.keys(&mut l.linked_windows)?;
         self.paths(l.linked_windows.values_mut());
@@ -120,6 +137,15 @@ impl Moves<'_> {
             self.keys(&mut graph.options.pins)?;
         }
         self.paths(l.back.iter_mut().chain(&mut l.ahead).map(Visit::path_mut));
+        for history in l.window_navigation.values_mut() {
+            self.paths(
+                history
+                    .back
+                    .iter_mut()
+                    .chain(&mut history.forward)
+                    .map(Visit::path_mut),
+            );
+        }
         for entries in [
             &mut l.main_positions,
             &mut l.main_mirrors,
@@ -132,6 +158,9 @@ impl Moves<'_> {
             self.paths(entries.values_mut().map(Visit::path_mut));
         }
         if let Some(search) = &mut l.main_search {
+            if let Some(viewport) = &mut search.viewport {
+                self.path(viewport.position.path_mut());
+            }
             self.set(&mut search.exceptions);
             if let Some(pos) = &mut search.position {
                 self.path(pos.path_mut());
@@ -144,6 +173,7 @@ impl Moves<'_> {
         {
             self.quick(tabs);
         }
+        self.tree_position(&mut l.main_panel.tree_position);
         for search in l.window_searches.values_mut() {
             self.search(search);
         }

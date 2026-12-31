@@ -1,15 +1,41 @@
 use super::*;
+pub(crate) mod context;
+mod operators;
+mod relevance;
+
+fn search_body(raw: &str) -> std::borrow::Cow<'_, str> {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    if text.contains("\r\n") {
+        text.replace("\r\n", "\n").into()
+    } else {
+        text.into()
+    }
+}
+pub use operators::SearchOperator;
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Results {
     pub error: Option<&'static str>,
+    query_error: Option<(blake3::Hash, std::ops::Range<usize>)>,
     pub files: usize,
     pub paths: Vec<String>,
     pub explanation: String,
     pub explanation_en: String,
-    pub path_digest: Option<[u8;32]>,
+    pub path_digest: Option<[u8; 32]>,
     pub total: usize,
     pub groups: Vec<Group>,
 }
+impl Results {
+    /// Translate the parser span back into the untrimmed field only for the same query.
+    pub fn error_range(&self, input: &str) -> Option<std::ops::Range<usize>> {
+        let (digest, span) = self.query_error.as_ref()?;
+        if blake3::hash(input.trim().as_bytes()) != *digest {
+            return None;
+        }
+        let offset = input.len() - input.trim_start().len();
+        Some(offset + span.start..offset + span.end)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
     pub path: String,
@@ -21,6 +47,25 @@ pub struct Group {
     pub count: usize,
     pub lines: Vec<Hit>,
 }
+impl Group {
+    /// Bind UI actions to the loaded excerpt page even when a refresh kept
+    /// the path, result count and page offset unchanged.
+    pub fn excerpt_stamp(&self) -> String {
+        let mut stamp = blake3::Hasher::new();
+        for hit in &self.lines {
+            stamp.update(hit.revision.as_bytes());
+            stamp.update(&hit.row.to_le_bytes());
+            stamp.update(&hit.span.start.to_le_bytes());
+            stamp.update(&hit.span.end.to_le_bytes());
+            for part in [&hit.before, &hit.matched, &hit.after] {
+                stamp.update(&part.len().to_le_bytes());
+                stamp.update(part.as_bytes());
+            }
+        }
+        stamp.finalize().to_hex().to_string()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub(crate) line_offset: usize,
@@ -36,6 +81,11 @@ pub struct Hit {
     pub after: String,
 }
 impl Hit {
+    /// Bytes in the normalized searchable text, before display clipping.
+    pub fn match_bytes(&self) -> usize {
+        self.span.len()
+    }
+
     pub fn on_page(&self, offset: usize) -> bool {
         self.line_offset == offset
     }
@@ -59,6 +109,7 @@ mod document;
 pub use document::CanvasMatch;
 pub(super) use document::SearchDocument;
 mod eval;
+mod fields;
 mod selection;
 pub use selection::selected_query;
 mod clipboard;
@@ -66,19 +117,44 @@ pub use clipboard::SearchCopy;
 mod panel;
 mod position;
 pub use position::SearchPosition;
-pub(crate) fn file_filter(q: &str) -> crate::Result<impl Fn(&str, &str) -> bool> {
+pub(crate) struct FileFilter(Option<parser::Expr>);
+
+pub(crate) fn file_filter(q: &str) -> crate::Result<FileFilter> {
     let query = if q.trim().is_empty() {
         None
     } else {
         Some(parser::Expr::parse(q.trim(), false).map_err(str::to_owned)?)
     };
-    Ok(move |path: &str, text: &str| {
-        query
-            .as_ref()
-            .is_none_or(|expr| expr.evaluate(path, text, 0, false).is_some())
-    })
+    Ok(FileFilter(query))
 }
+
+impl FileFilter {
+    pub(crate) fn note(&self, path: &str, text: &str) -> bool {
+        self.0.as_ref().is_none_or(|expr| {
+            expr.matches_filter(path, text, 0, &[], &mut fields::PropertyCache::default())
+        })
+    }
+
+    pub(crate) fn canvas(&self, path: &str, doc: &SearchDocument) -> bool {
+        self.0.as_ref().is_none_or(|expr| {
+            let fields = if expr.needs_fields() {
+                doc.normalized_fields()
+            } else {
+                Vec::new()
+            };
+            expr.matches_filter(
+                path,
+                &search_body(&doc.text),
+                0,
+                &fields,
+                &mut fields::PropertyCache::default(),
+            )
+        })
+    }
+}
+
 mod parser;
+mod temporal;
 pub(crate) fn affected_by_rename(
     query: &str,
     case: bool,
@@ -88,21 +164,45 @@ pub(crate) fn affected_by_rename(
     let expr = parser::Expr::parse(query.trim(), case).map_err(str::to_owned)?;
     Ok(expr.affected_by_rename(names, target))
 }
+/// One normalized document shared by the graph filter and all its color rules.
+pub(crate) struct GraphText {
+    properties: fields::PropertyCache,
+    body: String,
+    fields: Vec<std::ops::Range<usize>>,
+}
+impl From<SearchDocument> for GraphText {
+    fn from(doc: SearchDocument) -> Self {
+        let fields = doc.normalized_fields();
+        let body = if doc.text.starts_with('\u{feff}') || doc.text.contains("\r\n") {
+            search_body(&doc.text).into_owned()
+        } else {
+            doc.text
+        };
+        Self {
+            body,
+            fields,
+            properties: Default::default(),
+        }
+    }
+}
+
 pub(crate) struct GraphExpr(parser::Expr);
 impl GraphExpr {
-    pub fn parse(query: &str) -> crate::Result<Self> {
-        parser::Expr::parse(query, false)
+    pub fn parse(query: &str) -> std::result::Result<Self, (&'static str, std::ops::Range<usize>)> {
+        let offset = query.len() - query.trim_start().len();
+        parser::Expr::parse_located(query.trim(), false)
             .map(Self)
-            .map_err(str::to_owned)
+            .map_err(|(message, span)| (message, offset + span.start..offset + span.end))
     }
     pub fn needs_tags(&self) -> bool {
         self.0.graph_needs_tags()
     }
-    pub fn indexed(&self, path: &str, tags: &[&str]) -> Option<bool> {
+    pub fn indexed(&self, path: &str, tags: Option<&[&str]>) -> Option<bool> {
         self.0.graph_match(path, tags)
     }
-    pub fn matches(&self, path: &str, text: &str) -> bool {
-        self.0.evaluate(path, text, 0, false).is_some()
+    pub fn matches(&self, path: &str, text: &mut GraphText) -> bool {
+        self.0
+            .matches_filter(path, &text.body, 0, &text.fields, &mut text.properties)
     }
 }
 pub use panel::{SearchOrder, SearchPreferences, SearchRequest};
@@ -118,7 +218,7 @@ impl Vault {
             SearchRequest::new(query, offset, case),
             cancel,
             |_| {},
-            |path, only_path, _| self.search_document(path, only_path),
+            |path, only_path, _, _| self.search_document(path, only_path),
         )
     }
     pub(super) fn find_with(
@@ -126,7 +226,12 @@ impl Vault {
         request: SearchRequest<'_>,
         cancel: impl Fn() -> bool,
         mut progress: impl FnMut(&Results),
-        mut read: impl FnMut(&str, bool, Option<&str>) -> Option<SearchDocument>,
+        mut read: impl FnMut(
+            &str,
+            bool,
+            Option<&str>,
+            Option<&mut crate::index::Scan>,
+        ) -> Option<SearchDocument>,
     ) -> Results {
         let mut results = Results::default();
         let SearchRequest {
@@ -138,6 +243,7 @@ impl Vault {
             embedded,
             excluded,
             position,
+            viewport,
         } = request;
         let limit = if embedded {
             SearchRequest::BLOCK_SIZE
@@ -148,9 +254,10 @@ impl Vault {
         if q.is_empty() {
             return results;
         }
-        let expr = match parser::Expr::parse(q, case) {
+        let expr = match parser::Expr::parse_located(q, case) {
             Ok(e) => e,
-            Err(error) => {
+            Err((error, span)) => {
+                results.query_error = Some((blake3::hash(q.as_bytes()), span));
                 results.error = Some(error);
                 return results;
             }
@@ -161,6 +268,17 @@ impl Vault {
         };
         let only_path = expr.path_only();
         let literal = expr.necessary();
+        let mut ranked =
+            (order == Some(SearchOrder::Relevance)).then(|| relevance::Ranked::new(literal));
+        let page_start = |path: &str, metadata_only: bool| {
+            if embedded || metadata_only {
+                return 0;
+            }
+            position
+                .filter(|p| p.path() == path && p.has_hit())
+                .or_else(|| viewport.map(|v| &v.position))
+                .map_or(0, |p| p.line_offset(path))
+        };
         let mut paths = Vec::new();
         // Embedded results keep a fingerprint instead of retaining every matched
         // filename. A later export can verify membership and sort order.
@@ -177,7 +295,8 @@ impl Vault {
                 .chain(all_files.then_some(&self.assets).into_iter().flatten())
                 .chain(all_files.then_some(&self.other_files).into_iter().flatten())
         };
-        let sorted = order.map(|by| by.sorted(self, entries(), &cancel));
+        let mut scan = crate::index::Scan::default();
+        let sorted = order.map(|by| by.sorted_with_scan(self, entries(), &cancel, &mut scan));
         let iter: Box<dyn Iterator<Item = &str> + '_> = match &sorted {
             Some(list) => Box::new(list.iter().copied()),
             None => Box::new(entries().map(String::as_str)),
@@ -193,33 +312,61 @@ impl Vault {
             if metadata_only && expr.possible(path) != Some(true) {
                 continue;
             }
-            let Some(doc) = read(path, only_path || metadata_only, literal) else {
+            let Some(doc) = read(path, only_path || metadata_only, literal, Some(&mut scan)) else {
                 continue;
             };
-            let raw = &doc.text;
-            let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-            let normalized;
-            let body = if text.contains("\r\n") {
-                normalized = text.replace("\r\n", "\n");
-                &normalized
+            let normalized = search_body(&doc.text);
+            let body = normalized.as_ref();
+            let page = if ranked.is_some() {
+                offset == 0
             } else {
-                text
+                (offset..offset.saturating_add(limit)).contains(&results.files)
             };
-            let page = (offset..offset.saturating_add(limit)).contains(&results.files);
-            // Restore at most one excerpt page during the normal search pass.
-            // A saved path is a hint only, never a request to read another file.
-            let line_offset = position
-                .filter(|_| page && !embedded && !metadata_only)
-                .map_or(0, |p| p.line_offset(path));
-            let excerpts = if page {
-                line_offset + Group::SIZE + 1
+            let line_offset = if page {
+                page_start(path, metadata_only)
             } else {
                 0
             };
-            let Some(found) = expr.collect_hits(path, body, 0, excerpts) else {
+            let excerpts = if page {
+                line_offset + Group::SIZE + 1
+            } else {
+                usize::from(ranked.is_some())
+            };
+            let Some(found) = expr.collect_document(path, &doc, body, excerpts) else {
                 continue;
             };
             let count = found.count.max(1);
+            if let Some(rank) = &mut ranked {
+                results.total += count;
+                results.files += 1;
+                // Keep only an excerpt page in memory. Beyond page one store
+                // fingerprints and re-read just the final page's documents.
+                let revision = (offset != 0).then(|| {
+                    doc.canvas_revision
+                        .unwrap_or_else(|| blake3::hash(body.as_bytes()))
+                });
+                if let Some(key) = rank.add(path, &found, revision, limit) {
+                    rank.retain(
+                        key,
+                        Group::from_matches(
+                            path,
+                            &doc,
+                            body,
+                            found,
+                            extended,
+                            line_offset,
+                            metadata_only,
+                            revision,
+                        ),
+                    );
+                }
+                if offset == 0 && matches!(results.files, 1 | 20 | 100 | 200) {
+                    results.groups = rank.preview();
+                    progress(&results);
+                    results.groups.clear();
+                }
+                continue;
+            }
             if let Some(hash) = &mut path_digest {
                 hash.update(&(path.len() as u64).to_le_bytes());
                 hash.update(path.as_bytes());
@@ -238,9 +385,64 @@ impl Vault {
                     extended,
                     line_offset,
                     metadata_only,
+                    None,
                 ));
                 if matches!(results.groups.len(), 1 | 20 | 100 | 200) {
                     progress(&results)
+                }
+            }
+        }
+        if let Some(rank) = ranked {
+            let (first, ordered) = rank.finish();
+            results.groups = first;
+            for (index, (path, revision)) in ordered.enumerate() {
+                if cancel() {
+                    return Results::default();
+                }
+                if let Some(hash) = &mut path_digest {
+                    hash.update(&(path.len() as u64).to_le_bytes());
+                    hash.update(path.as_bytes());
+                }
+                if !embedded {
+                    paths.push(path.to_owned());
+                }
+                if let Some(revision) = revision
+                    && (offset..offset.saturating_add(limit)).contains(&index)
+                {
+                    let metadata = !self.paths.contains(path) && !self.is_board(path);
+                    let stale = || Results {
+                        error: Some("Результаты изменились. Повторите поиск"),
+                        ..Default::default()
+                    };
+                    // Verify the ranked page against a fresh read. Its bytes may
+                    // no longer correspond to the first pass's metadata.
+                    let Some(doc) = read(path, only_path || metadata, literal, None) else {
+                        return stale();
+                    };
+                    let body = search_body(&doc.text);
+                    if doc
+                        .canvas_revision
+                        .unwrap_or_else(|| blake3::hash(body.as_bytes()))
+                        != revision
+                    {
+                        return stale();
+                    }
+                    let start = page_start(path, metadata);
+                    let Some(found) =
+                        expr.collect_document(path, &doc, &body, start + Group::SIZE + 1)
+                    else {
+                        return stale();
+                    };
+                    results.groups.push(Group::from_matches(
+                        path,
+                        &doc,
+                        &body,
+                        found,
+                        extended,
+                        start,
+                        metadata,
+                        Some(revision),
+                    ));
                 }
             }
         }
@@ -307,6 +509,10 @@ impl NoteQuery {
 impl Group {
     const SIZE: usize = 8;
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Search pagination, filters and source context are independent inputs to this query"
+    )]
     fn from_matches(
         path: &str,
         doc: &SearchDocument,
@@ -315,6 +521,7 @@ impl Group {
         extended: bool,
         offset: usize,
         metadata_only: bool,
+        verified: Option<blake3::Hash>,
     ) -> Self {
         // Count path predicates separately from navigable body excerpts.
         // Look ahead one actual span instead of inferring pages from count.
@@ -326,16 +533,23 @@ impl Group {
         let more_lines = found.marks.len() > offset + Self::SIZE;
         found.marks.truncate(offset + Self::SIZE);
         found.marks.drain(..offset.min(found.marks.len()));
-        let mut lines = found.lines(body, extended);
+        let mut lines = found.lines(body, extended, doc.canvas_revision.or(verified));
         for hit in &mut lines {
             hit.line_offset = offset;
         }
-        if let Some(revision) = doc.canvas_revision {
+        if doc.canvas_revision.is_some() && !lines.is_empty() {
             // Map the excerpt page in one pass, even for overlapping ranges.
-            let mut offsets: Vec<_> = lines.iter().flat_map(|h| [h.span.start, h.span.end]).collect();
+            let mut offsets: Vec<_> = lines
+                .iter()
+                .flat_map(|h| [h.span.start, h.span.end])
+                .collect();
             offsets.sort_unstable();
             offsets.dedup();
-            let mut shift = if doc.text.starts_with('\u{feff}') { 3 } else { 0 };
+            let mut shift = if doc.text.starts_with('\u{feff}') {
+                3
+            } else {
+                0
+            };
             let mut crlf = doc.text.match_indices("\r\n").peekable();
             let mut raw = std::collections::BTreeMap::new();
             for offset in offsets {
@@ -348,7 +562,6 @@ impl Group {
             for hit in &mut lines {
                 hit.canvas = doc.target(hit.row).cloned();
                 hit.canvas_raw_span = Some(raw[&hit.span.start]..raw[&hit.span.end]);
-                hit.revision = revision;
             }
         }
         Self {
@@ -399,8 +612,19 @@ impl Group {
         {
             return Err(stale.into());
         }
-        let found = expr.collect_hits(&self.path, body, 0, limit).ok_or(stale)?;
-        let next = Self::from_matches(&self.path, &doc, body, found, extended, offset, false);
+        let found = expr
+            .collect_document(&self.path, &doc, body, limit)
+            .ok_or(stale)?;
+        let next = Self::from_matches(
+            &self.path,
+            &doc,
+            body,
+            found,
+            extended,
+            offset,
+            false,
+            Some(old.revision),
+        );
         if next.lines.is_empty()
             || next.count != self.count
             || next.path_matches != self.path_matches

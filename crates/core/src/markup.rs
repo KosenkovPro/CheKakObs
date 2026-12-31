@@ -46,7 +46,10 @@ impl TextSyntax {
                 self.consumed = span.end;
                 if span.start > previous
                     && body.as_bytes()[span.start - 1] == b'\\'
-                    && body.as_bytes().get(span.start).is_some_and(u8::is_ascii_punctuation)
+                    && body
+                        .as_bytes()
+                        .get(span.start)
+                        .is_some_and(u8::is_ascii_punctuation)
                 {
                     return Some(span.start - 1);
                 }
@@ -67,7 +70,7 @@ pub(crate) struct Markup {
 #[derive(Default)]
 pub(crate) struct Output {
     pub text: String,
-    pub source_map: Vec<(Range<usize>,usize)>,
+    pub source_map: Vec<(Range<usize>, usize)>,
     pub spans: Vec<(Range<usize>, Inline)>,
     pub formats: Vec<(Range<usize>, Format)>,
 }
@@ -130,8 +133,14 @@ fn multiline_code(
     for line in raw.split_inclusive('\n') {
         let end = offset + line.trim_end_matches(['\r', '\n']).len();
         let start = if offset == 0 { ticks } else { offset };
-        let stop = if offset + line.len() == raw.len() { end - ticks } else { end };
-        if start > stop { return; }
+        let stop = if offset + line.len() == raw.len() {
+            end - ticks
+        } else {
+            end
+        };
+        if start > stop {
+            return;
+        }
         parts.push((offset..end, start..stop));
         offset += line.len();
     }
@@ -154,11 +163,15 @@ fn multiline_code(
             }
             let at = normalized.len();
             normalized.push_str(s);
-            spans.push((at, inner.end-s.len()..inner.end));
+            spans.push((at, inner.end - s.len()..inner.end));
         }
         let pad = if normalized == value {
             0
-        } else if normalized.strip_prefix(' ').and_then(|s| s.strip_suffix(' ')) == Some(value) {
+        } else if normalized
+            .strip_prefix(' ')
+            .and_then(|s| s.strip_suffix(' '))
+            == Some(value)
+        {
             1
         } else {
             continue;
@@ -170,8 +183,15 @@ fn multiline_code(
             let start = base + inner.start;
             // Keep quote markers outside the edit. The reading renderer
             // may already have consumed them for a callout.
-            let from = if mode == 2 && whole.start != 0 { start } else { base + whole.start };
-            edits.push((from..base+whole.end, Edit::CodePart(start+lo..start+hi)));
+            let from = if mode == 2 && whole.start != 0 {
+                start
+            } else {
+                base + whole.start
+            };
+            edits.push((
+                from..base + whole.end,
+                Edit::CodePart(start + lo..start + hi),
+            ));
             if whole.end < raw.len() {
                 let join = at + inner.len();
                 structure.code_break(base + whole.end, join >= pad && join < limit);
@@ -217,7 +237,9 @@ impl Markup {
                 // result is display text, never new markup or a source range.
                 Event::Text(value) if r.start >= syntax.code_end => {
                     let raw = &body[r];
-                    if raw.starts_with('&') && raw.ends_with(';') && raw != value.as_ref()
+                    if raw.starts_with('&')
+                        && raw.ends_with(';')
+                        && raw != value.as_ref()
                         && !value.chars().any(char::is_control)
                     {
                         edits.push((start..end, Edit::Entity(value.into_string())));
@@ -238,7 +260,9 @@ impl Markup {
                 }
                 Event::Code(code) => {
                     let raw = &body[r];
-                    if raw.contains('\n') && let Some(layout) = structure.as_deref_mut() {
+                    if raw.contains('\n')
+                        && let Some(layout) = structure.as_deref_mut()
+                    {
                         multiline_code(raw, start, &code, layout, &mut edits);
                     } else {
                         edits.push((start..end, Edit::Code(code.into_string())));
@@ -382,7 +406,11 @@ impl Markup {
                 Edit::CodePart(inner) => {
                     if !inner.is_empty() {
                         let from = out.text.len();
-                        out.literal(&source[inner.start-base..inner.end-base], inner.start, &self.active);
+                        out.literal(
+                            &source[inner.start - base..inner.end - base],
+                            inner.start,
+                            &self.active,
+                        );
                         out.formats.push((from..out.text.len(), Format::Code));
                     }
                 }
@@ -392,12 +420,13 @@ impl Markup {
                     // An isolated backtick inside a longer delimiter must map
                     // to the content, never to the opening delimiter.
                     let ticks = raw.bytes().take_while(|&b| b == b'\x60').count();
-                    if let Some(at) = raw.get(ticks..raw.len().saturating_sub(ticks))
+                    if let Some(at) = raw
+                        .get(ticks..raw.len().saturating_sub(ticks))
                         .and_then(|inner| inner.find(&code))
                     {
                         out.literal(&code, base + i + ticks + at, &self.active);
                     } else {
-                        out.append(&code,&self.active);
+                        out.append(&code, &self.active);
                     }
                     if from < out.text.len() {
                         out.formats.push((from..out.text.len(), Format::Code));
@@ -419,10 +448,10 @@ impl Markup {
                     // Explicit captions have their own inline formatting. An
                     // unaliased wiki target is a filename, not Markdown.
                     let raw = &source[i..j];
-                    let location = if matches!(&a,Inline::Link{..}) {
-                        caption_offset(raw,&label)
+                    let location = if matches!(&a, Inline::Link { .. }) {
+                        caption_offset(raw, &label)
                     } else {
-                        (raw==label).then_some(0)
+                        (raw == label).then_some(0)
                     };
                     if matches!(&a, Inline::Link { .. })
                         && raw.starts_with('[')
@@ -432,9 +461,11 @@ impl Markup {
                         let inner =
                             Markup::parse(&label, 0).render(&label, 0, String::new(), vec![]);
                         out.append(&inner.text, &self.active);
-                        if let Some(at)=location {
-                            out.source_map.extend(inner.source_map.into_iter().map(|(r,pos)|
-                                (from+r.start..from+r.end,base+i+at+pos)));
+                        if let Some(at) = location {
+                            out.source_map
+                                .extend(inner.source_map.into_iter().map(|(r, pos)| {
+                                    (from + r.start..from + r.end, base + i + at + pos)
+                                }));
                         }
                         out.formats.extend(
                             inner
@@ -442,8 +473,8 @@ impl Markup {
                                 .into_iter()
                                 .map(|(r, f)| (from + r.start..from + r.end, f)),
                         );
-                    } else if let Some(at)=location {
-                        out.literal(&label,base+i+at,&self.active);
+                    } else if let Some(at) = location {
+                        out.literal(&label, base + i + at, &self.active);
                     } else {
                         out.append(&label, &self.active);
                     }
@@ -453,7 +484,7 @@ impl Markup {
             }
             cursor = j;
         }
-        out.literal(&source[cursor..],base+cursor,&self.active);
+        out.literal(&source[cursor..], base + cursor, &self.active);
         out
     }
 }
@@ -503,33 +534,41 @@ fn render_caption(
 }
 
 // Match only the caption, never a repeated string in the destination.
-fn caption_offset(raw:&str,label:&str)->Option<usize> {
-    if label.is_empty(){return None}
-    if raw==label {return Some(0)}
-    if let Some(wiki)=raw.strip_prefix("[[").and_then(|s|s.strip_suffix("]]")) {
-        let (offset,visible)=match wiki.split_once('|') {
-            Some((path,alias)) if !alias.is_empty() => (3+path.len(),alias),
-            _ => (2,wiki),
-        };
-        return visible.find(label).map(|p|offset+p);
+fn caption_offset(raw: &str, label: &str) -> Option<usize> {
+    if label.is_empty() {
+        return None;
     }
-    if let Some(caption)=crate::defined_links::caption(raw) {
-        return (&raw[caption.clone()]==label).then_some(caption.start);
+    if raw == label {
+        return Some(0);
+    }
+    if let Some(wiki) = raw.strip_prefix("[[").and_then(|s| s.strip_suffix("]]")) {
+        let (offset, visible) = match wiki.split_once('|') {
+            Some((path, alias)) if !alias.is_empty() => (3 + path.len(), alias),
+            _ => (2, wiki),
+        };
+        return visible.find(label).map(|p| offset + p);
+    }
+    if let Some(caption) = crate::defined_links::caption(raw) {
+        return (&raw[caption.clone()] == label).then_some(caption.start);
     }
     let caption = graph::inline_caption(raw)?;
     (&raw[caption.clone()] == label).then_some(caption.start)
 }
 
 impl Output {
-    fn literal(&mut self, text:&str, at:usize, active:&[Format]){
-        if text.is_empty(){return}
-        let start=self.text.len();
-        self.append(text,active);
-        if let Some((prev,pos))=self.source_map.last_mut()
-            && prev.end==start && *pos+prev.len()==at {
-            prev.end=self.text.len();
+    fn literal(&mut self, text: &str, at: usize, active: &[Format]) {
+        if text.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.append(text, active);
+        if let Some((prev, pos)) = self.source_map.last_mut()
+            && prev.end == start
+            && *pos + prev.len() == at
+        {
+            prev.end = self.text.len();
         } else {
-            self.source_map.push((start..self.text.len(),at));
+            self.source_map.push((start..self.text.len(), at));
         }
     }
 
@@ -582,6 +621,21 @@ pub(crate) fn plain_title(
     comments: &[Range<usize>],
     links: &[crate::defined_links::Link<'_>],
 ) -> String {
+    let text = visible_inline(raw, base, comments, links, false).text;
+    if raw.contains('\n') {
+        text.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+    } else {
+        text
+    }
+}
+
+pub(crate) fn visible_inline(
+    raw: &str,
+    base: usize,
+    comments: &[Range<usize>],
+    links: &[crate::defined_links::Link<'_>],
+    cell: bool,
+) -> Output {
     let end = base + raw.len();
     let first = comments.partition_point(|r| r.end <= base);
     let hidden = comments[first..]
@@ -589,10 +643,17 @@ pub(crate) fn plain_title(
         .take_while(|r| r.start < end)
         .map(|r| r.start.max(base) - base..r.end.min(end) - base)
         .collect::<Vec<_>>();
-    if hidden.is_empty() && links.is_empty() && !raw.contains(['*', '_', '~', '\x60', '=', '\n', '\\', '&']) {
-        return raw.to_owned();
-    }
     let first = links.partition_point(|(r, ..)| r.start < base);
+    if hidden.is_empty()
+        && links.get(first).is_none_or(|(r, ..)| r.start >= end)
+        && !(cell && raw.contains('<'))
+        && !raw.contains(['*', '_', '~', '\x60', '=', '\n', '\\', '&'])
+    {
+        return Output {
+            text: raw.to_owned(),
+            ..Default::default()
+        };
+    }
     let tokens = links[first..]
         .iter()
         .take_while(|(r, ..)| r.start < end)
@@ -600,6 +661,11 @@ pub(crate) fn plain_title(
             let span = r.start - base..r.end - base;
             let source = raw.get(span.clone())?;
             let label = link_caption(source, target)?;
+            let label = if cell {
+                label.replace("\\|", "|")
+            } else {
+                label
+            };
             Some((
                 span,
                 label,
@@ -612,11 +678,10 @@ pub(crate) fn plain_title(
         .collect();
     let mut markup = Markup::parse(raw, 0);
     markup.hide_comments(raw, &hidden);
-    let text = markup.render(raw, 0, String::new(), tokens).text;
-    if raw.contains('\n') {
-        text.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+    if cell {
+        markup.render_cell(raw, 0, tokens)
     } else {
-        text
+        markup.render(raw, 0, String::new(), tokens)
     }
 }
 

@@ -1,7 +1,9 @@
 //! Read-only wikilink and inline tag completion. The editor owns replacement and undo.
 use super::*;
 use index::{Scan, Stamp};
+mod excerpt;
 mod ranking;
+pub use excerpt::{block_excerpt, block_hit, block_query, flat_text};
 mod base_views;
 mod tag_completion;
 use std::{
@@ -63,12 +65,10 @@ impl Query {
     }
 
     pub fn first_pass(&self) -> Option<Self> {
-        (!self.tag && !self.input.is_empty() && !self.searches_fragments()).then(
-            || Self {
-                names_only: true,
-                ..self.clone()
-            },
-        )
+        (!self.tag && !self.input.is_empty() && !self.searches_fragments()).then(|| Self {
+            names_only: true,
+            ..self.clone()
+        })
     }
     pub fn parse(text: &str, at: usize) -> Option<Self> {
         let prefix = text.get(..at)?;
@@ -124,6 +124,8 @@ pub struct Choice {
     pub link: String,
     pub excluded: bool,
     pub tag_count: Option<usize>,
+    /// Source rows of a Markdown target before accepting the completion.
+    pub target_rows: Option<Range<usize>>,
     alias: Option<String>,
     fragment: Option<String>,
     anchor: Option<block_links::Anchor>,
@@ -150,9 +152,9 @@ impl Choice {
         q: &Query,
         format: LinkFormat,
     ) -> Result<block_links::Edit> {
-        if !Query::editor(draft, q.at)
-            .is_some_and(|now| now.tag == q.tag && now.range == q.range && now.input == q.input && now.label == q.label)
-            || !self.valid(v, &source.path, draft)
+        if !Query::editor(draft, q.at).is_some_and(|now| {
+            now.tag == q.tag && now.range == q.range && now.input == q.input && now.label == q.label
+        }) || !self.valid(v, &source.path, draft)
             || v.changed(&source.path, &source.rev)
         {
             return Err("Файл изменился · обновите подсказки".into());
@@ -170,9 +172,14 @@ impl Choice {
     }
 
     /// Exact link or tag and optional block marker in pre-edit byte coordinates.
-    pub fn preview(&self, v: &Vault, from: &str, draft: &str, q: &Query, format: LinkFormat)
-        -> Result<(String, Option<(usize, String)>)>
-    {
+    pub fn preview(
+        &self,
+        v: &Vault,
+        from: &str,
+        draft: &str,
+        q: &Query,
+        format: LinkFormat,
+    ) -> Result<(String, Option<(usize, String)>)> {
         if !self.valid(v, from, draft) {
             return Err("Цель ссылки изменилась".into());
         }
@@ -184,7 +191,14 @@ impl Choice {
         Ok((self.render_in_draft(v, from, draft, q, format)?, marker))
     }
 
-    fn render_in_draft(&self, v: &Vault, from: &str, draft: &str, q: &Query, format: LinkFormat) -> Result<String> {
+    fn render_in_draft(
+        &self,
+        v: &Vault,
+        from: &str,
+        draft: &str,
+        q: &Query,
+        format: LinkFormat,
+    ) -> Result<String> {
         if q.tag != self.tag_count.is_some() {
             return Err("Тип подсказки изменился".into());
         }
@@ -211,7 +225,14 @@ impl Choice {
         };
         if let Some(name) = self.base_view() {
             let encoded = link_format::encode_trail(["", name], format.markdown);
-            return v.link_with_fragment(from, &self.path, &format!("#{name}"), &encoded, caption, format);
+            return v.link_with_fragment(
+                from,
+                &self.path,
+                &format!("#{name}"),
+                &encoded,
+                caption,
+                format,
+            );
         }
         // Completion stores a wiki address. Decode each segment once so the
         // Markdown label is readable and the destination retains its boundaries.
@@ -231,12 +252,15 @@ impl Choice {
         )
     }
     pub fn replacement(&self) -> String {
-        if self.tag_count.is_some() { return self.link.clone(); }
+        if self.tag_count.is_some() {
+            return self.link.clone();
+        }
         format!("[[{}]]", self.link)
     }
     pub fn valid(&self, v: &Vault, from: &str, draft: &str) -> bool {
         if self.tag_count.is_some() {
-            return self.path == from && self.link.starts_with('#')
+            return self.path == from
+                && self.link.starts_with('#')
                 && tags::property_tag("tags", &self.link).is_some();
         }
         let name = self.link.split(['#', '|']).next().unwrap();
@@ -271,7 +295,10 @@ impl Choice {
             return false;
         }
         if let Some(view) = self.base_view()
-            && (self.rev.as_ref().is_none_or(|rev| v.base_changed(&self.path, rev))
+            && (self
+                .rev
+                .as_ref()
+                .is_none_or(|rev| v.base_changed(&self.path, rev))
                 || bases::view_fragment(&self.link).ok().flatten().as_deref() != Some(view))
         {
             return false;
@@ -327,39 +354,57 @@ fn address(v: &Vault, from: &str, path: &str, duplicate: bool) -> String {
     rename::address(from, path, if note { "./" } else { "./asset.md" }, true)
 }
 
-pub(crate) fn fragments(text: &str, blocks: bool, needle: &str) -> Vec<(String, String)> {
+pub(crate) fn block_sources(text: &str) -> Vec<(&str, String, Range<usize>)> {
+    let targets = references::block_targets(text, None);
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let (projected, _) = crate::delimiters::project(text);
+    let mut offsets = vec![0];
+    offsets.extend(projected.match_indices('\n').map(|(i, _)| i + 1));
+    let at = |row: usize| offsets.get(row).copied().unwrap_or(projected.len());
+    targets
+        .into_iter()
+        .map(|target| {
+            let source = &projected[at(target.rows.start)..at(target.rows.end)];
+            let body = if target.rows.contains(&target.marker) {
+                source.trim_end().strip_suffix(target.id).unwrap_or(source)
+            } else {
+                source
+            };
+            (target.id, flat_text(body), target.rows)
+        })
+        .collect()
+}
+
+pub(crate) fn block_label(flat: &str, id: &str, query: &str, limit: usize) -> Option<String> {
+    let by_id = id.to_ascii_lowercase().contains(query);
+    if let Some((mut shown, _)) = block_excerpt(flat, if by_id { "" } else { query }, limit) {
+        if !shown.is_empty() {
+            shown.push(' ');
+        }
+        shown.push_str(id);
+        return Some(shown);
+    }
+    // A literal query can straddle the last word and the marker.
+    if !query.contains('^') || flat.is_empty() {
+        return None;
+    }
+    block_excerpt(&format!("{flat} {id}"), query, limit + id.len()).map(|(shown, _)| shown)
+}
+
+pub(crate) fn fragments(
+    text: &str,
+    blocks: bool,
+    needle: &str,
+) -> Vec<(String, String, Range<usize>)> {
     let mut list = Vec::new();
     if blocks {
-        let targets = references::block_targets(text, None);
-        if targets.is_empty() {
-            return list;
-        }
-        let (projected, _) = crate::delimiters::project(text);
-        let visible = references::mask_code(&projected);
-        let lines: Vec<_> = visible.lines().collect();
-        for target in targets {
-            let id = target.id;
-            let mut label = String::new();
-            for line in &lines[target.rows.clone()] {
-                let content = line.trim().strip_suffix(id).unwrap_or(line).trim();
-                if content.is_empty() {
-                    continue;
-                }
-                if !label.is_empty() {
-                    label.push(' ');
-                }
-                label.extend(content.chars().take(140));
-                if label.len() >= 140 {
-                    break;
-                }
-            }
-            let mut label: String = label.chars().take(140).collect();
-            if !label.is_empty() {
-                label.push(' ');
-            }
-            label.push_str(id);
-            if label.to_lowercase().contains(needle) {
-                list.push((format!("#{id}"), label));
+        let query = block_query(needle);
+        let limit = 140.max(query.chars().count() + 12);
+        for (id, flat, rows) in block_sources(text) {
+            if let Some(label) = block_label(&flat, id, &query, limit) {
+                list.push((format!("#{id}"), label, rows));
             }
         }
     } else {
@@ -408,6 +453,7 @@ pub(crate) fn fragments(text: &str, blocks: bool, needle: &str) -> Vec<(String, 
             list.push((
                 format!("#{address}"),
                 format!("{} {label}", "#".repeat(h.level)),
+                h.row..h.end,
             ))
         }
     }
@@ -436,7 +482,9 @@ impl Query {
 
     /// The term used for ranking, without the file qualifier or fragment syntax.
     pub fn search_term(&self) -> &str {
-        if self.tag { return &self.input; }
+        if self.tag {
+            return &self.input;
+        }
         if let Some((path, term)) = self.input.split_once('#')
             && path.trim().to_ascii_lowercase().ends_with(".base")
         {
@@ -463,10 +511,16 @@ impl Cache {
         };
         let mut choices = Vec::with_capacity(rows.size_hint().0);
         for row in rows {
-            if cancel() { return Suggestions::default(); }
+            if cancel() {
+                return Suggestions::default();
+            }
             choices.push(row);
         }
-        Suggestions { matched, more: choices.len() < matched, choices }
+        Suggestions {
+            matched,
+            more: choices.len() < matched,
+            choices,
+        }
     }
 
     /// Render destinations only until the property form has enough distinct, valid choices.
@@ -495,7 +549,11 @@ impl Cache {
         cancel: impl Fn() -> bool,
     ) -> Option<Ranked<'a>> {
         if q.tag {
-            return self.1.lock().unwrap().complete(v, from, draft, q, excluded, cancel);
+            return self
+                .1
+                .lock()
+                .unwrap()
+                .complete(v, from, draft, q, excluded, cancel);
         }
         let (mode, key) = q.parts();
         if let Mode::Fragment(Some(target), _) = mode
@@ -506,7 +564,9 @@ impl Cache {
         let needle = key.trim().to_lowercase();
         let mut aliases_cache = (matches!(mode, Mode::File) && !needle.is_empty() && !q.names_only)
             .then(|| self.0.lock().unwrap());
-        if let Some(state) = aliases_cache.as_deref_mut() && state.root != v.root {
+        if let Some(state) = aliases_cache.as_deref_mut()
+            && state.root != v.root
+        {
             *state = State {
                 root: v.root.clone(),
                 items: Default::default(),
@@ -519,9 +579,10 @@ impl Cache {
                         label: String,
                         rank: u8,
                         alias: Option<String>,
-                        item: Option<(String, Option<block_links::Anchor>)>,
+                        item: Option<(String, Option<block_links::Anchor>, Range<usize>)>,
                         rev: Option<String>| {
-            let (fragment, anchor) = item.map_or((None, None), |(f, a)| (Some(f), a));
+            let (fragment, anchor, target_rows) =
+                item.map_or((None, None, None), |(f, a, r)| (Some(f), a, Some(r)));
             let excluded = excluded.matches(path);
             ranked.push(
                 rank,
@@ -530,6 +591,7 @@ impl Cache {
                     label,
                     link: String::new(),
                     tag_count: None,
+                    target_rows,
                     excluded,
                     alias,
                     fragment,
@@ -541,7 +603,9 @@ impl Cache {
             );
         };
         for path in v.paths.iter().chain(&v.canvases).chain(&v.assets) {
-            if cancel() { return None; }
+            if cancel() {
+                return None;
+            }
             let base = path.rsplit('/').next().unwrap();
             *counts.entry(base).or_insert(0usize) += 1;
             if !safe(path) {
@@ -563,11 +627,17 @@ impl Cache {
                         };
                         push(path, name.into(), rank, None, None, None)
                     }
-                    if !note { continue; }
-                    let Some(state) = aliases_cache.as_deref_mut() else { continue };
+                    if !note {
+                        continue;
+                    }
+                    let Some(state) = aliases_cache.as_deref_mut() else {
+                        continue;
+                    };
                     let mut add_alias = |names: &[String], rev: Option<&String>| {
                         for alias in names {
-                            if cancel() { return; }
+                            if cancel() {
+                                return;
+                            }
                             let a = alias.to_lowercase();
                             if a.contains(&needle) && a != lower {
                                 push(
@@ -669,9 +739,23 @@ impl Cache {
                         n = note;
                         (n.text.as_str(), Some(n.rev))
                     };
-                    for (fragment, label) in fragments(text, blocks, &needle) {
-                        if cancel() { return None; }
-                        push(path, label, 1, None, Some((fragment, None)), rev.clone())
+                    for (fragment, label, rows) in fragments(text, blocks, &needle) {
+                        if cancel() {
+                            return None;
+                        }
+                        let exact_id = blocks
+                            && fragment.strip_prefix("#^").is_some_and(|id| {
+                                id.eq_ignore_ascii_case(needle.trim_start_matches('^'))
+                            });
+                        let rank = if exact_id { 0 } else { 1 };
+                        push(
+                            path,
+                            label,
+                            rank,
+                            None,
+                            Some((fragment, None, rows)),
+                            rev.clone(),
+                        )
                     }
                     if blocks && !q.existing_only {
                         block_links::visit_candidates(
@@ -680,13 +764,16 @@ impl Cache {
                             (path == from).then_some(&q.range),
                             None,
                             |anchor, label| {
-                                if cancel() { return false; }
+                                if cancel() {
+                                    return false;
+                                }
+                                let rows = anchor.rows.clone();
                                 push(
                                     path,
                                     label,
                                     2,
                                     None,
-                                    Some((anchor.fragment().to_owned(), Some(anchor))),
+                                    Some((anchor.fragment().to_owned(), Some(anchor), rows)),
                                     rev.clone(),
                                 );
                                 true
@@ -697,7 +784,9 @@ impl Cache {
             }
         }
         drop(aliases_cache);
-        if cancel() { return None; }
+        if cancel() {
+            return None;
+        }
         let (matched, choices) = ranked.finish();
         let rows = choices.map(move |mut choice| {
             let base = choice.path.rsplit('/').next().unwrap();

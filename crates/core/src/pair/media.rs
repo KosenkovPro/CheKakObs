@@ -1,8 +1,10 @@
-//! Opaque binary transfers. Never interpret attachments as Markdown or
-//! propagate their absence as deletion. Structured Canvas/Bases are excluded.
+//! Opaque binary transfers. Removal requires an explicit choice on a known
+//! path and a verified recovery copy. Structured Canvas/Bases are excluded.
 use super::*;
 use std::io::{self, Read};
 use tempfile::NamedTempFile;
+mod explorer;
+pub use explorer::AttachmentPlan;
 
 pub fn supported(path: &str) -> bool {
     category(path).is_some()
@@ -25,11 +27,14 @@ fn inspect_file(path: &Path) -> Result<Stamp> {
     {
         return Err("Недоступное вложение".into());
     }
-    let file = fs::File::open(path).map_err(err)?;
+    inspect_handle(&fs::File::open(path).map_err(err)?)
+}
+
+fn inspect_handle(file: &fs::File) -> Result<Stamp> {
     let before = file.metadata().map_err(err)?;
     let mut hasher = blake3::Hasher::new();
     hasher
-        .update_reader((&file).take(before.len().saturating_add(1)))
+        .update_reader(file.take(before.len().saturating_add(1)))
         .map_err(err)?;
     let after = file.metadata().map_err(err)?;
     if before.len() != hasher.count()
@@ -44,6 +49,23 @@ fn inspect_file(path: &Path) -> Result<Stamp> {
         digest,
         length: usize::try_from(before.len()).map_err(err)?,
     })
+}
+
+// Markdown revisions include the path. Compare the raw bytes across names.
+pub(super) fn hold_copy(v: &Vault, path: &str, digest: &str, length: usize) -> Result<fs::File> {
+    if supported(path) {
+        v.validate_note_path(&format!("{path}/check.md"))?;
+    } else {
+        v.validate_note_path(path)?;
+    }
+    let file = access::pinned_copy(&v.canonical_file(path)?)?;
+    if file.metadata().map_err(err)?.len() != length as u64
+        || inspect_handle(&file)?.digest != digest
+        || has_draft(v, path)?
+    {
+        return Err(format!("Проверьте новую копию · {path}"));
+    }
+    Ok(file)
 }
 
 pub(super) fn stamp(v: &Vault, path: &str) -> Result<Option<Stamp>> {
@@ -78,7 +100,42 @@ fn stage(source: &Path, expected: &Stamp, dir: &Path) -> Result<NamedTempFile> {
     Ok(file)
 }
 
-fn backup(v: &Vault, path: &str, file: &Path, expected: &Stamp) -> Result<()> {
+fn backup(v: &Vault, path: &str, file: &Path, expected: &Stamp) -> Result<(PathBuf, fs::File)> {
+    save_version(v, path, file, expected, |dir| stage(file, expected, dir))
+}
+
+pub(super) fn archive_remote(
+    v: &Vault,
+    path: &str,
+    bytes: &[u8],
+    digest: &str,
+) -> Result<fs::File> {
+    v.validate_note_path(&format!("{path}/check.md"))?;
+    let expected = Stamp {
+        digest: digest.to_owned(),
+        rev: digest.to_owned(),
+        length: bytes.len(),
+    };
+    let (_, archive) = save_version(v, path, &v.root.join(path), &expected, |dir| {
+        let mut tmp = NamedTempFile::new_in(dir).map_err(err)?;
+        write_bytes(&mut tmp, bytes)?;
+        sync_file(tmp.as_file())?;
+        if inspect_file(tmp.path())? != expected {
+            return Err("Копия вложения отличается от оригинала".into());
+        }
+        Ok(tmp)
+    })?;
+    check_index(v, path)?;
+    Ok(archive)
+}
+
+fn save_version(
+    v: &Vault,
+    path: &str,
+    file: &Path,
+    expected: &Stamp,
+    prepare: impl FnOnce(&Path) -> Result<NamedTempFile>,
+) -> Result<(PathBuf, fs::File)> {
     let dir = v.recovery_dir("pair-attachments", file)?;
     let _guard = Vault::writer(&dir)?;
     if dir != v.recovery_dir("pair-attachments", file)? {
@@ -86,18 +143,100 @@ fn backup(v: &Vault, path: &str, file: &Path, expected: &Stamp) -> Result<()> {
     }
     let target = dir.join(format!("{}.bin", expected.digest));
     if !target.try_exists().map_err(err)? {
-        stage(file, expected, &dir)?
+        prepare(&dir)?
             .persist_noclobber(&target)
             .map_err(|e| err(e.error))?;
     }
-    if inspect_file(&target)? != *expected {
+    let archive = access::pinned_copy(&target)?;
+    if inspect_handle(&archive)? != *expected {
         return Err(format!("Повреждена предыдущая версия · {path}"));
     }
     v.index_history_path(path)?;
-    Ok(())
+    Ok((target, archive))
 }
 
-fn install(
+fn archive_removal(trees: &mut [Vault; 2], row: &Row, from: usize, scope: &Scope) -> Result<()> {
+    let path = &row.path;
+    let to = 1 - from;
+    if !row.known
+        || !row.manual()
+        || !row.deleting()
+        || row.kept().is_some()
+        || row.source() != Some(from)
+        || row.copies[from].is_some()
+    {
+        return Err("Удаление вложения требует явного выбора".into());
+    }
+    let old = row.copies[to].as_ref().ok_or("Нет вложения")?;
+    verify(&trees[from], path, None)?;
+    retire(
+        &trees[to],
+        path,
+        old,
+        || {
+            let copies = Pair::hold_move_destination(row, trees)?;
+            verify(&trees[from], path, None)?;
+            Ok(copies)
+        },
+        || row.confirm_removal(&trees[to], &trees[from], scope),
+    )?;
+    trees[to].assets.remove(path);
+    verify(&trees[from], path, None)
+}
+
+fn check_index(v: &Vault, path: &str) -> Result<fs::File> {
+    let index = v
+        .recovery_dir("history-paths", &v.root)?
+        .join(format!("{}.path", hash(path.as_bytes())));
+    let (bytes, guard) = access::read_pinned(&index, path.len() as u64)?;
+    if bytes != path.as_bytes() {
+        return Err("Проверьте указатель на резервную копию вложения".into());
+    }
+    Ok(guard)
+}
+
+pub(super) fn retire<T>(
+    v: &Vault,
+    path: &str,
+    old: &Stamp,
+    before_move: impl FnOnce() -> Result<T>,
+    peer_missing: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let file = v.canonical_file(path)?;
+    let lock = NoteLock::acquire(&file)?;
+    access::preflight(&file, &file)?;
+    verify(v, path, Some(old))?;
+    let (saved, _archive) = backup(v, path, &file, old)?;
+    let _index = check_index(v, path)?;
+    // Move the original out of the public name before checking its final bytes.
+    // A racing replacement must never be unlinked at that name.
+    verify(v, path, Some(old))?;
+    // Verification follows the potentially long archive copy. Rehash both
+    // destinations before retiring the old name, even if it was just copied.
+    let _copies = before_move()?;
+    let stage = tempfile::Builder::new()
+        .prefix(".ck-trash-")
+        .rand_bytes(16)
+        .tempdir_in(file.parent().ok_or("Нет папки вложения")?)
+        .map_err(err)?
+        .keep();
+    let moved = stage.join(file.file_name().ok_or("Нет имени вложения")?);
+    let result = access::staged_remove(&file, &moved, Some(&lock), |input| {
+        if inspect_handle(input).as_ref().ok() != Some(old)
+            || inspect_file(&saved).as_ref().ok() != Some(old)
+            || check_index(v, path).is_err()
+            || peer_missing().is_err()
+            || ensure_missing(v, path).is_err()
+        {
+            return Err(format!("Удаление отменено · проверьте версии {path}"));
+        }
+        Ok(())
+    });
+    let _ = fs::remove_dir(&stage);
+    result
+}
+
+pub(super) fn install(
     v: &mut Vault,
     path: &str,
     source: &Path,
@@ -115,18 +254,31 @@ fn install(
     let tmp = stage(source, incoming, dir)?;
     if let Some(prior) = old {
         let lock = NoteLock::acquire(&target)?;
-        let original = access::writable(&target)?;
+        let original = access::final_input(&target)?;
         access::compatible(&original, tmp.as_file())?;
         let permissions = original.metadata().map_err(err)?.permissions();
         drop(original);
         verify(v, path, Some(prior))?;
-        backup(v, path, &target, prior)?;
+        let _archive = backup(v, path, &target, prior)?;
         tmp.as_file().set_permissions(permissions).map_err(err)?;
         sync_file(tmp.as_file())?;
-        verify(v, path, Some(prior))?;
-        access::compatible(&access::writable(&target)?, tmp.as_file())?;
-        lock.verify(&target)?;
-        tmp.persist(&target).map_err(|e| err(e.error))?;
+        #[cfg(windows)]
+        access::replace(
+            &target,
+            tmp,
+            &lock,
+            |f| inspect_handle(f).map(|s| &s == prior),
+            |f| inspect_handle(f).map(|s| &s == incoming),
+        )?;
+        #[cfg(not(windows))]
+        {
+            let input = access::final_input(&target)?;
+            verify(v, path, Some(prior))?;
+            access::compatible(&input, tmp.as_file())?;
+            lock.verify(&target)?;
+            drop(input);
+            tmp.persist(&target).map_err(|e| err(e.error))?;
+        }
     } else {
         if v.entry_destination(path)? != target {
             return Err("Папка назначения изменилась".into());
@@ -137,25 +289,27 @@ fn install(
     Ok(())
 }
 
-pub(super) fn apply(trees: &mut [Vault; 2], row: &Row, from: usize) -> Result<()> {
+pub(super) fn apply(trees: &mut [Vault; 2], row: &Row, from: usize, scope: &Scope) -> Result<()> {
     let to = 1 - from;
     let path = &row.path;
-    let incoming = row.copies[from]
-        .as_ref()
-        .ok_or("Удаление вложения не поддерживается")?;
+    let Some(incoming) = row.copies[from].as_ref() else {
+        return archive_removal(trees, row, from, scope);
+    };
     let old = row.copies[to].as_ref();
     let source = trees[from].canonical_file(path)?;
     let claim = NoteLock::acquire(&source)?;
     verify(&trees[from], path, Some(incoming))?;
     verify(&trees[to], path, old)?;
-    if let Some(name) = row.kept() {
+    let _kept = if let Some(name) = row.kept() {
         let other = trees[to].canonical_file(path)?;
         let prior = old.ok_or("Нет второй версии")?;
         for v in trees.iter_mut() {
             install(v, name, &other, prior, None)?;
-            verify(v, name, Some(prior))?;
         }
-    }
+        Some(Pair::hold_copies(trees, name, prior)?)
+    } else {
+        None
+    };
     claim.verify(&source)?;
     install(&mut trees[to], path, &source, incoming, old)?;
     claim.verify(&source)?;
@@ -171,39 +325,116 @@ pub(crate) struct Saved {
     size: u64,
 }
 impl Saved {
-    fn checked(&self, v: &Vault) -> Result<Stamp> {
+    fn checked(&self, v: &Vault) -> Result<(Stamp, fs::File)> {
         let dir = v.recovery_dir("pair-attachments", &v.root.join(&self.path))?;
         if self.file.parent() != Some(&dir) {
             return Err("Другое хранилище".into());
         }
-        let entry = inspect_file(&self.file)?;
+        let guard = access::pinned_copy(&self.file)?;
+        let entry = inspect_handle(&guard)?;
         if entry.digest != self.digest || entry.length as u64 != self.size {
             return Err("Версия вложения изменилась".into());
         }
-        Ok(entry)
+        Ok((entry, guard))
     }
     pub fn preview(&self, v: &Vault) -> Result<(String, String)> {
-        let stamp = self.checked(v)?;
+        let (stamp, _) = self.checked(v)?;
         Ok((
             stamp.digest.clone(),
             format!("Вложение · {} Б\nBLAKE3\n{}", stamp.length, stamp.digest),
         ))
     }
+    pub(crate) fn original_available(&self, v: &Vault) -> bool {
+        v.entry_destination(&self.path).is_ok() && ensure_missing(v, &self.path).is_ok()
+    }
+    pub(crate) fn restore_original(&self, v: &mut Vault) -> Result<String> {
+        if !self.original_available(v) {
+            return Err("Исходный путь занят или недоступен".into());
+        }
+        self.restore_as(v, &self.path)
+    }
+
+    pub(crate) fn validate_copy(&self, v: &Vault, path: &str) -> Result<()> {
+        v.validate_entry_path(path)?;
+        if path.len() > 4096
+            || !path.split('/').all(crate::new_vault::windows_name)
+            || !supported(path)
+            || !path
+                .rsplit_once('.')
+                .zip(self.path.rsplit_once('.'))
+                .is_some_and(|((_, a), (_, b))| a.eq_ignore_ascii_case(b))
+        {
+            return Err("Укажите допустимое имя с исходным расширением вложения".into());
+        }
+        if v.assets.contains(path) {
+            return Err("Имя вложения уже занято".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_as(&self, v: &mut Vault, path: &str) -> Result<String> {
+        self.validate_copy(v, path)?;
+        let (incoming, _archive) = self.checked(v)?;
+        self.publish(v, path, &incoming)
+    }
+
+    // Recovery may use an existing directory outside the cached folder list.
+    // Never let sync's implicit folder creation change a reviewed destination.
+    fn publish(&self, v: &mut Vault, path: &str, incoming: &Stamp) -> Result<String> {
+        self.validate_copy(v, path)?;
+        publish_new(v, path, &self.file, incoming, |_| Ok(()))
+    }
     pub fn restore(&self, v: &mut Vault, dest: &str) -> Result<String> {
-        let incoming = self.checked(v)?;
+        let (incoming, _archive) = self.checked(v)?;
         let (stem, ext) = dest.rsplit_once('.').ok_or("Нет расширения")?;
         for i in 1..=10000 {
             let path = format!("{stem} — копия {i}.{ext}");
             if v.entry_destination(&path)?.try_exists().map_err(err)? {
                 continue;
             }
-            install(v, &path, &self.file, &incoming, None)?;
-            verify(v, &path, Some(&incoming))?;
-            return Ok(path);
+            return self.publish(v, &path, &incoming);
         }
         Err("Нет свободного имени для вложения".into())
     }
 }
+
+// Both recovery and Explorer copies publish into existing pinned directories.
+// Check for conflicts after staging the potentially large attachment.
+fn publish_new(
+    v: &mut Vault,
+    path: &str,
+    source: &Path,
+    incoming: &Stamp,
+    check: impl FnOnce(&Vault) -> Result<()>,
+) -> Result<String> {
+    #[cfg(windows)]
+    let _parents = access::pin_parents(&v.root, &v.root.join(path))?;
+    #[cfg(not(windows))]
+    for (i, _) in path.match_indices('/') {
+        let folder = v.root.join(&path[..i]);
+        if !access::plain_directory(&folder)? {
+            return Err("Папка назначения недоступна".into());
+        }
+    }
+    let target = v.entry_destination(path)?;
+    ensure_missing(v, path)?;
+    let tmp = stage(
+        source,
+        incoming,
+        target.parent().ok_or("Нет папки назначения")?,
+    )?;
+    if v.entry_destination(path)? != target {
+        return Err("Папка назначения изменилась".into());
+    }
+    ensure_missing(v, path)?;
+    check(v)?;
+    tmp.persist_noclobber(&target).map_err(|e| err(e.error))?;
+    v.assets.insert(path.to_owned());
+    v.index_folders(path);
+    verify(v, path, Some(incoming))?;
+    Ok(path.to_owned())
+}
+
 pub(crate) fn saved_versions(
     v: &Vault,
     path: &str,

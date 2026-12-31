@@ -90,7 +90,7 @@ impl Desk {
         let base = BaseOrigin {
             window: w.window_handle(),
             entity: cx.entity_id(),
-            display: w.display(cx).map(|d| d.id()),
+            display: crate::placement::parent_display(w, cx),
         };
         let viewport = Rc::downgrade(&self.pictures.viewport);
         // Release the child and its window before entering the owner Desk.

@@ -3,18 +3,45 @@ use super::*;
 #[derive(Clone)]
 pub(crate) enum Tool {
     Case,
-    Clear,
     Refresh,
     Option(Action),
 }
 
 impl Desk {
+    pub(crate) fn search_copy_hint(
+        &self,
+        button: Stateful<Div>,
+        results: &vault::Results,
+        format: vault::SearchCopy,
+    ) -> Stateful<Div> {
+        let lang = self.appearance.language;
+        let mut lines = vec![format!("{} · {}", format.label(lang), results.files)];
+        for index in 0..results.files.min(3) {
+            let Some(row) = results.copy_row(&self.v, format, index) else {
+                lines.push(format.copy_error(lang).into());
+                break;
+            };
+            let mut chars = row.chars();
+            let mut preview: String = chars.by_ref().take(80).collect();
+            if chars.next().is_some() {
+                preview.push('…');
+            }
+            lines.push(preview);
+        }
+        if results.files > 3 {
+            lines.push(format!("+{}", results.files - 3));
+        }
+        let hint = lines.join("\n");
+        button
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx))
+    }
+
     pub(crate) fn search_toolbar(
         &self,
         term: &str,
         case: bool,
         menu: Option<Menu>,
-        can_copy: bool,
+        copy_source: Option<&vault::Results>,
         cursor: &MenuCursor,
         bind: impl Fn(Stateful<Div>, Tool) -> Stateful<Div>,
     ) -> Div {
@@ -72,13 +99,6 @@ impl Desk {
                 Tool::Case,
             ))
             .child(tool(
-                "search-clear",
-                lang.text("Очистить запрос", "Clear query"),
-                Some(Icon::ClearQuery),
-                false,
-                Tool::Clear,
-            ))
-            .child(tool(
                 "search-fold",
                 fold.1,
                 Some(fold.0),
@@ -122,7 +142,7 @@ impl Desk {
             ));
         let controls = div().flex().flex_col().text_xs().child(bar);
         let Some(menu) = menu else { return controls };
-        let rows = self.search_menu_items(term, case, menu, can_copy);
+        let rows = self.search_menu_items(term, case, menu, copy_source.is_some());
         let selected_index = cursor.index(&rows);
         let mut list = div()
             .id(("search-menu", menu as usize))
@@ -155,6 +175,11 @@ impl Desk {
                         .when(checked, |b| b.child(self.glyph(Icon::Confirm, 14.))),
                 )
                 .child(div().flex_1().min_w_0().child(label));
+            let entry = if let (Copy(format), Some(results)) = (&action, copy_source) {
+                self.search_copy_hint(entry, results, *format)
+            } else {
+                entry
+            };
             list = list.child(bind(entry, Tool::Option(action)));
         }
         controls.child(list)
@@ -201,12 +226,12 @@ impl Desk {
         let mut rows = Vec::new();
         match menu {
             Menu::Operators => {
-                for &op in super::Operator::ALL {
+                for op in super::Operator::all() {
                     rows.push((op.label(lang), false, Action::Operator(op)));
                 }
             }
             Menu::Sort => {
-                for order in SearchOrder::ALL {
+                for order in SearchOrder::SEARCH {
                     rows.push((order.label_in(lang), prefs.order == order, Order(order)));
                 }
             }
@@ -387,6 +412,7 @@ impl Desk {
                     .text_color(self.accent())
                     .child(info),
             )
+            .children(self.search_canvas_button(cx))
             .when(
                 self.results
                     .as_ref()

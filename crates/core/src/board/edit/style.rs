@@ -13,6 +13,12 @@ struct StyleItem {
     color: Option<String>,
 }
 impl StyleDraft {
+    pub fn original_colors(&self) -> impl Iterator<Item = (&str, Option<&str>)> {
+        self.items
+            .iter()
+            .map(|item| (item.id.as_str(), item.color.as_deref()))
+    }
+
     pub fn id(&self) -> &str {
         &self.items[0].id
     }

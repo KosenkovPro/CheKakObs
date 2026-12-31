@@ -1,5 +1,7 @@
 use super::*;
 use crate::popout::linked::SlotIdentity;
+mod recent;
+pub(super) use recent::StartRecent;
 
 // Empty tabs never acquire an editor, path, revision or recovery draft.
 // Each group stores its own selection and visual slots.
@@ -34,6 +36,10 @@ impl EmptyDrag {
         .then_some((self.other, self.index))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep layout inputs separate from the state of the rendered view"
+    )]
     pub(super) fn detached(
         source: WeakEntity<Desk>,
         epoch: Arc<()>,
@@ -119,7 +125,7 @@ impl Desk {
     }
 
     pub(super) fn close_empty(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if self.empty_index() != Some(i) {
+        if self.empty_index() != Some(i) || !self.guard_pane_base(PaneTarget::Active, cx) {
             return;
         }
         let visual = self.remember_link_or_empty(false, i, cx);
@@ -174,29 +180,52 @@ impl Desk {
         }
     }
 
-    pub(crate) fn open_start_recent(
+    pub(crate) fn start_commands(&self) -> impl Iterator<Item = (Cmd, Icon, &'static str)> + '_ {
+        let loaded = self.v.name().is_some();
+        [
+            (Cmd::New, Icon::New, "new"),
+            (Cmd::Quick, Icon::File, "quick"),
+            (Cmd::SearchPane, Icon::Search, "search"),
+            (Cmd::NewCanvas, Icon::Canvas, "newCanvas"),
+            (Cmd::NewBase, Icon::Table, "newBase"),
+            (Cmd::Folder, Icon::Folder, "folder"),
+        ]
+        .into_iter()
+        .filter(move |(cmd, _, _)| {
+            self.module_available(cmd) && loaded != matches!(cmd, Cmd::Folder)
+        })
+    }
+
+    pub(crate) fn start_document_picker(
         &mut self,
-        path: &str,
-        target: picker::QuickTarget,
+        canvas: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if !self.recent_documents.iter().any(|entry| entry == path) || !self.v.contains_note(path) {
-            self.status = "Список недавних заметок изменился".into();
-            cx.notify();
-            return;
+    ) -> Result<(), &'static str> {
+        let cmd = if canvas { Cmd::NewCanvas } else { Cmd::NewBase };
+        if !self.enabled(&cmd)
+            || self.v.name().is_none()
+            || self.mcp_dialog_open()
+            || self.jump_busy(cx)
+            || self.move_progress.is_some()
+            || self.recovery_in_progress()
+        {
+            return Err("Finish the current operation or enable the document module");
         }
-        let result = match target {
-            picker::QuickTarget::Current => return self.action(Cmd::Open(path.to_owned()), w, cx),
-            picker::QuickTarget::Tab => self.new_note_tab(path.to_owned(), w, cx),
-            picker::QuickTarget::Right => self.note_to_right(path, w, cx),
-            picker::QuickTarget::Down => self.note_in_split(path, true, w, cx),
-            picker::QuickTarget::Window => self.quick_note_window(path, w, cx),
+        let mode = if canvas {
+            picker::Mode::NewCanvas
+        } else {
+            picker::Mode::Base {
+                folder: String::new(),
+                target: None,
+            }
         };
-        if let Err(message) = result {
-            self.status = message;
+        self.start_picker(mode, w, cx);
+        if self.picker.is_none() {
+            return Err("Document picker unavailable");
         }
-        cx.notify();
+        w.activate_window();
+        Ok(())
     }
 
     fn empty_action(
@@ -211,7 +240,11 @@ impl Desk {
         {
             return;
         }
-        self.action(cmd, w, cx);
+        if matches!(cmd, Cmd::NewCanvas | Cmd::NewBase) {
+            let _ = self.start_document_picker(matches!(cmd, Cmd::NewCanvas), w, cx);
+        } else {
+            self.action(cmd, w, cx);
+        }
     }
 
     pub(super) fn blank_order(&self, other: bool) -> (&[bool], &vault::EmptySlots) {
@@ -255,7 +288,10 @@ impl Desk {
         {
             return;
         }
-        let Some(pos) = row.drop_boundary(w.mouse_position(), notes + tabs.len()).or(spine) else {
+        let Some(pos) = row
+            .drop_boundary(w.mouse_position(), notes + tabs.len())
+            .or(spine)
+        else {
             return;
         };
         self.position_window_blank(h, drag.index, pos, cx);
@@ -306,6 +342,13 @@ impl Desk {
         let main = w.window_handle().window_id();
         let from_main = source.window_id() == main;
         let to_main = target.window_id() == main;
+        if !from_main && self.linked_base_edit(source, drag.index) {
+            self.guard_base_blocks(Some(source), cx);
+            return;
+        }
+        if (from_main || to_main) && self.group_input_pending(cx) {
+            return;
+        }
         if drag.source.entity_id() != cx.entity_id()
             || !Arc::ptr_eq(&drag.epoch, &self.window_epoch)
             || source.window_id() == target.window_id()
@@ -597,7 +640,16 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.move_graph_document((from_other, other), grid::Pick::Blank(index), boundary, w, cx).is_some() {
+        if self
+            .move_graph_document(
+                (from_other, other),
+                grid::Pick::Blank(index),
+                boundary,
+                w,
+                cx,
+            )
+            .is_some()
+        {
             return;
         }
         let notes = self.strip_tabs(other).len();
@@ -685,18 +737,20 @@ impl Desk {
         let side = self.split.as_ref().map(|p| p.state.second_active);
         let selected = tabs.iter().position(|&b| b);
         for i in range {
-            let active = tabs[i] && if other { self.row_graph(&self.main_links[1]).is_none() && self.peer_web().is_none() } else { self.graph.is_none() && self.web.active.is_none() };
+            let active = tabs[i]
+                && if other {
+                    self.row_graph(&self.main_links[1]).is_none() && self.peer_web().is_none()
+                } else {
+                    self.graph.is_none() && self.web.active.is_none()
+                };
             let link = self.main_links[other as usize].links.get(&i);
             let label = link.map_or_else(
                 || lang.text(stack::EMPTY_TITLE, "New tab").to_owned(),
-                |l| {
-                    format!(
-                        "↗ {}",
-                        self.labels.captions.title(l.path(self))
-                    )
-                },
+                |l| format!("↗ {}", self.labels.captions.title(l.path(self))),
             );
-            let tooltip = link.map_or(lang.text(stack::EMPTY_TITLE, "New tab"), |l| l.path(self)).to_owned();
+            let path = link.map_or(lang.text(stack::EMPTY_TITLE, "New tab"), |l| l.path(self));
+            let source = link.and_then(|l| self.link_source(l.source));
+            let tooltip = source.map_or_else(|| path.to_owned(), |t| self.save_tooltip(t, cx));
             let owner = cx.weak_entity();
             let slot = SlotIdentity::at(&self.main_links[other as usize], i);
             nav = nav.child(
@@ -709,10 +763,19 @@ impl Desk {
                         },
                         i,
                     ))
-                    .role(Role::Button).aria_label(tooltip.clone())
-                    .on_mouse_down(MouseButton::Middle, self.middle_close(
-                        &self.main_links[other as usize], grid::Pick::Blank(i), cx,
-                    ))
+                    .role(Role::Button)
+                    .aria_label(tooltip.clone())
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        self.middle_close(
+                            &self.main_links[other as usize],
+                            grid::Pick::Blank(i),
+                            cx,
+                        ),
+                    )
                     .when(i == 0, |d| {
                         #[cfg(all(test, windows))]
                         let d = smoke::toolbar_point(
@@ -748,33 +811,43 @@ impl Desk {
                     .items_center()
                     .flex_none()
                     .cursor_pointer()
-                    .when(link.is_some_and(|l| l.pinned.get()), |d| d.child(self.glyph(Icon::PinView, 14.)))
+                    .when(link.is_some_and(|l| l.pinned.get()), |d| {
+                        d.child(self.glyph(Icon::PinView, 14.))
+                    })
+                    .when(source.is_some_and(|t| t.conflict.is_some()), |d| {
+                        d.child(self.tab_warning())
+                    })
                     .when_some(spine, |d, position| {
-                        self.main_spine_hint(d, other).flex_col()
-                            .w(px(32.))
+                        self.main_spine_hint(d, other)
+                            .flex_col()
                             .h_full()
                             .pt_3()
-                            .map(|d| self.labels.palette.spine(d, active))
+                            .map(|d| self.labels.palette.spine(d, active, !other))
                             .overflow_hidden()
                             .child(self.group_close_button(
-                                div().id(("close-empty-spine", i)), &self.main_links[other as usize],
-                                grid::Pick::Blank(i), active, cx,
+                                div().id(("close-empty-spine", i)),
+                                &self.main_links[other as usize],
+                                grid::Pick::Blank(i),
+                                active,
+                                cx,
                             ))
                             .when(link.is_some(), |d| d.child("↗"))
-                            .child(self.labels.title(&tooltip, position, active))
-                            .tooltip(move |w, cx| {
-                                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)
-                            })
+                            .child(self.labels.title(path, position, active, !other))
                     })
                     .when(spine.is_none(), |d| {
-                        self.horizontal_tab(d, active)
+                        self.horizontal_tab(d, active, !other)
                             .child(div().flex_1().min_w_0().truncate().child(label))
                     })
-                    .when(!active && spine.is_some(), |d| d.hover(move |d| d.bg(hover)))
+                    .when(!active && spine.is_some(), |d| {
+                        d.hover(move |d| d.bg(hover))
+                    })
                     .when(spine.is_none(), |d| {
                         d.child(self.group_close_button(
-                            div().id(("empty-close", i)), &self.main_links[other as usize],
-                            grid::Pick::Blank(i), active, cx,
+                            div().id(("empty-close", i)),
+                            &self.main_links[other as usize],
+                            grid::Pick::Blank(i),
+                            active,
+                            cx,
                         ))
                     })
                     .on_click(cx.listener(move |s, _, w, cx| {
@@ -784,7 +857,9 @@ impl Desk {
                             s.action(Cmd::SelectEmpty(i), w, cx)
                         }
                     }))
-                    .context_menu(move |menu,w,cx| Self::blank_tab_menu(menu,&owner,i,&slot,w,cx)),
+                    .context_menu(move |menu, w, cx| {
+                        Self::blank_tab_menu(menu, &owner, i, &slot, w, cx)
+                    }),
             );
         }
         nav
@@ -800,7 +875,10 @@ impl Desk {
                 } else {
                     &p.branch_links
                 };
-                (p.state.empty_tabs.iter().position(|&selected| selected)?, row)
+                (
+                    p.state.empty_tabs.iter().position(|&selected| selected)?,
+                    row,
+                )
             }
         };
         Some((index, SlotIdentity::at(row, index)))
@@ -831,18 +909,7 @@ impl Desk {
                         "CheKakObs"
                     }),
             );
-        for (i, (cmd, icon)) in [
-            (Cmd::New, Icon::New),
-            (Cmd::Quick, Icon::File),
-            (Cmd::SearchPane, Icon::Search),
-            (Cmd::Folder, Icon::Folder),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if !self.module_available(&cmd) || loaded == matches!(cmd, Cmd::Folder) {
-                continue;
-            }
+        for (i, (cmd, icon, _)) in self.start_commands().enumerate() {
             let command = hotkeys::Command::lookup(if matches!(cmd, Cmd::SearchPane) {
                 &Cmd::Search
             } else {
@@ -853,6 +920,11 @@ impl Desk {
             list = list.child(
                 div()
                     .id(("empty-command", i))
+                    .flex_none()
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .aria_label(command.title_in(lang))
+                    .focus_visible(move |d| d.bg(hover))
                     .flex()
                     .items_center()
                     .px_2()
@@ -862,18 +934,26 @@ impl Desk {
                     .rounded_md()
                     .hover(move |d| d.bg(hover))
                     .child(self.glyph(icon, 17.))
-                    .child(div().flex_1().min_w_0().truncate().child(command.title_in(lang)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(command.title_in(lang)),
+                    )
                     .child(div().text_xs().text_color(accent).child(keys))
                     .on_click(
                         cx.listener(move |s, _, w, cx| s.empty_action(target, cmd.clone(), w, cx)),
                     ),
             );
         }
-        let recent = self
-            .recent_documents
-            .iter()
-            .filter(|p| self.v.contains_note(p))
-            .take(5);
+        if !loaded && target == PaneTarget::Active {
+            list = self.start_vault_list(list, cx);
+        }
+        let recent = self.start_documents();
+        let selected = (target == PaneTarget::Active)
+            .then(|| self.start_selection())
+            .flatten();
         for (i, path) in recent.enumerate() {
             if i == 0 {
                 list = list.child(
@@ -885,17 +965,23 @@ impl Desk {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(lang.text("Недавние заметки", "Recent notes"))
+                        .child(lang.text("Недавние файлы", "Recent files"))
                         .child(
                             div()
                                 .id("start-clear-recent")
+                                .role(Role::Button)
+                                .tab_index(0)
+                                .focus_visible(move |d| d.bg(hover))
+                                .aria_label(
+                                    lang.text("Очистить все недавние", "Clear recent files"),
+                                )
                                 .text_xs()
                                 .cursor_pointer()
                                 .rounded_md()
                                 .px_2()
                                 .py_1()
                                 .hover(move |d| d.bg(hover))
-                                .child(lang.text("Очистить все недавние", "Clear recent notes"))
+                                .child(lang.text("Очистить все недавние", "Clear recent files"))
                                 .on_click(cx.listener(|s, _, _, cx| s.forget_documents(None, cx))),
                         ),
                 );
@@ -903,8 +989,33 @@ impl Desk {
             let path = path.clone();
             let remove = path.clone();
             let menu_path = path.clone();
+            let note = self.v.contains_note(&path);
+            let icon = match vault::quick::switcher_type(&path) {
+                "canvas" => Icon::Canvas,
+                "base" => Icon::Table,
+                "pdf" => Icon::Read,
+                "audio" => Icon::Mic,
+                "video" => Icon::Present,
+                _ => Icon::File,
+            };
+            let (folder, filename) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+            let title = if note {
+                &filename[..filename.len() - 3]
+            } else {
+                filename
+            };
+            let tooltip = path.clone();
             let item = div()
                 .id(("empty-recent", i))
+                .flex_none()
+                .role(Role::Button)
+                .aria_label(path.clone())
+                .tab_index(0)
+                .focus_visible(move |d| d.bg(hover))
+                .when(selected == Some(i), |d| d.bg(hover).text_color(accent))
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)
+                })
                 .flex()
                 .items_center()
                 .gap_3()
@@ -913,17 +1024,29 @@ impl Desk {
                 .cursor_pointer()
                 .rounded_md()
                 .hover(move |d| d.bg(hover))
-                .child(self.glyph(Icon::File, 16.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(path.trim_end_matches(".md").replace('/', "  /  ")),
-                )
+                .child(self.glyph(icon, 16.))
+                .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
+                .when(!folder.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .max_w(relative(0.42))
+                            .min_w_0()
+                            .text_xs()
+                            .opacity(0.75)
+                            .truncate()
+                            .child(folder.replace('/', " / ")),
+                    )
+                })
                 .child(
                     div()
                         .id(("start-forget", i))
+                        .role(Role::Button)
+                        .aria_label(format!(
+                            "{} · {path}",
+                            lang.text("Убрать из недавних", "Remove from recent files")
+                        ))
+                        .tab_index(0)
+                        .focus_visible(|d| d.bg(rgba(0x98989a44)))
                         .size(px(22.))
                         .flex()
                         .items_center()
@@ -932,7 +1055,10 @@ impl Desk {
                         .cursor_pointer()
                         .hover(|d| d.bg(rgba(0x98989a44)))
                         .tooltip(move |w, cx| {
-                            gpui_component::tooltip::Tooltip::new(lang.text("Убрать из недавних", "Remove from recent notes")).build(w, cx)
+                            gpui_component::tooltip::Tooltip::new(
+                                lang.text("Убрать из недавних", "Remove from recent files"),
+                            )
+                            .build(w, cx)
                         })
                         .child(self.glyph(Icon::Close, 13.))
                         .on_click(cx.listener(move |s, _, _, cx| {
@@ -949,12 +1075,7 @@ impl Desk {
                         return;
                     }
                     let m = e.modifiers();
-                    s.open_start_recent(
-                        &path,
-                        picker::QuickTarget::from_modifiers(m),
-                        w,
-                        cx,
-                    )
+                    s.open_start_recent(&path, picker::QuickTarget::from_modifiers(m), w, cx);
                 }));
             #[cfg(all(test, windows))]
             let item = if i == 0 && matches!(target, PaneTarget::Branch(_)) {
@@ -965,15 +1086,41 @@ impl Desk {
             let desk = cx.weak_entity();
             let session = Arc::downgrade(&self.vault_session);
             let slot = self.start_slot(target);
-            let item = item.context_menu(move |mut menu, _, _| {
+            let file_actions = picker::QuickFileAction::choices(self, &menu_path);
+            let split_file = self.can_split_quick_file(&menu_path);
+            let item = item.context_menu(move |mut menu, _, cx| {
                 use picker::QuickTarget::*;
-                for (title, destination) in [
+                let has_views = desk
+                    .read_with(cx, |d, _| {
+                        d.quick_tab_counts().contains_key(menu_path.as_str())
+                            && tab_search::TabQuery::can_filter_file(&menu_path)
+                    })
+                    .unwrap_or(false);
+                use picker::QuickResultAction::{File, Open};
+                let destinations = [
                     (lang.text("Открыть", "Open"), Current),
+                    (lang.text("Открытые вкладки", "Open tabs"), Views),
                     (lang.text("Открыть в новой вкладке", "Open in new tab"), Tab),
                     (lang.text("Открыть справа", "Open to the right"), Right),
                     (lang.text("Открыть снизу", "Open below"), Down),
-                    (lang.text("Открыть в новом окне", "Open in new window"), Window),
-                ] {
+                    (
+                        lang.text("Открыть в новом окне", "Open in new window"),
+                        Window,
+                    ),
+                ]
+                .into_iter()
+                .filter(|(_, target)| match target {
+                    Views => has_views,
+                    Right | Down => note || split_file,
+                    Tab => note,
+                    Current | Window => true,
+                })
+                .map(|(title, target)| (title, Open(target)));
+                let files = file_actions
+                    .iter()
+                    .copied()
+                    .map(|(action, _, title)| (title, File(action)));
+                for (title, action) in destinations.chain(files) {
                     let owner = desk.clone();
                     let session = session.clone();
                     let slot = slot.clone();
@@ -982,16 +1129,33 @@ impl Desk {
                         let _ = owner.update(cx, |s, cx| {
                             if !session.ptr_eq(&Arc::downgrade(&s.vault_session))
                                 || s.start_slot(target) != slot
-                                || (slot.is_none() && (target != PaneTarget::Active || !s.tabs.is_empty() || s.special_view() || s.graph.is_some()))
-                                || s.jump_busy(cx) || s.mcp_dialog_open()
-                                || !s.recent_documents.contains(&path) || !s.v.contains_note(&path)
+                                || (slot.is_none()
+                                    && (target != PaneTarget::Active
+                                        || !s.tabs.is_empty()
+                                        || s.special_view()
+                                        || s.graph.is_some()))
+                                || s.jump_busy(cx)
+                                || s.mcp_dialog_open()
+                                || !s.start_documents().any(|entry| entry == &path)
                             {
                                 return;
                             }
-                            if target != PaneTarget::Active && (!target.focus(s,w,cx) || s.empty_index().is_none()) {
+                            if target != PaneTarget::Active
+                                && (!target.focus(s, w, cx) || s.empty_index().is_none())
+                            {
                                 return;
                             }
-                            s.open_start_recent(&path, destination, w, cx);
+                            match action {
+                                Open(destination) => {
+                                    s.open_start_recent(&path, destination, w, cx);
+                                }
+                                File(op) => {
+                                    if let Err(error) = op.run(&s.v, &path, cx) {
+                                        s.status = op.failure(lang, error);
+                                        cx.notify();
+                                    }
+                                }
+                            }
                         });
                     }));
                 }
@@ -999,22 +1163,26 @@ impl Desk {
             });
             list = list.child(item);
         }
-        div().flex_1().min_w_0().min_h_0().child(
-            div()
-                .id(if target != PaneTarget::Active {
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .justify_center()
+            .child(
+                list.id(if target != PaneTarget::Active {
                     "other-new-tab-actions"
                 } else {
                     "new-tab-actions"
                 })
-                .size_full()
+                .when(target == PaneTarget::Active, |d| {
+                    d.track_scroll(&self.start_recent.scroll)
+                })
+                .h_full()
                 .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .items_center()
                 .px_4()
                 .pt(px(48.))
-                .pb_6()
-                .child(list.flex_none()),
-        )
+                .pb_6(),
+            )
     }
 }

@@ -10,7 +10,12 @@ pub(super) fn pair(
 }
 
 pub(super) fn total(plan: &vault::RenamePlan) -> usize {
-    plan.warnings().len() + plan.batch_moves().len() + plan.files().len() + plan.details().len()
+    plan.warnings().len()
+        + plan.document_links().len()
+        + plan.batch_moves().len()
+        + plan.files().len()
+        + plan.details().len()
+        + plan.name_matches().len()
 }
 
 impl Desk {
@@ -28,7 +33,9 @@ impl Desk {
         }
         r.versions = Some((file, page));
         r.changes = None;
-        r.review_page = (plan.warnings().len() + plan.batch_moves().len() + file) / PAGE;
+        r.review_page =
+            (plan.warnings().len() + plan.document_links().len() + plan.batch_moves().len() + file)
+                / PAGE;
         cx.notify();
         Ok(())
     }
@@ -52,7 +59,11 @@ impl Desk {
                 |desk| desk.rename.as_mut()?.changes.as_mut(),
                 cx,
             )?;
-            r.review_page = (plan.warnings().len() + plan.batch_moves().len() + file) / PAGE;
+            r.review_page = (plan.warnings().len()
+                + plan.document_links().len()
+                + plan.batch_moves().len()
+                + file)
+                / PAGE;
         } else {
             if page >= total(plan).div_ceil(PAGE).max(1) {
                 return Err("Unknown summary page");

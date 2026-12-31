@@ -8,7 +8,7 @@ pub(super) struct Border {
 }
 
 impl Border {
-    pub(super) fn parse(text: &str) -> Option<Self> {
+    pub(super) fn parse(text: &str, dark: bool) -> Option<Self> {
         let text = text.trim();
         let zero = Length {
             thousandths: 0,
@@ -60,7 +60,7 @@ impl Border {
                         color = Some(if part.eq_ignore_ascii_case("currentcolor") {
                             None
                         } else {
-                            Some(expressions::literal(part)?)
+                            Some(expressions::literal(part, dark)?)
                         });
                     } else {
                         return None;

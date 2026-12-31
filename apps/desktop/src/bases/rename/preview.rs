@@ -150,6 +150,10 @@ impl Preview {
     pub fn finished(&self) -> bool {
         self.result.is_some()
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub fn start(
         v: Arc<Vault>,
         doc: &Document,
@@ -174,6 +178,7 @@ impl Preview {
             )
         });
         let issues_before = issues(table);
+        let randomized_before = table.random_sample.is_some();
         let request = plan.filter_preview(doc, sort)?;
         let ticket = Arc::new(());
         let weak = Arc::downgrade(&ticket);
@@ -219,8 +224,12 @@ impl Preview {
                     } else {
                         None
                     };
+                    let randomized = randomized_before || table.random_sample.is_some();
                     let mut report =
                         Report::compare(before, issues_before, table, show_sample, formula);
+                    if randomized {
+                        report.warnings.push_str("random() · При пересчёте могут измениться значения, порядок и состав строк.\n");
+                    }
                     if !other_views.is_empty() {
                         report
                             .warnings

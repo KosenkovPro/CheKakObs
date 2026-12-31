@@ -25,16 +25,16 @@ pub(super) fn allowed(name: &str) -> bool {
             .is_some_and(valid)
 }
 
-pub(super) fn rules(text: &str) -> Vec<(String, [u8; 2])> {
+pub(super) fn rules(list: &[&str]) -> Vec<(String, [u8; 2])> {
     let mut result = BTreeMap::new();
-    for s in text.split(',').map(str::trim) {
+    for s in list {
         let Some((prefix, rest)) = s.split_once(".callout") else {
             continue;
         };
         let ranks = if prefix.is_empty() {
             [1, 1]
         } else if prefix.ends_with(char::is_whitespace) {
-            selectors(prefix.trim())
+            scope::root(prefix.trim()).map(scope::descendant_rank)
         } else {
             continue;
         };

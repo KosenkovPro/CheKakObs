@@ -1,5 +1,5 @@
 [workspace]
-exclude=["vendor/gpui_platform_linux","vendor/gpui_platform_macos","vendor/gpui_platform_windows","vendor/accesskit_windows","vendor/gpui-base"]
+exclude=["vendor/gpui_platform_linux","vendor/gpui_platform_macos","vendor/gpui_platform_windows","vendor/accesskit_windows","vendor/gpui-base","vendor/gpui-component"]
 members=["crates/drop","apps/mcp","crates/core","prototypes/*","apps/desktop"]
 default-members=["apps/desktop","apps/mcp"]
 resolver="3"
@@ -9,6 +9,7 @@ strip="debuginfo"
 
 
 [patch.crates-io]
+gpui-component = { path = "vendor/gpui-component" }
 gpui-base = { path = "vendor/gpui-base" }
 accesskit_windows = { path = "vendor/accesskit_windows" }
 

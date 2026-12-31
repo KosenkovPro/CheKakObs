@@ -20,7 +20,80 @@ impl Render for GraphDrag {
     }
 }
 
+pub(super) enum TabAction {
+    Pin(bool),
+    Close,
+    Follow(bool),
+    Duplicate,
+    Split(bool),
+    Window(bool),
+    Move(usize, Arc<()>),
+}
+
 impl Desk {
+    pub(super) fn graph_tab_actions(&self, graph: &Graph) -> Vec<(String, TabAction)> {
+        use TabAction::*;
+        let lang = self.appearance.language;
+        let mut actions = vec![
+            (
+                if graph.tab_pinned {
+                    lang.text("Открепить вкладку", "Unpin tab")
+                } else {
+                    lang.text("Закрепить вкладку", "Pin tab")
+                }
+                .to_owned(),
+                Pin(!graph.tab_pinned),
+            ),
+            (
+                lang.text("Закрыть вкладку графа", "Close graph tab")
+                    .to_owned(),
+                Close,
+            ),
+        ];
+        if graph.options.local.is_some() {
+            let title = if graph.follow_note {
+                lang.text("Зафиксировать центр графа", "Lock graph center")
+            } else {
+                lang.text("Следовать за заметкой", "Follow active note")
+            };
+            actions.push((title.to_owned(), Follow(!graph.follow_note)));
+        }
+        actions.extend([
+            (
+                lang.text("Дублировать вкладку графа", "Duplicate graph tab")
+                    .to_owned(),
+                Duplicate,
+            ),
+            (
+                lang.text("Разделить вправо", "Split right").to_owned(),
+                Split(false),
+            ),
+            (
+                lang.text("Разделить вниз", "Split down").to_owned(),
+                Split(true),
+            ),
+            (
+                lang.text("Переместить в новое окно", "Move to new window")
+                    .to_owned(),
+                Window(false),
+            ),
+            (
+                lang.text(
+                    "Открыть копию графа в новом окне",
+                    "Open a copy of graph in new window",
+                )
+                .to_owned(),
+                Window(true),
+            ),
+        ]);
+        actions.extend(
+            self.other_group_menu(&self.graph_owner(graph))
+                .into_iter()
+                .map(|(label, number, dest)| (label, Move(number, dest))),
+        );
+        actions
+    }
+
     // Match desktop_groups visual order. A pane can change its slot when
     // focused, but the identity carried by its WindowRow moves with it.
     pub(crate) fn graph_groups(&self) -> Vec<Arc<()>> {
@@ -252,22 +325,23 @@ impl Desk {
         let target = group.clone();
         let over = group.clone();
         let accent = self.accent();
-        self.page_drop_target(nav, group, cx).drag_over::<GraphDrag>(move |d, drag, _, _| {
-            if Arc::ptr_eq(&drag.source, &over) {
-                d
-            } else {
-                d.border_b_2().border_color(accent)
-            }
-        })
-        .on_drop(cx.listener(move |s, drag: &GraphDrag, w, cx| {
-            cx.stop_propagation();
-            if !Arc::ptr_eq(&drag.source, &target)
-                && s.graph_by_id(drag.id)
-                    .is_some_and(|g| Arc::ptr_eq(&s.graph_owner(g), &drag.source))
-            {
-                s.place_graph(drag.id, &target, w, cx);
-            }
-        }))
+        self.page_drop_target(nav, group, cx)
+            .drag_over::<GraphDrag>(move |d, drag, _, _| {
+                if Arc::ptr_eq(&drag.source, &over) {
+                    d
+                } else {
+                    d.border_b_2().border_color(accent)
+                }
+            })
+            .on_drop(cx.listener(move |s, drag: &GraphDrag, w, cx| {
+                cx.stop_propagation();
+                if !Arc::ptr_eq(&drag.source, &target)
+                    && s.graph_by_id(drag.id)
+                        .is_some_and(|g| Arc::ptr_eq(&s.graph_owner(g), &drag.source))
+                {
+                    s.place_graph(drag.id, &target, w, cx);
+                }
+            }))
     }
 
     pub(crate) fn graph_strip(
@@ -363,7 +437,6 @@ impl Desk {
                 .flex()
                 .flex_col()
                 .items_center()
-                .w(px(32.))
                 .h_full()
                 .pt_3()
                 .gap_2()
@@ -371,18 +444,25 @@ impl Desk {
                 .cursor_pointer();
             self.labels
                 .palette
-                .spine(d, active)
+                .spine(d, active, self.graph_active(graph_id))
                 .when(!active, |d| d.hover(move |d| d.bg(hover)))
                 .when(g.tab_pinned, |d| d.child(self.glyph(Icon::PinView, 14.)))
                 .child(self.glyph(Icon::Graph, 15.))
                 .child(close)
-                .child(self.labels.caption(&title, pos, active))
+                .child(
+                    self.labels
+                        .caption(&title, pos, active, self.graph_active(graph_id)),
+                )
         } else {
-            self.horizontal_tab(div().id(("graph-tab", graph_id)), active)
-                .when(g.tab_pinned, |d| d.child(self.glyph(Icon::PinView, 14.)))
-                .child(self.glyph(Icon::Graph, 15.))
-                .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-                .child(close)
+            self.horizontal_tab(
+                div().id(("graph-tab", graph_id)),
+                active,
+                self.graph_active(graph_id),
+            )
+            .when(g.tab_pinned, |d| d.child(self.glyph(Icon::PinView, 14.)))
+            .child(self.glyph(Icon::Graph, 15.))
+            .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+            .child(close)
         }
         .tooltip({
             let title = title.clone();
@@ -437,6 +517,7 @@ impl Desk {
             let Some(owner) = desk.upgrade() else {
                 return menu;
             };
+            let menu = Desk::graph_neighbors(menu, &owner, graph_id, cx);
             let s = owner.read(cx);
             let Some(graph) = s.graph_by_id(graph_id) else {
                 return menu;
@@ -444,106 +525,49 @@ impl Desk {
             if graph.query.entity_id() != graph_id {
                 return menu;
             }
-            let owner = desk.clone();
-            let lang = s.appearance.language;
-            let pin = !graph.tab_pinned;
-            let label = if pin {
-                lang.text("Закрепить вкладку", "Pin tab")
-            } else {
-                lang.text("Открепить вкладку", "Unpin tab")
-            };
-            let menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                let _ = owner.update(cx, |s, cx| {
-                    if let Some(g) = s.graph_by_id_mut(graph_id)
-                        && g.query.entity_id() == graph_id
-                    {
-                        g.tab_pinned = pin;
-                        cx.notify();
-                    }
-                });
-            }));
-            let owner = desk.clone();
-            let menu = menu.item(
-                PopupMenuItem::new(lang.text("Закрыть вкладку графа", "Close graph tab")).on_click(
-                    move |_, w, cx| {
-                        let _ = owner.update(cx, |s, cx| s.close_graph_tab(graph_id, w, cx));
-                    },
-                ),
-            );
             let mut menu = menu;
-            if graph.options.local.is_some() {
+            for (label, action) in s.graph_tab_actions(graph) {
                 let owner = desk.clone();
-                let enabled = !graph.follow_note;
-                let label = if enabled {
-                    lang.text("Следовать за заметкой", "Follow active note")
-                } else {
-                    lang.text("Зафиксировать центр графа", "Lock graph center")
-                };
-                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
                     let _ = owner.update(cx, |s, cx| {
-                        if let Some(g) = s.graph_by_id_mut(graph_id)
-                            && g.query.entity_id() == graph_id
-                            && g.set_follow_note(enabled, cx)
-                        {
-                            cx.notify();
+                        if s.graph_by_id(graph_id).is_none() {
+                            return;
+                        }
+                        match &action {
+                            TabAction::Pin(enabled) => {
+                                if let Some(g) = s.graph_by_id_mut(graph_id) {
+                                    g.tab_pinned = *enabled;
+                                    cx.notify();
+                                }
+                            }
+                            TabAction::Follow(enabled) => {
+                                if let Some(g) = s.graph_by_id_mut(graph_id)
+                                    && g.set_follow_note(*enabled, cx)
+                                {
+                                    cx.notify();
+                                }
+                            }
+                            TabAction::Close => {
+                                s.close_graph_tab(graph_id, w, cx);
+                            }
+                            TabAction::Duplicate => {
+                                s.copy_graph_tab(graph_id, w, cx);
+                            }
+                            TabAction::Split(down) => {
+                                s.split_graph_tab(graph_id, *down, w, cx);
+                            }
+                            TabAction::Window(copy) => {
+                                if let Err(message) = s.spawn_graph_tab(*copy, graph_id, w, cx) {
+                                    s.status = message.into();
+                                    cx.notify();
+                                }
+                            }
+                            TabAction::Move(_, dest) => {
+                                s.place_graph(graph_id, dest, w, cx);
+                            }
                         }
                     });
                 }));
-            }
-            let owner = desk.clone();
-            menu = menu.item(
-                PopupMenuItem::new(lang.text("Дублировать вкладку графа", "Duplicate graph tab"))
-                    .on_click(move |_, w, cx| {
-                        let _ = owner.update(cx, |s, cx| s.copy_graph_tab(graph_id, w, cx));
-                    }),
-            );
-            for (title, down) in [
-                (lang.text("Разделить вправо", "Split right"), false),
-                (lang.text("Разделить вниз", "Split down"), true),
-            ] {
-                let owner = desk.clone();
-                menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
-                    let _ = owner.update(cx, |s, cx| s.split_graph_tab(graph_id, down, w, cx));
-                }));
-            }
-            for (title, copy) in [
-                (
-                    lang.text("Переместить в новое окно", "Move to new window"),
-                    false,
-                ),
-                (
-                    lang.text(
-                        "Открыть копию графа в новом окне",
-                        "Open a copy of graph in new window",
-                    ),
-                    true,
-                ),
-            ] {
-                let owner = desk.clone();
-                menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
-                    let _ = owner.update(cx, |s, cx| {
-                        if let Err(message) = s.spawn_graph_tab(copy, graph_id, w, cx) {
-                            s.status = message.into();
-                            cx.notify();
-                        }
-                    });
-                }));
-            }
-            for (i, dest) in s.graph_groups().into_iter().enumerate() {
-                if Arc::ptr_eq(&dest, &s.graph_owner(graph)) {
-                    continue;
-                }
-                let owner = desk.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(format!(
-                        "{} {}",
-                        lang.text("Переместить в группу", "Move to group"),
-                        i + 1
-                    ))
-                    .on_click(move |_, w, cx| {
-                        let _ = owner.update(cx, |s, cx| s.place_graph(graph_id, &dest, w, cx));
-                    }),
-                );
             }
             let Ok(mark) = vault::GraphBookmark::try_from(graph.state(true, cx)) else {
                 return menu;

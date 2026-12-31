@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 #[derive(Default)]
 pub(super) struct Reviews {
     sequence: u64,
+    pub(super) property_window: Option<(AnyWindowHandle, crate::properties::mirror::Jump)>,
     pending: Option<Pending>,
     canvas_cut: Option<(String, String)>,
     fragment_list: Option<Arc<Vault>>,
@@ -48,12 +49,16 @@ impl PreviewJob {
                     .ok_or("Missing fragment review")
             }
             Self::EmbeddedDefinition(vault, field) => {
-                let Change::Embedded(plan)=change else { return Err("Missing embedded definition plan"); };
-                let cancelled=||expired.load(Ordering::Acquire) || Instant::now()>=deadline;
+                let Change::Embedded(plan) = change else {
+                    return Err("Missing embedded definition plan");
+                };
+                let cancelled = || expired.load(Ordering::Acquire) || Instant::now() >= deadline;
                 let (report,_,links)=plan.inspected_job()(&vault,&cancelled)
                     .map_err(|_|"Embedded definition evaluation failed or expired. Check affected views and refresh the block.")?;
-                let mut evaluation=json!({(field):report});
-                if let Some(links)=links {evaluation["viewLinks"]=json!(links);}
+                let mut evaluation = json!({(field):report});
+                if let Some(links) = links {
+                    evaluation["viewLinks"] = json!(links);
+                }
                 Ok(evaluation)
             }
             Self::Table(job) => job.run(expired, deadline),
@@ -89,6 +94,7 @@ struct Pending {
     approval: String,
     review: String,
     cursor: usize,
+    pages: Vec<usize>,
     change: Change,
 }
 enum Change {
@@ -97,6 +103,7 @@ enum Change {
     Range(Box<bases::PastePlan>),
     Embedded(Box<bases::DefinitionPlan>),
     CanvasHistory(board::CanvasHistoryScope, vault::board::CanvasRestore),
+    LiveBoard(board::LiveReview),
     Board(
         vault::board::CardPlan,
         std::sync::Weak<()>,
@@ -116,17 +123,24 @@ fn digest(parts: &[&str]) -> String {
 
 impl Pending {
     fn page(&mut self, offset: usize) -> Reply {
-        if offset != self.cursor || offset >= self.review.len() {
-            return Err("Use nextOffset from the preceding review page or prepare a new plan");
+        if offset >= self.review.len()
+            || (offset != self.cursor && self.pages.binary_search(&offset).is_err())
+        {
+            return Err("Use nextOffset from the preceding page or repeat an issued offset");
         }
         let mut end = (offset + 16384).min(self.review.len());
         while !self.review.is_char_boundary(end) {
             end -= 1
         }
-        self.cursor = end;
+        // Retrying an issued page must never rewind or skip the review frontier.
+        if offset == self.cursor {
+            self.pages.push(offset);
+            self.cursor = end;
+        }
         let done = end == self.review.len();
         Ok(
             json!({"path":self.path,"plan":self.plan,"review":&self.review[offset..end],
+            "offset":offset,"totalBytes":self.review.len(),"reviewedBytes":self.cursor,
             "nextOffset":(!done).then_some(end),"approval":done.then_some(&self.approval)}),
         )
     }
@@ -190,6 +204,10 @@ fn base_review(a: &Value, plan: &vault::bases::RenamePlan) -> Value {
 }
 
 impl Reviews {
+    pub(super) fn clear_pending_plan(&mut self) {
+        self.pending = None;
+    }
+
     fn prepare(
         &mut self,
         vault: &Arc<Vault>,
@@ -211,6 +229,7 @@ impl Reviews {
             change,
             review,
             cursor: 0,
+            pages: Vec::new(),
         };
         let reply = if self.evaluation.is_some() {
             Value::Null
@@ -243,17 +262,24 @@ impl Reviews {
             return executor.spawn(async move{
                 let file=a["fragmentsFor"].as_str().ok_or("Missing file")?;
                 let blocks=a["blocks"]==true;
-                let (rev,rows)=v.canvas_fragments(file,blocks).map_err(|_|"Expected an indexed Markdown note up to 256 KiB or a Bases definition")?;
+                let query=a["fragmentQuery"].as_str().unwrap_or("");
+                let (rev,index)=v.canvas_fragment_index(file,blocks).map_err(|_|"Expected an indexed Markdown note up to 256 KiB or a Bases definition")?;
                 if expired.load(Ordering::Acquire)||Instant::now()>=deadline{return Err("Fragment list expired");}
                 let offset=a["offset"].as_u64().unwrap_or_default() as usize;
                 if (offset>0||a.get("itemOffset").is_some()||a.get("fragmentRevision").is_some()) && a["fragmentRevision"]!=rev{
                     return Err("File changed. Restart fragmentsFor at offset zero");
                 }
                 let limit=a["limit"].as_u64().unwrap_or(25) as usize;
+                let rows=index.filter(query);
                 let total=rows.len();
-                let records=rows.into_iter().skip(offset).take(limit).map(|(part,label)|json!({"subpath":part,"label":label}));
+                if offset>total{return Err("Offset exceeds fragment count");}
+                let records=rows.into_iter().skip(offset).take(limit).map(|row|{
+                    let marks=row.mark.into_iter().map(|r|[r.start,r.end]).collect::<Vec<_>>();
+                    json!({"subpath":row.subpath,"label":row.label,"labelRanges":marks,
+                        "firstLine":row.lines.as_ref().map(|r|r.start+1),"lastLine":row.lines.map(|r|r.end)})
+                });
                 let (items,next)=record_page(&a,offset,total,records)?;
-                Ok(json!({"path":a["path"],"revision":a["revision"],"fragmentsFor":file,"fragmentRevision":rev,"collection":if blocks{"blocks"}else if v.is_base(file){"views"}else{"headings"},"items":items,"total":total,"nextOffset":next}))
+                Ok(json!({"path":a["path"],"revision":a["revision"],"fragmentsFor":file,"fragmentQuery":query,"fragmentRevision":rev,"collection":if blocks{"blocks"}else if v.is_base(file){"views"}else{"headings"},"items":items,"total":total,"nextOffset":next}))
             }).await;
         }
         let Some(job) = self.evaluation.take() else {
@@ -289,7 +315,15 @@ impl Reviews {
         cx: &mut Context<Desk>,
     ) -> Reply {
         if matches!(name, "desktop_properties" | "desktop_follow_property") {
-            return property::inspect(d, views, a, name == "desktop_follow_property", w, cx);
+            return property::inspect(
+                d,
+                views,
+                a,
+                name == "desktop_follow_property",
+                &mut self.property_window,
+                w,
+                cx,
+            );
         }
         let path = a["path"].as_str().ok_or("Missing path")?;
         if name == "desktop_base" {
@@ -305,6 +339,7 @@ impl Reviews {
                 a,
                 &[
                     "fragmentsFor",
+                    "fragmentQuery",
                     "fragmentRevision",
                     "blocks",
                     "itemOffset",
@@ -337,6 +372,10 @@ impl Reviews {
             self.pending = None;
             if d.mcp_dialog_open() || d.jump_busy(cx) {
                 return Err("Workspace busy");
+            }
+            if name == "desktop_canvas_plan" && a["operation"] == "draftPreview" {
+                let (guard, review) = d.prepare_live_canvas(a, w, cx)?;
+                return self.prepare(&d.v, owner, path, Change::LiveBoard(guard), review);
             }
             if name == "desktop_canvas_plan"
                 && matches!(a["operation"].as_str(), Some("restore" | "undo" | "redo"))
@@ -378,31 +417,59 @@ impl Reviews {
                 };
                 let targets = focus
                     .iter()
-                    .map(|target| match target {
-                        vault::CanvasMatch::Node(id) => json!({"node":id}),
-                        vault::CanvasMatch::Edge(id) => json!({"edge":id}),
-                    })
+                    .enumerate()
+                    .map(|(i, target)| board::target_detail(&plan, i, target))
                     .collect::<Vec<_>>();
-                let review = json!({"request":a,"preview":plan.token(),"targets":targets,"extraFields":plan.fields(),"removedFields":plan.removed_fields()});
+                let review = json!({"request":a,"preview":plan.token(),"clipboardReferenceCount":plan.clipboard_reference_count(),"arrangementImpact":plan.arrangement_impact(),"targets":targets,"extraFields":plan.fields(),"removedFields":plan.removed_fields(),"copiedFields":plan.copied_fields(),"preservedFields":plan.preserved_fields()});
                 (Change::Board(plan, generation, focus), review)
             } else if name == "desktop_property_plan" {
                 let (plan, review) = property::prepare(d, views, a, cx)?;
                 (Change::Property(Box::new(plan)), review)
             } else if name == "desktop_range_recovery_plan" {
-                let (plan,review)=d.mcp_plan_range_recovery(a,cx)?;
-                (Change::Range(Box::new(plan)),review)
-            } else if name == "desktop_range_plan" && matches!(a["mode"].as_str(),Some("editFormula" | "createFormula" | "renameFormula" | "removeFormula" | "setSummary" | "setColumns" | "setSort" | "setGrouping" | "setFilters" | "setAppearance" | "setWidth" | "addView" | "duplicateView" | "renameView" | "moveView" | "removeView")) {
-                let (plan,review)=d.mcp_embedded_edit(a,cx)?;
-                let field=match a["mode"].as_str(){
-                    Some("setSummary")=>"summaryViews",
-                    Some("setColumns"|"setSort"|"setGrouping"|"setFilters"|"setAppearance"|"setWidth"|"addView"|"duplicateView"|"renameView"|"moveView"|"removeView")=>"tablePreview",
-                    _=>"formulaViews"
+                let (plan, review) = d.mcp_plan_range_recovery(a, cx)?;
+                (Change::Range(Box::new(plan)), review)
+            } else if name == "desktop_range_plan"
+                && matches!(
+                    a["mode"].as_str(),
+                    Some(
+                        "editFormula"
+                            | "createFormula"
+                            | "renameFormula"
+                            | "removeFormula"
+                            | "setSummary"
+                            | "moveColumn"
+                            | "setColumns"
+                            | "setSort"
+                            | "setGrouping"
+                            | "setFilters"
+                            | "setAppearance"
+                            | "setWidth"
+                            | "addView"
+                            | "duplicateView"
+                            | "renameView"
+                            | "moveView"
+                            | "removeView"
+                    )
+                )
+            {
+                let (plan, review) = d.mcp_embedded_edit(a, cx)?;
+                let field = match a["mode"].as_str() {
+                    Some("setSummary") => "summaryViews",
+                    Some(
+                        "moveColumn" | "setColumns" | "setSort" | "setGrouping" | "setFilters"
+                        | "setAppearance" | "setWidth" | "addView" | "duplicateView" | "renameView"
+                        | "moveView" | "removeView",
+                    ) => "tablePreview",
+                    _ => "formulaViews",
                 };
-                self.evaluation=Some(PreviewJob::EmbeddedDefinition(d.v.clone(),field));
-                (Change::Embedded(Box::new(plan)),review)
+                self.evaluation = Some(PreviewJob::EmbeddedDefinition(d.v.clone(), field));
+                (Change::Embedded(Box::new(plan)), review)
             } else if name == "desktop_range_plan" {
-                let (plan,review)=d.mcp_plan_paste(a,cx)?;
-                (Change::Range(Box::new(plan)),review)
+                let (plan, review) = d.mcp_plan_paste(a, cx)?;
+                (Change::Range(Box::new(plan)), review)
+            } else if name == "desktop_cell_plan" && a.get("embedRow").is_some() {
+                let (plan, review) = d.mcp_embedded_cell_match(a, cx)?;
+                (Change::Range(Box::new(plan)), review)
             } else if name == "desktop_cell_plan" {
                 let (plan, review) = d.mcp_plan_cell(a, cx)?;
                 (Change::Cell(Box::new(plan)), review)
@@ -461,6 +528,9 @@ impl Reviews {
             .ok_or("Missing or superseded plan. Prepare again.")?;
         match name {
             "desktop_document_review" => {
+                if !p.tree.ptr_eq(&Arc::downgrade(&d.v)) {
+                    return Err("Vault changed. Prepare again.");
+                }
                 p.page(a["offset"].as_u64().ok_or("Missing offset")? as usize)
             }
             "desktop_document_discard" => {
@@ -486,12 +556,14 @@ impl Reviews {
                 match pending.change {
                     Change::Property(plan) => return plan.apply(d, path, w, cx),
                     Change::Embedded(plan) => {
-                        let target=d.apply_embedded_edit(&plan,cx).map_err(|e|{
-                            d.status=e;
+                        let target = d.apply_embedded_edit(&plan, cx).map_err(|e| {
+                            d.status = e;
                             cx.notify();
                             "Embedded Base write unconfirmed. Refresh the block and review again"
                         })?;
-                        return Ok(json!({"saved":true,"path":target,"note":path,"plan":pending.plan}));
+                        return Ok(
+                            json!({"saved":true,"path":target,"note":path,"plan":pending.plan}),
+                        );
                     }
                     Change::Range(plan) => {
                         let outcome=d.apply_paste(&plan,w,cx).map_err(|e|{
@@ -499,9 +571,11 @@ impl Reviews {
                             cx.notify();
                             "Range write failed. Inspect desktop status and affected notes before retrying"
                         })?;
-                        return Ok(json!({"saved":outcome.changed>0,"base":path,"notes":outcome.changed,
+                        return Ok(
+                            json!({"saved":outcome.changed>0,"base":path,"notes":outcome.changed,
                             "archived":outcome.archived,"recoveryPending":!outcome.unresolved.is_empty(),
-                            "unresolved":outcome.unresolved,"plan":pending.plan}));
+                            "unresolved":outcome.unresolved,"plan":pending.plan}),
+                        );
                     }
                     Change::Cell(plan) => {
                         let note = d.mcp_commit_cell(path, *plan, w, cx)?;
@@ -510,6 +584,15 @@ impl Reviews {
                         return Ok(
                             json!({"saved":true,"path":note,"base":path,"plan":pending.plan}),
                         );
+                    }
+                    Change::LiveBoard(guard) => {
+                        if let Some(clip) = d.commit_live_canvas(path, guard, w, cx)? {
+                            self.canvas_cut = Some((pending.plan.clone(), clip));
+                            d.view_focus.focus(w, cx);
+                            cx.notify();
+                            return Ok(json!({"saved":true,"path":path,"plan":pending.plan,
+                                "clipToken":pending.plan,"systemClipboard":true}));
+                        }
                     }
                     Change::CanvasHistory(scope, plan) => {
                         d.commit_canvas_history(path, scope, &plan, cx)?;

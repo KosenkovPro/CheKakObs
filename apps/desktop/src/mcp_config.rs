@@ -2,10 +2,23 @@
 use std::path::Path;
 
 pub fn for_folder(root: &Path) -> vault::Result<String> {
+    sibling(root, false)
+}
+
+pub fn for_window(root: &Path) -> vault::Result<String> {
+    sibling(root, true)
+}
+
+fn sibling(root: &Path, desktop: bool) -> vault::Result<String> {
+    let name = if desktop {
+        "CheKakObs"
+    } else {
+        "chekakobs-mcp"
+    };
     let exe = std::env::current_exe()
         .map_err(|e| e.to_string())?
-        .with_file_name(format!("chekakobs-mcp{}", std::env::consts::EXE_SUFFIX));
-    config(&exe, root)
+        .with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    config(&exe, root, desktop)
 }
 
 fn local_path(path: &Path) -> vault::Result<&str> {
@@ -26,27 +39,32 @@ fn local_path(path: &Path) -> vault::Result<&str> {
     Ok(s)
 }
 
-fn config(exe: &Path, root: &Path) -> vault::Result<String> {
+fn config(exe: &Path, root: &Path, desktop: bool) -> vault::Result<String> {
     let meta = exe
         .symlink_metadata()
-        .map_err(|_| "Рядом с программой не найден chekakobs-mcp")?;
+        .map_err(|_| format!("Не найден файл {}", exe.display()))?;
     if !exe.is_absolute() || !meta.is_file() || meta.is_symlink() {
-        return Err("Нужен обычный исполняемый файл chekakobs-mcp рядом с программой".into());
+        return Err("Нужен обычный исполняемый файл рядом с программой".into());
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o111 == 0 {
-            return Err("Нет разрешения на запуск chekakobs-mcp".into());
+            return Err("Нет разрешения на запуск выбранной программы".into());
         }
     }
     let root = local_path(root)?;
     vault::VaultReader::open(Path::new(root))?;
     let command = local_path(exe)?;
-    serde_json::to_string_pretty(&serde_json::json!({
-        "mcpServers": {"chekakobs": {"command":command,"args":["--vault",root]}}
-    }))
-    .map_err(|e| e.to_string())
+    let servers = if desktop {
+        serde_json::json!({"chekakobs-window": {
+            "command": command, "args": ["--mcp-stdio", "--vault", root]
+        }})
+    } else {
+        serde_json::json!({"chekakobs": {"command": command, "args": ["--vault", root]}})
+    };
+    serde_json::to_string_pretty(&serde_json::json!({"mcpServers": servers}))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -62,11 +80,11 @@ mod mcp_tests {
         std::fs::create_dir(&dir).unwrap();
         let exe = std::env::current_exe().unwrap();
         let config: serde_json::Value =
-            serde_json::from_str(&mcp_config(&exe, &dir).unwrap()).unwrap();
+            serde_json::from_str(&mcp_config(&exe, &dir, false).unwrap()).unwrap();
         let entry = &config["mcpServers"]["chekakobs"];
         assert_eq!(entry["args"], serde_json::json!(["--vault", dir]));
         assert!(std::path::Path::new(entry["command"].as_str().unwrap()).is_file());
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
-        assert!(mcp_config(&lab.path().join("missing"), lab.path()).is_err());
+        assert!(mcp_config(&lab.path().join("missing"), lab.path(), false).is_err());
     }
 }

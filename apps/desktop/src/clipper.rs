@@ -2,6 +2,15 @@ use super::*;
 use vault::web::{Clip, ClipDraft};
 mod mcp;
 
+const CHUNK: usize = 16_384;
+const CHOICES_PER_PAGE: usize = 24;
+
+fn clip_chunk(text: &str, index: usize) -> &str {
+    let start = text.floor_char_boundary(index * CHUNK);
+    let end = text.floor_char_boundary(((index + 1) * CHUNK).min(text.len()));
+    &text[start..end]
+}
+
 pub(super) struct Panel {
     clip: Clip,
     site: String,
@@ -17,6 +26,35 @@ pub(super) struct Panel {
     error: String,
     page: usize,
 }
+impl Panel {
+    fn visible_page(&self) -> (usize, usize) {
+        if let Some((items, start)) = &self.choices {
+            return (
+                start / CHOICES_PER_PAGE,
+                items.len().div_ceil(CHOICES_PER_PAGE).max(1),
+            );
+        }
+        let text = self
+            .draft
+            .as_ref()
+            .map_or_else(|| self.clip.preview(), ClipDraft::markdown);
+        let pages = text.len().div_ceil(CHUNK).max(1);
+        (self.page.min(pages - 1), pages)
+    }
+
+    fn show_page(&mut self, page: usize) -> bool {
+        if page >= self.visible_page().1 {
+            return false;
+        }
+        if let Some((_, start)) = &mut self.choices {
+            *start = page * CHOICES_PER_PAGE;
+        } else {
+            self.page = page;
+        }
+        true
+    }
+}
+
 impl Desk {
     pub(super) fn import_clip(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.enabled(&Cmd::ImportClip) || self.clip.is_some() {
@@ -118,15 +156,25 @@ impl Desk {
         cx.notify();
     }
     fn review_clip(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.clip else { return };
+        let checked = p
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.template_source())
+            .map(|(path, revision)| self.check_template_editor(path, revision, cx))
+            .transpose();
         let Some(p) = &mut self.clip else { return };
         p.error.clear();
         p.page = 0;
-        if let Some(draft) = p.draft.take() {
+        if let Err(message) = checked {
+            p.draft = None;
+            p.error = message;
+        } else if let Some(draft) = p.draft.take() {
             match Arc::make_mut(&mut self.v).save_clip(draft) {
                 Err(e) => p.error = e,
                 Ok(path) => {
                     self.clip = None;
-                    self.after_notes_changed(cx);
+                    self.after_notes_changed([path.clone()].into(), cx);
                     self.status = format!("Вырезка сохранена · {path}");
                     self.open(path, w, cx);
                 }
@@ -141,6 +189,16 @@ impl Desk {
                     .map(|path| (&self.workspace.journal, path)),
             ) {
                 Ok(draft) => {
+                    let checked = draft
+                        .template_source()
+                        .map(|(path, revision)| self.check_template_editor(path, revision, cx))
+                        .transpose();
+                    let Some(p) = &mut self.clip else { return };
+                    if let Err(message) = checked {
+                        p.error = message;
+                        cx.notify();
+                        return;
+                    }
                     p.review_id += 1;
                     p.draft_digest = crate::mcp_session::digest_hex(draft.markdown());
                     p.draft = Some(draft);
@@ -187,6 +245,14 @@ impl Desk {
                     .id("clip-url")
                     .overflow_y_scroll(),
             );
+        let (done, total) = p.clip.task_counts();
+        if total > 0 {
+            let label = self
+                .appearance
+                .language
+                .text("Выполнено задач", "Tasks completed");
+            panel = panel.child(div().text_sm().child(format!("{label} · {done} / {total}")));
+        }
         let saved = self.workspace.clip_rules.get(&p.site);
         if p.choices.is_none()
             && (saved.is_some() || p.draft.is_some() || !p.rule_status.is_empty())
@@ -198,20 +264,20 @@ impl Desk {
                 .gap_2()
                 .text_sm()
                 .child(format!("Правило · {}", p.site));
-            if let Some(draft) = &p.draft {
-                if saved != Some(&draft.rule()) {
-                    row = row.child(
-                        button(
-                            "clip-remember",
-                            if saved.is_some() {
-                                "Обновить папку и шаблон"
-                            } else {
-                                "Запомнить папку и шаблон"
-                            },
-                        )
-                        .on_click(cx.listener(|s, _, _, cx| s.set_clip_rule(true, cx))),
-                    );
-                }
+            if let Some(draft) = &p.draft
+                && saved != Some(&draft.rule())
+            {
+                row = row.child(
+                    button(
+                        "clip-remember",
+                        if saved.is_some() {
+                            "Обновить папку и шаблон"
+                        } else {
+                            "Запомнить папку и шаблон"
+                        },
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.set_clip_rule(true, cx))),
+                );
             }
             if saved.is_some() {
                 row = row.child(
@@ -232,7 +298,7 @@ impl Desk {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll();
-            for (i, path) in items.iter().enumerate().skip(*start).take(24) {
+            for (i, path) in items.iter().enumerate().skip(*start).take(CHOICES_PER_PAGE) {
                 let value = path.clone();
                 list = list.child(
                     div()
@@ -272,27 +338,44 @@ impl Desk {
                         }
                     })),
                 );
-            if items.len() > 24 {
+            let (page, pages) = p.visible_page();
+            if pages > 1 {
                 for (id, label, next) in [
-                    ("clip-up", "‹", start.saturating_sub(24)),
-                    ("clip-down", "›", start + 24),
+                    ("clip-up", "‹", page.saturating_sub(1)),
+                    ("clip-down", "›", page + 1),
                 ] {
-                    if next != *start && next < items.len() {
+                    if next != page && next < pages {
                         footer = footer.child(button(id, label).on_click(cx.listener(
                             move |s, _, _, cx| {
-                                if let Some((_, offset)) =
-                                    s.clip.as_mut().and_then(|p| p.choices.as_mut())
-                                {
-                                    *offset = next;
+                                if let Some(p) = &mut s.clip {
+                                    p.show_page(next);
                                     cx.notify();
                                 }
                             },
                         )));
                     }
                 }
-                footer = footer.child(format!("{} / {}", start / 24 + 1, items.len().div_ceil(24)));
+                footer = footer.child(format!("{} / {pages}", page + 1));
             }
         } else {
+            if p.clip.csv_count() > 0 {
+                panel = panel.child(format!(
+                    "Таблиц CSV рядом с заметкой · {}",
+                    p.clip.csv_count()
+                ));
+            }
+            if p.clip.image_count() > 0 {
+                panel = panel.child(format!(
+                    "Новых изображений рядом с заметкой · {}",
+                    p.clip.image_count()
+                ));
+            }
+            if p.clip.pdf_pages() > 0 {
+                panel = panel.child(format!("PDF · страниц {} · белый фон", p.clip.pdf_pages()));
+                if let Some(path) = p.draft.as_ref().and_then(|draft| draft.pdf_path()) {
+                    panel = panel.child(div().text_sm().child(path.to_owned()));
+                }
+            }
             let text = if let Some(d) = &p.draft {
                 panel = panel.child(format!("Новая заметка · {}", d.path())).child(
                     div().text_sm().child(format!(
@@ -357,11 +440,8 @@ impl Desk {
                 }
                 p.clip.preview()
             };
-            const PAGE: usize = 16384;
-            let pages = text.len().div_ceil(PAGE).max(1);
-            let i = p.page.min(pages - 1);
-            let chunk =
-                &text[text.floor_char_boundary(i * PAGE)..text.floor_char_boundary((i + 1) * PAGE)];
+            let (i, pages) = p.visible_page();
+            let chunk = clip_chunk(text, i);
             panel = panel.child(
                 div()
                     .id(("clip-body", i * 2 + usize::from(p.draft.is_some())))
@@ -376,7 +456,7 @@ impl Desk {
                     .child(
                         button("clip-prev", "‹").on_click(cx.listener(|s, _, _, cx| {
                             if let Some(p) = &mut s.clip {
-                                p.page = p.page.saturating_sub(1);
+                                p.show_page(p.page.saturating_sub(1));
                                 cx.notify()
                             }
                         })),
@@ -385,7 +465,7 @@ impl Desk {
                     .child(
                         button("clip-next", "›").on_click(cx.listener(move |s, _, _, cx| {
                             if let Some(p) = &mut s.clip {
-                                p.page = (p.page + 1).min(pages - 1);
+                                p.show_page(p.page + 1);
                                 cx.notify()
                             }
                         })),
@@ -399,7 +479,11 @@ impl Desk {
                 .child(
                     button(
                         "clip-accept",
-                        if p.draft.is_some() {
+                        if p.draft.is_some() && (p.clip.pdf_pages() > 0 || p.clip.csv_count() > 0) {
+                            "Создать заметку и вложения"
+                        } else if p.draft.is_some() && p.clip.image_count() > 0 {
+                            "Создать заметку и картинки"
+                        } else if p.draft.is_some() {
                             "Создать заметку"
                         } else {
                             "Проверить Markdown"

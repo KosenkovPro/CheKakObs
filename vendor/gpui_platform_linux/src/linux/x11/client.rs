@@ -1879,7 +1879,8 @@ impl X11Client {
 
     pub(crate) fn write_to_clipboard(&self, item: gpui::ClipboardItem) {
         let mut state = self.0.borrow_mut();
-        state
+        // CheKakObs: cache metadata only after the X11 write succeeds.
+        if state
             .clipboard
             .set_text(
                 std::borrow::Cow::Owned(item.text().unwrap_or_default()),
@@ -1887,8 +1888,11 @@ impl X11Client {
                 clipboard::WaitConfig::None,
             )
             .context("X11: Failed to write to clipboard (clipboard)")
-            .log_with_level(log::Level::Debug);
-        state.clipboard_item.replace(item);
+            .log_with_level(log::Level::Debug)
+            .is_some()
+        {
+            state.clipboard_item.replace(item);
+        }
     }
 
     pub(crate) fn read_from_primary(&self) -> Option<gpui::ClipboardItem> {

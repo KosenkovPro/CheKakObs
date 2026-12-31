@@ -42,7 +42,11 @@ fn label_start(raw: &str, label: &str) -> Option<usize> {
     if s.trim_end() == label {
         return Some(at);
     }
-    if s.trim_end().strip_prefix('<').and_then(|v| v.strip_suffix('>')) == Some(label) {
+    if s.trim_end()
+        .strip_prefix('<')
+        .and_then(|v| v.strip_suffix('>'))
+        == Some(label)
+    {
         return Some(at + 1);
     }
     let (caption, target) = s.strip_prefix('[')?.split_once("](")?;
@@ -55,7 +59,9 @@ fn label_start(raw: &str, label: &str) -> Option<usize> {
         return None;
     }
     let target = target.strip_prefix('<').unwrap_or(target);
-    target.starts_with(label).then_some(raw.len() - target.len())
+    target
+        .starts_with(label)
+        .then_some(raw.len() - target.len())
 }
 
 impl Properties {
@@ -70,6 +76,29 @@ impl Properties {
     pub(super) fn hidden(&self) -> bool {
         self.hidden.get()
     }
+    pub(super) fn mapped_source(&self, map: &viewport::Page) -> Option<(u32, Range<usize>)> {
+        let hit = self.current.get()?;
+        let fields = if hit.source {
+            &map.yaml
+        } else {
+            &map.properties
+        }
+        .get()?
+        .as_ref()?;
+        if self.hidden() || !self.index.borrow().0.ptr_eq(&Arc::downgrade(&fields.id)) {
+            return None;
+        }
+        let (line, start, end) = hit.position?;
+        if start >= end
+            || end > map.source.len()
+            || !map.source.is_char_boundary(start)
+            || !map.source.is_char_boundary(end)
+        {
+            return None;
+        }
+        Some((u32::try_from(line.checked_sub(1)?).ok()?, start..end))
+    }
+
     pub(super) fn source_range(&self) -> Option<Range<usize>> {
         let (_, start, end) = self.current.get()?.position?;
         Some(start..end)
@@ -78,7 +107,45 @@ impl Properties {
         Some(Self::describe_hit(self.current.get()?))
     }
     pub(super) fn at(&self, index: usize) -> Option<Value> {
-        self.index.borrow().1.get(index).copied().map(Self::describe_hit)
+        self.index
+            .borrow()
+            .1
+            .get(index)
+            .copied()
+            .map(Self::describe_hit)
+    }
+    pub(super) fn attach_context(
+        &self,
+        index: usize,
+        map: &viewport::Page,
+        width: usize,
+        item: &mut Value,
+    ) -> Option<()> {
+        let cache = self.index.borrow();
+        let hit = cache.1.get(index)?;
+        let fields = if hit.source {
+            &map.yaml
+        } else {
+            &map.properties
+        }
+        .get()?
+        .as_ref()?;
+        if !cache.0.ptr_eq(&Arc::downgrade(&fields.id)) {
+            return None;
+        }
+        let display;
+        let text: &str = if let Some(lines) = &fields.source_lines {
+            lines.get(hit.field)?
+        } else {
+            let field = fields.values.get(hit.field)?;
+            if let Some(i) = hit.item {
+                display = metadata::display_value(field.values.get(i)?);
+                &display
+            } else {
+                &field.key
+            }
+        };
+        crate::mcp_find::context::attach(item, text, hit.start..hit.end, Some(width))
     }
     fn describe_hit(hit: Hit) -> Value {
         let location = hit
@@ -100,6 +167,9 @@ impl Find {
         folded: bool,
         page: usize,
     ) -> Option<usize> {
+        if self.body_only {
+            return None;
+        }
         let pattern = self.pattern.as_ref()?;
         let mut cache = self.properties.index.borrow_mut();
         let id = Arc::downgrade(&fields.id);
@@ -158,8 +228,7 @@ impl Find {
                     if start == 0 {
                         record(None, &field.key, None)
                     }
-                    for j in start..end {
-                        let value = &field.values[j];
+                    for (j, value) in field.values.iter().enumerate().take(end).skip(start) {
                         // Placeholders for empty values are UI hints, not note text.
                         if !value.text.is_empty() {
                             let display = metadata::display_value(value);

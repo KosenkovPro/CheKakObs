@@ -13,14 +13,17 @@ pub(super) struct Fragment {
     result: Option<Value>,
 }
 
-fn note_bytes(v: &Vault, path: &str) -> Result<Vec<u8>> {
+pub(super) fn note_bytes(v: &Vault, path: &str) -> Result<Vec<u8>> {
+    if !v.paths.contains(path) {
+        return Err("Исходная заметка недоступна".into());
+    }
+    read_note_bytes(&v.open_indexed_input(path)?)
+}
+
+pub(super) fn read_note_bytes(file: &fs::File) -> Result<Vec<u8>> {
     const LIMIT: u64 = 4 * 1024 * 1024;
     let mut bytes = Vec::new();
-    fs::File::open(v.checked(path)?)
-        .map_err(err)?
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(err)?;
+    file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(err)?;
     if bytes.len() as u64 > LIMIT {
         return Err("Заметка больше 4 МиБ".into());
     }
@@ -43,10 +46,13 @@ impl Fragment {
                 std::str::from_utf8(&bytes).map_err(err)?,
                 String::new(),
             )?;
-            let rows = match crate::resolve_fragment(&note.text, part).into_range(crate::UiLanguage::Ru) {
-                Ok(rows) => rows,
-                Err(reason) => return Ok(json!({"kind":"markdown","status":"missing","message":reason})),
-            };
+            let rows =
+                match crate::resolve_fragment(&note.text, part).into_range(crate::UiLanguage::Ru) {
+                    Ok(rows) => rows,
+                    Err(reason) => {
+                        return Ok(json!({"kind":"markdown","status":"missing","message":reason}));
+                    }
+                };
             let excerpt = note
                 .text
                 .lines()
@@ -137,6 +143,14 @@ impl CardPlan {
         }
     }
 
+    /// Revision actually read by inspect_fragment, without a second filesystem read.
+    pub fn fragment_revision(&self) -> Option<&str> {
+        match self.fragment.as_ref()?.snapshot.as_ref()? {
+            Snapshot::Note(rev) | Snapshot::Base(rev) => Some(rev),
+            Snapshot::Pdf(_) => None,
+        }
+    }
+
     pub fn fragment_review(&self) -> Option<&Value> {
         self.fragment.as_ref()?.result.as_ref()
     }
@@ -163,6 +177,67 @@ impl CardPlan {
     }
 }
 
+use std::ops::Range;
+
+pub struct CanvasFragmentIndex {
+    blocks: bool,
+    rows: Vec<(String, String, Option<Range<usize>>)>,
+}
+
+pub struct CanvasFragment {
+    pub subpath: String,
+    pub label: String,
+    pub lines: Option<Range<usize>>,
+    pub mark: Option<Range<usize>>,
+}
+
+impl CanvasFragmentIndex {
+    pub fn filter(&self, input: &str) -> Vec<CanvasFragment> {
+        use crate::suggest::{block_hit, block_label, block_query};
+        let raw = input.trim().trim_start_matches('#');
+        let raw = if self.blocks {
+            raw.trim_start_matches('^')
+        } else {
+            raw
+        };
+        let needle = block_query(raw);
+        let limit = 140.max(needle.chars().count() + 12);
+        let mut matches = Vec::new();
+        let mut exact = Vec::new();
+        for (part, text, lines) in &self.rows {
+            let label = if self.blocks {
+                let Some(label) = block_label(text, &part[1..], &needle, limit) else {
+                    continue;
+                };
+                label
+            } else {
+                if !needle.is_empty()
+                    && !block_query(part).contains(&needle)
+                    && !block_query(text).contains(&needle)
+                {
+                    continue;
+                }
+                text.clone()
+            };
+            let hit = CanvasFragment {
+                subpath: part.clone(),
+                mark: block_hit(&label, &needle),
+                label,
+                lines: lines.clone(),
+            };
+            if !needle.is_empty()
+                && (part == input.trim() || (self.blocks && part[2..].eq_ignore_ascii_case(raw)))
+            {
+                exact.push(hit);
+            } else {
+                matches.push(hit);
+            }
+        }
+        exact.extend(matches);
+        exact
+    }
+}
+
 impl Vault {
     /// Use the same encoded heading trails and block IDs as the link completer.
     pub fn canvas_fragments(
@@ -170,6 +245,22 @@ impl Vault {
         file: &str,
         blocks: bool,
     ) -> Result<(String, Vec<(String, String)>)> {
+        let (revision, index) = self.canvas_fragment_index(file, blocks)?;
+        Ok((
+            revision,
+            index
+                .filter("")
+                .into_iter()
+                .map(|r| (r.subpath, r.label))
+                .collect(),
+        ))
+    }
+
+    pub fn canvas_fragment_index(
+        &self,
+        file: &str,
+        blocks: bool,
+    ) -> Result<(String, CanvasFragmentIndex)> {
         if self.is_base(file) {
             if blocks {
                 return Err("В Bases доступны только представления".into());
@@ -188,10 +279,13 @@ impl Vault {
                 }
                 let part = format!("#{}", crate::link_format::encode_url(name));
                 if part.chars().count() <= 4096 {
-                    rows.push((part, name.clone()));
+                    rows.push((part, name.clone(), None));
                 }
             }
-            return Ok((self.revision(file, raw.as_bytes()), rows));
+            return Ok((
+                self.revision(file, raw.as_bytes()),
+                CanvasFragmentIndex { blocks, rows },
+            ));
         }
         let bytes = note_bytes(self, file)?;
         if bytes.len() > 256 * 1024 {
@@ -206,10 +300,20 @@ impl Vault {
         if !blocks && crate::references::outline(&note.text).len() > 2048 {
             return Err("Больше 2048 заголовков. Введите фрагмент вручную.".into());
         }
-        let mut rows = crate::suggest::fragments(&note.text, blocks, "");
-        rows.retain(|(part, _)| {
+        let mut rows: Vec<_> = if blocks {
+            crate::suggest::block_sources(&note.text)
+                .into_iter()
+                .map(|(id, body, range)| (format!("#{id}"), body, Some(range)))
+                .collect()
+        } else {
+            crate::suggest::fragments(&note.text, false, "")
+                .into_iter()
+                .map(|(part, label, range)| (part, label, Some(range)))
+                .collect()
+        };
+        rows.retain(|(part, _, _)| {
             part.chars().count() <= 4096 && !part.chars().any(char::is_control)
         });
-        Ok((note.rev, rows))
+        Ok((note.rev, CanvasFragmentIndex { blocks, rows }))
     }
 }

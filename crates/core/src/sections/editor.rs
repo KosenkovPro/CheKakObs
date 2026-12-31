@@ -163,7 +163,8 @@ pub fn edit_section_with_order(
                     if range.start != section.start {
                         return Err("Выделите соседние разделы целиком".into());
                     }
-                    current = headings.get(headings.partition_point(|p| p.row < current.end))
+                    current = headings
+                        .get(headings.partition_point(|p| p.row < current.end))
                         .filter(|next| next.row == current.end && next.end > current.end)
                         .ok_or("Выделение выходит за границы разделов")?;
                 }

@@ -1,5 +1,22 @@
-//! VaultReader is read-only. Only a separate BodyEditor can commit revisions.
+//! VaultReader is read-only. Editors and capture plans are separate write capabilities.
+mod capture;
+mod history;
+mod moves;
+mod recycle;
+pub use history::NoteHistory;
+pub use moves::{FileMove, MoveReview};
+pub use recycle::RecycleNote;
+mod base_catalog;
+mod inventory;
+mod unresolved;
+pub use base_catalog::BaseCatalog;
+pub use inventory::LocalInventory;
+mod journal;
+pub use journal::{DailyCreation, JournalCreation};
+mod property;
 use super::*;
+pub use capture::NoteCapture;
+pub use property::{PropertyEdit, PropertyOperation};
 use same_file::Handle;
 use std::{collections::BTreeMap, io::Read};
 
@@ -40,7 +57,7 @@ impl BodyEditor {
     }
 }
 
-const LIMIT: u64 = 8 << 20;
+pub(super) const LIMIT: u64 = 8 << 20;
 const UNAVAILABLE: &str = "Заметка недоступна";
 pub struct VaultReader {
     root: PathBuf,
@@ -49,7 +66,7 @@ pub struct VaultReader {
     search: SearchIndex,
 }
 #[cfg(windows)]
-fn unique(file: &fs::File) -> bool {
+pub(crate) fn unique(file: &fs::File) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -61,13 +78,66 @@ fn unique(file: &fs::File) -> bool {
     }
 }
 #[cfg(unix)]
-fn unique(file: &fs::File) -> bool {
+pub(crate) fn unique(file: &fs::File) -> bool {
     use std::os::unix::fs::MetadataExt;
     file.metadata().is_ok_and(|m| m.nlink() == 1)
 }
 #[cfg(not(any(windows, unix)))]
-fn unique(_: &fs::File) -> bool {
+pub(crate) fn unique(_: &fs::File) -> bool {
     false
+}
+
+fn safe_name(path: &str) -> bool {
+    path.len() <= 4096
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', ':']))
+}
+
+fn verified_input(p: &Path, limit: u64) -> Result<fs::File> {
+    let f = fs::File::open(p).map_err(err)?;
+    if !unique(&f)
+        || f.metadata().map_err(err)?.len() > limit
+        || p.canonicalize().map_err(err)? != p
+        || Handle::from_file(f.try_clone().map_err(err)?).map_err(err)?
+            != Handle::from_path(p).map_err(err)?
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(f)
+}
+
+impl Vault {
+    pub(super) fn read_indexed_text(&self, path: PathBuf) -> Result<String> {
+        if !self.restricted_inputs {
+            return fs::read_to_string(path).map_err(err);
+        }
+        let mut raw = String::new();
+        verified_input(&path, LIMIT)?
+            .take(LIMIT + 1)
+            .read_to_string(&mut raw)
+            .map_err(err)?;
+        if raw.len() as u64 > LIMIT {
+            return Err(UNAVAILABLE.into());
+        }
+        Ok(raw)
+    }
+    pub(super) fn open_move_input(&self, path: &Path) -> Result<fs::File> {
+        if self.restricted_inputs {
+            verified_input(path, u64::MAX)
+        } else {
+            fs::File::open(path).map_err(err)
+        }
+    }
+    pub(crate) fn open_indexed_input(&self, path: &str) -> Result<fs::File> {
+        let p = self.checked_entry(path)?;
+        if self.restricted_inputs {
+            verified_input(&p, LIMIT)
+        } else {
+            fs::File::open(p).map_err(err)
+        }
+    }
 }
 
 impl VaultReader {
@@ -115,6 +185,22 @@ impl VaultReader {
             search: SearchIndex::default(),
         })
     }
+    // Already validated local roots may have the extended Windows path prefix.
+    // Keep the public path checks strict and verify the identity again here.
+    fn for_plan(&self) -> Result<Self> {
+        self.check()?;
+        let identity = Handle::from_path(&self.root).map_err(err)?;
+        if identity != self.identity {
+            return Err(UNAVAILABLE.into());
+        }
+        Ok(Self {
+            root: self.root.clone(),
+            identity,
+            index: Vault::default(),
+            search: SearchIndex::default(),
+        })
+    }
+
     pub fn matches_vault(&self, vault: &Vault) -> bool {
         self.root == vault.root && self.check().is_ok()
     }
@@ -126,6 +212,18 @@ impl VaultReader {
         }
         Ok(())
     }
+    /// Local profile order, including descendants of folded groups. No link resolution.
+    pub fn bookmark_rows(&self) -> Result<Vec<crate::MarkRow>> {
+        self.check()?;
+        let vault = Vault {
+            root: self.root.clone(),
+            ..Vault::default()
+        };
+        let rows = vault.workspace()?.mark_rows();
+        self.check()?;
+        Ok(rows)
+    }
+
     /// Index one exact relative path, without traversing unrelated subtrees.
     /// Walk directory entries rather than accepting case aliases or short names.
     pub fn select(&mut self, path: &str) -> Result<()> {
@@ -163,6 +261,13 @@ impl VaultReader {
         Ok(())
     }
     pub fn refresh(&mut self, cancel: impl Fn() -> bool) -> Result<()> {
+        self.refresh_local(cancel, |_| ())
+    }
+    fn refresh_local<T>(
+        &mut self,
+        cancel: impl Fn() -> bool,
+        extract: impl FnOnce(&mut Vault) -> T,
+    ) -> Result<T> {
         self.check()?;
         let mut v = Vault::open(&self.root)?;
         if v.root != self.root {
@@ -179,24 +284,17 @@ impl VaultReader {
         }
         self.check()?;
         // MCP grants access to Markdown notes only, including name-only filters.
+        let attachments = extract(&mut v);
         v.assets.clear();
         v.canvases.clear();
         v.other_files.clear();
         v.bases.clear();
         self.index = v;
-        Ok(())
+        Ok(attachments)
     }
     fn file(&self, path: &str) -> Result<fs::File> {
         let p = self.index.checked(path)?;
-        let f = fs::File::open(&p).map_err(err)?;
-        if !unique(&f)
-            || f.metadata().map_err(err)?.len() > LIMIT
-            || p.canonicalize().map_err(err)? != p
-            || Handle::from_file(f.try_clone().map_err(err)?).map_err(err)?
-                != Handle::from_path(&p).map_err(err)?
-        {
-            return Err(UNAVAILABLE.into());
-        }
+        let f = verified_input(&p, LIMIT)?;
         self.check()?;
         Ok(f)
     }
@@ -253,7 +351,7 @@ impl VaultReader {
             .map(String::as_str)
             .filter(|p| self.file(p).is_ok())
     }
-    pub fn read(&self, path: &str) -> Result<(String, String)> {
+    fn read_raw(&self, path: &str) -> Result<String> {
         let mut text = String::new();
         let file = self.file(path)?;
         if file
@@ -265,6 +363,10 @@ impl VaultReader {
         {
             return Err(UNAVAILABLE.into());
         }
+        Ok(text)
+    }
+    pub fn read(&self, path: &str) -> Result<(String, String)> {
+        let text = self.read_raw(path)?;
         let rev = self.index.revision(path, text.as_bytes());
         let body = text
             .strip_prefix('\u{feff}')
@@ -284,9 +386,23 @@ impl VaultReader {
         case: bool,
         cancel: impl Fn() -> bool,
     ) -> Results {
+        self.search_ordered(query, offset, case, None, cancel)
+    }
+
+    pub fn search_ordered(
+        &self,
+        query: &str,
+        offset: usize,
+        case: bool,
+        order: Option<SearchOrder>,
+        cancel: impl Fn() -> bool,
+    ) -> Results {
         self.search.run(
             &self.index,
-            SearchRequest::new(query, offset, case),
+            SearchRequest {
+                order,
+                ..SearchRequest::new(query, offset, case)
+            },
             cancel,
             |_| {},
             |path, _| self.read(path).ok().map(|(text, _)| text.into()),

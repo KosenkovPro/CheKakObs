@@ -114,29 +114,28 @@ impl Desk {
         // Keep already-rendered figures while their source is revealed.
         // Never start a worker for hidden input or displace a visible figure.
         let mut hidden = HashSet::new();
-        if self.workspace.live {
-            for (_, view) in self.media_views().filter(|(_, v)| !v.reading) {
-                view.visit_figures(true, &mut |f, editing| {
-                    if !editing {
-                        add(f)
-                    } else if self.figures.ready(f) {
-                        hidden.insert(f.clone());
+        for (_, view) in self
+            .media_views()
+            .filter(|(_, v)| !v.reading && self.live_for(v.e.entity_id()))
+        {
+            view.visit_figures(true, &mut |f, editing| {
+                if !editing {
+                    add(f)
+                } else if self.figures.ready(f) {
+                    hidden.insert(f.clone());
+                }
+            });
+        }
+        for link in self.visible_mirrors().filter(|l| self.live_for(l.source)) {
+            if let Some(cards) = link.cards() {
+                if let Some(tab) = self.link_source(link.source) {
+                    tab.surface().visit_figures(false, &mut |f, _| add(f));
+                }
+                cards.assets(|asset| {
+                    if let vault::LiveAsset::Formula(f) = asset {
+                        add(f);
                     }
                 });
-            }
-        }
-        if self.workspace.live {
-            for link in self.visible_mirrors() {
-                if let Some(cards) = link.cards() {
-                    if let Some(tab) = self.link_source(link.source) {
-                        tab.surface().visit_figures(false, &mut |f, _| add(f));
-                    }
-                    cards.assets(|asset| {
-                        if let vault::LiveAsset::Formula(f) = asset {
-                            add(f);
-                        }
-                    });
-                }
             }
         }
         for v in self.board.iter().chain(

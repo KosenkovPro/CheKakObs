@@ -3,8 +3,6 @@ use crate::mcp_session::{digest_hex, record_page};
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 
-const CHUNK: usize = 16384;
-
 fn cursor(a: &Value, token: &str, write: bool) -> Result<(usize, usize), &'static str> {
     let offset = a["offset"].as_u64().unwrap_or(0) as usize;
     if (write || offset > 0 || a.get("itemOffset").is_some() || a.get("token").is_some())
@@ -88,11 +86,13 @@ impl Desk {
         } else {
             "input"
         };
+        let (page, pages) = p.visible_page();
         // Clip content is immutable for this panel. Every new draft gets a distinct generation.
         let token = digest_hex(
             &json!([
                 format!("{:?}", p.title.entity_id()),
                 p.review_id,
+                page,
                 p.clip.url,
                 p.source_digest,
                 p.draft.as_ref().map(|_| &p.draft_digest),
@@ -136,16 +136,19 @@ impl Desk {
                 if let Some((items, _)) = &p.choices {
                     json!({"index":index,"path":items[index]})
                 } else {
-                    let start = text.floor_char_boundary(index * CHUNK);
-                    let end = text.floor_char_boundary(((index + 1) * CHUNK).min(text.len()));
-                    json!({"index":index,"text":&text[start..end]})
+                    json!({"index":index,"text":clip_chunk(text, index)})
                 }
             });
             let (items, next) = record_page(a, offset, total, rows)?;
             return Ok(
                 json!({"phase":phase,"token":token,"busy":busy,"site":p.site,"url":p.clip.url,
+                "page":page,"pages":pages,"pageOffset":if phase == "templates" { page * CHOICES_PER_PAGE } else { page },
                 "title":title,"folder":if folder.is_empty(){"/"}else{&folder},"template":p.template,
                 "templatesEnabled":self.workspace.journal.templates,"structured":p.clip.is_structured(),
+                "csvCount":p.clip.csv_count(),"csvPaths":p.draft.as_ref().map(|d| d.csv_paths().collect::<Vec<_>>()),
+                "taskCount":p.clip.task_counts().1,"completedTaskCount":p.clip.task_counts().0,
+                "pdfPages":p.clip.pdf_pages(),"pdfPath":p.draft.as_ref().and_then(ClipDraft::pdf_path),
+                "imageCount":p.clip.image_count(),"imagePaths":p.draft.as_ref().map(|d| d.image_paths().collect::<Vec<_>>()),
                 "path":path,"savedRule":rule,"ruleStatus":p.rule_status,"error":p.error,
                 "total":total,"items":items,"nextOffset":next}),
             );
@@ -157,7 +160,7 @@ impl Desk {
         let allowed: &[&str] = match op {
             "edit" => &["title", "folder"],
             "save" => &["path"],
-            "choose" => &["index"],
+            "choose" | "showPage" => &["index"],
             "remember" | "forget" => &["site"],
             _ => &[],
         };
@@ -170,6 +173,12 @@ impl Desk {
         }
         match op {
             "close" => self.close_clip(w, cx),
+            "showPage" => {
+                let index = a["index"].as_u64().ok_or("Missing page index")? as usize;
+                if !self.clip.as_mut().unwrap().show_page(index) {
+                    return Err("Invalid clip page index");
+                }
+            }
             "edit" if phase == "input" => {
                 let title = a["title"].as_str();
                 let folder = a["folder"].as_str();

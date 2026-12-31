@@ -27,77 +27,109 @@ pub(crate) fn get(light: bool, key: &str) -> Option<Rgba> {
 pub(crate) fn color(light: bool, key: &str, fallback: Rgba) -> Rgba {
     get(light, key).unwrap_or(fallback)
 }
-pub(crate) fn callout_icon(light:bool, id:&str, kind:&str)->vault::theme_colors::CalloutIcon {
-    COLORS.with_borrow(|theme|theme.callout_styles(light).icon(id,kind))
+pub(crate) fn callout_icon(light: bool, id: &str, kind: &str) -> vault::theme_colors::CalloutIcon {
+    COLORS.with_borrow(|theme| theme.callout_styles(light).icon(id, kind))
 }
 pub(crate) fn callout(light: bool, id: &str) -> Option<Rgba> {
     COLORS.with_borrow(|c| c.callout(light, id).map(rgba))
 }
 #[derive(Clone, Copy)]
 pub(crate) struct CalloutBorder {
-    pub widths: [f32;4],
+    pub widths: [f32; 4],
     pub color: Rgba,
 }
 
 impl CalloutBorder {
-    pub fn from_theme(theme:&Colors, light:bool, id:&str, color:Rgba, em:f32) -> Self {
-        let (widths,opacity)=theme.callout_styles(light).resolve(id,em);
-        Self {widths, color:Rgba {a: color.a * opacity, ..color}}
+    pub fn from_theme(theme: &Colors, light: bool, id: &str, color: Rgba, em: f32) -> Self {
+        let (widths, opacity) = theme.callout_styles(light).resolve(id, em);
+        Self {
+            widths,
+            color: Rgba {
+                a: color.a * opacity,
+                ..color
+            },
+        }
     }
 
-    pub fn row(mut self, first:bool, last:bool)->Self {
-        if !first {self.widths[0]=0.;}
-        if !last {self.widths[2]=0.;}
+    pub fn row(mut self, first: bool, last: bool) -> Self {
+        if !first {
+            self.widths[0] = 0.;
+        }
+        if !last {
+            self.widths[2] = 0.;
+        }
         self
     }
 
-    pub fn paint(self, area:Bounds<Pixels>, w:&mut Window) {
-        let origin=area.origin;
-        let [top,right,bottom,left]=self.widths.map(px);
-        let width=area.size.width;
-        let height=area.size.height;
-        let top=top.min(height);
-        let bottom=bottom.min(height-top);
-        let left=left.min(width);
-        let right=right.min(width-left);
-        for (dx,dy,sx,sy) in [
-            (px(0.),px(0.),width,top),
-            (px(0.),height-bottom,width,bottom),
-            (px(0.),top,left,height-top-bottom),
-            (width-right,top,right,height-top-bottom),
+    pub fn paint(self, area: Bounds<Pixels>, w: &mut Window) {
+        let origin = area.origin;
+        let [top, right, bottom, left] = self.widths.map(px);
+        let width = area.size.width;
+        let height = area.size.height;
+        let top = top.min(height);
+        let bottom = bottom.min(height - top);
+        let left = left.min(width);
+        let right = right.min(width - left);
+        for (dx, dy, sx, sy) in [
+            (px(0.), px(0.), width, top),
+            (px(0.), height - bottom, width, bottom),
+            (px(0.), top, left, height - top - bottom),
+            (width - right, top, right, height - top - bottom),
         ] {
-            if sx>px(0.) && sy>px(0.) {
-                w.paint_quad(fill(Bounds::new(origin+point(dx,dy),size(sx,sy)),self.color));
+            if sx > px(0.) && sy > px(0.) {
+                w.paint_quad(fill(
+                    Bounds::new(origin + point(dx, dy), size(sx, sy)),
+                    self.color,
+                ));
             }
         }
     }
 
-    pub fn apply<T: Styled>(self,mut el:T)->T {
-        let [top,right,bottom,left]=self.widths.map(|v|Some(px(v).into()));
-        let edges=&mut el.style().border_widths;
-        edges.top=top;
-        edges.right=right;
-        edges.bottom=bottom;
-        edges.left=left;
+    pub fn apply<T: Styled>(self, mut el: T) -> T {
+        let [top, right, bottom, left] = self.widths.map(|v| Some(px(v).into()));
+        let edges = &mut el.style().border_widths;
+        edges.top = top;
+        edges.right = right;
+        edges.bottom = bottom;
+        edges.left = left;
         el.border_color(self.color)
     }
 }
 
-pub(crate) fn callout_border(light:bool, id:&str, color:Rgba, em:f32)->CalloutBorder {
-    COLORS.with_borrow(|theme|CalloutBorder::from_theme(theme,light,id,color,em))
+pub(crate) fn callout_border(light: bool, id: &str, color: Rgba, em: f32) -> CalloutBorder {
+    COLORS.with_borrow(|theme| CalloutBorder::from_theme(theme, light, id, color, em))
 }
 
-pub(crate) fn frame<T: Styled>(el:T, rows:&[vault::ReadingLine], i:usize, color:Rgba, light:bool, em:f32)->T {
-    let owner=|n:usize| {
-        let line=rows.get(n)?;
-        if line.callout.is_some() {Some(n)} else {line.parent_callout}
+pub(crate) fn frame<T: Styled>(
+    el: T,
+    rows: &[vault::ReadingLine],
+    i: usize,
+    color: Rgba,
+    light: bool,
+    em: f32,
+) -> T {
+    let owner = |n: usize| {
+        let line = rows.get(n)?;
+        if line.callout.is_some() {
+            Some(n)
+        } else {
+            line.parent_callout
+        }
     };
-    let Some(header)=owner(i) else {return el};
-    let Some(c)=rows.get(header).and_then(|line|line.callout.as_ref()) else {return el};
-    let first=i==header || owner(i.saturating_sub(1))!=Some(header);
-    let next=if rows[i].layout.folded {rows[i].layout.fold_end.unwrap_or(i+1)} else {i+1};
-    let last=c.fold==Some(true) || owner(next)!=Some(header);
-    callout_border(light,&c.identifier,color,em).row(first,last).apply(el)
+    let Some(header) = owner(i) else { return el };
+    let Some(c) = rows.get(header).and_then(|line| line.callout.as_ref()) else {
+        return el;
+    };
+    let first = i == header || owner(i.saturating_sub(1)) != Some(header);
+    let next = if rows[i].layout.folded {
+        rows[i].layout.fold_end.unwrap_or(i + 1)
+    } else {
+        i + 1
+    };
+    let last = c.fold == Some(true) || owner(next) != Some(header);
+    callout_border(light, &c.identifier, color, em)
+        .row(first, last)
+        .apply(el)
 }
 
 pub(crate) fn tasks(light: bool) -> vault::theme_colors::TaskStyle {
@@ -105,11 +137,16 @@ pub(crate) fn tasks(light: bool) -> vault::theme_colors::TaskStyle {
 }
 pub(crate) fn task_strike(light: bool) -> Option<StrikethroughStyle> {
     (tasks(light).strike == Some(true)).then_some(StrikethroughStyle {
-        thickness: px(1.), color: None,
+        thickness: px(1.),
+        color: None,
     })
 }
 pub(crate) fn completed_task(light: bool) -> Rgba {
-    color(light, "--checklist-done-color", rgb(if light { 0x6a6a73 } else { 0x9b9ba6 }))
+    color(
+        light,
+        "--checklist-done-color",
+        rgb(if light { 0x6a6a73 } else { 0x9b9ba6 }),
+    )
 }
 
 pub(crate) fn list_marker(light: bool, folded: bool) -> Rgba {
@@ -211,7 +248,11 @@ impl TablePalette {
         Self::resolve(header, alternate, |name| get(light, name))
     }
 
-    pub(crate) fn resolve(header: bool, alternate: bool, css: impl Fn(&str) -> Option<Rgba>) -> Self {
+    pub(crate) fn resolve(
+        header: bool,
+        alternate: bool,
+        css: impl Fn(&str) -> Option<Rgba>,
+    ) -> Self {
         let text = if header {
             css("--table-header-color")
         } else {

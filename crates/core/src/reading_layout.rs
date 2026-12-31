@@ -39,6 +39,7 @@ fn close(rows: &mut [ReadingLine], start: usize, mut end: usize) {
     if line.code.is_some()
         || line.table.is_some()
         || line.callout.is_some()
+        || line.canvas.is_some()
         || line.pdf.is_some()
         || line.picture.is_some()
         || line.base.is_some()
@@ -52,6 +53,7 @@ fn close(rows: &mut [ReadingLine], start: usize, mut end: usize) {
             || r.code.is_some()
             || r.table.is_some()
             || r.task.is_some()
+            || r.canvas.is_some()
             || r.pdf.is_some()
             || r.picture.is_some()
             || r.base.is_some()
@@ -101,15 +103,24 @@ pub(crate) fn plain_indents(
     depth: usize,
     indents: &[crate::IndentRow],
 ) {
-    if indents.is_empty() { return; }
-    let indices = (first..rows.len()).filter(|&i| rows[i].depth == depth).collect::<Vec<_>>();
+    if indents.is_empty() {
+        return;
+    }
+    let indices = (first..rows.len())
+        .filter(|&i| rows[i].depth == depth)
+        .collect::<Vec<_>>();
     for (pos, &i) in indices.iter().enumerate() {
         let row = rows[i].source_row as usize;
-        let Ok(at) = indents.binary_search_by_key(&row, |r| r.row) else { continue };
+        let Ok(at) = indents.binary_search_by_key(&row, |r| r.row) else {
+            continue;
+        };
         let item = indents[at];
         let line = &mut rows[i];
-        if !line.paragraph_text() || line.layout.list_depth != 0 || line.layout.quotes != 0
-            || line.task.is_some() || line.layout.fold_end.is_some()
+        if !line.paragraph_text()
+            || line.layout.list_depth != 0
+            || line.layout.quotes != 0
+            || line.task.is_some()
+            || line.layout.fold_end.is_some()
         {
             continue;
         }
@@ -123,7 +134,8 @@ pub(crate) fn plain_indents(
         line.layout.plain_guides = item.guides;
         line.layout.prefix_bytes = prefix;
         if item.end > row + 1 {
-            let count = indices[pos + 1..].partition_point(|&j| (rows[j].source_row as usize) < item.end);
+            let count =
+                indices[pos + 1..].partition_point(|&j| (rows[j].source_row as usize) < item.end);
             if count > 0 {
                 close(rows, i, indices[pos + count] + 1);
             }
@@ -162,7 +174,10 @@ impl Structure {
         }
     }
     pub(crate) fn code_break(&mut self, at: usize, space: bool) {
-        self.entries.push(Entry { span: at..at+1, kind: Kind::CodeBreak(space) });
+        self.entries.push(Entry {
+            span: at..at + 1,
+            kind: Kind::CodeBreak(space),
+        });
     }
     pub(crate) fn observe(&mut self, event: &Event<'_>, span: Range<usize>) {
         let kind = match event {
@@ -258,6 +273,7 @@ impl Structure {
                 && !style.rule
                 && line.picture.is_none()
                 && line.base.is_none()
+                && line.canvas.is_none()
                 && line.pdf.is_none()
             {
                 style.prefix_bytes = style.prefix(&line.text);
@@ -328,6 +344,7 @@ impl ReadingLine {
             && self.code.is_none()
             && self.base.is_none()
             && self.callout.is_none()
+            && self.canvas.is_none()
             && self.pdf.is_none()
             && self.media.is_none()
             && self.picture.is_none()
@@ -390,7 +407,7 @@ pub(crate) fn paragraphs(
                     if space {
                         let at = prev.text.len();
                         prev.text.push(' ');
-                        prev.formats.push((at..at+1, crate::Format::Code));
+                        prev.formats.push((at..at + 1, crate::Format::Code));
                     }
                 } else if !prev.text.ends_with([' ', '\t']) {
                     prev.text.push(' ');
@@ -399,11 +416,14 @@ pub(crate) fn paragraphs(
                 on_join(next - 1, base, line.source_row);
                 let shift = |r: Range<usize>| (r.start - skip + base)..(r.end - skip + base);
                 prev.text.push_str(&line.text[skip..]);
-                prev.source_map.extend(line.source_map.into_iter().filter_map(|(r,at)|{
-                    if r.end<=skip {return None}
-                    let start=r.start.max(skip);
-                    Some((shift(start..r.end),at+(start-r.start)))
-                }));
+                prev.source_map
+                    .extend(line.source_map.into_iter().filter_map(|(r, at)| {
+                        if r.end <= skip {
+                            return None;
+                        }
+                        let start = r.start.max(skip);
+                        Some((shift(start..r.end), at + (start - r.start)))
+                    }));
                 prev.spans
                     .extend(line.spans.into_iter().map(|(r, a)| (shift(r), a)));
                 prev.formats

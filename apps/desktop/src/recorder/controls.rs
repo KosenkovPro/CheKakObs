@@ -40,6 +40,7 @@ enum Op {
     Pause,
     Stop,
     Copy,
+    CopyUri,
     Seek(u32),
     Skip(i32),
     Change(i32),
@@ -67,6 +68,27 @@ impl Desk {
             Op::Pause => Cmd::PausePlayback,
             Op::Stop => Cmd::StopPlayback,
             Op::Copy => Cmd::CopyAudioTime,
+            Op::CopyUri => {
+                let p = self
+                    .audio
+                    .player
+                    .as_ref()
+                    .ok_or("Дождитесь загрузки записи")?;
+                let frame = p.position().min(p.frames().saturating_sub(1));
+                let at = u64::from(frame) * 1000 / u64::from(p.source_rate().max(1));
+                let uri = self.v.media_time_uri(&p.path, at)?;
+                cx.write_to_clipboard(ClipboardItem::new_string(uri));
+                self.status = self
+                    .appearance
+                    .language
+                    .text(
+                        "Ссылка на текущий момент скопирована",
+                        "Timestamp URI copied",
+                    )
+                    .into();
+                cx.notify();
+                return Ok(());
+            }
             Op::Seek(frame) => Cmd::SeekPlayback(frame),
             Op::Skip(seconds) => {
                 let Some(player) = self.audio.player.as_ref() else {
@@ -123,9 +145,13 @@ impl Desk {
                 .hover(|d| d.bg(rgba(0x88888832)))
                 .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint).build(w, cx))
                 .child(label)
-                .on_click(cx.listener(move |v, _, w, cx| {
+                .on_click(cx.listener(move |v, event: &gpui::ClickEvent, w, cx| {
                     cx.stop_propagation();
-                    send(v, control.clone(), w, cx);
+                    let mut control = control.clone();
+                    if matches!(control.op, Op::Copy) && event.modifiers().shift {
+                        control.op = Op::CopyUri;
+                    }
+                    send(v, control, w, cx);
                 }))
         };
         let row = || div().flex().min_w_0().items_center().gap_1().text_sm();
@@ -271,7 +297,7 @@ impl Desk {
             .child(button(
                 "audio-link",
                 time(at),
-                "Копировать ссылку на текущий момент",
+                "Копировать ссылку на текущий момент · Shift + Click — CheKakObs URI",
                 Op::Copy,
             ))
             .child(track)
@@ -335,6 +361,29 @@ impl PlaybackSession {
         if name == "desktop_playback" {
             return Ok(state);
         }
+        if let Some(op @ ("playWindow" | "copySegmentUri" | "clearSegment")) =
+            a["operation"].as_str()
+        {
+            if a.get("frame").is_some()
+                || a.get("percent").is_some()
+                || d.mcp_dialog_open()
+                || d.jump_busy(cx)
+            {
+                return Err("Unexpected parameters or pending operation");
+            }
+            let path = a["path"].as_str().ok_or("Missing path")?;
+            let token = a["session"].as_str().ok_or("Missing audio window token")?;
+            if op != "playWindow" {
+                d.audio_segment_action(path, token, op == "copySegmentUri", cx)
+                    .map_err(|_| "Audio segment unavailable. Refresh desktop_views.")?;
+                return Ok(
+                    serde_json::json!({"copied":op == "copySegmentUri", "audioWindow":d.audio_window_info(path)}),
+                );
+            }
+            d.play_audio_window(path, token, w, cx)
+                .map_err(|_| "Cannot play this segment. Refresh desktop_views.")?;
+            return Ok(self.snapshot(&d.audio));
+        }
         if !d.audio.playing() || a["path"] != state["path"] || a["session"] != state["session"] {
             return Err("Playback changed. Refresh desktop_playback.");
         }
@@ -353,7 +402,8 @@ impl PlaybackSession {
             {
                 return Err("Audio window unavailable");
             }
-            d.open_media_window(path.to_owned(), vault::LocalMedia::Audio, None, w, cx);
+            d.launch_audio_at(path.to_owned(), None, w, cx)
+                .map_err(|_| "Could not open audio window")?;
             if !d.media_out.contains_key(path) {
                 return Err("Could not open audio window");
             }
@@ -372,6 +422,7 @@ impl PlaybackSession {
                 a["percent"].as_u64().ok_or("Missing percent")? as i32 - d.audio.level.get() as i32,
             ),
             "copyTime" if d.audio.can_copy_time() => Op::Copy,
+            "copyTimeUri" if d.audio.can_copy_time() => Op::CopyUri,
             "seek" => {
                 let player = d.audio.player.as_ref().ok_or("Wait for playback to load")?;
                 let frame = a["frame"].as_u64().ok_or("Missing frame")? as u32;

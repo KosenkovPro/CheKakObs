@@ -30,6 +30,56 @@ impl Version {
     }
 }
 
+/// Positions refer to rows in the thumbnail list or the folded outline.
+/// Only indices are persisted, never PDF titles or extracted text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PdfListPosition {
+    pub page: u32,
+    pub row: u32,
+    pub fraction: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PdfSidebarState {
+    version: Version,
+    pub open: bool,
+    pub outline: bool,
+    pub thumbnails: Option<PdfListPosition>,
+    pub sections: Option<PdfListPosition>,
+    pub collapsed: Vec<u16>,
+}
+
+impl PdfSidebarState {
+    pub fn new(stamp: Option<Stamp>) -> Option<Self> {
+        Some(Self {
+            version: Version::capture(stamp)?,
+            open: false,
+            outline: false,
+            thumbnails: None,
+            sections: None,
+            collapsed: Vec::new(),
+        })
+    }
+
+    pub fn matches(&self, stamp: Option<Stamp>) -> bool {
+        self.version.matches(stamp)
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        let valid = |pos: PdfListPosition| pos.page > 0 && pos.fraction < 1000;
+        self.version.modified.1 < 1_000_000_000
+            && self
+                .thumbnails
+                .is_none_or(|p| valid(p) && p.row < 999_999_999)
+            && self.sections.is_none_or(|p| valid(p) && p.row < 5000)
+            && self.collapsed.len() <= 5000
+            && self.collapsed.iter().all(|i| *i < 5000)
+            && self.collapsed.windows(2).all(|pair| pair[0] < pair[1])
+    }
+}
+
 // Exact byte offsets are internal to the extracted UTF-8 layer. Keep a
 // fingerprint of that layer, never the selected document text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

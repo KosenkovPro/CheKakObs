@@ -50,20 +50,28 @@ impl Desk {
         };
         self.start_picker(picker::Mode::Base { folder, target }, w, cx)
     }
+    pub(crate) fn base_insertion_current(&self, target: &InsertTarget, cx: &App) -> bool {
+        self.enabled(&Cmd::InsertBase)
+            && self.tabs.get(self.active).is_some_and(|t| {
+                let e = t.e.read(cx);
+                target.path == t.n.path
+                    && target.editor == t.e.entity_id()
+                    && !t.opening
+                    && !e.is_composing()
+                    && e.selections().len() == 1
+                    && e.selected_range() == target.range
+                    && ropey::extra::esoterica::ropes_are_instances(e.text(), &target.source)
+            })
+    }
+
     pub(crate) fn finish_base_picker(
         &mut self,
-        mut path: String,
+        path: String,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> vault::Result<()> {
-        if path.is_empty() || path.ends_with('/') {
-            return Err("Введите название базы".into());
-        }
-        if !path.to_ascii_lowercase().ends_with(".base") {
-            path.push_str(".base")
-        }
+    ) -> vault::Result<String> {
         let Some(picker::Mode::Base { target, .. }) = self.picker.as_ref().map(|p| &p.mode) else {
-            return Ok(());
+            return Err("Диалог создания базы закрыт".into());
         };
         if !self.workspace.bases || self.move_progress.is_some() {
             return Err("Создание базы сейчас недоступно".into());
@@ -74,20 +82,11 @@ impl Desk {
             .is_some_and(|p| p.parent_folder.is_some());
         let inserted = if let Some(target) = target {
             let changed = "Заметка или курсор изменились. Откройте команду заново";
-            if !self.enabled(&Cmd::InsertBase) {
+            if !self.base_insertion_current(target, cx) {
                 return Err(changed.into());
             }
             let t = self.tabs.get(self.active).ok_or(changed)?;
             let e = t.e.read(cx);
-            if target.path != t.n.path
-                || target.editor != t.e.entity_id()
-                || e.is_composing()
-                || e.selections().len() != 1
-                || e.selected_range() != target.range
-                || !ropey::extra::esoterica::ropes_are_instances(e.text(), &target.source)
-            {
-                return Err(changed.into());
-            }
             // Preserve any selected prose by placing the block after it.
             let at = target.range.end;
             let block = Arc::make_mut(&mut self.v).create_embedded_base(
@@ -118,14 +117,14 @@ impl Desk {
                 e.replace(block, w, cx)
             });
             self.status = if self.sync(w, cx) {
-                format!("{path} · Ctrl+Z отменяет вставку ссылки")
+                crate::hotkeys::link_inserted(self.appearance.language, &path)
             } else {
                 format!("{path} создан · проверьте сохранение заметки")
             };
         } else {
-            self.action(Cmd::Open(path), w, cx)
+            self.action(Cmd::Open(path.clone()), w, cx)
         }
         self.refresh_at(self.v.clone(), reveal, cx);
-        Ok(())
+        Ok(path)
     }
 }

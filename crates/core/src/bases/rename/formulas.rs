@@ -74,6 +74,10 @@ impl Vault {
         Self::formula_update(path, doc, name, expression, create, show, rev, index)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the document snapshot, target coordinates and edit parameters separate in the Bases API"
+    )]
     fn formula_update(
         path: &str,
         doc: &Document,
@@ -81,7 +85,7 @@ impl Vault {
         expression: &str,
         create: bool,
         show: bool,
-        rev: &String,
+        rev: &str,
         index: &usize,
     ) -> Result<RenamePlan> {
         let raw = &doc.source;
@@ -179,7 +183,7 @@ impl Vault {
         Ok(RenamePlan {
             remap: Some(PositionChange::FormulaViews(affected)),
             path: path.into(),
-            rev: rev.clone(),
+            rev: rev.to_owned(),
             original: raw.clone(),
             replacement,
             extra,
@@ -225,6 +229,10 @@ impl EmbeddedEdit {
         &self.plan
     }
     /// Re-evaluate the selected and dependent views in the embedded reader's context.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the document snapshot, target coordinates and edit parameters separate in the Bases API"
+    )]
     pub fn preview_definition(
         &self,
         v: &Vault,
@@ -273,6 +281,11 @@ impl EmbeddedEdit {
                 table.rows.len(),
                 table.summaries.len()
             ));
+            if table.random_sample.is_some() {
+                lines.push(
+                    "random() · При загрузке значения и состав строк могут измениться".into(),
+                );
+            }
             if table.skipped + table.incomplete_yaml + table.incomplete_backlinks > 0 {
                 lines.push(format!(
                     "Пропущено {} · неполный YAML {} · неполные обратные ссылки {}",
@@ -703,7 +716,7 @@ impl Vault {
         path: &str,
         doc: &Document,
         name: &str,
-        rev: &String,
+        rev: &str,
     ) -> Result<RenamePlan> {
         let raw = &doc.source;
         let source = raw.strip_prefix('\u{feff}').unwrap_or(raw);
@@ -808,7 +821,7 @@ impl Vault {
         Ok(RenamePlan {
             remap: Some(PositionChange::FormulaColumns(mappings)),
             path: path.into(),
-            rev: rev.clone(),
+            rev: rev.to_owned(),
             original: raw.clone(),
             replacement,
             extra,

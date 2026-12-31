@@ -29,29 +29,36 @@ fn line_number(value: &str) -> Result<usize> {
         .ok_or("Номер строки должен быть положительным целым числом".into())
 }
 
-pub(super) fn tasks(a: &Args, reader: &mut VaultReader, out: &mut Output<'_>) -> Result<()> {
-    let single = a.cmd == "task";
-    let mut line = None;
-    let note = if let Some(reference) = a.get("ref") {
+pub(super) fn task_target(a: &Args, reader: &mut VaultReader) -> Result<(String, usize)> {
+    if let Some(reference) = a.get("ref") {
         if a.has("file") || a.has("path") || a.has("line") {
             return Err("Параметр ref уже задаёт заметку и строку".into());
         }
         let (path, number) = reference
             .rsplit_once(':')
             .ok_or("Нужен ref=путь.md:строка")?;
-        line = Some(line_number(number)?);
+        let line = line_number(number)?;
         reader.select(path)?;
-        Some((path.to_owned(), reader.read(path)?.0))
-    } else if single || a.has("file") || a.has("path") {
-        if single {
-            line = Some(line_number(
-                a.get("line")
-                    .ok_or("Укажите line=N или ref=путь.md:строка")?,
-            )?);
-        }
-        Some(a.note(reader)?)
+        Ok((path.to_owned(), line))
     } else {
-        None
+        let line = line_number(
+            a.get("line")
+                .ok_or("Укажите line=N или ref=путь.md:строка")?,
+        )?;
+        Ok((a.note_path(reader)?, line))
+    }
+}
+
+pub(super) fn tasks(a: &Args, reader: &mut VaultReader, out: &mut Output<'_>) -> Result<()> {
+    let single = a.cmd == "task";
+    let (line, note) = if single {
+        let (path, number) = task_target(a, reader)?;
+        let (body, _) = reader.read(&path)?;
+        (Some(number), Some((path, body)))
+    } else if a.has("file") || a.has("path") {
+        (None, Some(a.note(reader)?))
+    } else {
+        (None, None)
     };
     if ["todo", "done", "status"]
         .iter()
@@ -130,28 +137,22 @@ pub(super) fn tasks(a: &Args, reader: &mut VaultReader, out: &mut Output<'_>) ->
 }
 
 pub(super) fn unresolved(a: &Args, reader: &mut VaultReader, out: &mut Output<'_>) -> Result<()> {
-    reader.refresh(|| false)?;
     let mut rows = BTreeMap::new();
     let mut total = 0usize;
-    for path in reader.paths() {
-        for (target, count) in reader
-            .unresolved_notes(path)
-            .map_err(|e| format!("{path} · {e}"))?
-        {
-            total += count;
-            if !out.total {
-                let source = a.has("verbose").then_some(path);
-                *rows.entry((target, source)).or_insert(0usize) += count;
-            }
+    reader.unresolved_local(a.has("fragments"), |path, target, count| {
+        total += count;
+        if !out.total {
+            let source = a.has("verbose").then(|| path.to_owned());
+            *rows.entry((target, source)).or_insert(0usize) += count;
         }
-    }
+    })?;
     for ((name, source), count) in rows {
         let mut fields = vec![name.as_str()];
         let number = count.to_string();
         if a.has("counts") {
             fields.push(&number);
         }
-        if let Some(path) = source {
+        if let Some(path) = source.as_deref() {
             fields.push(path);
         }
         out.row(&record(&a.format, &fields), || {
@@ -162,7 +163,7 @@ pub(super) fn unresolved(a: &Args, reader: &mut VaultReader, out: &mut Output<'_
             if a.has("counts") {
                 item["count"] = json!(count);
             }
-            if let Some(path) = source {
+            if let Some(path) = source.as_deref() {
                 item["source"] = json!(path);
             }
             item

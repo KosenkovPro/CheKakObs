@@ -2,6 +2,7 @@
 use super::*;
 
 pub(crate) struct Preview {
+    lang: vault::UiLanguage,
     _life: Rc<()>,
     browser: Option<Rc<Browser>>,
     events: mpsc::Receiver<Event>,
@@ -12,15 +13,56 @@ impl Preview {
     pub(crate) fn printable(&self) -> bool {
         self.loaded && self.browser.is_some() && self.error.is_none()
     }
+    pub(crate) fn pdf(
+        &self,
+        settings: crate::publish::PdfSettings,
+    ) -> Result<async_channel::Receiver<vault::Result<Vec<u8>>>, String> {
+        if !self.printable() {
+            return Err(self
+                .lang
+                .text(
+                    "Дождитесь загрузки предпросмотра",
+                    "Wait for the preview to load",
+                )
+                .into());
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        self.browser
+            .as_ref()
+            .ok_or(self.lang.text("Нет предпросмотра", "Preview unavailable"))?
+            .pdf_stream(tx, settings)
+            .map_err(|e| {
+                format!(
+                    "{} · {e}",
+                    self.lang
+                        .text("Не удалось создать PDF", "Could not create PDF")
+                )
+            })?;
+        Ok(rx)
+    }
     pub(crate) fn print(&self) -> Result<(), String> {
         if !self.printable() {
-            return Err("Дождитесь загрузки предпросмотра".into());
+            return Err(self
+                .lang
+                .text(
+                    "Дождитесь загрузки предпросмотра",
+                    "Wait for the preview to load",
+                )
+                .into());
         }
         self.browser
             .as_ref()
-            .ok_or("Нет предпросмотра")?
+            .ok_or(self.lang.text("Нет предпросмотра", "Preview unavailable"))?
             .print_preview()
-            .map_err(|e| format!("Не удалось открыть печать WebView2 · {e}"))
+            .map_err(|e| {
+                format!(
+                    "{} · {e}",
+                    self.lang.text(
+                        "Не удалось открыть печать WebView2",
+                        "Could not open WebView2 printing"
+                    )
+                )
+            })
     }
     fn poll(&mut self) -> bool {
         while let Ok(event) = self.events.try_recv() {
@@ -43,7 +85,11 @@ impl Preview {
             .overflow_hidden();
         if let Some(msg) = &self.error {
             return area.child(format!(
-                "Не удалось открыть HTML · {msg}. Доступен текстовый просмотр."
+                "{} · {msg}. {}",
+                self.lang
+                    .text("Не удалось открыть HTML", "HTML preview failed"),
+                self.lang
+                    .text("Доступен текстовый просмотр.", "Text preview is available.")
             ));
         }
         if self.loaded
@@ -51,7 +97,10 @@ impl Preview {
         {
             return area.child(browser_surface(view));
         }
-        area.child("Открываем локальный сайт…")
+        area.child(
+            self.lang
+                .text("Открываем локальный сайт…", "Opening local preview…"),
+        )
     }
 }
 impl Desk {
@@ -86,6 +135,7 @@ impl Desk {
             return;
         }
         panel.visual = Some(Preview {
+            lang: self.appearance.language,
             _life: life,
             browser: None,
             events,
@@ -114,7 +164,11 @@ impl Desk {
                             return true;
                         }
                         if n == 399 {
-                            view.error = Some("WebView2 не ответил".into());
+                            view.error = Some(
+                                view.lang
+                                    .text("WebView2 не ответил", "WebView2 did not respond")
+                                    .into(),
+                            );
                             cx.notify();
                         }
                         false

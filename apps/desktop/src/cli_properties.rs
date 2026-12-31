@@ -104,3 +104,66 @@ pub(super) fn execute(a: &Args, reader: &mut VaultReader, out: &mut Output<'_>) 
     }
     Ok(())
 }
+
+pub(super) fn write_property(a: &Args, reader: &mut VaultReader) -> Result<()> {
+    use std::io::{self, Write};
+    use vault::properties::Format;
+    use vault::{PropertyEdit, PropertyOperation};
+    let format = match a.get("type") {
+        None => None,
+        Some("text") => Some(Format::Text),
+        Some("number") => Some(Format::Number),
+        Some("checkbox" | "boolean") => Some(Format::Boolean),
+        Some("date") => Some(Format::Date),
+        Some("datetime" | "date_time") => Some(Format::DateTime),
+        Some("list") => Some(Format::List),
+        _ => return Err("Нужен тип text, number, checkbox, date, datetime или list".into()),
+    };
+    let name = a.get("name").ok_or("Укажите name=имя_свойства")?;
+    let value = || a.get("value").ok_or("Укажите value=значение");
+    let op = match a.cmd.as_str() {
+        "property:set" => PropertyOperation::Set(format, value()?),
+        "property:append" => PropertyOperation::Append(value()?),
+        "property:rename" => PropertyOperation::Rename(a.get("to").ok_or("Укажите to=новый_ключ")?),
+        "property:convert" => PropertyOperation::Convert(format.ok_or("Укажите type=тип")?),
+        "property:remove" => {
+            let index = a
+                .get("index")
+                .map(|s| {
+                    s.parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .ok_or("Нумерация элементов начинается с единицы")
+                })
+                .transpose()?;
+            PropertyOperation::Remove(index)
+        }
+        _ => return Err("Неизвестная операция свойства".into()),
+    };
+    let path = a.note_path(reader)?;
+    let edit = PropertyEdit::prepare(reader, &path, name, op)?;
+    let mut output = io::stdout().lock();
+    if let Some(token) = a.get("confirm") {
+        let revision = edit.commit(token)?;
+        let result = if a.format == "json" {
+            json!({"operation":a.cmd,"path":path,"name":name,"written":true,"revision":revision})
+                .to_string()
+        } else {
+            format!("Записано · {path} · {name}")
+        };
+        return writeln!(output, "{result}")
+            .map_err(|e| format!("Запись выполнена, ошибка вывода · {e}"));
+    }
+    let (line, before, after) = edit.preview();
+    let result = if a.format == "json" {
+        json!({"operation":a.cmd,"path":path,"name":name,"written":false,"token":edit.token(),
+            "revision":edit.revision(),"line":line,"before":before,"after":after})
+        .to_string()
+    } else {
+        format!(
+            "Предпросмотр · {path} · строка {line}\nДо {before:?}\nПосле {after:?}\nДля записи повторите команду с confirm={}",
+            edit.token()
+        )
+    };
+    writeln!(output, "{result}").map_err(|e| e.to_string())
+}

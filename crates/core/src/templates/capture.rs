@@ -56,7 +56,7 @@ impl Vault {
                 if !seen.insert(path.clone()) {
                     break;
                 }
-                if !self.journal_exists(&path)? {
+                if !self.journal_exists(&path)? && self.note_reservation_free(&path)? {
                     free = Some(path);
                     break;
                 }

@@ -21,7 +21,7 @@ pub struct PdfSection {
     pub page: Option<u32>,
     pub depth: u8,
 }
-fn title(raw: &[u8]) -> String {
+pub(crate) fn plain_text(raw: &[u8]) -> String {
     let text = if let Some(s) = raw.strip_prefix(&[0xfe, 0xff]) {
         String::from_utf16_lossy(
             &s.as_chunks::<2>()
@@ -54,10 +54,15 @@ fn title(raw: &[u8]) -> String {
         .take(512)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    if clean.trim().is_empty() {
+    clean.trim().to_owned()
+}
+
+fn title(raw: &[u8]) -> String {
+    let text = plain_text(raw);
+    if text.is_empty() {
         "Без названия".into()
     } else {
-        clean.trim().to_owned()
+        text
     }
 }
 type Pages = HashMap<ObjRef, u32>;

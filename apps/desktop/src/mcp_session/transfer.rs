@@ -3,6 +3,7 @@ use super::{Arc, Duration, Instant, Reply, Value, digest_hex, json};
 
 const TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_PARTS: usize = 4096;
+const TSV_LIMIT: usize = 4 * 1024 * 1024;
 const CSS_LIMIT: usize = 512 * 1024;
 const LIMIT: usize = chekakobs_drop::LIMIT;
 
@@ -27,7 +28,9 @@ impl Stream {
             .ok_or("Specify last for this field")?;
         let size = self.content.len().saturating_add(chunk.len());
         if size > limit || (!last && size == limit) {
-            return Err(if limit == CSS_LIMIT {
+            return Err(if limit == TSV_LIMIT {
+                "Bases TSV must fit in 4 MiB UTF-8 including the final part"
+            } else if limit == CSS_LIMIT {
                 "CSS must fit in 512 KiB UTF-8 including the final part"
             } else {
                 "Each field must fit in 1 MiB UTF-8 including the final part"
@@ -57,6 +60,7 @@ struct Pending {
     text: Option<Stream>,
     html: Option<Stream>,
     css: Option<Stream>,
+    tsv: Option<Stream>,
 }
 
 impl Pending {
@@ -66,11 +70,12 @@ impl Pending {
             None => Some(String::new()),
         };
         Some(digest_hex(&format!(
-            "{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}",
             self.id,
             digest(&self.text)?,
             digest(&self.html)?,
-            digest(&self.css)?
+            digest(&self.css)?,
+            digest(&self.tsv)?
         )))
     }
 
@@ -79,7 +84,7 @@ impl Pending {
         json!({"state":if token.is_some() {"ready"} else {"receiving"},
             "transfer":self.id,"transferToken":token,
             "text":self.text.as_ref().map(Stream::status),"html":self.html.as_ref().map(Stream::status),
-            "css":self.css.as_ref().map(Stream::status),
+            "css":self.css.as_ref().map(Stream::status),"tsv":self.tsv.as_ref().map(Stream::status),
             "expiresInSeconds":TTL.saturating_sub(self.updated.elapsed()).as_secs()})
     }
 }
@@ -128,6 +133,25 @@ impl Store {
         }
     }
 
+    pub(super) fn stage_typed(&mut self, text: String, args: &Value, owner: &Arc<()>) -> Reply {
+        self.expire(owner);
+        if text.is_empty() || text.len() > TSV_LIMIT {
+            return Err("Expected a typed selection up to 4 MiB");
+        }
+        let hash = digest_hex(&text);
+        if args.get("typedToken").is_some() && args["typedToken"] != hash {
+            return Err("Selection changed. Read the typed selection again");
+        }
+        self.handle(&json!({"operation":"begin","format":"tsv"}), owner)?;
+        let pending = self.pending.as_mut().ok_or("Missing transfer")?;
+        pending.tsv = Some(Stream {
+            content: text,
+            next: 1,
+            digest: Some(hash),
+        });
+        Ok(pending.status())
+    }
+
     pub(super) fn handle(&mut self, args: &Value, owner: &Arc<()>) -> Reply {
         let op = args["operation"].as_str().ok_or("Missing operation")?;
         let keys: &[&str] = match op {
@@ -151,8 +175,8 @@ impl Store {
             }
             let format = args["format"]
                 .as_str()
-                .filter(|f| matches!(*f, "text" | "html" | "both" | "css"))
-                .ok_or("Choose format text, html, both or css")?;
+                .filter(|f| matches!(*f, "text" | "html" | "both" | "css" | "tsv"))
+                .ok_or("Choose format text, html, both, css or tsv")?;
             self.serial = self.serial.wrapping_add(1);
             let updated = Instant::now();
             let pending = Pending {
@@ -166,6 +190,7 @@ impl Store {
                 text: matches!(format, "text" | "both").then(Stream::default),
                 html: matches!(format, "html" | "both").then(Stream::default),
                 css: (format == "css").then(Stream::default),
+                tsv: (format == "tsv").then(Stream::default),
             };
             let status = pending.status();
             self.pending = Some(pending);
@@ -192,12 +217,15 @@ impl Store {
                     Some("text") => pending.text.as_mut(),
                     Some("html") => pending.html.as_mut(),
                     Some("css") => pending.css.as_mut(),
+                    Some("tsv") => pending.tsv.as_mut(),
                     _ => None,
                 }
                 .ok_or("Field not selected at begin")?;
                 stream.append(
                     args,
-                    if args["field"] == "css" {
+                    if args["field"] == "tsv" {
+                        TSV_LIMIT
+                    } else if args["field"] == "css" {
                         CSS_LIMIT
                     } else {
                         LIMIT
@@ -222,10 +250,19 @@ impl Store {
     }
 
     pub(super) fn css_source(&self, args: &Value) -> Result<&str, &'static str> {
+        let mode = if args["operation"] == "openReview" && args["kind"] == "css" {
+            &args["cssMode"]
+        } else {
+            &args["operation"]
+        };
         if args.get("source").is_some()
-            || !matches!(args["operation"].as_str(), Some("merge" | "replace"))
+            || args.get("fromClipboard").is_some()
+            || !(matches!(mode.as_str(), Some("merge" | "replace"))
+                || (mode == "snippets" && args.get("snippetNames").is_some()))
         {
-            return Err("Use a CSS transfer only for merge or replace without inline source");
+            return Err(
+                "Use a CSS transfer only for merge, replace or a named snippet without inline source",
+            );
         }
         let pending = self.ready(args)?;
         pending
@@ -250,6 +287,27 @@ impl Store {
         }
         let mut result = args.clone();
         result.as_object_mut().unwrap().remove("transferToken");
+        if name == "desktop_range_plan" {
+            let stream = pending
+                .tsv
+                .as_ref()
+                .ok_or("Begin with format tsv for Bases")?;
+            if args.get("mode").is_some()
+                && !matches!(
+                    args["mode"].as_str(),
+                    Some(
+                        "values" | "typedValues" | "repeatValues" | "appendLists" | "replaceLists"
+                    )
+                )
+            {
+                return Err("This range mode does not accept TSV");
+            }
+            result["tsv"] = json!(stream.content);
+            return Ok(result);
+        }
+        if pending.tsv.is_some() {
+            return Err("TSV transfers are only for desktop_range_plan");
+        }
         let text = pending.text.as_ref();
         let html = pending.html.as_ref();
         let single = match (name, args["id"].as_str(), args["operation"].as_str()) {
@@ -272,6 +330,9 @@ impl Store {
             }
             ("desktop_table_control", _, Some("pasteHtml")) if text.is_none() => {
                 html.map(|s| ("html", s))
+            }
+            ("desktop_table_control", _, Some("pasteText")) if html.is_none() => {
+                text.map(|s| ("text", s))
             }
             ("desktop_table_control", _, Some("paste")) if html.is_none() => {
                 text.map(|s| ("tsv", s))

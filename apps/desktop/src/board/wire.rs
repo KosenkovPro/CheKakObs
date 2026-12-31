@@ -29,7 +29,10 @@ impl View {
         self.wire_preview().unwrap().0
     }
     pub(super) fn hover_node(&self, p: Point<Pixels>) -> Option<usize> {
-        self.data.nodes.iter().rposition(|n| {
+        self.port_node(p, self.chosen_layer())
+    }
+    fn port_node(&self, p: Point<Pixels>, preferred: Option<usize>) -> Option<usize> {
+        let near = |n: &Node| {
             let r = self.screen(n);
             r.size.width >= px(30.)
                 && r.size.height >= px(30.)
@@ -37,7 +40,14 @@ impl View {
                 && p.x <= r.right() + px(7.)
                 && p.y >= r.top() - px(7.)
                 && p.y <= r.bottom() + px(7.)
-        })
+        };
+        if let Some(i) = preferred {
+            let n = &self.data.nodes[i];
+            if self.screen(n).contains(&p) || near(n) {
+                return near(n).then_some(i);
+            }
+        }
+        self.data.nodes.iter().rposition(near)
     }
     fn terminals(&self, i: usize) -> [Point<Pixels>; 2] {
         let e = &self.data.edges[i];
@@ -92,7 +102,9 @@ impl View {
         let from_body = hit.is_none();
         let (start, source) = if let Some(port) = hit {
             port
-        } else if allow_body && let Some((i, side, port)) = self.destination(p) {
+        } else if allow_body {
+            let i = node.or_else(|| self.action_layer(p))?;
+            let (_, side, port) = self.nearest_port(i, p)?;
             (port, Source::New(i, side))
         } else {
             return None;
@@ -134,12 +146,14 @@ impl View {
         }
     }
     pub(super) fn destination(&self, p: Point<Pixels>) -> Option<(usize, Side, Point<Pixels>)> {
-        let i = self.hover_node(p).or_else(|| {
-            self.data
-                .nodes
-                .iter()
-                .rposition(|n| self.screen(n).contains(&p))
-        })?;
+        // An explicitly selected source group may cover the whole drop area.
+        // Resolve the target in paint order, independently of the source.
+        let i = self
+            .port_node(p, None)
+            .or_else(|| self.layer_at(p, false))?;
+        self.nearest_port(i, p)
+    }
+    fn nearest_port(&self, i: usize, p: Point<Pixels>) -> Option<(usize, Side, Point<Pixels>)> {
         let r = self.screen(&self.data.nodes[i]);
         SIDES
             .into_iter()

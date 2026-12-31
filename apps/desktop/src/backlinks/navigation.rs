@@ -4,6 +4,10 @@ use crate::search_navigation::WindowHit;
 impl Desk {
     // All activation paths use the same panel identity. A detached rail owns
     // its local tabs, while a linked report routes to the main editor.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(super) fn route_backlink(
         &mut self,
         owner: Option<EntityId>,
@@ -15,7 +19,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let opening = if self.v.contains_note(&path) {
+        let opening = if self.v.contains_note(&path) || matches!(opening, SearchOpen::Place(_)) {
             opening
         } else {
             SearchOpen::Current
@@ -38,8 +42,18 @@ impl Desk {
             if host.is_some() {
                 w.activate_window();
             }
+            if d.place_file_result(
+                &path,
+                hit.as_ref(),
+                opening,
+                crate::search_navigation::ResultOrigin::Backlink(owner, stamp.clone()),
+                w,
+                cx,
+            ) {
+                return;
+            }
             match (opening, hit) {
-                (SearchOpen::Split { down }, Some(hit)) => {
+                (SearchOpen::Place(place), Some(hit)) => {
                     let task = WindowHit::start(d, path.clone(), hit, cx);
                     d.defer_hit(task, w, cx, move |checked, d, w, cx| {
                         if !group.ptr_eq(&Arc::downgrade(&d.main_links[0].group))
@@ -49,15 +63,15 @@ impl Desk {
                             return;
                         }
                         if let Err(message) =
-                            d.split_search_result(&path, down, Some(checked), w, cx)
+                            d.place_search_result(&path, place, Some(checked), w, cx)
                         {
                             d.status = message;
                         }
                         cx.notify();
                     });
                 }
-                (SearchOpen::Split { down }, None) => {
-                    if let Err(message) = d.note_in_split(&path, down, w, cx) {
+                (SearchOpen::Place(place), None) => {
+                    if let Err(message) = d.place_search_result(&path, place, None, w, cx) {
                         d.status = message;
                     }
                 }

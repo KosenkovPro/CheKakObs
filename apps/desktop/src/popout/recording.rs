@@ -7,17 +7,30 @@ impl Popout {
         let host = w.window_handle();
         let owner = self.owner;
         let desk = self.desk.clone();
-        let expected = desk
-            .read_with(cx, |d, _| {
-                d.recording_tab(Some(host)).map(|t| t.e.entity_id())
-            })
-            .ok()
-            .flatten();
+        let Ok((expected, stamp)) = desk.read_with(cx, |d, _| {
+            (
+                d.recording_tab(Some(host)).map(|t| t.e.entity_id()),
+                d.audio.capture_stamp(),
+            )
+        }) else {
+            return;
+        };
         let window = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = owner.update(cx, |_, main, cx| {
                 let outcome = desk.update(cx, |d, cx| {
                     let tab = d.recording_tab(Some(host)).map(|t| t.e.entity_id());
+                    if stamp.upgrade().is_none() {
+                        return Some(
+                            d.appearance
+                                .language
+                                .text(
+                                    "Состояние диктофона изменилось. Повторите команду.",
+                                    "Recorder state changed. Retry the command.",
+                                )
+                                .to_owned(),
+                        );
+                    }
                     let result = if tab != expected
                         && matches!(cmd, Cmd::StartRecording | Cmd::StopRecording)
                     {
@@ -71,10 +84,14 @@ impl Popout {
             .bg(d.panel())
             .px_2()
             .py_1();
+        let lang = d.appearance.language;
         if d.audio.saving {
-            return bar.child("Сохранение и проверка аудиозаписи…");
+            return bar.child(lang.text(
+                "Сохранение и проверка аудиозаписи…",
+                "Saving and verifying recording…",
+            ));
         }
-        let (label, action) = d.audio.recording_label(d.recording_tab(Some(h)));
+        let (label, action) = d.audio.recording_label(d.recording_tab(Some(h)), lang);
         bar.child(
             div()
                 .flex()
@@ -94,10 +111,13 @@ impl Popout {
                         .child(label),
                 )
                 .children(d.audio.level_meter())
+                .when_some(d.audio.pause_button(lang), |bar, (label, cmd)| {
+                    bar.child(self.record_button("window-record-pause", label, cmd, cx))
+                })
                 .child(self.record_button("window-record-stop", action, Cmd::StopRecording, cx))
                 .child(self.record_button(
                     "window-record-cancel",
-                    "Отменить запись",
+                    lang.text("Отменить запись", "Discard recording"),
                     Cmd::CancelRecording,
                     cx,
                 )),

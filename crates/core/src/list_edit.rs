@@ -41,7 +41,7 @@ impl<'a> Item<'a> {
     ) -> Option<Self> {
         static PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(
-            r"^((?:[ \t]*>[ \t]?)*)((?:[ \t])*)([-*+]|[0-9]{1,9}[.)])([ \t]+|$)(?:\[[^\]\r\n]\]([ \t]+|$))?"
+            r"^((?:[ \t]*>[ \t]?)*)((?:[ \t])*)([-*+]|[0-9]{1,9}[.)])([ \t]+|$)(?:\[[^\[\]\p{Cc}]\]([ \t]+|$))?"
         ).unwrap()
         });
         let c = PREFIX.captures(line)?;
@@ -76,16 +76,8 @@ impl<'a> Item<'a> {
         // Only the list marker contributes to CommonMark's content column.
         // Padding a checkbox as well would turn its continuation into code.
         let mut prefix = format!("{}{}", self.quote, self.indent);
-        let mut column = width(&prefix, 4) + self.marker.len();
-        let marker_end = column;
-        for b in self.space.bytes() {
-            column += if b == b'\t' { 4 - column % 4 } else { 1 };
-        }
-        let padding = match column - marker_end {
-            n @ 1..=4 => n,
-            _ => 1,
-        };
-        prefix.push_str(&" ".repeat(self.marker.len() + padding));
+        let pad = self.content_column(self.marker.len()) - width(&prefix, 4);
+        prefix.push_str(&" ".repeat(pad));
         prefix
     }
     fn next(&self, number: Option<u32>) -> String {
@@ -117,7 +109,10 @@ pub(crate) fn width(indent: &str, tab: usize) -> usize {
         .fold(0, |n, b| if b == b'\t' { n + tab - n % tab } else { n + 1 })
 }
 
+mod columns;
+pub(super) mod conversion;
 mod reorder;
+pub(crate) mod tasks;
 pub use reorder::{LineAction, copy_lines, paste_lines, reorder_lines};
 
 struct Structure<'a> {
@@ -250,6 +245,7 @@ pub fn list_key_edit(
     } = structure(src, base, &starts, line)?;
     let items = if smart_lists { items } else { BTreeMap::new() };
     let mut changes = Vec::new();
+    let mut shifts = columns::Shifts::default();
     let mut cursors = selections.to_vec();
     let hidden = |pos: usize| {
         comments
@@ -325,7 +321,9 @@ pub fn list_key_edit(
                 return None;
             }
             if n != *counter {
-                changes.push((at..at + item.marker.len() - 1, item.digits(*counter)));
+                let digits = item.digits(*counter);
+                shifts.add(item, item.row + 1..item.last + 1, digits.len() + 1, line);
+                changes.push((at..at + item.marker.len() - 1, digits));
             }
             *counter += 1;
         }
@@ -339,7 +337,8 @@ pub fn list_key_edit(
     } else if matches!(key, ListKey::Enter | ListKey::Continue) {
         let newline = if src.contains("\r\n") { "\r\n" } else { "\n" };
         let mut splits = BTreeSet::new();
-        let mut numbered = BTreeMap::<usize, (usize, bool)>::new();
+        let mut generated = Vec::new();
+        let mut numbered = BTreeMap::<usize, (usize, bool, usize)>::new();
         for (r, rev) in &mut cursors {
             let row = row_at(r.start);
             let start = starts[row];
@@ -369,21 +368,25 @@ pub fn list_key_edit(
                         .filter(|p| p.quote == item.quote)
                     {
                         if parent.number().is_some()
-                            && numbered.insert(parent.row, (changes.len(), true)).is_some()
+                            && numbered
+                                .insert(parent.row, (changes.len(), true, row))
+                                .is_some()
                         {
                             return None;
                         }
+                        generated.push((changes.len(), parent.row));
                         parent.next(parent.number().map(|n| n + 1))
                     } else {
                         item.quote.to_string()
                     }
                 } else {
                     let number = item.number().map(|n| n + 1);
-                    if number.is_some() {
-                        if numbered.insert(row, (changes.len(), false)).is_some() {
-                            return None;
-                        }
+                    if number.is_some()
+                        && numbered.insert(row, (changes.len(), false, row)).is_some()
+                    {
+                        return None;
                     }
+                    generated.push((changes.len(), item.row));
                     format!("{newline}{}", item.next(number))
                 }
             } else if let Some(item) = items.range(..row).rev().map(|(_, item)| item).find(|item| {
@@ -405,10 +408,13 @@ pub fn list_key_edit(
                     }
                     let number = item.number().map(|n| n + 1);
                     if number.is_some()
-                        && numbered.insert(item.row, (changes.len(), false)).is_some()
+                        && numbered
+                            .insert(item.row, (changes.len(), false, row))
+                            .is_some()
                     {
                         return None;
                     }
+                    generated.push((changes.len(), item.row));
                     format!("{newline}{}", item.next(number))
                 }
             } else {
@@ -461,19 +467,34 @@ pub fn list_key_edit(
                 if *delta > 0 && (!splits.contains(&item.row) || numbered.contains_key(&item.row)) {
                     let at = item.marker_at(starts[item.row]);
                     let v = n.checked_add(*delta).filter(|v| *v <= 999_999_999)?;
-                    changes.push((at..at + item.marker.len() - 1, item.digits(v)));
+                    let digits = item.digits(v);
+                    let last = numbered.get(&item.row).map_or(item.last, |entry| entry.2);
+                    shifts.add(item, item.row + 1..last + 1, digits.len() + 1, line);
+                    changes.push((at..at + item.marker.len() - 1, digits));
                 }
-                if let Some(&(i, exit)) = numbered.get(&item.row) {
+                if let Some(&(i, exit, split)) = numbered.get(&item.row) {
                     let v = if repeated.contains(&item.row) {
                         1
                     } else {
                         *delta += 1;
                         n.checked_add(*delta).filter(|v| *v <= 999_999_999)?
                     };
+                    shifts.add(
+                        item,
+                        split + 1..item.last + 1,
+                        item.digits(v).len() + 1,
+                        line,
+                    );
                     let lead = if exit { "" } else { newline };
                     changes[i].1 = format!("{lead}{}", item.next(Some(v)));
                 }
             }
+        }
+        // A second caret may split a child while an ancestor gains a digit.
+        // Its new sibling follows the same shift as its source header.
+        for (index, row) in generated {
+            let item = items.get(&row)?;
+            shifts.adjust_generated(item, &mut changes[index].1)?;
         }
     } else {
         // Use the nearest stationary sibling as the new parent. When
@@ -537,13 +558,13 @@ pub fn list_key_edit(
             if step == 0 {
                 return None;
             }
-            for child in item.row..=item.last {
+            for (child, &start) in starts.iter().enumerate().take(item.last + 1).skip(item.row) {
                 let raw = line(child);
                 if raw.trim().is_empty() {
                     continue;
                 }
                 let rest = raw.strip_prefix(item.quote)?;
-                let at = starts[child] + item.quote.len();
+                let at = start + item.quote.len();
                 if key == ListKey::Indent {
                     changes.push((
                         at..at,
@@ -575,7 +596,8 @@ pub fn list_key_edit(
             covered = Some(item.last);
         }
     }
-    changes.sort_by_key(|(r, _)| r.start);
+    shifts.apply(&starts, line, &mut changes)?;
+    changes.sort_by_key(|(r, _)| (r.start, r.end));
     if changes.windows(2).any(|p| p[0].0.end > p[1].0.start) {
         return None;
     }

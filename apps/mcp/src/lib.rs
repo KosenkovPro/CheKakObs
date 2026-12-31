@@ -12,6 +12,7 @@ use std::{
 };
 use vault::VaultReader;
 
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub type Reply = Result<Value, &'static str>;
 pub type Desktop = dyn Fn(&str, &Value, &dyn Fn() -> bool) -> Reply + Send + Sync;
 
@@ -51,7 +52,7 @@ fn respond(
     }
     let m = &p["_meta"];
     let modern = m.get(VERSION).is_some();
-    let info = json!({"name":"chekakobs-mcp","version":env!("CARGO_PKG_VERSION")});
+    let info = json!({"name":"chekakobs-mcp","version":SERVER_VERSION});
     let caps = json!({"tools":{}});
     let invalid = || error(id, -32602, "Invalid parameters");
     let unknown = || error(id, -32601, "Method not found");

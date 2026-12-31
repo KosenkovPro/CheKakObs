@@ -8,11 +8,10 @@ impl Rewriter<'_> {
         remaining: &str,
         check: impl Fn() -> Result<()>,
     ) -> Result<Vec<String>> {
-        let mut warnings = Vec::new();
         let mut source_outline = None;
         let mut dest_outline = None;
         let mut cache = std::collections::HashMap::new();
-        let mut changed = |file: &str, subpath: &str| {
+        let changed = |file: &str, subpath: &str| {
             let source = file == self.req.from;
             if !source && file != self.req.to {
                 return false;
@@ -36,102 +35,169 @@ impl Rewriter<'_> {
                     self.routes.reference_changed(source, fragment, headings)
                 })
         };
-        let short = |s: &str| {
-            s.chars()
-                .take(120)
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect::<String>()
-        };
-        for path in &self.old.canvases {
-            check()?;
-            let board = match self.old.board(path) {
-                Ok(board) => board,
-                Err(reason) => {
-                    warnings.push(format!("{path} · не удалось проверить карточки · {reason}"));
-                    continue;
-                }
-            };
-            for node in board.nodes {
-                check()?;
-                let hit = match node.kind {
-                    // File nodes hold literal paths relative to the vault root.
-                    Kind::File { file, subpath } => {
-                        let part = subpath.as_deref().unwrap_or_default();
-                        changed(&file, part).then(|| format!("{file}{part}"))
-                    }
-                    Kind::Text { text } => {
-                        crate::defined_links::occurrences(&text).find_map(|(_, _, raw)| {
-                            let name = references::path_part(raw);
-                            if name.is_empty() || name.contains(':') || name.starts_with("//") {
-                                return None;
-                            }
-                            let before = self.old.resolve(path, raw);
-                            let after = self.next.resolve(path, raw);
-                            let addr = references::address(raw);
-                            let affected = before != after
-                                || before
-                                    .as_deref()
-                                    .is_some_and(|file| changed(file, &addr[name.len()..]));
-                            affected.then(|| addr.to_owned())
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some(link) = hit {
-                    warnings.push(format!(
-                        "{path} · карточка {} · проверьте ссылку {}",
-                        short(&node.id),
-                        short(&link)
-                    ));
-                }
-            }
-        }
-        for path in &self.old.bases {
-            check()?;
-            let refs = self.old.base_references(path);
-            let Ok(refs) = refs else {
-                warnings.push(format!(
-                    "{path} · не удалось проверить фильтры и формулы Bases"
-                ));
-                continue;
-            };
-            for place in refs.incomplete {
-                warnings.push(format!(
-                    "{path} · {} · не все ссылки удалось проверить",
-                    short(&place)
-                ));
-            }
-            for (place, raw) in refs.references {
-                check()?;
-                let name = references::path_part(&raw);
-                if name.is_empty() || name.contains(':') || name.starts_with("//") {
-                    continue;
-                }
-                let before = self.old.resolve(path, &raw);
-                let after = self.next.resolve(path, &raw);
-                let part = &references::address(&raw)[name.len()..];
-                // hasLink() is relative to each row, so a short name may
-                // point to a different file than the one beside the base.
-                let possible = [&self.req.from, &self.req.to].into_iter().any(|file| {
-                    let leaf = file.rsplit('/').next().unwrap_or(file);
-                    (name == file
-                        || name == leaf
-                        || Some(name) == leaf.strip_suffix(".md")
-                        || Some(name) == file.strip_suffix(".md"))
-                        && changed(file, part)
-                });
-                if before != after
-                    || possible
-                    || before.as_deref().is_some_and(|file| changed(file, part))
-                {
-                    warnings.push(format!(
-                        "{path} · {} · проверьте ссылку {}",
-                        short(&place),
-                        short(&raw)
-                    ));
-                }
-            }
-        }
-        Ok(warnings)
+        scan(self.old, self.next, self.req, check, changed)
     }
+}
+
+pub(super) fn heading_warnings(
+    vault: &Vault,
+    req: &ComposeRequest,
+    before: &[references::Heading],
+    after: &[references::Heading],
+    index: usize,
+    check: impl Fn() -> Result<()>,
+) -> Result<Vec<String>> {
+    let old = before[index].title.to_lowercase();
+    let new = after[index].title.to_lowercase();
+    let mut cache = std::collections::HashMap::new();
+    scan(vault, vault, req, check, |file, subpath| {
+        if file != req.from {
+            return false;
+        }
+        let Some(fragment) = subpath.strip_prefix('#') else {
+            return false;
+        };
+        if let Some(&known) = cache.get(fragment) {
+            return known;
+        }
+        let Ok(decoded) = percent_encoding::percent_decode_str(fragment).decode_utf8() else {
+            return false;
+        };
+        if decoded.starts_with('^') {
+            return false;
+        }
+        // Only this heading changed. A fragment can name it directly, through
+        // a parent chain or by a literal hash in a hand-written title.
+        let literal = decoded.trim().to_lowercase();
+        if literal != old
+            && literal != new
+            && !references::heading_fragment_parts(fragment)
+                .is_some_and(|parts| parts.iter().any(|name| name == &old || name == &new))
+        {
+            return false;
+        }
+        let changed = references::heading_range(before, fragment)
+            != references::heading_range(after, fragment);
+        cache.insert(fragment.to_owned(), changed);
+        changed
+    })
+}
+
+// File nodes use vault-relative paths. Text nodes and Bases expressions
+// use the note resolver. Neither document type is rewritten by Composer.
+fn scan(
+    old: &Vault,
+    next: &Vault,
+    req: &ComposeRequest,
+    check: impl Fn() -> Result<()>,
+    mut changed: impl FnMut(&str, &str) -> bool,
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    let short = |s: &str| {
+        s.chars()
+            .take(120)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+    };
+    for path in &old.canvases {
+        check()?;
+        let board = match old.board(path) {
+            Ok(board) => board,
+            Err(reason) => {
+                warnings.push(format!("{path} · не удалось проверить карточки · {reason}"));
+                continue;
+            }
+        };
+        for node in board.nodes {
+            check()?;
+            let mut warn = |link: &str| {
+                warnings.push(format!(
+                    "{path} · карточка {} · проверьте ссылку {}",
+                    short(&node.id),
+                    short(link)
+                ));
+            };
+            match node.kind {
+                Kind::File { file, subpath } => {
+                    let part = subpath.as_deref().unwrap_or_default();
+                    if changed(&file, part) {
+                        warn(&format!("{file}{part}"));
+                    }
+                }
+                Kind::Text { text } => {
+                    let mut seen = std::collections::HashSet::new();
+                    for (_, _, raw) in crate::defined_links::occurrences(&text) {
+                        check()?;
+                        let name = references::path_part(raw);
+                        if name.is_empty() || name.contains(':') || name.starts_with("//") {
+                            continue;
+                        }
+                        let addr = references::address(raw);
+                        let part = &addr[name.len()..];
+                        if req.heading.is_some() && (part.is_empty() || !seen.insert(addr)) {
+                            continue;
+                        }
+                        let before = old.resolve(path, raw);
+                        if (req.heading.is_none() && before != next.resolve(path, raw))
+                            || before.as_deref().is_some_and(|file| changed(file, part))
+                        {
+                            warn(addr);
+                            if req.heading.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for path in &old.bases {
+        check()?;
+        let refs = old.base_references(path);
+        let Ok(refs) = refs else {
+            warnings.push(format!(
+                "{path} · не удалось проверить фильтры и формулы Bases"
+            ));
+            continue;
+        };
+        for place in refs.incomplete {
+            warnings.push(format!(
+                "{path} · {} · не все ссылки удалось проверить",
+                short(&place)
+            ));
+        }
+        for (place, raw) in refs.references {
+            check()?;
+            let name = references::path_part(&raw);
+            if name.is_empty() || name.contains(':') || name.starts_with("//") {
+                continue;
+            }
+            let before = old.resolve(path, &raw);
+            let part = &references::address(&raw)[name.len()..];
+            // hasLink() is relative to each row, so a short name may
+            // point to a different file than the one beside the base.
+            let decoded = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
+            let possible = [&req.from, &req.to].into_iter().any(|file| {
+                let leaf = file.rsplit('/').next().unwrap_or(file);
+                [name, decoded.as_ref()].into_iter().any(|candidate| {
+                    candidate == file
+                        || candidate == leaf
+                        || Some(candidate) == leaf.strip_suffix(".md")
+                        || Some(candidate) == file.strip_suffix(".md")
+                }) && changed(file, part)
+            });
+            if (req.heading.is_none() && before != next.resolve(path, &raw))
+                || possible
+                || before.as_deref().is_some_and(|file| changed(file, part))
+            {
+                warnings.push(format!(
+                    "{path} · {} · проверьте ссылку {}",
+                    short(&place),
+                    short(&raw)
+                ));
+            }
+        }
+    }
+    Ok(warnings)
 }

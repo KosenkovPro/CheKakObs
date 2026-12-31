@@ -18,6 +18,34 @@ pub struct Draft {
 }
 
 impl Section {
+    pub fn format_presets(self, field: &str) -> &'static [&'static str] {
+        match (self, field) {
+            (Self::Daily, "format") => &[
+                "YYYY-MM-DD",
+                "YYYY/MM/YYYY-MM-DD",
+                "D MMMM YYYY",
+                "GGGG-[W]WW-E",
+                "gggg-[w]ww-e",
+                "gggg/[w]ww/YYYY-MM-DD",
+            ],
+            (Self::Templates, "dateFormat") => &[
+                "YYYY-MM-DD",
+                "DD.MM.YYYY",
+                "dddd, D MMMM YYYY",
+                "LL",
+                "gggg-[w]ww-e",
+            ],
+            (Self::Templates, "timeFormat") => &["HH:mm", "HH:mm:ss", "h:mm A", "LT"],
+            (Self::Unique, "format") => &[
+                "YYYYMMDDHHmm",
+                "YYYYMMDD-HHmmss",
+                "YYYY/MM/DD-HHmmss-SSS",
+                "gggg/[w]ww/e-HHmmss",
+            ],
+            _ => &[],
+        }
+    }
+
     pub fn snapshot(self, j: &Journal) -> Value {
         match self {
             Self::Daily => {

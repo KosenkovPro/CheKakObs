@@ -73,6 +73,12 @@
                       "outgoing",
                       "properties",
                       "localGraph",
+                      "quickSwitcher",
+                      "bookmarks",
+                      "calendar",
+                      "footnotes",
+                      "globalGraph",
+                      "allProperties",
                       "tags"
                     ]
                   }
@@ -114,11 +120,158 @@
                     "maxLength": 512
                   }
                 }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "type",
+                  "widgets"
+                ],
+                "properties": {
+                  "type": {
+                    "const": "view"
+                  },
+                  "widgets": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 12,
+                    "items": {
+                      "$ref": "#/$defs/widget"
+                    }
+                  }
+                }
               }
             ]
           }
         }
       }
+    }
+  },
+  "$defs": {
+    "event": {
+      "enum": [
+        "activeNote",
+        "documentChanged",
+        "selectionChanged",
+        "saveStateChanged",
+        "revisionChanged",
+        "conflictChanged",
+        "modeChanged",
+        "themeChanged",
+        "tabsChanged",
+        "vaultCreate",
+        "vaultModify",
+        "vaultRename",
+        "vaultDelete"
+      ]
+    },
+    "widget": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ],
+          "properties": {
+            "type": {
+              "enum": [
+                "note",
+                "metrics",
+                "selection",
+                "saveState"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "text"
+          ],
+          "properties": {
+            "type": {
+              "const": "text"
+            },
+            "text": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "commands"
+          ],
+          "properties": {
+            "type": {
+              "const": "actions"
+            },
+            "commands": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "maxLength": 64,
+                "pattern": "^[a-z]([a-z-]*[a-z])?$"
+              },
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "events"
+          ],
+          "properties": {
+            "type": {
+              "const": "activity"
+            },
+            "events": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/event"
+              },
+              "minItems": 1,
+              "maxItems": 13,
+              "uniqueItems": true
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "event",
+            "label"
+          ],
+          "properties": {
+            "type": {
+              "const": "counter"
+            },
+            "event": {
+              "$ref": "#/$defs/event"
+            },
+            "label": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 120
+            }
+          }
+        }
+      ]
     }
   }
 }

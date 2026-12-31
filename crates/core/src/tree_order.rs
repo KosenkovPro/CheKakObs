@@ -15,6 +15,13 @@ pub enum TreeOrder {
     CreatedOldest,
 }
 
+/// Selecting files never includes the folder rows themselves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FolderScope {
+    Children,
+    Subtree,
+}
+
 /// Compare decimal runs without parsing integers or allocating lowercase keys.
 /// Defer leading-zero and case ties until the rest of the name is compared.
 fn name_order(x: &str, y: &str) -> Ordering {
@@ -60,6 +67,7 @@ fn name_order(x: &str, y: &str) -> Ordering {
 /// A date watch belongs to one immutable tree snapshot. The owner checks
 /// vault identity before using it. Hidden branches need no metadata lookups.
 pub struct TreeDates {
+    show_other_files: bool,
     folds: BTreeSet<String>,
     created: bool,
     times: Vec<Option<std::time::SystemTime>>,
@@ -67,13 +75,143 @@ pub struct TreeDates {
 impl TreeDates {
     pub fn changed(&self, v: &Vault) -> bool {
         let mut scan = super::index::Scan::default();
-        !v.visible_paths(&self.folds)
+        !v.explorer_paths(&self.folds, self.show_other_files)
             .filter(|p| !p.ends_with('/'))
             .map(|p| scan.time(&v.root, p, self.created))
             .eq(self.times.iter().copied())
     }
 }
 impl Vault {
+    pub fn is_other_file(&self, path: &str) -> bool {
+        self.other_files.contains(path)
+    }
+
+    pub fn expand_explorer_path(
+        &self,
+        path: &str,
+        folds: &mut BTreeSet<String>,
+        show_other_files: bool,
+    ) -> super::Result<()> {
+        if show_other_files && self.other_files.contains(path) {
+            for (i, _) in path.match_indices('/') {
+                folds.remove(&path[..=i]);
+            }
+            return Ok(());
+        }
+        self.expand_tree_path(path, folds)
+    }
+
+    fn explorer_paths<'a>(
+        &'a self,
+        folds: &'a BTreeSet<String>,
+        show_other_files: bool,
+    ) -> impl Iterator<Item = &'a String> {
+        let others = show_other_files
+            .then_some(&self.other_files)
+            .into_iter()
+            .flatten();
+        self.visible_paths(folds).chain(others.filter(move |path| {
+            !path
+                .match_indices('/')
+                .any(|(i, _)| folds.contains(&path[..=i]))
+        }))
+    }
+
+    pub fn explorer_folder_files(
+        &self,
+        folder: &str,
+        notes_only: bool,
+        show_other_files: bool,
+    ) -> BTreeSet<String> {
+        self.files_in_scope(folder, FolderScope::Children, notes_only, show_other_files)
+    }
+
+    pub fn files_in_scope(
+        &self,
+        folder: &str,
+        scope: FolderScope,
+        notes_only: bool,
+        show_other_files: bool,
+    ) -> BTreeSet<String> {
+        let mut files = BTreeSet::new();
+        if !folder.ends_with('/') || !self.folders.contains(folder) {
+            return files;
+        }
+        let mut collect = |index: &BTreeSet<String>| {
+            files.extend(
+                index
+                    .range(folder.to_owned()..)
+                    .take_while(|path| path.starts_with(folder))
+                    .filter(|path| {
+                        scope == FolderScope::Subtree || !path[folder.len()..].contains('/')
+                    })
+                    .cloned(),
+            );
+        };
+        collect(&self.paths);
+        if !notes_only {
+            collect(&self.assets);
+            collect(&self.canvases);
+            if show_other_files {
+                collect(&self.other_files);
+            }
+        }
+        files
+    }
+
+    /// Resolve a current explorer row for a native file-manager request.
+    /// A copied absolute path or a previously indexed name is insufficient.
+    pub fn explorer_target(&self, path: &str) -> super::Result<std::path::PathBuf> {
+        let unavailable = "Объект изменился. Обновите дерево файлов";
+        let folder = self.folders.contains(path);
+        if !(folder
+            || self.other_files.contains(path)
+            || self.paths.contains(path)
+            || self.canvases.contains(path)
+            || self.assets.contains(path))
+            || folder != path.ends_with('/')
+            || self.root.canonicalize().map_err(super::err)? != self.root
+        {
+            return Err(unavailable.into());
+        }
+        let mut target = self.root.clone();
+        let name = path.strip_suffix('/').unwrap_or(path);
+        let mut parts = name.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if part.is_empty()
+                || part.starts_with('.')
+                || part.contains(['\\', '\0'])
+                || !matches!(
+                    std::path::Path::new(part).components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+            {
+                return Err(unavailable.into());
+            }
+            target.push(part);
+            let meta = target.symlink_metadata().map_err(super::err)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const REPARSE_POINT: u32 = 0x400;
+                if meta.file_attributes() & REPARSE_POINT != 0 {
+                    return Err(unavailable.into());
+                }
+            }
+            if folder || parts.peek().is_some() {
+                if !meta.is_dir() {
+                    return Err(unavailable.into());
+                }
+            } else if !meta.is_file() {
+                return Err(unavailable.into());
+            }
+        }
+        if !target.starts_with(&self.root) || target.canonicalize().map_err(super::err)? != target {
+            return Err(unavailable.into());
+        }
+        Ok(target)
+    }
+
     /// Anchor to the exact folder even when the remaining search ignores case.
     pub fn folder_query(&self, folder: &str) -> Option<String> {
         if !self.folders.contains(folder) || folder.contains(['\n', '\r']) {
@@ -87,6 +225,7 @@ impl Vault {
     /// needed to copy text, and a clipboard path never authorizes a file open.
     pub fn tree_absolute_path(&self, path: &str) -> Option<String> {
         if !(self.folders.contains(path)
+            || self.other_files.contains(path)
             || self.paths.contains(path)
             || self.assets.contains(path)
             || self.canvases.contains(path)
@@ -113,7 +252,7 @@ impl Vault {
             if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
                 return Some(format!(r"\\{unc}"));
             }
-            return Some(text.strip_prefix(r"\\?\").unwrap_or(text).to_owned());
+            Some(text.strip_prefix(r"\\?\").unwrap_or(text).to_owned())
         }
         #[cfg(not(windows))]
         Some(text.to_owned())
@@ -138,6 +277,16 @@ impl Vault {
         order: TreeOrder,
         cancelled: impl Fn() -> bool,
     ) -> (Vec<String>, Option<TreeDates>) {
+        self.explorer_with_dates(folds, order, false, cancelled)
+    }
+
+    pub fn explorer_with_dates(
+        &self,
+        folds: &BTreeSet<String>,
+        order: TreeOrder,
+        show_other_files: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> (Vec<String>, Option<TreeDates>) {
         use TreeOrder::*;
         let dates = !matches!(order, Name | Reverse);
         let created = matches!(order, CreatedNewest | CreatedOldest);
@@ -145,12 +294,13 @@ impl Vault {
         let mut scan = super::index::Scan::default();
         let mut times = HashMap::new();
         let mut watch = dates.then(|| TreeDates {
+            show_other_files,
             folds: folds.clone(),
             created,
             times: Vec::new(),
         });
         let mut paths = Vec::new();
-        for path in self.visible_paths(folds) {
+        for path in self.explorer_paths(folds, show_other_files) {
             if cancelled() {
                 return (Vec::new(), None);
             }

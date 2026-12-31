@@ -13,17 +13,24 @@ pub(crate) struct QuickLabel {
 impl QuickLabel {
     pub fn new(
         path: &str,
-        alias: Option<&str>,
-        matched: Option<&vault::quick::Match>,
+        hit: Option<&vault::quick::Hit>,
         recent: bool,
         lang: vault::UiLanguage,
     ) -> Self {
+        let alias = hit.and_then(|h| h.alias.as_deref());
+        let matched = hit.and_then(|h| h.matched.as_ref());
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
         let base = path.len() - name.len();
         let mut title_marks = vec![];
         let mut detail_marks = vec![];
         let mut details = String::new();
+        if hit.is_some_and(|h| h.excluded) {
+            details.push_str(lang.text("Исключено из поиска", "Excluded from search"));
+        }
         if let Some(alias) = alias {
+            if !details.is_empty() {
+                details.push_str("  ·  ");
+            }
             details.push_str(lang.text("Псевдоним · ", "Alias · "));
             let at = details.len();
             details.push_str(alias);
@@ -36,6 +43,12 @@ impl QuickLabel {
                 details.push_str("  ·  ");
             }
             details.push_str(lang.text("Недавнее", "Recent"));
+        }
+        if vault::quick::switcher_type(path) == "file" {
+            if !details.is_empty() {
+                details.push_str("  ·  ");
+            }
+            details.push_str(lang.text("Показать расположение", "Show in file manager"));
         }
         if !dir.is_empty() && !details.is_empty() {
             details.push_str("  ·  ");
@@ -76,11 +89,18 @@ impl QuickLabel {
         format!("{}   {}", self.title, self.details)
     }
 
-    pub fn hint(hit: &vault::quick::Hit) -> String {
-        match hit.alias.as_deref() {
+    pub fn hint(hit: &vault::quick::Hit, lang: vault::UiLanguage) -> String {
+        let mut hint = match hit.alias.as_deref() {
             Some(alias) => format!("{alias}\n{}", hit.path),
             None => hit.path.clone(),
+        };
+        if hit.excluded {
+            hint.push_str(lang.text(
+                "\nИсключено из поиска и графа. В быстром переходе показывается ниже.",
+                "\nExcluded from search and graph. Ranked lower in Quick switcher.",
+            ));
         }
+        hint
     }
 
     pub fn styled(&self, light: bool) -> (StyledText, StyledText) {

@@ -37,6 +37,16 @@ fn resolve<'a>(
 ) -> vault::Result<Destination> {
     let mut fallback = None;
     for note in notes {
+        if note.missing_definition {
+            if note
+                .uses
+                .iter()
+                .any(|(_, r)| r.start <= selected.start && selected.end <= r.end)
+            {
+                return Err("У сноски нет определения. Используйте команду «Добавить недостающее определение сноски»".into());
+            }
+            continue;
+        }
         let begin = if note.inline {
             note.body.start
         } else {
@@ -65,7 +75,7 @@ fn resolve<'a>(
 }
 
 impl Desk {
-    pub(super) fn remember_marker(&self, id: EntityId, at: usize) {
+    pub(crate) fn remember_marker(&self, id: EntityId, at: usize) {
         let mut list = self.footnote_list.borrow_mut();
         list.visits
             .retain(|key, _| self.link_source(*key).is_some());
@@ -149,7 +159,7 @@ impl Desk {
                             resolve(&source, range, previous, rows.iter().map(|r| &r.note))
                         }
                         None => {
-                            let notes = vault::footnotes(&source.to_string());
+                            let notes = vault::footnote_index(&source.to_string());
                             resolve(&source, range, previous, notes.iter())
                         }
                     };

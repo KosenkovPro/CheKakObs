@@ -3,7 +3,9 @@ use serde_json::{Value, json};
 
 enum Cached {
     Headings(headings::Index),
+    Blocks(blocks::Index),
     Code(Vec<vault::CodeSection>),
+    Comments(Vec<comments::Comment>),
 }
 
 fn code_page(
@@ -85,17 +87,37 @@ impl EditorIndexSession {
             .take()
             .filter(|(old, text, _)| old == &editor && ropes_are_instances(text, &source))
             .map(|(_, _, index)| index);
-        let code = name == "desktop_editor_code";
+        enum Kind {
+            Blocks,
+            Comments,
+            Code,
+            Headings,
+        }
+        let kind = match name {
+            "desktop_editor_blocks" => Kind::Blocks,
+            "desktop_editor_comments" => Kind::Comments,
+            "desktop_editor_code" => Kind::Code,
+            "desktop_editor_headings" => Kind::Headings,
+            _ => return Err("Unknown editor index"),
+        };
         let args = args.clone();
         let (source, index, reply) = executor
             .spawn(async move {
-                let index = match (code, cached) {
-                    (true, Some(old @ Cached::Code(_)))
-                    | (false, Some(old @ Cached::Headings(_))) => old,
-                    (true, _) => Cached::Code(vault::code_sections(&source.to_string())),
-                    (false, _) => Cached::Headings(headings::Index::new(&source.to_string())),
+                let index = match (kind, cached) {
+                    (Kind::Blocks, Some(old @ Cached::Blocks(_)))
+                    | (Kind::Comments, Some(old @ Cached::Comments(_)))
+                    | (Kind::Code, Some(old @ Cached::Code(_)))
+                    | (Kind::Headings, Some(old @ Cached::Headings(_))) => old,
+                    (Kind::Blocks, _) => Cached::Blocks(blocks::Index::named(&source.to_string())),
+                    (Kind::Comments, _) => Cached::Comments(comments::collect(&source.to_string())),
+                    (Kind::Code, _) => Cached::Code(vault::code_sections(&source.to_string())),
+                    (Kind::Headings, _) => {
+                        Cached::Headings(headings::Index::new(&source.to_string()))
+                    }
                 };
                 let reply = match &index {
+                    Cached::Blocks(index) => blocks::page(index, &source, &token, &args),
+                    Cached::Comments(items) => comments::page(&source, items, &token, &args),
                     Cached::Code(blocks) => code_page(&source, blocks, &token, &args),
                     Cached::Headings(index) => headings::page(index, &source, &token, &args),
                 };

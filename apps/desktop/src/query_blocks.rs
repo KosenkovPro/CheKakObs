@@ -5,6 +5,8 @@ use std::sync::Weak;
 use vault::{QueryWatch, ReadingLine, Results, SearchOrder, SearchRequest};
 
 mod agent;
+mod result_menu;
+pub(crate) use result_menu::MatchKey;
 mod copy;
 pub(crate) use agent::QueryAction;
 
@@ -12,6 +14,8 @@ const SIZE: usize = SearchRequest::BLOCK_SIZE;
 #[derive(Default)]
 pub(super) struct Blocks {
     slots: Vec<Slot>,
+    invalid: std::collections::BTreeMap<usize, InvalidQuery>,
+    origins: std::collections::BTreeMap<usize, (Arc<vault::ReadingOrigin>, u32)>,
     priority: Option<usize>,
     sort_menu: Option<usize>,
     copy: Option<copy::CopyMenu>,
@@ -24,6 +28,7 @@ pub(super) struct Blocks {
     rows: std::collections::BTreeMap<usize, Result<usize, String>>,
     generation: Arc<()>,
     source: Weak<Vault>,
+    write_epoch: u64,
     worker: Option<Task<()>>,
 }
 #[derive(Clone, Copy)]
@@ -37,6 +42,18 @@ pub(crate) enum ResultControl {
     Sidebar,
     Excerpts(usize, bool),
 }
+struct InvalidQuery {
+    contents: Arc<str>,
+    version: Arc<()>,
+}
+
+impl InvalidQuery {
+    fn range(&self) -> std::ops::Range<usize> {
+        let term = self.contents.trim();
+        term.floor_char_boundary(4096.min(term.len()))..term.len()
+    }
+}
+
 struct Slot {
     explanation: Option<(String, String)>,
     extended: bool,
@@ -81,7 +98,16 @@ impl Blocks {
             .iter()
             .enumerate()
             .filter_map(|(i, line)| Some((i, line.code.as_ref()?.header.as_ref()?)));
-        Self::from_headers(headers, owner, previous, vault, excluded)
+        let mut blocks = Self::from_headers(headers, owner, previous, vault, excluded);
+        blocks.origins = blocks
+            .rows
+            .keys()
+            .filter_map(|&i| {
+                let line = lines.get(i)?;
+                Some((i, (line.origin.clone()?, line.source_row)))
+            })
+            .collect();
+        blocks
     }
     fn from_headers<'a>(
         headers: impl Iterator<Item = (usize, &'a vault::CodeHeader)>,
@@ -105,9 +131,21 @@ impl Blocks {
             let Some(query) = header.query() else {
                 continue;
             };
+            if query.is_err() && blocks.rows.len() < vault::bases::LiveQuery::MAX_BLOCKS {
+                blocks.invalid.insert(
+                    row,
+                    InvalidQuery {
+                        contents: header.contents.clone(),
+                        version: Arc::new(()),
+                    },
+                );
+            }
             let slot = query.and_then(|query| {
                 if blocks.rows.len() >= vault::bases::LiveQuery::MAX_BLOCKS {
-                    return Err(format!("На странице доступно до {} блоков поиска", vault::bases::LiveQuery::MAX_BLOCKS));
+                    return Err(format!(
+                        "На странице доступно до {} блоков поиска",
+                        vault::bases::LiveQuery::MAX_BLOCKS
+                    ));
                 }
                 if let Some(i) = blocks.slots.iter().position(|s| s.query == query) {
                     return Ok(i);
@@ -190,13 +228,17 @@ impl Blocks {
             {
                 self.copy = None;
             }
+            self.invalid = next.invalid;
             self.rows = next.rows;
         } else {
             if same_source {
                 // Editing one fence changes the visible slot indices. Transfer only
                 // the displayed data, never jobs or callbacks bound to old indices.
                 for (id, slot) in next.slots.iter_mut().enumerate() {
-                    if let Some((old_id, prior)) = self.slots.iter_mut().enumerate()
+                    if let Some((old_id, prior)) = self
+                        .slots
+                        .iter_mut()
+                        .enumerate()
                         .find(|(_, prior)| prior.query == slot.query)
                     {
                         slot.result = prior.result.take();
@@ -367,6 +409,14 @@ impl Desk {
                 slot.result = None
             }
         }
+        let epoch = index.write_epoch();
+        if blocks.write_epoch != epoch {
+            blocks.write_epoch = epoch;
+            blocks.stop();
+            for slot in &mut blocks.slots {
+                slot.result = None;
+            }
+        }
         if blocks.worker.is_some() {
             return;
         }
@@ -383,7 +433,7 @@ impl Desk {
         jobs.sort_by_key(|(id, _)| (Some(*id) != priority, blocks.slots[*id].result.is_some()));
         blocks.worker = Some(cx.spawn(async move |this, cx| {
             let mut watch: Option<QueryWatch> = None;
-            loop {
+            while index.write_epoch() == epoch {
                 let cancel = generation.clone();
                 let source = vault.clone();
                 let (next, changed) = cx
@@ -427,7 +477,10 @@ impl Desk {
                                             extended,
                                             ..SearchRequest::block(&query, start)
                                         },
-                                        || cancel.strong_count() == 0,
+                                        || {
+                                            cancel.strong_count() == 0
+                                                || engine.write_epoch() != epoch
+                                        },
                                         |_| {},
                                     )
                                 };
@@ -440,18 +493,27 @@ impl Desk {
                                 }
                             })
                             .await;
+                        if index.write_epoch() != epoch {
+                            return;
+                        }
                         // A page removed by an external edit stays on page one
                         // when a later rescan finds more matches again.
                         *current = offset;
                         if this
                             .update(cx, |s, cx| {
-                                if !Arc::ptr_eq(&s.v, &vault) {
-                                    return false;
-                                }
+                                let obsolete = !Arc::ptr_eq(&s.v, &vault)
+                                    || s.search_index.write_epoch() != epoch
+                                    || !s.workspace.search_enabled
+                                    || s.workspace.search.excluded != excluded;
                                 let Some(blocks) = s.host_queries(host) else {
                                     return false;
                                 };
                                 if !generation.ptr_eq(&Arc::downgrade(&blocks.generation)) {
+                                    return false;
+                                }
+                                if obsolete {
+                                    blocks.stop();
+                                    cx.notify();
                                     return false;
                                 }
                                 for (row, paths) in &mut blocks.folded {
@@ -576,6 +638,10 @@ impl Desk {
             panels.insert(i, self.query_panel(Host::Window(id), blocks, i, cx));
         }
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     fn query_target(
         &mut self,
         host: Host,
@@ -592,45 +658,79 @@ impl Desk {
         }
         match host {
             Host::Pane(pane) => {
+                if self.place_file_result(
+                    &path,
+                    hit,
+                    opening,
+                    crate::search_navigation::ResultOrigin::Search(Some(pane), version.clone()),
+                    w,
+                    cx,
+                ) {
+                    return;
+                }
                 let separate = opening != SearchOpen::Current;
                 if self.search_viewer(&path, separate, w, cx) {
                     return;
                 }
                 if let Some(hit) = hit.filter(|h| h.canvas.is_some()) {
-                    self.resolve_canvas_hit(path, hit, Some(pane), true, Some(version), w, cx)
+                    self.resolve_canvas_hit(
+                        path,
+                        hit,
+                        crate::search_navigation::ResultOrigin::Search(Some(pane), version),
+                        opening,
+                        w,
+                        cx,
+                    )
                 } else if self.v.contains_note(&path) && (hit.is_some() || separate) {
-                    if self.jump_busy(cx) || self.mcp_dialog_open() || !self.focus_base_host(pane, w, cx) {
+                    if self.jump_busy(cx)
+                        || self.mcp_dialog_open()
+                        || !self.focus_base_host(pane, w, cx)
+                    {
                         return;
                     }
                     match (opening, hit) {
-                        (SearchOpen::Split { down }, Some(hit)) => {
+                        (SearchOpen::Place(place), Some(hit)) => {
                             let group = Arc::downgrade(&self.main_links[0].group);
-                            let task = crate::search_navigation::WindowHit::start(self, path.clone(), hit.clone(), cx);
+                            let task = crate::search_navigation::WindowHit::start(
+                                self,
+                                path.clone(),
+                                hit.clone(),
+                                cx,
+                            );
                             self.defer_hit(task, w, cx, move |checked, d, w, cx| {
-                                if version.strong_count() == 0 || !d.workspace.search_enabled
+                                if version.strong_count() == 0
+                                    || !d.workspace.search_enabled
                                     || d.mcp_dialog_open()
                                     || !group.ptr_eq(&Arc::downgrade(&d.main_links[0].group))
                                 {
                                     return;
                                 }
-                                if let Err(message) = d.split_search_result(&path, down, Some(checked), w, cx) {
+                                if let Err(message) =
+                                    d.place_search_result(&path, place, Some(checked), w, cx)
+                                {
                                     d.status = message;
                                 }
                                 cx.notify();
                             });
                         }
-                        (SearchOpen::Split { down }, None) => {
-                            if let Err(message) = self.note_in_split(&path, down, w, cx) {
+                        (SearchOpen::Place(place), None) => {
+                            if let Err(message) =
+                                self.place_search_result(&path, place, None, w, cx)
+                            {
                                 self.status = message;
                             }
                         }
-                        (SearchOpen::Duplicate, Some(hit)) => self.duplicate_search_hit(path, hit.clone(), w, cx),
+                        (SearchOpen::Duplicate, Some(hit)) => {
+                            self.duplicate_search_hit(path, hit.clone(), w, cx)
+                        }
                         (SearchOpen::Duplicate, None) => {
                             if let Err(message) = self.new_note_tab(path, w, cx) {
                                 self.status = message;
                             }
                         }
-                        (SearchOpen::Current, Some(hit)) => self.open_checked_hit(path, hit.clone(), true, w, cx),
+                        (SearchOpen::Current, Some(hit)) => {
+                            self.open_checked_hit(path, hit.clone(), true, w, cx)
+                        }
                         (SearchOpen::Current, None) => unreachable!(),
                     }
                     cx.notify();
@@ -664,6 +764,12 @@ impl Desk {
         {
             return Err("Enable bookmarks and close other dialogs");
         }
+        if matches!(
+            control,
+            ResultControl::Copy(_, Some(_)) | ResultControl::CopyUri(_) | ResultControl::CopyQuery
+        ) {
+            self.search_panel.match_copy = None;
+        }
         if let ResultControl::Copy(row, format) = control {
             return self.query_copy(host, row, id, format, cx);
         }
@@ -678,14 +784,23 @@ impl Desk {
                     .map_err(|_| "Cannot represent this search as a Markdown query block")?;
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 blocks.copy = None;
-                self.status = self.appearance.language.text("Блок поиска скопирован", "Search block copied").into();
+                self.status = self
+                    .appearance
+                    .language
+                    .text("Блок поиска скопирован", "Search block copied")
+                    .into();
             }
             ResultControl::CopyUri(obsidian) => {
-                let uri = vault.search_uri(&term, false, obsidian)
+                let uri = vault
+                    .search_uri(&term, false, obsidian)
                     .map_err(|_| "Expected a valid single-line search within 4096 bytes")?;
                 cx.write_to_clipboard(ClipboardItem::new_string(uri));
                 blocks.copy = None;
-                self.status = self.appearance.language.text("URI поиска скопирован", "Search URI copied").into();
+                self.status = self
+                    .appearance
+                    .language
+                    .text("URI поиска скопирован", "Search URI copied")
+                    .into();
             }
             ResultControl::Explain => {
                 slot.explanation = if slot.explanation.is_some() {
@@ -801,22 +916,196 @@ impl Desk {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
+    fn query_source(
+        &mut self,
+        error_only: bool,
+        host: Host,
+        row: usize,
+        stamp: &Weak<()>,
+        version: &Weak<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        use crate::reading::source::{Action, Location};
+        let stale = self.appearance.language.text(
+            "Запрос изменился. Обновите просмотр",
+            "Query changed. Refresh the view",
+        );
+        if self.jump_busy(cx)
+            || self.mcp_dialog_open()
+            || cx.has_active_drag()
+            || !self.workspace.search_enabled
+        {
+            return Err(stale.into());
+        }
+        let blocks = self.host_queries(host).ok_or(stale)?;
+        if !stamp.ptr_eq(&blocks.token()) {
+            return Err(stale.into());
+        }
+        let (contents, range) = if let Some(invalid) = blocks.invalid.get(&row) {
+            if !version.ptr_eq(&Arc::downgrade(&invalid.version)) {
+                return Err(stale.into());
+            }
+            (invalid.contents.clone(), invalid.range())
+        } else {
+            let slot = blocks
+                .rows
+                .get(&row)
+                .and_then(|id| id.as_ref().ok())
+                .and_then(|&id| blocks.slots.get(id))
+                .ok_or(stale)?;
+            if !version.ptr_eq(&Arc::downgrade(&slot.version)) {
+                return Err(stale.into());
+            }
+            let range = if error_only {
+                slot.result
+                    .as_ref()
+                    .and_then(|r| r.error_range(&slot.query))
+                    .ok_or(stale)?
+            } else {
+                0..slot.query.len()
+            };
+            (Arc::<str>::from(slot.query.as_str()), range)
+        };
+        let query = contents.trim();
+        let range = if error_only { range } else { 0..query.len() };
+        if let Some((old, mask)) = blocks.live.clone() {
+            let (queries, visible) = self.current_queries(host, cx)?;
+            if !old.ptr_eq(&Arc::downgrade(&queries)) || visible != mask || !self.live_in_host(host)
+            {
+                return Err(stale.into());
+            }
+            let (surface, mirror) = self.block_surface(host, cx).ok_or(stale)?;
+            let field = mirror.as_ref().unwrap_or(surface.e);
+            let input = field.read(cx);
+            if input.is_composing() {
+                return Err(stale.into());
+            }
+            let span = vault::query_source_range(&input.value(), row, query, range).ok_or(stale)?;
+            field.update(cx, |e, cx| {
+                groups::reveal_selection(e, &span, cx);
+                e.set_selected_range(span, cx);
+                e.focus(w, cx);
+            });
+        } else {
+            let (origin, source_row) = blocks.origins.get(&row).cloned().ok_or(stale)?;
+            let location = match host {
+                Host::Pane(pane) => Location::Pane(pane),
+                Host::Window(id) => {
+                    Location::Window(self.window_blocks.get(&id).ok_or(stale)?.window)
+                }
+            };
+            self.card_source_action(
+                location,
+                &origin,
+                source_row,
+                None,
+                Some(query),
+                Action::QueryError(range.start, range.end),
+                w,
+                cx,
+            )?;
+        }
+        cx.notify();
+        Ok(())
+    }
+
     fn query_panel(&self, host: Host, blocks: &Blocks, i: usize, cx: &Context<Self>) -> Div {
         let lang = self.appearance.language;
         let mut view = div().flex().flex_col().gap_1().py_2().text_sm();
         let Some(slot_id) = blocks.rows.get(&i) else {
             return view;
         };
+        let error_panel = |mut panel: Div, message: String, version: Option<Weak<()>>| {
+            panel = panel.child(message);
+            if let Some(version) =
+                version.filter(|_| blocks.live.is_some() || blocks.origins.contains_key(&i))
+            {
+                let stamp = blocks.token();
+                let label = if blocks
+                    .invalid
+                    .get(&i)
+                    .is_some_and(|q| q.contents.is_empty())
+                {
+                    lang.text(
+                        "К началу блока · затем Enter",
+                        "Go to opening fence · then press Enter",
+                    )
+                } else {
+                    lang.text("Перейти к ошибке в Markdown", "Go to error in Markdown")
+                };
+                panel = panel.child(
+                    div()
+                        .id(("query-error", i))
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .cursor_pointer()
+                        .text_color(self.accent())
+                        .underline()
+                        .child(label)
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            cx.stop_propagation();
+                            if let Err(message) =
+                                s.query_source(true, host, i, &stamp, &version, w, cx)
+                            {
+                                s.status = message;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            panel
+        };
         let id = match slot_id {
             Ok(id) => *id,
-            Err(msg) => return view.child(msg.clone()),
+            Err(msg) => {
+                return error_panel(
+                    view,
+                    search_panel::query_message(msg, lang).to_owned(),
+                    blocks.invalid.get(&i).map(|q| Arc::downgrade(&q.version)),
+                );
+            }
         };
         let slot = &blocks.slots[id];
         let Some(r) = &slot.result else {
             return view.child(lang.text("Поиск…", "Searching…"));
         };
         if let Some(error) = r.error {
-            return view.child(error);
+            return error_panel(
+                view,
+                search_panel::query_message(error, lang).to_owned(),
+                r.error_range(&slot.query)
+                    .map(|_| Arc::downgrade(&slot.version)),
+            );
+        }
+        if blocks.live.is_some() || blocks.origins.contains_key(&i) {
+            let stamp = blocks.token();
+            let version = Arc::downgrade(&slot.version);
+            let label = lang.text("Изменить запрос", "Edit query");
+            view = view.child(
+                div()
+                    .id(("query-edit", i))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(self.accent())
+                    .underline()
+                    .child(label)
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        cx.stop_propagation();
+                        if let Err(message) =
+                            s.query_source(false, host, i, &stamp, &version, w, cx)
+                        {
+                            s.status = message;
+                            cx.notify();
+                        }
+                    })),
+            );
         }
         let hover = self.selected();
         let accent = self.accent();
@@ -937,7 +1226,7 @@ impl Desk {
                 }
             };
             div()
-                .id(("query-order", i * 7 + n))
+                .id(("query-order", i * (SearchOrder::SEARCH.len() + 1) + n))
                 .role(Role::Button)
                 .aria_label(label.clone())
                 .cursor_pointer()
@@ -962,7 +1251,10 @@ impl Desk {
             |n: usize, label: &'static str, control: ResultControl, active: bool| {
                 let version = Arc::downgrade(&slot.version);
                 div()
-                    .id(("query-control", i * (2 * SIZE + 16) + n))
+                    .id((
+                        "query-control",
+                        i * (2 * SIZE + 16 + vault::SearchCopy::ALL.len()) + n,
+                    ))
                     .role(Role::Button)
                     .aria_label(label)
                     .cursor_pointer()
@@ -977,13 +1269,11 @@ impl Desk {
                         if s.host_queries(host).is_some_and(|b| {
                             b.rows.get(&i) == Some(&Ok(id))
                                 && version.ptr_eq(&Arc::downgrade(&b.slots[id].version))
-                        }) {
-                            if s.control_results(host, id, control, w, cx).is_err()
-                                && let ResultControl::Copy(_, Some(format)) = control
-                            {
-                                s.status = format.copy_error(s.appearance.language).into();
-                                cx.notify();
-                            }
+                        }) && s.control_results(host, id, control, w, cx).is_err()
+                            && let ResultControl::Copy(_, Some(format)) = control
+                        {
+                            s.status = format.copy_error(s.appearance.language).into();
+                            cx.notify();
                         }
                     }))
             };
@@ -1035,7 +1325,7 @@ impl Desk {
         if blocks.sort_menu == Some(i) {
             view = view.child(
                 div().flex().flex_wrap().gap_1().text_xs().children(
-                    SearchOrder::ALL
+                    SearchOrder::SEARCH
                         .into_iter()
                         .enumerate()
                         .map(|(n, order)| sort_button(n + 1, Some(order))),
@@ -1043,7 +1333,12 @@ impl Desk {
             );
         }
         if let Some(menu) = menu {
-            let mut options = div().flex().flex_wrap().items_center().text_xs().gap_1()
+            let mut options = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .text_xs()
+                .gap_1()
                 .child(control_button(
                     extra + 10,
                     lang.text("Блок поиска Markdown", "Markdown search block"),
@@ -1070,12 +1365,13 @@ impl Desk {
             } else if let Some(list) = &menu.results {
                 options = options.child(format!("{} {}", lang.text("Файлов", "Files"), list.files));
                 for (n, format) in vault::SearchCopy::ALL.into_iter().enumerate() {
-                    options = options.child(control_button(
-                        extra + [2,3,7,8,9,11,12,13][n],
+                    let button = control_button(
+                        extra + 11 + n,
                         format.label(lang),
                         ResultControl::Copy(i, Some(format)),
                         false,
-                    ));
+                    );
+                    options = options.child(self.search_copy_hint(button, list, format));
                 }
             } else if menu.changed() {
                 options = options.child(lang.text(
@@ -1099,6 +1395,7 @@ impl Desk {
         if let Some(message) = &slot.excerpt_error {
             view = view.child(div().text_xs().text_color(accent).child(message.clone()));
         }
+        let style = search_panel::Style::resolve(&self.appearance);
         for (j, g) in r.groups.iter().enumerate() {
             let generation = blocks.token();
             let path = g.path.clone();
@@ -1106,53 +1403,65 @@ impl Desk {
             let version = Arc::downgrade(&slot.version);
             let preview_token = version.clone();
             let closed = blocks.collapsed(i, &g.path);
-            let mut group = div().flex().flex_col().gap_1().py_1().child(
-                div()
-                    .flex()
-                    .items_start()
-                    .when(!g.lines.is_empty(), |d| {
-                        d.child(fold_button(Some((j, &g.path)), closed))
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .id(("query-file", i * SIZE + j))
-                            .cursor_pointer()
-                            .text_color(self.accent())
-                            .hover(move |d| d.bg(hover))
-                            .child(search_panel::path_label(
-                                &path,
-                                &g.path_matches,
-                                Some(g.count),
-                                hover,
-                            ))
-                            .on_mouse_move(cx.listener(move |s, e, w, cx| {
-                                let window =
-                                    matches!(host, Host::Window(_)).then(|| w.window_handle());
-                                let source =
-                                    preview::SearchSource::Results(preview_token.clone(), window);
-                                s.search_preview(&preview_path, None, source, e, cx);
-                            }))
-                            .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
-                                cx.stop_propagation();
-                                if s.host_queries(host).is_some_and(|b| {
-                                    generation.ptr_eq(&b.token()) && b.rows.get(&i) == Some(&Ok(id))
-                                }) {
-                                    s.query_target(
-                                        host,
-                                        path.clone(),
-                                        None,
-                                        SearchOpen::from_modifiers(event.modifiers()),
-                                        None,
-                                        version.clone(),
-                                        w,
-                                        cx,
-                                    )
-                                }
-                            })),
-                    ),
-            );
+            let mut group = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .py_1()
+                .bg(style.background)
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .when(!g.lines.is_empty(), |d| {
+                            d.child(fold_button(Some((j, &g.path)), closed))
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .id(("query-file", i * SIZE + j))
+                                .cursor_pointer()
+                                .text_color(self.accent())
+                                .hover(move |d| d.bg(hover))
+                                .child(search_panel::path_label(
+                                    &path,
+                                    &g.path_matches,
+                                    Some(g.count),
+                                    style.marker,
+                                ))
+                                .on_mouse_move(cx.listener(move |s, e, w, cx| {
+                                    let window =
+                                        matches!(host, Host::Window(_)).then(|| w.window_handle());
+                                    let source = preview::SearchSource::Results(
+                                        preview_token.clone(),
+                                        window,
+                                    );
+                                    s.search_preview(&preview_path, None, source, e, cx);
+                                }))
+                                .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                                    cx.stop_propagation();
+                                    if s.host_queries(host).is_some_and(|b| {
+                                        generation.ptr_eq(&b.token())
+                                            && b.rows.get(&i) == Some(&Ok(id))
+                                    }) {
+                                        s.query_target(
+                                            host,
+                                            path.clone(),
+                                            None,
+                                            SearchOpen::from_modifiers(event.modifiers()),
+                                            None,
+                                            version.clone(),
+                                            w,
+                                            cx,
+                                        )
+                                    }
+                                }))
+                                .map(|button| {
+                                    self.query_row_menu(button, host, i, slot, &g.path, None, cx)
+                                }),
+                        ),
+                );
             if closed {
                 view = view.child(group);
                 continue;
@@ -1166,15 +1475,7 @@ impl Desk {
                 let preview_token = version.clone();
                 let hit = h.clone();
                 let canvas = h.canvas.as_ref();
-                let range = h.before.len()..h.before.len() + h.matched.len();
-                let text = StyledText::new(format!("{}{}{}", h.before, h.matched, h.after))
-                    .with_highlights([(
-                        range,
-                        HighlightStyle {
-                            background_color: Some(hover.into()),
-                            ..Default::default()
-                        },
-                    )]);
+                let text = style.excerpt(h);
                 group = group.child(
                     div()
                         .id(("query-hit", (i * SIZE + j) * 8 + k))
@@ -1227,7 +1528,10 @@ impl Desk {
                                     cx,
                                 )
                             }
-                        })),
+                        }))
+                        .map(|button| {
+                            self.query_row_menu(button, host, i, slot, &g.path, Some(h), cx)
+                        }),
                 )
             }
             if g.line_offset > 0 || g.more_lines {

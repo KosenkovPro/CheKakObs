@@ -9,10 +9,20 @@ pub enum ImageSize {
     Set(u32, Option<u32>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineToken {
+    Wiki,
+    Embed,
+    Tag,
+}
+
 pub enum LinkEdit<'a> {
+    Insert(InlineToken),
     Edit,
     Remove,
     ToggleEmbed,
+    Select,
+    RemoveAlias,
     ImageSize(ImageSize),
     Caption,
     Paste(&'a str),
@@ -46,6 +56,72 @@ pub fn web_destination(value: &str) -> Option<String> {
 }
 
 /// Prepare a single atomic replacement in the normalized editor buffer.
+/// Bind fragments to document positions, retaining the editor's primary-first order.
+pub fn paste_fragments(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    fragments: &[&str],
+) -> Result<FormatEdit> {
+    if fragments.iter().any(|part| part.is_empty()) {
+        return Err("Для вставки нужен непустой текст".into());
+    }
+    paste_parts(src, selections, fragments)
+}
+
+/// Match GPUI's plain clipboard distribution, including blank interior lines.
+/// Explicit paste-plain still repeats the payload at every cursor.
+pub fn paste_clipboard_text(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    text: &str,
+) -> Result<FormatEdit> {
+    if text.is_empty() || text.len() > 16 * 1024 * 1024 || selections.len() > 4096 {
+        return Err("Для вставки нужен текст до 16 МиБ и не более 4096 позиций".into());
+    }
+    if selections.len() > 1 {
+        let lines = text
+            .split_terminator('\n')
+            .take(selections.len() + 1)
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect::<Vec<_>>();
+        if lines.len() == selections.len() {
+            return paste_parts(src, selections, &lines);
+        }
+    }
+    paste_note_text(src, selections, text, false)
+}
+
+fn paste_parts(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    fragments: &[&str],
+) -> Result<FormatEdit> {
+    if !(2..=4096).contains(&selections.len()) || selections.len() != fragments.len() {
+        return Err("Для каждой позиции нужен отдельный фрагмент".into());
+    }
+    let mut positions: Vec<_> = selections.iter().enumerate().collect();
+    positions.sort_unstable_by_key(|(_, (range, _))| range.start);
+    let mut edits = Vec::with_capacity(positions.len());
+    let mut remaining = 16 * 1024 * 1024usize;
+    for ((index, (range, _)), value) in positions.into_iter().zip(fragments) {
+        src.get(range.clone()).ok_or("Недопустимое выделение")?;
+        if value.contains('\0') {
+            return Err("Для вставки нужен непустой текст".into());
+        }
+        remaining = remaining
+            .checked_sub(value.len())
+            .ok_or("Размер вставки превышает 16 МиБ")?;
+        let text = value.replace("\r\n", "\n").replace('\r', "\n");
+        let end = text.len();
+        edits.push((range.clone(), text, end..end, index));
+    }
+    let edit = formatting::combine(src, selections, edits)?;
+    if !edit.body_only(src) {
+        return Err("Вставка затрагивает свойства заметки".into());
+    }
+    Ok(edit)
+}
+
 /// Literal paste replicates the same payload at each selection. Markdown
 /// link paste refuses unsupported targets instead of falling back to text.
 pub fn paste_note_text(
@@ -245,7 +321,11 @@ pub fn edit_link(
         }
         if matches!(
             action,
-            LinkEdit::ToggleEmbed | LinkEdit::Caption | LinkEdit::ImageSize(_)
+            LinkEdit::Select
+                | LinkEdit::RemoveAlias
+                | LinkEdit::ToggleEmbed
+                | LinkEdit::Caption
+                | LinkEdit::ImageSize(_)
         ) {
             // The link scanner reports the square brackets, excluding the
             // optional embed marker. At a shared boundary prefer the next use.
@@ -277,6 +357,41 @@ pub fn edit_link(
                     .is_some_and(|row| row.source.start < full.end && !in_cell)
             {
                 return Err("Выберите отдельную ссылку вне защищённой разметки".into());
+            }
+            if matches!(action, LinkEdit::Select) {
+                edits.push((full.clone(), src[full.clone()].to_owned(), 0..full.len(), i));
+                continue;
+            }
+            if matches!(action, LinkEdit::RemoveAlias) {
+                if !wiki
+                    || *pos != outer.start + 2
+                    || source.get(2..source.len().saturating_sub(2)) != Some(*dest)
+                {
+                    return Err("Для снятия псевдонима выберите вики-ссылку".into());
+                }
+                let pipe = dest.find('|').ok_or("У вики-ссылки нет псевдонима")?;
+                let separator = *pos - outer.start + pipe;
+                let close = source.len() - 2;
+                let head = source
+                    .get(..separator)
+                    .ok_or("Проверьте адрес вики-ссылки")?;
+                let address = head.strip_suffix('\\').unwrap_or(head);
+                if address[2..].trim().is_empty() || address.ends_with('\\') || separator >= close {
+                    return Err("Проверьте адрес вики-ссылки".into());
+                }
+                let label = &source[separator + 1..close];
+                let mut replacement = address.to_owned();
+                if embed && crate::pictures::sized_caption(label).is_some() {
+                    let (_, size) = label
+                        .rsplit_once('|')
+                        .ok_or("У вложения указан только размер")?;
+                    replacement.push_str(&source[address.len()..=separator]);
+                    replacement.push_str(size);
+                }
+                let cursor = address.len();
+                replacement.push_str("]]");
+                edits.push((outer.clone(), replacement, cursor..cursor, i));
+                continue;
             }
             if let LinkEdit::ImageSize(size) = action {
                 let name = references::path_part(dest).trim();
@@ -376,9 +491,14 @@ pub fn edit_link(
             let address = *pos..*pos + dest_end;
             let shared = address.start < outer.start || address.end > outer.end;
             match action {
-                LinkEdit::ToggleEmbed | LinkEdit::Caption | LinkEdit::ImageSize(_) => {
+                LinkEdit::Select
+                | LinkEdit::RemoveAlias
+                | LinkEdit::ToggleEmbed
+                | LinkEdit::Caption
+                | LinkEdit::ImageSize(_) => {
                     unreachable!()
                 }
+                LinkEdit::Insert(_) => return Err("Выберите текст вне другой ссылки".into()),
                 LinkEdit::Edit if shared => {
                     if selections.len() != 1 {
                         return Err("Выберите одну ссылку с общим определением".into());
@@ -444,6 +564,28 @@ pub fn edit_link(
             return Err("Поставьте курсор внутри ссылки".into());
         }
         let (replacement, selected) = match action {
+            LinkEdit::Insert(InlineToken::Tag) => {
+                if !label.is_empty() && crate::tags::property_tag("tags", label) != Some(label) {
+                    return Err("Выделите одно имя тега без решётки".into());
+                }
+                (format!("#{label}"), 1..1 + label.len())
+            }
+            LinkEdit::Insert(kind) => {
+                if label.contains('|') {
+                    return Err(
+                        "Для адреса вики-ссылки выберите текст без вертикальной черты".into(),
+                    );
+                }
+                let open = if kind == InlineToken::Embed {
+                    "![["
+                } else {
+                    "[["
+                };
+                (
+                    format!("{open}{label}]]"),
+                    open.len()..open.len() + label.len(),
+                )
+            }
             LinkEdit::Paste(url) if !label.is_empty() => {
                 let text = format!("[{label}]({url})");
                 let end = text.len();
@@ -462,11 +604,46 @@ pub fn edit_link(
         edits.push((target, replacement, selected, i));
     }
     let mut edit = formatting::combine(src, selections, edits)?;
+    if matches!(action, LinkEdit::Insert(InlineToken::Tag)) {
+        verify_inserted_tags(src, &edit)?;
+    }
     if src[edit.range.clone()] == edit.text {
         edit.range = 0..0;
         edit.text.clear();
     }
     Ok(edit)
+}
+
+// Match the actual index grammar, including adjacent tokens and markup.
+// Use a temporary letter for an empty tag so completion cannot swallow
+// existing text to the right of a cursor. Validate all cursors in one scan.
+fn verify_inserted_tags(src: &str, edit: &FormatEdit) -> Result<()> {
+    let mut result = src.to_owned();
+    result.replace_range(edit.range.clone(), &edit.text);
+    let mut ranges: Vec<_> = edit.selections.iter().map(|(r, _)| r.clone()).collect();
+    ranges.sort_by_key(|r| r.start);
+    let mut probe = String::with_capacity(result.len() + ranges.len());
+    let mut copied = 0;
+    for range in &mut ranges {
+        probe.push_str(&result[copied..range.start]);
+        let start = probe.len() - 1;
+        if range.start == range.end {
+            probe.push('x');
+        } else {
+            probe.push_str(&result[range.clone()]);
+        }
+        copied = range.end;
+        *range = start..probe.len();
+    }
+    probe.push_str(&result[copied..]);
+    let found = crate::tags::occurrences(&probe);
+    let mut tags = found.iter();
+    for span in ranges {
+        if !tags.any(|tag| tag.span == span) {
+            return Err("Отделите тег от соседнего текста и выберите место вне разметки".into());
+        }
+    }
+    Ok(())
 }
 
 /// Resolve against the live buffer. Do not follow a link hidden by code,
@@ -534,10 +711,12 @@ impl crate::Vault {
     }
 
     pub(crate) fn missing_markdown_target(&self, from: &str, link: &str) -> Option<String> {
-        self.missing_candidates(from, link)?.into_iter().find(|path| {
-            self.destination(path)
-                .is_ok_and(|p| matches!(p.try_exists(), Ok(false)))
-        })
+        self.missing_candidates(from, link)?
+            .into_iter()
+            .find(|path| {
+                self.destination(path)
+                    .is_ok_and(|p| matches!(p.try_exists(), Ok(false)))
+            })
     }
 
     pub(crate) fn missing_candidates(&self, from: &str, link: &str) -> Option<[String; 2]> {

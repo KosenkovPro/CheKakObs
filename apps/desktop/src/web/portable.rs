@@ -134,7 +134,9 @@ fn audio(
                     break;
                 }
                 let samples = bytes[..used]
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|p| {
                         let sample = |a, b| f32::from(i16::from_le_bytes([a, b])) / 32768.;
                         [sample(p[0], p[1]), sample(p[2], p[3])]
@@ -344,6 +346,7 @@ enum Op {
     Seek(u64),
     Speed,
     CopyTime,
+    CopyTimeUri,
     Louder,
     Quieter,
     Mute,
@@ -584,12 +587,17 @@ impl Player {
                 }
                 return true;
             }
-            if matches!(command, Op::CopyTime) {
+            if matches!(command, Op::CopyTime | Op::CopyTimeUri) {
                 let Some(at) = self.timestamp() else {
                     self.message = "Дождитесь загрузки кадра".into();
                     return true;
                 };
-                self.message = match v.clipboard_video_time(path, at, markdown) {
+                let text = if matches!(command, Op::CopyTimeUri) {
+                    v.media_time_uri(path, at)
+                } else {
+                    v.clipboard_video_time(path, at, markdown)
+                };
+                self.message = match text {
                     Ok(link) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(link));
                         "Ссылка на текущий кадр скопирована".into()
@@ -857,7 +865,19 @@ impl Player {
                     .bg(rgb(0x34343c))
                     .hover(|d| d.bg(rgb(0x56545f)))
                     .child(text)
-                    .on_click(move |_, _, _| {
+                    .when(matches!(command, Op::CopyTime), |d| {
+                        d.tooltip(|w, cx| {
+                            gpui_component::tooltip::Tooltip::new("Shift + Click · CheKakObs URI")
+                                .build(w, cx)
+                        })
+                    })
+                    .on_click(move |event, _, _| {
+                        let command = if matches!(command, Op::CopyTime) && event.modifiers().shift
+                        {
+                            Op::CopyTimeUri
+                        } else {
+                            command
+                        };
                         action.set(Some(command));
                         let _ = wake.try_send(());
                     }),

@@ -4,6 +4,7 @@ use super::*;
 pub(crate) struct Suggestion {
     pub term: String,
     pub case: Option<bool>,
+    pub bookmarked: bool,
     pub title: String,
 }
 
@@ -41,7 +42,7 @@ impl Suggestions {
         if m.shift {
             if k.key == "delete"
                 && let Some(i) = current
-                && rows[i].case.is_none()
+                && !rows[i].bookmarked
             {
                 if e.is_held {
                     return Some(Pick::Handled);
@@ -81,11 +82,18 @@ impl Desk {
         let ws = &self.workspace;
         let mut rows = Vec::new();
         if !ws.search.history_off {
-            rows.extend(ws.search.recent.iter().map(|term| Suggestion {
-                term: term.clone(),
-                case: None,
-                title: term.clone(),
-            }));
+            rows.extend(
+                ws.search
+                    .recent
+                    .iter()
+                    .enumerate()
+                    .map(|(i, term)| Suggestion {
+                        term: term.clone(),
+                        case: ws.search.recent_case.get(i).copied(),
+                        bookmarked: false,
+                        title: term.clone(),
+                    }),
+            );
         }
         if ws.bookmarks_enabled
             && ws
@@ -107,6 +115,7 @@ impl Desk {
                     rows.push(Suggestion {
                         term,
                         case: Some(case_sensitive),
+                        bookmarked: true,
                         title,
                     });
                 }
@@ -132,8 +141,8 @@ impl Desk {
         let selected = cursor.index(&rows);
         let hover = self.chrome_hover();
         for (i, item) in rows.iter().enumerate() {
-            let recent = item.case.is_none();
-            let header = i == 0 || recent != rows[i - 1].case.is_none();
+            let recent = !item.bookmarked;
+            let header = i == 0 || item.bookmarked != rows[i - 1].bookmarked;
             let label = if item.case == Some(true) {
                 format!("Aa · {}", item.title)
             } else {
@@ -197,7 +206,9 @@ impl Desk {
         match pick {
             Pick::Run(item) if self.search_suggestion_rows().contains(&item) => {
                 self.search_panel.suggestions = Default::default();
-                if let Some(case_sensitive) = item.case {
+                if item.bookmarked
+                    && let Some(case_sensitive) = item.case
+                {
                     self.visit_mark(
                         vault::Bookmark::Search {
                             term: item.term,

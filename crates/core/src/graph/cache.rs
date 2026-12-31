@@ -13,6 +13,7 @@ struct Facts {
     links: Vec<(Option<TextOrigin>, String, Option<Arc<CardOrigin>>)>,
     card_bytes: usize,
     tags: Vec<(String, TextOrigin)>,
+    tag_variants: Vec<Arc<str>>,
 }
 struct Cached {
     stamp: Stamp,
@@ -30,11 +31,97 @@ pub struct Snapshot {
     bytes: usize,
     pub reads: usize,
     pub skipped: usize,
+    pub excluded_sources: usize,
     pub first_error: Option<String>,
     oldest: Instant,
     pub reused: usize,
 }
+/// One reveal frame per visible vertex, independent of force simulation frames.
+#[derive(Default)]
+pub struct Timeline {
+    pub reveal: Vec<usize>,
+    pub frames: usize,
+    pub modified_fallbacks: usize,
+    pub undated: usize,
+}
+
 impl Snapshot {
+    /// A rewritten link may keep its length and timestamp on Windows.
+    pub fn forget_rewritten(&mut self, paths: &std::collections::BTreeSet<String>) {
+        for path in paths {
+            if let Some(entry) = self.documents.remove(path) {
+                self.bytes = self.bytes.saturating_sub(entry.bytes);
+            }
+        }
+    }
+
+    pub fn timeline(
+        &self,
+        index: &Index,
+        layout: &super::Layout,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Timeline> {
+        let mut result = Timeline::default();
+        let mut assets = crate::index::Scan::default();
+        let mut dated = Vec::new();
+        let mut virtual_node = Vec::with_capacity(layout.nodes.len());
+        for (i, vertex) in layout.nodes.iter().enumerate() {
+            if cancel() {
+                return Err(CANCELLED.into());
+            }
+            let node = &index.nodes[vertex.id];
+            virtual_node.push(matches!(node.kind, Kind::Tag | Kind::Missing));
+            // path_index and QueryWatch both enumerate notes then canvases.
+            let stamp = match node.kind {
+                Kind::Note | Kind::Canvas => self.watch.stamp_at(vertex.id),
+                Kind::Attachment => assets.stamp(&self.root, &node.path),
+                Kind::Tag | Kind::Missing => continue,
+            };
+            if let Some(stamp) = stamp {
+                result.modified_fallbacks += usize::from(stamp.created.is_none());
+                dated.push((stamp.created.unwrap_or(stamp.modified), i));
+            } else {
+                result.undated += 1;
+            }
+        }
+        dated.sort_unstable();
+        let count = dated.len();
+        if count == 0 {
+            return Ok(result);
+        }
+        // Keep equal timestamps together, even across a frame boundary.
+        // Leave the final frame for files without a usable timestamp.
+        let groups = 1 + dated
+            .windows(2)
+            .filter(|pair| pair[0].0 != pair[1].0)
+            .count();
+        let last = (groups - 1).min(179);
+        let end = last + usize::from(result.undated > 0);
+        result.frames = end + 1;
+        result.reveal = vec![end; layout.nodes.len()];
+        let mut previous = None;
+        let mut rank = 0usize;
+        for (time, i) in dated {
+            if previous.is_some_and(|t| t != time) {
+                rank += 1;
+            }
+            previous = Some(time);
+            result.reveal[i] = rank * last / (groups - 1).max(1);
+        }
+        for &(a, b, _) in &layout.edges {
+            if cancel() {
+                return Err(CANCELLED.into());
+            }
+            if virtual_node[b] && !virtual_node[a] {
+                result.reveal[b] = result.reveal[b].min(result.reveal[a]);
+            }
+            if virtual_node[a] && !virtual_node[b] {
+                result.reveal[a] = result.reveal[a].min(result.reveal[b]);
+            }
+        }
+        Ok(result)
+    }
+
     pub fn changed(&self, v: &Vault) -> bool {
         self.root != v.root
             || self.oldest.elapsed() >= crate::index::LIFETIME
@@ -91,7 +178,9 @@ impl Facts {
             facts.links = text_links(&text, Some(revision.clone()))
                 .map(|(site, target)| (site, target, None))
                 .collect();
-            let sites = tag_sites(&text);
+            let mut variants = std::collections::BTreeSet::new();
+            let sites = tag_sites(&text, &mut variants);
+            facts.tag_variants = variants.into_iter().collect();
             if !sites.is_empty() {
                 let breaks: Vec<_> = text.match_indices('\n').map(|(i, _)| i).collect();
                 facts.tags = sites
@@ -167,6 +256,12 @@ impl Facts {
                 .iter()
                 .map(|(_, s, _)| s.capacity())
                 .sum::<usize>()
+            + self.tag_variants.capacity() * std::mem::size_of::<Arc<str>>()
+            + self
+                .tag_variants
+                .iter()
+                .map(|s| s.len() + 2 * std::mem::size_of::<usize>())
+                .sum::<usize>()
             + self.tags.capacity() * std::mem::size_of::<(String, TextOrigin)>()
             + self.tags.iter().map(|(s, _)| s.capacity()).sum::<usize>()
     }
@@ -179,6 +274,13 @@ impl Facts {
                 .entry(tag.to_lowercase())
                 .or_insert_with(|| tag.clone());
             let to = index.add(name, Kind::Tag);
+            if name != tag {
+                index
+                    .tag_variants
+                    .entry(to)
+                    .or_default()
+                    .insert(Arc::from(tag.as_str()));
+            }
             index.links.push(Reference {
                 site: Some(origin.clone()),
                 card: None,
@@ -189,6 +291,23 @@ impl Facts {
                 ambiguous: false,
             })
         }
+        for spelling in &self.tag_variants {
+            index
+                .tag_variants
+                .entry(from)
+                .or_default()
+                .insert(spelling.clone());
+            if let Some(name) = names.get(&spelling.to_lowercase())
+                && name != spelling.as_ref()
+                && let Some(&to) = index.ids.get(name)
+            {
+                index
+                    .tag_variants
+                    .entry(to)
+                    .or_default()
+                    .insert(spelling.clone());
+            }
+        }
     }
 }
 
@@ -198,7 +317,30 @@ impl Vault {
         previous: Option<&Snapshot>,
         cancel: impl Fn() -> bool + Sync,
     ) -> Result<(Index, Snapshot)> {
-        let watch = QueryWatch::capture(self, &cancel).ok_or(CANCELLED)?;
+        self.graph_snapshot_excluding(previous, &crate::Exclusions::default(), cancel)
+    }
+
+    /// Keep all file IDs for link resolution and watch positions. Only
+    /// included sources contribute links, tag spellings and missing nodes.
+    pub fn graph_snapshot_excluding(
+        &self,
+        previous: Option<&Snapshot>,
+        excluded: &crate::Exclusions,
+        cancel: impl Fn() -> bool + Sync,
+    ) -> Result<(Index, Snapshot)> {
+        self.graph_snapshot_after_writes(previous, excluded, &Default::default(), cancel)
+    }
+
+    /// Known writes override directory timestamps even when another view or
+    /// a running background job still holds the previous immutable snapshot.
+    pub fn graph_snapshot_after_writes(
+        &self,
+        previous: Option<&Snapshot>,
+        excluded: &crate::Exclusions,
+        written: &std::collections::BTreeSet<String>,
+        cancel: impl Fn() -> bool + Sync,
+    ) -> Result<(Index, Snapshot)> {
+        let watch = QueryWatch::capture_excluding(self, excluded, &cancel).ok_or(CANCELLED)?;
         let mut snapshot = Snapshot {
             root: self.root.clone(),
             documents: HashMap::new(),
@@ -206,6 +348,7 @@ impl Vault {
             bytes: 0,
             reads: 0,
             skipped: 0,
+            excluded_sources: 0,
             first_error: None,
             oldest: Instant::now(),
             reused: 0,
@@ -213,6 +356,8 @@ impl Vault {
         let index = self.build_index(
             previous.filter(|s| s.root == self.root),
             Some(&mut snapshot),
+            excluded,
+            written,
             cancel,
         )?;
         Ok((index, snapshot))
@@ -222,31 +367,51 @@ impl Vault {
         &self,
         previous: Option<&Snapshot>,
         mut next: Option<&mut Snapshot>,
+        excluded: &crate::Exclusions,
+        written: &std::collections::BTreeSet<String>,
         cancel: impl Fn() -> bool + Sync,
     ) -> Result<Index> {
         let mut index = self.path_index();
+        if !excluded.is_empty() {
+            index.scoped_to = Some(excluded.clone());
+        }
         let mut names = HashMap::new();
         let workers = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(6);
-        let mut paths = self.paths.iter().chain(&self.canvases).enumerate();
-        loop {
+        let mut paths = self
+            .paths
+            .iter()
+            .chain(&self.canvases)
+            .enumerate()
+            .peekable();
+        while paths.peek().is_some() {
             let mut batch = Vec::new();
             for (i, path) in paths.by_ref().take(8192) {
                 if cancel() {
                     return Err(CANCELLED.into());
+                }
+                if next
+                    .as_ref()
+                    .map_or_else(|| excluded.matches(path), |s| s.watch.excluded_at(i))
+                {
+                    if let Some(snapshot) = next.as_deref_mut() {
+                        snapshot.excluded_sources += 1;
+                    }
+                    continue;
                 }
                 let stamp = next.as_ref().and_then(|s| s.watch.stamp_at(i));
                 let cached = previous
                     .and_then(|s| s.documents.get(path))
                     .filter(|entry| {
                         Some(entry.stamp) == stamp
+                            && !written.contains(path)
                             && entry.parsed.elapsed() < crate::index::LIFETIME
                     });
                 batch.push((path, i >= self.paths.len(), stamp, cached))
             }
             if batch.is_empty() {
-                break;
+                continue;
             }
             type Input<'a> = (&'a String, bool, Option<Stamp>, Option<&'a Arc<Cached>>);
             let read = |items: &[Input<'_>]| -> Result<Vec<Result<Arc<Facts>>>> {

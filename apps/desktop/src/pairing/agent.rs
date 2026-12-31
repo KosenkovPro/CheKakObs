@@ -3,13 +3,17 @@ use crate::mcp_session::record_page;
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 
-const FILTERS: [&str; 6] = [
+const FILTERS: [&str; 10] = [
     "all",
     "conflicts",
     "attachments",
     "issues",
     "selected",
     "interrupted",
+    "recheck",
+    "manual",
+    "paused",
+    "moves",
 ];
 const CHUNK: usize = 16384;
 fn chunk(s: &str, page: usize) -> &str {
@@ -17,11 +21,22 @@ fn chunk(s: &str, page: usize) -> &str {
 }
 fn row_actions(r: &vault::pair::Row, review: bool) -> Vec<&'static str> {
     let mut ops = vec![];
+    if r.movement().is_some() {
+        ops.push("moveLinks");
+    }
     if r.merged().is_some() {
         ops.push("result")
     }
     if !review && r.issue().is_none() {
         ops.extend(["compare", "skip"]);
+        if r.movement().is_some() {
+            ops.push("stageMove");
+        }
+        if r.paused() {
+            ops.push("resumeRow");
+        } else if r.selected() {
+            ops.push("pauseRow");
+        }
         for (i, size) in r.sizes().iter().enumerate() {
             if r.available(i) {
                 ops.push(if size.is_some() {
@@ -39,13 +54,18 @@ fn row_actions(r: &vault::pair::Row, review: bool) -> Vec<&'static str> {
 }
 impl Panel {
     // Scan contents are immutable within a generation. Include choices outside the displayed page.
-    fn agent_token(&self) -> String {
+    fn agent_token(&self, query: &str, composing: bool, changes: u8, background: bool) -> String {
         use sha2::{Digest, Sha256};
         let mut state = Sha256::new();
         state.update(
             json!([
                 std::process::id(),
                 self.generation.0,
+                background,
+                self.monitor.is_some(),
+                changes,
+                query,
+                composing,
                 self.peer.as_ref().map(|p| p.to_string_lossy()),
                 self.busy,
                 self.choosing,
@@ -62,18 +82,29 @@ impl Panel {
                 self.detail.as_ref().map(|d| &d.0),
                 self.section,
                 self.result.is_some(),
+                self.move_links.is_some(),
                 self.merge.is_some(),
                 self.history.as_ref().map(|h| h.batches.len())
             ])
             .to_string(),
         );
-        if let Some(plan) = &self.plan {
+        // Minimized plans are frozen until restored with a new generation.
+        // Status polling should not hash every staged file in the vault.
+        if !background && let Some(plan) = &self.plan {
             for row in plan.rows() {
                 state.update([
                     row.source().map_or(2, |i| i as u8),
                     row.kept().is_some() as u8,
                     row.merged().is_some() as u8,
+                    row.manual() as u8,
+                    row.paused() as u8,
+                    row.staged_move() as u8,
+                    row.retained() as u8,
+                    row.needs_recheck() as u8,
                 ]);
+                if let Some(staged) = row.staged_token() {
+                    state.update(staged);
+                }
                 if let Some(copy) = row.kept() {
                     state.update(Sha256::digest(copy.as_bytes()))
                 }
@@ -87,8 +118,10 @@ impl Panel {
             .as_ref()
             .or_else(|| self.prepared.as_ref()?.as_ref().ok())
         {
+            state.update(m.layout());
+            state.update(m.revision().to_le_bytes());
             for i in 0..m.sections() {
-                state.update([m.chosen(i) as u8])
+                state.update([m.chosen(i) as u8, m.reviewed(i) as u8])
             }
         }
         use std::fmt::Write;
@@ -110,30 +143,167 @@ impl Desk {
         let p = self
             .pairing
             .as_ref()
+            .or_else(|| self.background_pair())
             .ok_or("Open pair via desktop_execute")?;
         let write = name == "desktop_pair_control";
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
         let limit = a["limit"].as_u64().unwrap_or(25) as usize;
-        let token = p.agent_token();
+        let raw = p.path_query(cx);
+        let query = PathQuery::new(&raw);
+        let composing = p
+            .path_input()
+            .is_some_and(|field| field.read(cx).is_composing())
+            || p.remote.as_ref().is_some_and(|r| r.composing(cx));
+        let changes = p.changes();
+        let background = self.pairing.is_none();
+        let token = p.agent_token(&raw, composing, changes, background);
         if (write || a.get("token").is_some() || offset > 0 || a.get("itemOffset").is_some())
             && a["token"] != token
         {
             return Err("Refresh desktop_pair before continuing");
         }
+        if write && composing {
+            return Err("Finish composing the search first");
+        }
+        if background && (write || offset > 0 || a.get("itemOffset").is_some()) {
+            return Err("Restore with desktop_execute pair and read desktop_pair again");
+        }
+        let mut actions = vec![];
+        let mut records = vec![];
+        let mut data = json!({"token":token,"busy":p.busy,"writing":p.writing,"message":p.message,"warning":p.log_warning,"attachments":p.attachments,"folder":p.peer.as_ref().and_then(|v|v.file_name()).and_then(|v|v.to_str())});
+        data["transport"] = json!("localFolders");
+        data["monitoring"] = json!(p.monitor.is_some() && !p.writing);
+        data["refreshRequired"] = json!(changes != 0 && !p.writing);
+        data["changedSides"] = json!({
+            "local":changes & 1 != 0, "peer":changes & 2 != 0, "uncertain":changes & 4 != 0,
+        });
+        if background {
+            data["mode"] = json!("background");
+            data["actions"] = json!([]);
+            data["restoreCommand"] = json!("pair");
+            return Ok(data);
+        }
         let plan = p.plan.as_ref();
         let rows = plan.map(|v| v.rows()).unwrap_or_default();
         let selected = rows.iter().filter(|r| r.selected()).count();
         let deletions = rows.iter().filter(|r| r.deleting()).count();
-        let mut actions = vec![];
-        let mut records = vec![];
-        let mut data = json!({"token":token,"busy":p.busy,"writing":p.writing,"message":p.message,"warning":p.log_warning,"attachments":p.attachments,"folder":p.peer.as_ref().and_then(|v|v.file_name()).and_then(|v|v.to_str())});
+        if p.can_minimize(cx) {
+            actions.push("minimize");
+        }
         let mut page = 0;
         let mut pages = 1;
         let mut target = None;
+        if p.path_input().is_some() {
+            data["query"] = json!(raw);
+            data["composing"] = json!(composing);
+            actions.push("search");
+        }
         if !p.writing && !(p.busy && p.history_page.is_some()) {
             actions.push("back")
         }
-        let mode = if p.busy {
+        let mode = if let Some(remote) = &p.remote {
+            data["transport"] = json!(if remote.hosted {
+                "hosted"
+            } else if remote.branch.is_some() {
+                "git"
+            } else if remote.is_s3() {
+                "s3"
+            } else {
+                "webdav"
+            });
+            if let Some(commit) = remote
+                .inventory
+                .as_ref()
+                .and_then(|i| i.git_commit.as_ref())
+            {
+                data["commit"] = json!(commit);
+            }
+            data["readOnly"] = json!(true);
+            data["marked"] = json!(remote.marked.len());
+            if p.busy || remote.inventory.is_some() {
+                data["contentEncrypted"] = json!(remote.key_id.is_some());
+            }
+            if p.writing {
+                if let Some(job) = &p.progress {
+                    let status = job.status();
+                    data["progress"] = json!({"done":status.done,"total":status.total,"path":status.path,"stopping":job.stopping()});
+                }
+                "transferring"
+            } else if let Some(t) = &remote.selected {
+                use vault::pair::webdav::Resolution;
+                if let [item] = t.as_slice() {
+                    data["path"] = json!(item.path);
+                    if item.resolution() == Some(Resolution::Restore)
+                        && let Some(file) = remote
+                            .inventory
+                            .as_ref()
+                            .and_then(|i| i.files.get(&item.path))
+                    {
+                        data["restoreDirection"] = json!(file.restore_direction());
+                        data["comparison"] = json!(file.comparison);
+                    }
+                }
+                data["operation"] = json!(match t.last().and_then(|r| r.resolution()) {
+                    Some(Resolution::Remove) if t.len() == 2 => "move",
+                    Some(Resolution::Remove) => "remove",
+                    Some(Resolution::Restore) => "restore",
+                    None => "transfer",
+                });
+                data["count"] = json!(t.len());
+                data["bytes"] = json!(t.iter().map(|item| item.bytes()).sum::<u64>());
+                if let [new, old] = t.as_slice()
+                    && old.resolution() == Some(Resolution::Remove)
+                {
+                    data["from"] = json!(old.path);
+                    data["to"] = json!(new.path);
+                    data["requiresPreview"] = json!(remote.move_report().is_none());
+                    if let Some(report) = remote.move_report() {
+                        page = p.page;
+                        pages = report.entries.len().div_ceil(LINK_ROWS).max(1);
+                        data["moveLinks"] = json!({"plannedMoves":report.planned_moves,
+                            "scanned":report.scanned,"skipped":report.skipped,"changes":report.changes,
+                            "warnings":report.warnings,"omitted":report.omitted,"shown":report.entries.len()});
+                        data["eligibleNotes"] = json!(
+                            remote
+                                .inventory
+                                .as_ref()
+                                .map(|inv| inv.link_edit_paths().len())
+                        );
+                        records.extend(
+                            report
+                                .entries
+                                .iter()
+                                .skip(page * LINK_ROWS)
+                                .take(LINK_ROWS)
+                                .map(|row| {
+                                    let mut value = json!(row);
+                                    let name = if row.moved_note { &new.path } else { &row.path };
+                                    value["eligible"] = json!(
+                                        remote
+                                            .inventory
+                                            .as_ref()
+                                            .is_some_and(|inv| inv.will_edit(name))
+                                    );
+                                    value
+                                }),
+                        );
+                    }
+                }
+                "confirmation"
+            } else if let Some(inv) = &remote.inventory {
+                page = p.offset / 60;
+                pages = inv.files.len().div_ceil(60).max(1);
+                data["inventory"] = json!({"compared":inv.compared,"deletedBoth":inv.deleted_both,"rows":inv.files.len(),"folders":inv.folders,"skipped":inv.skipped});
+                records.extend(inv.files.iter().skip(p.offset).take(60).map(|(path,file)| {
+                    json!({"path":path,"size":file.size,"localSize":file.local_size,"comparison":file.comparison,"pending":file.interrupted,"marked":remote.marked.contains(path),"preserveAs":file.preserve_as,"moveTo":inv.moves.get(path),"restoreDirection":file.restore_direction(),"canRestore":inv.resolve_missing(path,vault::pair::webdav::Resolution::Restore).is_some(),"canRemove":inv.resolve_missing(path,vault::pair::webdav::Resolution::Remove).is_some(),"manualTransfer":file.direction(),"strongValidator":file.etag.is_some()})
+                }));
+                "inventory"
+            } else if p.busy {
+                "scanning"
+            } else {
+                "connection"
+            }
+        } else if p.busy {
             if let Some(job) = &p.progress {
                 let s = job.status();
                 let phase = match s.phase {
@@ -157,48 +327,106 @@ impl Desk {
             }
         } else if let (Some(i), Some(h)) = (p.history_page, p.history.as_ref()) {
             page = i;
-            pages = h.batches.len().max(1);
-            if let Some(b) = h.batches.get(i) {
-                data["batch"] = json!({"time":b.time(),"outcome":b.outcome(),"planned":b.planned,"done":b.done,"bytes":b.bytes,"interrupted":b.interrupted_path});
+            let batches = query.batches(h);
+            pages = batches.len().max(1);
+            data["historyTotal"] = json!(h.batches.len());
+            data["historyShown"] = json!(batches.len());
+            if let Some(&(index, b)) = batches.get(i) {
+                let interrupted = b.interrupted_path.as_deref().filter(|s| query.matches(s));
+                data["batch"] = json!({"index":index,"time":b.time(),"outcome":b.outcome(),
+                    "planned":b.planned,"done":b.done,"bytes":b.bytes,"interrupted":interrupted,
+                    "recorded":b.entries.len()});
                 if !write {
                     records.extend(
                         b.entries
                             .iter()
                             .rev()
+                            .filter(|e| query.matches(&e.path))
                             .map(|e| json!({"path":e.path,"action":h.label(e)})),
                     )
                 }
-                actions.push(if p.clearing {
-                    "confirmClear"
-                } else {
-                    "clearHistory"
-                });
+                if query.empty() {
+                    actions.push(if p.clearing {
+                        "confirmClear"
+                    } else {
+                        "clearHistory"
+                    });
+                }
             }
             "history"
         } else if let Some((path, copies)) = &p.detail {
             data["path"] = json!(path);
             page = p.page;
-            if let Some(text) = &p.result {
+            if let Some(report) = &p.move_links {
+                pages = report.entries.len().div_ceil(LINK_ROWS).max(1);
+                let single = report.planned_moves == [0, 0];
+                if single {
+                    data["moveHint"] = json!(rows[p.index].movement());
+                } else {
+                    data.as_object_mut().unwrap().remove("path");
+                }
+                data["links"] = json!({
+                    "scanned":report.scanned, "skipped":report.skipped, "changes":report.changes,
+                    "warnings":report.warnings, "omitted":report.omitted, "shown":report.entries.len(),
+                    "singleMove":single, "plannedMoves":report.planned_moves, "automaticRewrites":false
+                });
+                records.extend(
+                    report
+                        .entries
+                        .iter()
+                        .skip(page * LINK_ROWS)
+                        .take(LINK_ROWS)
+                        .map(|row| json!(row)),
+                );
+                if single { "moveLinks" } else { "planLinks" }
+            } else if let Some(text) = &p.result {
                 pages = text.len().div_ceil(CHUNK).max(1);
                 records.push(json!({"text":chunk(text,page)}));
-                if p.merge.is_some() {
+                if let Some(m) = &p.merge {
+                    data["defaultLocal"] = json!(m.remaining());
                     actions.push("stage")
                 }
                 "result"
             } else if let Some(m) = &p.merge {
                 let lines = m.section_lines(p.section);
                 pages = lines.len().div_ceil(80).max(1);
-                data["merge"] =
-                    json!({"blocks":m.sections(),"section":p.section,"fromPeer":m.chosen_count()});
+                data["merge"] = json!({"blocks":m.sections(),"section":p.section,"fromPeer":m.chosen_count(),
+                        "remaining":m.remaining(),"reviewed":p.section.map(|i|m.reviewed(i)),
+                        "hasAncestor":m.has_ancestor(),"autoCount":m.auto_count(),
+                        "restored":m.restored(),"differsFromPlan":m.differs_from_plan()});
+                if m.auto_count() > 0 {
+                    actions.push("autoMerge");
+                }
+                if m.differs_from_plan() {
+                    actions.push("restorePlan");
+                }
                 if m.sections() > 0 {
-                    actions.extend(["section", "blockLocal", "blockPeer"])
+                    actions.extend(["section", "blockLocal", "blockPeer", "resetBlock"])
+                }
+                if m.remaining() > 0 {
+                    actions.extend(["nextPending", "remainingLocal", "remainingPeer"]);
+                }
+                if m.can_undo() {
+                    actions.push("undoChoice");
+                }
+                if m.can_redo() {
+                    actions.push("redoChoice");
                 }
                 if p.section.is_some() {
                     actions.push("allLines")
                 }
                 actions.push("preview");
                 if !write {
-                    records.extend(lines.iter().skip(page*80).take(80).map(|l|json!({"text":l.text,"local":l.right,"peer":l.left,"block":l.block,"fromPeer":l.block.map(|i|m.chosen(i))})))
+                    records.extend(lines.iter().skip(page * 80).take(80).map(|l| {
+                        json!({
+                            "text":l.text, "local":l.right, "peer":l.left, "block":l.block,
+                            "fromPeer":l.block.map(|i|m.chosen(i)),
+                            "suggestedPeer":l.block.and_then(|i|m.suggested_peer(i)),
+                            "reviewed":l.block.map(|i|m.reviewed(i)),
+                            "emptyLocal":l.block.map(|i|m.empty_side(i,false)),
+                            "emptyPeer":l.block.map(|i|m.empty_side(i,true))
+                        })
+                    }));
                 }
                 "merge"
             } else {
@@ -213,7 +441,10 @@ impl Desk {
                     records.push(json!({"side":i,"text":t.as_ref().map(|s|chunk(s,page))}))
                 }
                 match &p.prepared {
-                    Some(Ok(_)) => actions.push("merge"),
+                    Some(Ok(m)) => {
+                        data["restored"] = json!(m.restored());
+                        actions.push("merge");
+                    }
                     Some(Err(e)) => data["mergeError"] = json!(e),
                     None => {}
                 }
@@ -222,6 +453,12 @@ impl Desk {
         } else {
             if !p.review {
                 actions.extend(["chooseFolder", "attachments"]);
+                if p.peer.is_none() && !p.choosing {
+                    actions.extend(["webdav", "s3", "hosted"]);
+                    if cfg!(windows) {
+                        actions.push("git");
+                    }
+                }
                 if p.peer.is_some() {
                     actions.push("refresh")
                 }
@@ -230,29 +467,53 @@ impl Desk {
                 }
             }
             if let Some(plan) = plan {
-                let visible = p.visible_rows(plan);
+                let visible = p.visible_rows(plan, &query);
                 pages = visible.len().div_ceil(60).max(1);
                 page = (p.offset / 60).min(pages - 1);
-                if plan.can_apply() {
+                let matching_selected = visible.iter().filter(|(_, r)| r.selected()).count();
+                let matching_paused = visible.iter().filter(|(_, r)| r.paused()).count();
+                if plan.has_planned_moves() {
+                    actions.push("planLinks");
+                }
+                if p.review && changes != 0 {
+                    actions.push("refresh");
+                }
+                if plan.can_apply() && changes == 0 {
                     actions.push(if p.review { "apply" } else { "review" })
                 }
                 if !p.review {
                     actions.push("filter");
-                    if rows
-                        .iter()
-                        .any(|r| r.resume_from().is_some() && !r.selected())
-                    {
+                    if matching_selected > 0 {
+                        actions.push("pauseMatches");
+                    }
+                    if matching_paused > 0 {
+                        actions.push("resumeMatches");
+                    }
+                    if rows.iter().any(|r| r.retry_candidate()) {
                         actions.push("retries")
                     }
+                    if visible.iter().any(|(_, r)| r.retry_candidate()) {
+                        actions.push("retryMatches")
+                    }
                 }
-                data["plan"] = json!({"selected":selected,"deletions":deletions,"total":rows.len(),"shown":visible.len(),"filter":if p.review{"selected"}else{FILTERS[p.filter]},"equal":plan.equal(),"excluded":plan.excluded(),"excludedFolders":plan.excluded_folders(),"reconciled":plan.reconciled(),"deferred":plan.deferred(),"transferBytes":rows.iter().map(|r|r.transfer_bytes()).sum::<u64>()});
+                data["plan"] = json!({"retries":rows.iter().filter(|r|r.retry_candidate()).count(),
+                    "moveCandidates":rows.iter().filter(|r|r.movement().is_some()).count()/2,
+                    "moveBlocked":plan.move_blocked(),
+                    "matchingRetries":visible.iter().filter(|(_,r)|r.retry_candidate()).count(),
+                    "paused":rows.iter().filter(|r| r.paused()).count(),
+                    "matchingSelected":matching_selected,"matchingPaused":matching_paused,
+                    "matchingPausedDeletions":visible.iter().filter(|(_,r)| r.paused() && r.would_delete()).count(),
+                    "hiddenDeletions":deletions - visible.iter().filter(|(_,r)| r.deleting()).count(),
+                    "hiddenSelected":selected - matching_selected,"retained":rows.iter().filter(|r|r.retained()).count(),
+                    "recheck":rows.iter().filter(|r|r.needs_recheck()).count(),"absentChoices":p.absent_choices,"selected":selected,"deletions":deletions,"attachmentDeletions":rows.iter().filter(|r|r.attachment() && r.deleting()).count(),"total":rows.len(),"shown":visible.len(),"filter":if p.review{"selected"}else{FILTERS[p.filter]},"equal":plan.equal(),"excluded":plan.excluded(),"excludedFolders":plan.excluded_folders(),"excludedFiles":plan.excluded_files(),"disabledMedia":plan.disabled_media(),"reconciled":plan.reconciled(),"deferred":plan.deferred(),"transferBytes":rows.iter().map(|r|r.transfer_bytes()).sum::<u64>()});
                 for &(i, r) in visible.iter().skip(page * 60).take(60) {
                     if write {
                         if a["path"] == r.path() {
                             target = Some(i)
                         }
                     } else {
-                        records.push(json!({"path":r.path(),"attachment":r.attachment(),"sizes":r.sizes(),"conflict":r.conflict(),"issue":r.issue(),"interrupted":r.interrupted(),"resumeFrom":r.resume_from(),"selected":r.selected(),"source":r.source(),"deleting":r.deleting(),"kept":r.kept(),"merged":r.merged().is_some(),"action":r.action(),"actions":row_actions(r,p.review)}))
+                        records.push(json!({"path":r.path(),"manual":r.manual(),"retained":r.retained(),
+                            "recheck":r.needs_recheck(),"attachment":r.attachment(),"sizes":r.sizes(),"conflict":r.conflict(),"issue":r.issue(),"interrupted":r.interrupted(),"resumeFrom":r.resume_from(),"retryCandidate":r.retry_candidate(),"selected":r.selected(),"moveHint":r.movement(),"stagedMove":r.staged_move(),"paused":r.paused(),"pausedDeletion":r.paused() && r.would_delete(),"source":r.source(),"deleting":r.deleting(),"kept":r.kept(),"merged":r.merged().is_some(),"stagedMerge":r.staged_counts().map(|(blocks,remaining)|json!({"blocks":blocks,"remaining":remaining})),"action":r.action(),"actions":row_actions(r,p.review)}))
                     }
                 }
             }
@@ -284,9 +545,10 @@ impl Desk {
         }
         let required: &[&str] = match op {
             "apply" => &["selected", "deletions"],
-            "section" | "blockLocal" | "blockPeer" => &["block"],
+            "section" | "blockLocal" | "blockPeer" | "resetBlock" => &["block"],
             "attachments" => &["enabled"],
             "filter" => &["filter"],
+            "search" => &["query"],
             _ if row.is_some() => &["path"],
             _ => &[],
         };
@@ -294,6 +556,7 @@ impl Desk {
             "path",
             "enabled",
             "filter",
+            "query",
             "selected",
             "deletions",
             "block",
@@ -304,8 +567,25 @@ impl Desk {
         }
         let p = self.pairing.as_mut().unwrap();
         match op {
+            "minimize" => self.minimize_pair(w, cx),
             "back" => self.close_pair(w, cx),
             "stop" => p.progress.as_ref().unwrap().stop(),
+            "search" => {
+                let value = a["query"]
+                    .as_str()
+                    .filter(|s| s.chars().count() <= 512 && !s.chars().any(char::is_control))
+                    .ok_or("Supply a single-line query up to 512 characters")?;
+                let field = p.path_input().ok_or("Search unavailable")?;
+                field.update(cx, |f, cx| f.set_value(value.to_owned(), w, cx));
+                p.offset = 0;
+                if p.history_page.is_some() {
+                    p.history_page = Some(0);
+                }
+            }
+            "webdav" => self.open_webdav(w, cx),
+            "git" => self.open_git(w, cx),
+            "s3" => self.open_s3(w, cx),
+            "hosted" => self.open_hosted(w, cx),
             "chooseFolder" => self.prompt_pair(cx),
             "refresh" | "attachments" => {
                 if op == "attachments" {
@@ -326,22 +606,26 @@ impl Desk {
                     .ok_or("Invalid filter")?;
                 p.offset = 0;
             }
-            "retries" => {
-                let added = p.plan.as_mut().unwrap().select_retries();
-                p.filter = 5;
-                p.offset = 0;
-                p.message = format!("Добавлено повторов · {added}");
+            "pauseMatches" | "resumeMatches" => p.pause_matches(op == "pauseMatches", cx),
+            "pauseRow" | "resumeRow" => {
+                self.pick_pair(row.unwrap(), Pick::Pause(op == "pauseRow"), cx)
             }
+            "retries" | "retryMatches" => p.add_retries(op == "retryMatches", cx),
             "previousPage" | "nextPage" => {
                 let next = if op == "nextPage" { page + 1 } else { page - 1 };
                 if p.history_page.is_some() {
                     p.history_page = Some(next)
-                } else if p.detail.is_some() {
+                } else if p.detail.is_some()
+                    || p.remote.as_ref().and_then(|r| r.move_report()).is_some()
+                {
                     p.page = next
                 } else {
                     p.offset = next * 60
                 }
             }
+            "moveLinks" => self.inspect_pair_move(row, cx),
+            "planLinks" => self.inspect_pair_move(None, cx),
+            "stageMove" => self.pick_pair(row.unwrap(), Pick::Move, cx),
             "compare" => self.compare_pair(row.unwrap(), cx),
             "skip" | "local" | "peer" | "deleteLocal" | "deletePeer" | "both" => {
                 let pick = match op {
@@ -371,7 +655,11 @@ impl Desk {
                     .section_start(p.section.take().unwrap())
                     / 80;
             }
-            "section" | "blockLocal" | "blockPeer" => {
+            "autoMerge" | "nextPending" | "remainingLocal" | "remainingPeer" | "undoChoice"
+            | "redoChoice" | "restorePlan" => {
+                p.merge_action(op);
+            }
+            "section" | "blockLocal" | "blockPeer" | "resetBlock" => {
                 let m = p.merge.as_mut().unwrap();
                 let block = a["block"].as_u64().ok_or("Expected block")? as usize;
                 if block >= m.sections() {
@@ -380,14 +668,17 @@ impl Desk {
                 if op == "section" {
                     p.section = Some(block);
                     p.page = 0
-                } else if m.chosen(block) != (op == "blockPeer") {
-                    m.toggle(block)
+                } else {
+                    m.choose(block, (op != "resetBlock").then_some(op == "blockPeer"));
                 }
                 p.message.clear();
             }
             "preview" => p.preview(),
             "stage" => p.stage(),
             "review" | "apply" => {
+                if p.changes() != 0 {
+                    return Err("Folders changed. Refresh the pair before continuing");
+                }
                 if op == "apply" && (a["selected"] != selected || a["deletions"] != deletions) {
                     return Err("Check all reviewed counts before applying");
                 }

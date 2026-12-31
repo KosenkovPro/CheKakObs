@@ -28,7 +28,7 @@ impl Panel {
 
 enum Loaded {
     List(Vec<BaseSnapshot>, Vec<String>),
-    Restore(RenamePlan, String),
+    Restore(Box<RenamePlan>, String),
 }
 
 impl Desk {
@@ -74,7 +74,7 @@ impl Desk {
                         .link_check()
                         .ok_or(lang.text("Нет плана проверки ссылок", "Missing link review plan"))?
                         .scan(&v, || cancel.strong_count() == 0)?;
-                    Ok(Loaded::Restore(plan, report.summary_in(lang)))
+                    Ok(Loaded::Restore(Box::new(plan), report.summary_in(lang)))
                 })
             } else {
                 v.base_history(&path, &rev, || cancel.strong_count() == 0)
@@ -109,7 +109,7 @@ impl Desk {
                             h.impact = Some(impact);
                         }
                         edit.submitted = Some(edit.signature(cx));
-                        edit.plan = Some(plan);
+                        edit.plan = Some(*plan);
                     }
                     Err(e) => edit.error = Some(e),
                 }
@@ -130,14 +130,17 @@ impl Desk {
     ) -> Div {
         let lang = self.appearance.language;
         let button = |step| self.rename_button(view, step, cx);
-        area = area.child(
-            div()
-                .truncate()
-                .child(format!("{} · {}", lang.text("История базы", "Base history"), view.path)),
-        );
+        area = area.child(div().truncate().child(format!(
+            "{} · {}",
+            lang.text("История базы", "Base history"),
+            view.path
+        )));
         let mut actions = div().flex().flex_wrap().gap_1().child(button(Step::Cancel));
         if view.external.is_some() {
-            area = area.child(lang.text("База изменилась. Перечитайте файл.", "The base changed. Reload the file."));
+            area = area.child(lang.text(
+                "База изменилась. Перечитайте файл.",
+                "The base changed. Reload the file.",
+            ));
         }
         if let Some(error) = &edit.error {
             area = area.child(error.clone());
@@ -147,7 +150,10 @@ impl Desk {
                 .child(if panel.entries.is_empty() {
                     lang.text("Чтение истории…", "Loading history…")
                 } else {
-                    lang.text("Проверка снимка и ссылок в заметках и на холстах…", "Checking the snapshot and links in notes and canvases…")
+                    lang.text(
+                        "Проверка снимка и ссылок в заметках и на холстах…",
+                        "Checking the snapshot and links in notes and canvases…",
+                    )
                 })
                 .child(actions);
         }
@@ -165,13 +171,20 @@ impl Desk {
             }
             if !plan.fields().is_empty() {
                 source = source.child(div().text_color(self.accent()).child(format!(
-                    "{} · {}", lang.text("Дополнительные поля", "Extra fields"),
+                    "{} · {}",
+                    lang.text("Дополнительные поля", "Extra fields"),
                     plan.fields().join(", ")
                 )));
             }
             for (label, text) in [
-                (lang.text("Сейчас", "Current"), plan.restored_source().unwrap_or_default()),
-                (lang.text("После восстановления", "After restore"), plan.preview()),
+                (
+                    lang.text("Сейчас", "Current"),
+                    plan.restored_source().unwrap_or_default(),
+                ),
+                (
+                    lang.text("После восстановления", "After restore"),
+                    plan.preview(),
+                ),
             ] {
                 source = source
                     .child(div().py_2().text_color(self.accent()).child(label))
@@ -194,7 +207,8 @@ impl Desk {
             area = area
                 .child(Input::new(&edit.input))
                 .child(format!(
-                    "{} · {} {} {}", lang.text("Версий", "Versions"),
+                    "{} · {} {} {}",
+                    lang.text("Версий", "Versions"),
                     panel.visible.len(),
                     lang.text("из", "of"),
                     panel.entries.len()

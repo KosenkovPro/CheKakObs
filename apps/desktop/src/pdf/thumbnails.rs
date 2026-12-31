@@ -5,13 +5,15 @@ pub(super) struct Sidebar {
     pub(super) count: u32,
     pub(super) outline: Option<outline::Outline>,
     pub(super) current: u32,
-    visible: Range<usize>,
-    scroll: UniformListScrollHandle,
+    pub(super) restore: std::cell::Cell<Option<vault::PdfListPosition>>,
+    pub(super) row_height: std::cell::Cell<f32>,
+    pub(super) visible: Range<usize>,
+    pub(super) scroll: UniformListScrollHandle,
 }
 
 // Unlike the row renderer, a decoration receives only the true viewport,
 // never the extra row GPUI builds to determine the item height.
-struct Viewport(WeakEntity<Desk>);
+struct Viewport(WeakEntity<Desk>, usize);
 impl UniformListDecoration for Viewport {
     fn compute(
         &self,
@@ -24,7 +26,8 @@ impl UniformListDecoration for Viewport {
         cx: &mut App,
     ) -> AnyElement {
         let _ = self.0.update(cx, |s, cx| {
-            if let Some(side) = &mut s.pdf.sidebar
+            if s.pdf.sidebar_epoch == self.1
+                && let Some(side) = &mut s.pdf.sidebar
                 && side.visible != range
             {
                 side.visible = range;
@@ -35,6 +38,12 @@ impl UniformListDecoration for Viewport {
     }
 }
 impl Pdf {
+    pub(super) fn renew_sidebar(&mut self) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        self.sidebar_epoch = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn thumbnail_keys(&mut self, keys: &mut Vec<Key>) {
         let Some(t) = &self.active else { return };
         let count = self.get(t).map(|p| p.count);
@@ -47,6 +56,15 @@ impl Pdf {
         if let Some(o) = &mut side.outline {
             o.follow(t.page);
             return;
+        }
+        if let Some(pos) = side.restore.get()
+            && side.count > 0
+        {
+            if pos.page == t.page && pos.row < side.count {
+                side.current = t.page;
+            } else {
+                side.restore.set(None);
+            }
         }
         if t.page <= side.count && side.current != t.page {
             side.current = t.page;
@@ -80,8 +98,14 @@ impl Desk {
             if page != t.page && self.pdf.region.is_some() {
                 self.pdf.region = Some(Default::default());
             }
+            let changed = t.page != page;
             t.page = page;
-            self.pdf.digits.clear();
+            if changed {
+                self.pdf.reset_marks();
+            }
+            self.pdf.arrival.set(None);
+            self.pdf.width_anchor.set(None);
+            self.pdf.entry = None;
             self.pdf.message.clear();
             self.pdf.scroll.set_offset(Default::default());
             self.view_focus.focus(w, cx);
@@ -108,26 +132,55 @@ impl Desk {
     }
 
     pub(crate) fn pdf_page_link(&self, path: &str, page: u32) -> vault::Result<String> {
-        let tab = self.tabs.get(self.active).ok_or("Откройте заметку")?;
-        self.v.new_link(
-            &tab.n.path,
-            path,
-            &format!("#page={page}"),
-            None,
-            self.workspace.links,
-        )
+        self.pdf_fragment_link(path, &format!("#page={page}"))
     }
+
+    pub(super) fn pdf_fragment_link(&self, path: &str, fragment: &str) -> vault::Result<String> {
+        let format = self.workspace.links;
+        if let Some(tab) = self.tabs.get(self.active) {
+            self.v.new_link(&tab.n.path, path, fragment, None, format)
+        } else {
+            self.v
+                .clipboard_pdf_fragment(path, fragment, format.markdown)
+        }
+    }
+
     pub(super) fn toggle_pdf_sidebar(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.pdf.sidebar.take().is_none() {
+        self.change_pdf_sidebar(None, w, cx)
+    }
+
+    pub(super) fn change_pdf_sidebar(
+        &mut self,
+        preferred_outline: Option<bool>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pdf.renew_sidebar();
+        if self.pdf.sidebar.is_some() {
+            self.pdf.remember_sidebar();
+            self.pdf.sidebar = None;
+        } else {
             let Some(t) = &self.pdf.active else { return };
             let count = self.pdf.get(t).map_or(0, |p| p.count);
-            self.pdf.sidebar = Some(Sidebar {
+            let page = t.page;
+            let stamp = self.v.pdf_stamp(&t.path);
+            self.pdf.check_sidebar_version(stamp);
+            let mut side = Sidebar {
+                restore: Default::default(),
+                row_height: Default::default(),
                 count,
                 current: 0,
                 outline: None,
                 visible: 0..0,
                 scroll: UniformListScrollHandle::new(),
-            })
+            };
+            side.prepare_thumbnails(page, self.pdf.sidebar_memory.as_ref());
+            self.pdf.sidebar = Some(side);
+            if preferred_outline
+                .unwrap_or_else(|| self.pdf.sidebar_memory.as_ref().is_some_and(|s| s.outline))
+            {
+                self.switch_outline(w, cx);
+            }
         }
         self.view_focus.focus(w, cx);
         cx.notify()
@@ -138,7 +191,14 @@ impl Desk {
         compact: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let hover = self.chrome_hover();
+        let selected = self.panel_active();
+        let lang = self.appearance.language;
         let width = if compact { 100. } else { 142. };
+        if let Some(t) = &self.pdf.active {
+            side.measure_thumbnails(width + 26., t.page);
+        }
+        let epoch = self.pdf.sidebar_epoch;
         let rows = uniform_list(
             "pdf-previews",
             side.count as usize,
@@ -162,14 +222,16 @@ impl Desk {
                             .p_2()
                             .gap_1()
                             .cursor_pointer()
-                            .when(active, |d| d.bg(rgb(0x51436f)))
-                            .hover(|d| d.bg(rgb(0x47424f)));
+                            .when(active, |d| d.bg(selected))
+                            .hover(move |d| d.bg(hover));
                         let image = match s.pdf.cache.get(&key).map(|p| &p.result) {
                             Some(Ok(p)) => img(p.image.clone())
                                 .object_fit(ObjectFit::Contain)
                                 .size_full()
                                 .into_any_element(),
-                            Some(Err(_)) => div().child("Ошибка").into_any_element(),
+                            Some(Err(_)) => {
+                                div().child(lang.text("Ошибка", "Error")).into_any_element()
+                            }
                             None => div().child("…").into_any_element(),
                         };
                         #[cfg(all(test, windows))]
@@ -199,15 +261,19 @@ impl Desk {
                                     .child(image),
                             )
                             .child(div().text_xs().child(page.to_string()));
-                        tile.on_click(cx.listener(move |s, _, w, cx| s.goto_pdf_page(page, w, cx)))
-                            .context_menu(move |menu, _, _| {
-                                menu.item(Self::pdf_link_item(owner.clone(), path.clone(), page))
-                            })
+                        tile.on_click(cx.listener(move |s, _, w, cx| {
+                            if s.pdf.sidebar_epoch == epoch {
+                                s.goto_pdf_page(page, w, cx);
+                            }
+                        }))
+                        .context_menu(move |menu, _, _| {
+                            menu.item(Self::pdf_link_item(owner.clone(), path.clone(), page))
+                        })
                     })
                     .collect()
             }),
         )
-        .with_decoration(Viewport(cx.weak_entity()))
+        .with_decoration(Viewport(cx.weak_entity(), epoch))
         .track_scroll(&side.scroll)
         .size_full();
         let outline = side.outline.is_some();
@@ -220,11 +286,11 @@ impl Desk {
             .py_2()
             .text_xs()
             .cursor_pointer()
-            .hover(|d| d.bg(rgb(0x47424f)))
+            .hover(move |d| d.bg(hover))
             .child(if outline {
-                "▥  Миниатюры"
+                lang.text("▥  Миниатюры", "▥  Thumbnails")
             } else {
-                "☰  Оглавление"
+                lang.text("☰  Оглавление", "☰  Outline")
             })
             .on_click(cx.listener(|s, _, w, cx| s.switch_outline(w, cx)));
         #[cfg(all(test, windows))]
@@ -251,9 +317,18 @@ impl Desk {
                 width
             }))
             .h_full()
-            .bg(rgb(0x1e1e21))
+            .bg(self.panel())
+            .text_color(self.normal_text())
+            .border_r_1()
+            .border_color(self.chrome_line())
             .overflow_hidden()
             .child(toggle)
+            .when_some(
+                side.outline
+                    .as_ref()
+                    .filter(|o| o.entries.iter().any(|e| e.depth > 0)),
+                |d, o| d.child(self.outline_toolbar(o, cx)),
+            )
             .child(div().flex_1().min_h_0().w_full().child(content))
     }
 }

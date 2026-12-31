@@ -38,18 +38,21 @@ struct SearchText<'a> {
     boundaries: Vec<(usize, usize)>,
 }
 impl<'a> SearchText<'a> {
-    fn new(source: &'a str, diacritics: bool) -> Self {
+    fn new(source: &'a str, diacritics: bool, cancelled: &impl Fn() -> bool) -> Option<Self> {
         use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
         use unicode_segmentation::UnicodeSegmentation;
         if source.is_ascii() {
-            return Self {
+            return Some(Self {
                 value: source.into(),
                 boundaries: vec![],
-            };
+            });
         }
         let mut value = String::with_capacity(source.len());
         let mut boundaries = vec![];
-        for (start, cluster) in source.grapheme_indices(true) {
+        for (i, (start, cluster)) in source.grapheme_indices(true).enumerate() {
+            if i % 1024 == 0 && cancelled() {
+                return None;
+            }
             let before = value.len();
             if cluster.is_ascii() {
                 value.push_str(cluster)
@@ -63,10 +66,10 @@ impl<'a> SearchText<'a> {
             }
         }
         boundaries.push((value.len(), source.len()));
-        Self {
+        Some(Self {
             value: value.into(),
             boundaries,
-        }
+        })
     }
     fn original(&self, range: Range<usize>) -> Option<Range<usize>> {
         if self.boundaries.is_empty() {
@@ -83,17 +86,32 @@ impl<'a> SearchText<'a> {
 }
 impl PdfSearch {
     pub fn matches(self, pages: &[PdfText], query: &str) -> Vec<PdfHit> {
-        if query.len() > 4096 {
-            return vec![];
+        self.matches_until(pages, query, || false)
+            .unwrap_or_default()
+    }
+
+    /// Cancellation discards all partial hits. A completed search with no
+    /// matches is distinct from a request superseded by a new query.
+    pub fn matches_until(
+        self,
+        pages: &[PdfText],
+        query: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Vec<PdfHit>> {
+        if cancelled() {
+            return None;
         }
-        let mut pattern = SearchText::new(query, self.diacritics)
+        if query.len() > 4096 {
+            return Some(vec![]);
+        }
+        let mut pattern = SearchText::new(query, self.diacritics, &cancelled)?
             .value
             .split_whitespace()
             .map(regex::escape)
             .collect::<Vec<_>>()
             .join(r"\s+");
         if pattern.is_empty() {
-            return vec![];
+            return Some(vec![]);
         }
         if self.whole_words {
             pattern = format!(r"\b{{start-half}}{pattern}\b{{end-half}}")
@@ -102,26 +120,50 @@ impl PdfSearch {
             .case_insensitive(!self.case_sensitive)
             .build()
         else {
-            return vec![];
+            return Some(vec![]);
         };
         let mut hits = vec![];
         for (i, p) in pages.iter().enumerate() {
-            let text = SearchText::new(&p.text, self.diacritics);
-            for m in re.find_iter(&text.value) {
+            if cancelled() {
+                return None;
+            }
+            let text = SearchText::new(&p.text, self.diacritics, &cancelled)?;
+            for (index, m) in re.find_iter(&text.value).enumerate() {
+                if index % 256 == 0 && cancelled() {
+                    return None;
+                }
                 if let Some(range) = text.original(m.range()) {
                     hits.push(PdfHit {
                         page: i as u32 + 1,
                         range,
                     });
                     if hits.len() >= 10000 {
-                        return hits;
+                        return (!cancelled()).then_some(hits);
                     }
                 }
             }
         }
-        hits
+        (!cancelled()).then_some(hits)
     }
 }
+#[test]
+fn superseded_pdf_search_discards_partial_hits() {
+    let calls = std::cell::Cell::new(0);
+    let pages = [PdfText {
+        text: "word ".repeat(600),
+        ..Default::default()
+    }];
+    let result = PdfSearch::default().matches_until(&pages, "word", || {
+        calls.set(calls.get() + 1);
+        calls.get() == 4
+    });
+    assert!(result.is_none());
+    assert_eq!(
+        PdfSearch::default().matches_until(&pages, "absent", || false),
+        Some(vec![])
+    );
+}
+
 pub fn pdf_matches(pages: &[PdfText], query: &str) -> Vec<PdfHit> {
     PdfSearch::default().matches(pages, query)
 }

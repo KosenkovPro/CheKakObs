@@ -1,4 +1,4 @@
-//! Self-contained offline editions. No web service, scripts or source file writes.
+//! Self-contained HTML editions for local export or explicit network publication.
 use super::*;
 use base64::prelude::*;
 use pulldown_cmark::{Event, Options, Parser, Tag, html};
@@ -7,10 +7,28 @@ use std::collections::BTreeMap;
 
 type Paths = BTreeSet<String>;
 
+pub fn site_url(input: &str) -> Result<String> {
+    let mut url = crate::pair::webdav::checked_url(input.trim())?;
+    if !matches!(url.path(), "/" | "/index.html") {
+        return Err("Укажите адрес сервера CheKak Publish без пути или с /index.html".into());
+    }
+    url.set_path("/index.html");
+    Ok(url.to_string())
+}
+
+pub const PDF_LIMIT: usize = 64 << 20;
 pub const EDITION_LIMIT: usize = 32 << 20;
 pub const EDITION_PREFIX: &str = r#"<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">"#;
-#[derive(Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct SavedOutput {
+    blake3: String,
+    verified_upload: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<SavedOutput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     strict_line_breaks: Option<bool>,
     #[serde(default)]
@@ -25,6 +43,7 @@ pub struct Site {
     pub home: Option<String>,
     pub hide_backlinks: bool,
     pub hide_outline: bool,
+    pub hide_tags: bool,
 }
 impl Site {
     pub fn label(&self) -> &str {
@@ -128,10 +147,43 @@ pub struct Edition {
     pub changed: usize,
     pub changes: String,
     pub hidden: usize,
+    pub tag_count: usize,
+    pub html_changed: Option<bool>,
+    pub previous_output: Option<&'static str>,
 }
 impl Edition {
+    pub fn html_digest(&self) -> Option<&str> {
+        self.manifest.output.as_ref().map(|o| o.blake3.as_str())
+    }
+    pub fn comparison_label(&self, lang: crate::UiLanguage) -> &'static str {
+        match (self.previous_output, self.html_changed) {
+            (Some("upload"), Some(true)) => lang.text(
+                "HTML отличается от последней подтверждённой отправки",
+                "HTML differs from the last verified upload",
+            ),
+            (Some("upload"), Some(false)) => lang.text(
+                "HTML совпадает с последней подтверждённой отправкой",
+                "HTML matches the last verified upload",
+            ),
+            (Some("local"), Some(true)) => lang.text(
+                "HTML отличается от последнего локального экспорта",
+                "HTML differs from the last local export",
+            ),
+            (Some("local"), Some(false)) => lang.text(
+                "HTML совпадает с последним локальным экспортом",
+                "HTML matches the last local export",
+            ),
+            _ => lang.text(
+                "Нет предыдущей версии для сравнения HTML",
+                "No previous version for HTML comparison",
+            ),
+        }
+    }
     pub fn strict_line_breaks(&self) -> bool {
         self.manifest.strict_line_breaks.unwrap_or(true)
+    }
+    pub fn sources(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.manifest.revisions.keys().map(String::as_str)
     }
     pub fn html(&self) -> &str {
         &self.html
@@ -163,17 +215,30 @@ fn page_content(text: &str, standalone: bool) -> Result<(bool, String)> {
     if body.trim_start().starts_with("---") && body == text {
         return Err("Проверьте YAML".into());
     }
-    let mut visible = String::new();
-    let mut comment = false;
-    for chunk in body.split("%%") {
-        if !comment {
-            visible.push_str(chunk)
+    if !body.contains("%%") {
+        return Ok((auto, body.to_owned()));
+    }
+    // Scan the full source just like the editor. Masking the stripped body
+    // could mistake a second horizontal rule for another YAML header.
+    let masked = references::mask_code(text);
+    let base = text.len() - body.len();
+    let mut markers = crate::delimiters::comment_markers(&masked, base);
+    let mut visible = String::with_capacity(body.len());
+    let mut cursor = base;
+    while let Some(open) = markers.next() {
+        let close = markers.next().ok_or("Незакрытый комментарий")? + 2;
+        visible.push_str(&text[cursor..open]);
+        // Don't concatenate two lines, tag names or halves of a destination.
+        // Keep only line boundaries, not private text or its byte length.
+        let lines = text[open..close].bytes().filter(|&b| b == b'\n').count();
+        if lines == 0 {
+            visible.push(' ');
+        } else {
+            visible.extend(std::iter::repeat_n('\n', lines));
         }
-        comment = !comment;
+        cursor = close;
     }
-    if !comment {
-        return Err("Незакрытый комментарий".into());
-    }
+    visible.push_str(&text[cursor..]);
     Ok((auto, visible))
 }
 fn parser(body: &str) -> Parser<'_> {
@@ -250,6 +315,72 @@ impl ArticleOutline {
         html.push_str("</ul></details>");
     }
 }
+// Index only literal hashtags in visible text events, never link targets,
+// Markdown metadata or code. IDs follow the final order, including the home page.
+#[derive(Default)]
+struct TagIndex {
+    groups: BTreeMap<String, (String, Vec<usize>)>,
+    minimum_bytes: usize,
+}
+
+impl TagIndex {
+    fn add(&mut self, tag: &str, page: usize) -> Result<()> {
+        for end in tag
+            .match_indices('/')
+            .map(|(i, _)| i)
+            .chain(std::iter::once(tag.len()))
+        {
+            let name = &tag[..end];
+            let (_, pages) = self.groups.entry(name.to_lowercase()).or_insert_with(|| {
+                self.minimum_bytes += name.len() + 40;
+                (name.to_owned(), Vec::new())
+            });
+            if pages.last() != Some(&page) {
+                pages.push(page);
+                self.minimum_bytes += 18;
+            }
+            if self.minimum_bytes > EDITION_LIMIT {
+                return Err(
+                    "Указатель тегов слишком велик. Отключите его в настройках сайта".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn insert(self, html: &mut String, position: usize, ordered: &[&String]) -> Result<()> {
+        if self.groups.is_empty() {
+            return Ok(());
+        }
+        let mut menu = format!(
+            r#"<details class="tag-index"><summary>Теги · {}</summary>"#,
+            self.groups.len()
+        );
+        for (_, (name, pages)) in self.groups {
+            menu.push_str(&format!(
+                "<details><summary>#{}</summary><ul>",
+                esc(&format!("{name} · {}", pages.len()))
+            ));
+            for page in pages {
+                menu.push_str(&format!(
+                    r##"<li><a href="#p{page}">{}</a></li>"##,
+                    esc(title(ordered[page]))
+                ));
+                if html.len() + menu.len() > EDITION_LIMIT {
+                    return Err(
+                        "Размер сайта превышает 32 МиБ. Попробуйте отключить указатель тегов"
+                            .into(),
+                    );
+                }
+            }
+            menu.push_str("</ul></details>");
+        }
+        menu.push_str("</details>");
+        html.insert_str(position, &menu);
+        Ok(())
+    }
+}
+
 fn title(p: &str) -> &str {
     p.rsplit('/').next().unwrap_or(p).trim_end_matches(".md")
 }
@@ -423,15 +554,16 @@ impl Plan {
             .and_then(|(folder, include)| (!include).then_some(folder))
     }
     pub fn exceptions(&self) -> impl Iterator<Item = (&str, bool, bool)> {
-        self.pages.iter().filter_map(|(path, page)| {
-            (page.auto && self.rule(path) == Some(false)).then(|| {
+        self.pages
+            .iter()
+            .filter(|(path, page)| page.auto && self.rule(path) == Some(false))
+            .map(|(path, _)| {
                 (
                     path.as_str(),
                     self.selected.contains(path),
                     self.approved.contains(path),
                 )
             })
-        })
     }
     pub fn approve_exception(&mut self, path: &str) {
         if self.selected.contains(path) && self.exception_folder(path).is_some() {
@@ -475,13 +607,19 @@ impl Plan {
             .extend(keep.into_iter().filter(|p| !p.starts_with(&prefix)));
     }
     pub fn folders(&self) -> impl Iterator<Item = (&str, &'static str)> {
-        self.folders.iter().map(|p| {
+        self.folders_in(crate::UiLanguage::Ru)
+    }
+    pub fn folders_in(
+        &self,
+        lang: crate::UiLanguage,
+    ) -> impl Iterator<Item = (&str, &'static str)> {
+        self.folders.iter().map(move |p| {
             (
                 p.as_str(),
                 match self.rules.get(p) {
-                    Some(true) => "Включать",
-                    Some(false) => "Исключать",
-                    None => "Авто",
+                    Some(true) => lang.text("Включать", "Include"),
+                    Some(false) => lang.text("Исключать", "Exclude"),
+                    None => lang.text("Авто", "Auto"),
                 },
             )
         })
@@ -518,6 +656,26 @@ impl Plan {
         }
         self.approved.clear();
     }
+    /// Direct local targets of selected pages. Keep excluded destinations
+    /// visible for review, but never expand an unapproved source.
+    pub fn publication_sources(&self) -> BTreeMap<&str, Vec<&str>> {
+        let mut sources = BTreeMap::<&str, Vec<&str>>::new();
+        for path in &self.selected {
+            if self.rule(path) == Some(false) && !self.approved.contains(path) {
+                continue;
+            }
+            for link in &self.pages[path].links {
+                if !self.selected.contains(link) {
+                    sources
+                        .entry(link.as_str())
+                        .or_default()
+                        .push(path.as_str());
+                }
+            }
+        }
+        sources
+    }
+
     pub fn linked(&mut self) {
         let mut queue: Vec<_> = self
             .selected
@@ -555,31 +713,34 @@ impl Plan {
         self.old.revisions.contains_key(path)
     }
     pub fn rows(&self) -> Vec<(&str, &str, Option<bool>)> {
+        self.rows_in(crate::UiLanguage::Ru)
+    }
+    pub fn rows_in(&self, lang: crate::UiLanguage) -> Vec<(&str, &str, Option<bool>)> {
         let mut rows = vec![];
         let assets = self.assets();
         for p in self.pages.keys().chain(self.media.keys()) {
             if self.rule(p) == Some(false) {
                 if self.exception_folder(p).is_some() {
                     let status = if self.approved.contains(p) {
-                        "publish: true · подтверждено"
+                        lang.text("publish: true · подтверждено", "publish: true · approved")
                     } else if self.selected.contains(p) {
-                        "publish: true · проверить"
+                        lang.text("publish: true · проверить", "publish: true · review")
                     } else {
-                        "publish: true · снято"
+                        lang.text("publish: true · снято", "publish: true · deselected")
                     };
                     rows.push((p.as_str(), status, Some(self.selected.contains(p))));
                     continue;
                 }
-                rows.push((p.as_str(), "Исключено", None));
+                rows.push((p.as_str(), lang.text("Исключено", "Excluded"), None));
                 continue;
             }
             if self.media.contains_key(p) && !assets.contains(p) {
                 continue;
             }
             let status = match self.file_state(p) {
-                FileState::New => "Новый",
-                FileState::Unchanged => "Без изменений",
-                FileState::Changed => "Изменён",
+                FileState::New => lang.text("Новый", "New"),
+                FileState::Unchanged => lang.text("Без изменений", "Unchanged"),
+                FileState::Changed => lang.text("Изменён", "Changed"),
                 FileState::Unavailable => unreachable!(),
             };
             rows.push((
@@ -597,14 +758,19 @@ impl Plan {
                 && !assets.contains(p)
                 && !(self.media.contains_key(p) && self.rule(p) == Some(false))
             {
-                rows.push((p, "Убран", None))
+                rows.push((p, lang.text("Убран", "Removed"), None))
             }
         }
-        rows.sort_by_key(|r| match r.1 {
-            "Изменён" => 0,
-            "Новый" => 1,
-            "Без изменений" => 2,
-            _ => 3,
+        rows.sort_by_key(|r| {
+            if r.1 == lang.text("Изменён", "Changed") {
+                0
+            } else if r.1 == lang.text("Новый", "New") {
+                1
+            } else if r.1 == lang.text("Без изменений", "Unchanged") {
+                2
+            } else {
+                3
+            }
         });
         rows
     }
@@ -641,6 +807,9 @@ summary:hover{background:var(--panel)}summary:focus-visible{outline:2px solid cu
 .outline a{display:block;text-decoration:none;padding:.25rem .4rem;border-radius:.35rem}
 .outline a:hover,.outline a:focus-visible{background:var(--panel);text-decoration:underline}
 .level-2{padding-left:.65rem}.level-3{padding-left:1.3rem}.level-4{padding-left:1.95rem}.level-5{padding-left:2.6rem}.level-6{padding-left:3.25rem}
+.tag-index{margin-bottom:.75rem;border-bottom:1px solid var(--line);padding-bottom:.5rem}
+.tag-index details{margin-left:.5rem;color:var(--accent);overflow-wrap:anywhere}
+.tag-index ul{list-style:none;padding:0 0 0 .55rem;margin:.25rem 0;font-size:.92em}
 .menu{display:none}nav{display:flex;flex-wrap:wrap;gap:.45rem 1rem;font-size:.95rem}
 nav a{padding:.32rem .6rem;border-radius:.42rem;text-decoration:none}
 nav a[rel=start]{font-weight:650;background:var(--panel)}nav a:hover,nav a:focus-visible{background:var(--panel);text-decoration:underline}
@@ -708,6 +877,8 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             .enumerate()
             .map(|(i, p)| (p, i))
             .collect();
+        let tag_position = html.len();
+        let mut tag_index = TagIndex::default();
         let mut back: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
         for (id, &p) in ordered.iter().enumerate() {
             let start = if id == 0 && self.site.home.is_some() {
@@ -738,6 +909,12 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             let (_, body) = page_content(&n.text, self.standalone)?;
             html.push_str(&format!("<article id=\"p{id}\"><h1>{}</h1>", esc(title(p))));
             preview.push_str(&format!("\n◆ {}\n", title(p)));
+            let mut tags = Vec::new();
+            if !self.standalone && !self.site.hide_tags {
+                crate::tags::inline_tags(&body, &references::mask_code(&body), 0, &mut tags);
+            }
+            let mut tags = tags.into_iter().peekable();
+            let mut in_code = false;
             let mut input = parser(&body).into_offset_iter();
             let mut cursor = LineCursor::default();
             let mut anchors = self.pages[p]
@@ -750,6 +927,20 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             let mut outline = ArticleOutline::default();
             let mut size = html.len();
             while let Some((mut e, span)) = input.next() {
+                match &e {
+                    Event::Start(Tag::CodeBlock(_)) => in_code = true,
+                    Event::End(pulldown_cmark::TagEnd::CodeBlock) => in_code = false,
+                    Event::Text(text)
+                        if !in_code && body.get(span.clone()) == Some(text.as_ref()) =>
+                    {
+                        while let Some(tag) = tags.next_if(|t| t.span.start < span.end) {
+                            if tag.span.start >= span.start && tag.span.end <= span.end {
+                                tag_index.add(&tag.name, id)?;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
                 if !anchors.is_empty()
                     && matches!(
                         e,
@@ -917,9 +1108,26 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             }
         }
         html.push_str("</main></body></html>");
+        let tag_count = tag_index.groups.len();
+        tag_index.insert(&mut html, tag_position, &ordered)?;
         if html.len() > LIMIT {
             return Err("Размер сайта превышает 32 МиБ".into());
         }
+        // A renderer change or a formerly ambiguous link can change HTML
+        // without changing the revision of any selected source file.
+        let output = (!self.standalone).then(|| SavedOutput {
+            blake3: blake3::hash(html.as_bytes()).to_hex().to_string(),
+            verified_upload: false,
+        });
+        let previous = self
+            .old
+            .output
+            .as_ref()
+            .filter(|o| blake3::Hash::from_hex(&o.blake3).is_ok());
+        let html_changed = previous
+            .zip(output.as_ref())
+            .map(|(old, new)| old.blake3 != new.blake3);
+        let previous_output = previous.map(|o| if o.verified_upload { "upload" } else { "local" });
         let removed: Vec<String> = self
             .old
             .revisions
@@ -965,11 +1173,14 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
                 changes.push_str("Состав файлов и их исходные версии не изменились.");
             }
         }
-        Ok(Edition {
+        let mut edition = Edition {
+            html_changed,
+            previous_output,
             added,
             changed,
             changes,
             manifest: Manifest {
+                output,
                 strict_line_breaks: Some(strict),
                 site: self.site.clone(),
                 revisions,
@@ -977,18 +1188,82 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             },
             html,
             preview,
+            tag_count,
             removed,
             hidden,
-        })
+        };
+        if !self.standalone {
+            edition.changes = format!(
+                "{}\n{}",
+                edition.comparison_label(crate::UiLanguage::Ru),
+                edition.changes
+            );
+        }
+        Ok(edition)
     }
+    pub fn verify_publication(&self, v: &Vault, edition: &Edition) -> Result<()> {
+        if self.standalone || self.selected.is_empty() {
+            return Err("Для публикации выберите хотя бы одну заметку".into());
+        }
+        let dir = v.state_dir("publish", &v.root)?;
+        if preferences::read::<Manifest>(&dir)? != self.old || self.review(v)? != *edition {
+            return Err(
+                "После просмотра изменились файлы или настройки. Обновите публикацию".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn remember_publication(&self, v: &Vault, edition: &Edition) -> Result<()> {
+        if self.standalone {
+            return Err("Режим экспорта одной заметки".into());
+        }
+        let dir = v.state_dir("publish", &v.root)?;
+        let mut confirmed = edition.manifest.clone();
+        let output = confirmed
+            .output
+            .as_mut()
+            .ok_or("Нет версии сайта для подтверждения")?;
+        output.verified_upload = true;
+        preferences::store(&dir, &self.old, &confirmed)
+    }
+
     pub fn export(&self, v: &Vault, edition: &Edition, file: &Path) -> Result<()> {
-        if file.extension().and_then(|e| e.to_str()) != Some("html")
-            || file.to_string_lossy().contains(".obsidian")
+        self.export_bytes(v, edition, file, "html", edition.html.as_bytes())
+    }
+
+    /// The PDF is a local derivative of a single reviewed note. It never
+    /// advances the publication manifest or becomes a network payload.
+    pub fn export_pdf(&self, v: &Vault, edition: &Edition, file: &Path, pdf: &[u8]) -> Result<()> {
+        if !self.standalone
+            || pdf.len() > PDF_LIMIT
+            || !pdf.starts_with(b"%PDF-")
+            || !pdf.trim_ascii_end().ends_with(b"%%EOF")
+        {
+            return Err("Не удалось получить полный PDF заметки".into());
+        }
+        self.export_bytes(v, edition, file, "pdf", pdf)
+    }
+
+    fn export_bytes(
+        &self,
+        v: &Vault,
+        edition: &Edition,
+        file: &Path,
+        ext: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        if !file
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+            || file
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case(".obsidian"))
             || file
                 .file_name()
                 .is_none_or(|s| s.to_string_lossy().contains(':'))
         {
-            return Err("Выберите новый файл .html".into());
+            return Err(format!("Выберите новый файл .{ext}"));
         }
         let parent = file
             .parent()
@@ -1015,14 +1290,40 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
         if self.review(v)? != *edition {
             return Err("Изменения после просмотра. Откройте публикацию заново".into());
         }
-        let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(err)?;
-        write_bytes(&mut tmp, edition.html.as_bytes())?;
-        sync_file(tmp.as_file())?;
-        if fs::read(tmp.path()).map_err(err)? != edition.html.as_bytes() {
-            return Err("Ошибка записи HTML".into());
+        let dest = parent.join(file.file_name().ok_or("Нет имени")?);
+        #[cfg(windows)]
+        {
+            use crate::access::stage::{Purpose, Stage};
+            use std::io::{Read, Seek};
+            let _parent = crate::access::pin_directory(&parent, false)?;
+            let mut tmp = Stage::create(&parent, Purpose::Export)?;
+            write_bytes(&mut tmp.file, data)?;
+            sync_file(&tmp.file)?;
+            tmp.file.rewind().map_err(err)?;
+            let mut buffer = vec![0; 65536];
+            for chunk in data.chunks(buffer.len()) {
+                let read = &mut buffer[..chunk.len()];
+                tmp.file.read_exact(read).map_err(err)?;
+                if read != chunk {
+                    return Err(format!("Ошибка записи {ext}"));
+                }
+            }
+            if tmp.file.metadata().map_err(err)?.len() != data.len() as u64 {
+                return Err(format!("Размер {ext} изменился"));
+            }
+            tmp.publish(&dest)?;
+            tmp.keep = true;
         }
-        tmp.persist_noclobber(parent.join(file.file_name().ok_or("Нет имени")?))
-            .map_err(err)?;
+        #[cfg(not(windows))]
+        {
+            let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(err)?;
+            write_bytes(&mut tmp, data)?;
+            sync_file(tmp.as_file())?;
+            if fs::read(tmp.path()).map_err(err)? != data {
+                return Err(format!("Ошибка записи {ext}"));
+            }
+            tmp.persist_noclobber(dest).map_err(err)?;
+        }
         let Some(dir) = dir else { return Ok(()) };
         preferences::store(&dir, &self.old, &edition.manifest)
             .map_err(|e| format!("HTML сохранён, список не обновлён · {e}"))
@@ -1116,6 +1417,61 @@ mod tests {
                 .contains(&("Index.md", "Изменён", Some(true)))
         );
     }
+    #[test]
+    fn code_and_escaped_markers_do_not_expose_private_text_or_links() {
+        let (_temp, v) = sample();
+        let body = concat!(
+            "---\npublish: true\n---\n",
+            "Before \x60%%\x60 #public\n\n",
+            "%% HIDEME [[Next]] ![[test.png]] #internal\nsecond line %%\n\n",
+            "~~~text\n%%\n~~~\n\n",
+            "\\%% public %% PRIVATE %% \\%% after",
+        );
+        fs::write(v.root.join("Index.md"), body).unwrap();
+        let mut plan = v.publication().unwrap();
+        assert!(plan.publication_sources().is_empty());
+        plan.linked();
+        let note = v.read("Index.md").unwrap();
+        let single = v.note_export("Index.md", &note.rev).unwrap();
+        for edition in [plan.review(&v).unwrap(), single.review(&v).unwrap()] {
+            assert_eq!(edition.files(), 1);
+            for text in [edition.html(), &edition.preview] {
+                for secret in ["HIDEME", "PRIVATE", "internal", "second line", "test.png"] {
+                    assert!(!text.contains(secret), "{secret}");
+                }
+                assert!(text.contains("Before") && text.contains("after"));
+            }
+        }
+        assert!(content("\x60%%\x60 %% unclosed").is_err());
+        assert_eq!(content("a%%приватно\nещё%%b").unwrap().1, "a\nb");
+        assert_eq!(content("left \\%% right").unwrap().1, "left \\%% right");
+    }
+
+    #[test]
+    fn source_changes_and_rendered_changes_are_independent() {
+        let (temp, v) = sample();
+        let plan = v.publication().unwrap();
+        let initial = plan.review(&v).unwrap();
+        assert_eq!(initial.html_changed, None);
+        plan.export(&v, &initial, &temp.path().join("first.html"))
+            .unwrap();
+        let plan = v.publication().unwrap();
+        let again = plan.review(&v).unwrap();
+        assert_eq!(again.previous_output, Some("local"));
+        assert_eq!(again.html_changed, Some(false));
+        plan.remember_publication(&v, &again).unwrap();
+        let mut plan = v.publication().unwrap();
+        let same = plan.review(&v).unwrap();
+        assert_eq!(same.previous_output, Some("upload"));
+        assert_eq!(same.html_changed, Some(false));
+        plan.old.output.as_mut().unwrap().blake3 = "0".repeat(64);
+        let rebuilt = plan.review(&v).unwrap();
+        assert_eq!(rebuilt.changed, 0);
+        assert_eq!(rebuilt.html_changed, Some(true));
+        plan.old.output = None;
+        assert_eq!(plan.review(&v).unwrap().html_changed, None);
+    }
+
     #[test]
     fn stale_and_excluded() {
         let (temp, v) = sample();

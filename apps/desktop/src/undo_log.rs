@@ -349,14 +349,24 @@ impl Desk {
                     })),
             );
         }
-        panel = panel.child(header).child(div().text_sm().child(format!(
-            "{} → {} · Обратные перемещения {} · Файлы {} · Предупреждения {}",
-            p.source,
-            p.destination,
-            p.moves.len(),
-            p.files.len(),
-            p.warnings.len()
-        )));
+        let summary = if kind == Kind::Composition && p.source == p.destination {
+            format!(
+                "Переименование заголовка · {} · Файлы {} · Предупреждения {}",
+                p.source,
+                p.files.len(),
+                p.warnings.len()
+            )
+        } else {
+            format!(
+                "{} → {} · Обратные перемещения {} · Файлы {} · Предупреждения {}",
+                p.source,
+                p.destination,
+                p.moves.len(),
+                p.files.len(),
+                p.warnings.len()
+            )
+        };
+        panel = panel.child(header).child(div().text_sm().child(summary));
         if p.skipped_links {
             panel = panel.child("Ссылки не менялись. В журнале перечислены предложенные замены.")
         }

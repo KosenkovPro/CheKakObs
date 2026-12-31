@@ -53,12 +53,17 @@ struct Row {
     items: Vec<Hit>,
     pivot: usize,
     protected: Vec<bool>,
+    whole: bool,
 }
 impl Row {
-    fn capture(d: &Desk, anchor: &Hit) -> Option<Self> {
-        anchor.main_group(d)?;
+    fn capture(d: &Desk, anchor: &Hit, whole: bool) -> Option<Self> {
+        if !matches!(anchor.place, Place::Main(_))
+            && !(whole && matches!(anchor.place, Place::Graph | Place::Web))
+        {
+            return None;
+        }
         let group = anchor.group.clone()?;
-        let items = Self::items(d, &group);
+        let items = Self::items(d, &group, whole);
         let pivot = items.iter().position(|h| h.same(anchor))?;
         let protected = Self::protected(d, &items);
         Some(Self {
@@ -66,13 +71,15 @@ impl Row {
             items,
             pivot,
             protected,
+            whole,
         })
     }
-    fn items(d: &Desk, group: &std::sync::Weak<()>) -> Vec<Hit> {
+    fn items(d: &Desk, group: &std::sync::Weak<()>, whole: bool) -> Vec<Hit> {
         d.open_tab_hits()
             .into_iter()
             .filter(|h| {
-                matches!(h.place, Place::Main(_))
+                (matches!(h.place, Place::Main(_))
+                    || whole && matches!(h.place, Place::Graph | Place::Web))
                     && h.group.as_ref().is_some_and(|g| g.ptr_eq(group))
             })
             .collect()
@@ -92,6 +99,10 @@ impl Row {
                         Pick::Note(_) => h.editor.is_none_or(|id| detached.contains(&id)),
                         Pick::File(path) => d.files_out.contains_key(path),
                         Pick::Blank(_) => false,
+                        Pick::Current if h.place == Place::Graph => false,
+                        Pick::Current if h.place == Place::Web => h
+                            .page_index(d)
+                            .is_none_or(|i| d.web.items[i].transferring()),
                         _ => true,
                     }
             })
@@ -101,7 +112,13 @@ impl Row {
         row.len() == expected.len()
             && Self::protected(d, row) == protected
             && row.iter().zip(expected).all(|(now, old)| {
-                now.pick == old.pick
+                // Pages can have the same title and address. The weak key
+                // remains stable across renumbering and group activation.
+                (match (&now.web, &old.web) {
+                    (Some(a), Some(b)) => a.ptr_eq(b) && now.video_path == old.video_path,
+                    (None, None) => true,
+                    _ => false,
+                }) && now.pick == old.pick
                     && now.slot == old.slot
                     && now.editor == old.editor
                     && now.linked_path == old.linked_path
@@ -112,6 +129,17 @@ impl Row {
     fn targets(&self, side: Side) -> impl DoubleEndedIterator<Item = usize> + '_ {
         (0..self.items.len()).filter(move |&i| side.includes(i, self.pivot) && !self.protected[i])
     }
+    fn counts(&self, side: Side) -> (usize, usize, usize) {
+        let mut count = 0;
+        let mut pages = 0;
+        let mut graphs = 0;
+        for i in self.targets(side) {
+            count += 1;
+            pages += usize::from(self.items[i].place == Place::Web);
+            graphs += usize::from(self.items[i].place == Place::Graph);
+        }
+        (count, pages, graphs)
+    }
     fn run(
         &self,
         d: &mut Desk,
@@ -120,6 +148,20 @@ impl Row {
         cx: &mut Context<Desk>,
     ) -> Result<usize, (usize, &'static str)> {
         Views::guard_tabs(d, cx).map_err(|e| (0, e))?;
+        if self.targets(side).next().is_none() {
+            return Ok(0);
+        }
+        if self.whole && !d.guard_group_bases(cx) {
+            return Err((0, "Finish the embedded Base edit before closing tabs"));
+        }
+        if self.whole
+            && (d.move_progress.is_some()
+                || d.review.is_some()
+                || d.tabs.iter().any(|t| t.e.read(cx).is_composing())
+                || !d.guard_file_edit(cx))
+        {
+            return Err((0, "Finish editing before closing tabs"));
+        }
         for i in self.targets(side) {
             let h = &self.items[i];
             if h.conflict
@@ -129,6 +171,10 @@ impl Row {
                         .iter()
                         .any(|t| t.n.path == *path && (t.opening || t.conflict.is_some())),
                     Pick::File(path) => d.file_openings.contains_key(path),
+                    Pick::Current if h.place == Place::Graph => h
+                        .editor
+                        .and_then(|id| d.graph_by_id(id))
+                        .is_none_or(|g| g.busy(cx)),
                     _ => false,
                 }
             {
@@ -138,14 +184,47 @@ impl Row {
         let mut expected = self.items.clone();
         let mut protected = self.protected.clone();
         let mut closed = 0;
-        let mut row = Self::items(d, &self.group);
+        let mut row = Self::items(d, &self.group, self.whole);
         if !Self::matches_row(d, &row, &expected, &protected) {
             return Err((0, "Tab strip changed"));
         }
+        // Keep the pivot visible if removing its last backing document could
+        // otherwise collapse a pane with a background page or graph.
+        let anchor = &row[self.pivot];
+        let closes_documents = self
+            .targets(side)
+            .any(|i| matches!(row[i].place, Place::Main(_)));
+        if matches!(anchor.place, Place::Web | Place::Graph)
+            && (anchor.selected_in_group(d) != Some(true)
+                || closes_documents && !self.group.ptr_eq(&Arc::downgrade(&d.main_links[0].group)))
+        {
+            d.jump_open_tab(anchor.clone(), w, cx);
+            row = Self::items(d, &self.group, self.whole);
+            if !Self::matches_row(d, &row, &expected, &protected)
+                || row[self.pivot].selected_in_group(d) != Some(true)
+            {
+                return Err((0, "Cannot activate the anchor in its original group"));
+            }
+        }
         for i in self.targets(side).rev() {
-            let role = row[i].main_group(d).ok_or((closed, "Group changed"))?;
-            d.close_main_view(role, row[i].pick.clone(), w, cx)
-                .map_err(|e| (closed, e))?;
+            let hit = &row[i];
+            match hit.place {
+                Place::Web => {
+                    let page = hit.page_index(d).ok_or((closed, "Page changed"))?;
+                    d.page_op(page, web::Op::Close, w, cx);
+                }
+                Place::Graph => {
+                    let id = hit.editor.ok_or((closed, "Graph changed"))?;
+                    if !d.close_graph_tab(id, w, cx) {
+                        return Err((closed, "Graph busy or closed"));
+                    }
+                }
+                _ => {
+                    let role = hit.main_group(d).ok_or((closed, "Group changed"))?;
+                    d.close_main_view(role, hit.pick.clone(), w, cx)
+                        .map_err(|e| (closed, e))?;
+                }
+            }
             protected.remove(i);
             if let Pick::Blank(removed) = expected.remove(i).pick {
                 for h in &mut expected {
@@ -156,7 +235,7 @@ impl Row {
                     }
                 }
             }
-            row = Self::items(d, &self.group);
+            row = Self::items(d, &self.group, self.whole);
             if !Self::matches_row(d, &row, &expected, &protected) {
                 return Err((closed, "Could not verify tab closure"));
             }
@@ -167,6 +246,45 @@ impl Row {
 }
 
 impl Desk {
+    pub(crate) fn close_around_page_or_blank(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let anchor = self.open_tab_hits().into_iter().find(|h| {
+            if let Some(page) = self.web.active {
+                h.place == Place::Web && h.page_index(self) == Some(page)
+            } else {
+                h.place == Place::Main(PaneTarget::Active)
+                    && matches!(h.pick, Pick::Blank(i) if self.empty_index() == Some(i))
+            }
+        });
+        let Some(row) = anchor.and_then(|hit| Row::capture(self, &hit, true)) else {
+            return;
+        };
+        let count = row.targets(Side::Others).count();
+        if let Err((closed, reason)) = row.run(self, Side::Others, w, cx) {
+            self.status = format!(
+                "{} {closed}/{count} · {reason}",
+                self.appearance.language.text("Закрыто", "Closed")
+            );
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn graph_neighbors(
+        menu: PopupMenu,
+        desk: &Entity<Desk>,
+        id: EntityId,
+        cx: &App,
+    ) -> PopupMenu {
+        let Some(hit) = desk
+            .read(cx)
+            .open_tab_hits()
+            .into_iter()
+            .find(|h| h.place == Place::Graph && h.editor == Some(id))
+        else {
+            return menu;
+        };
+        Self::neighbor_items(menu, desk, &hit, cx)
+    }
+
     pub(super) fn neighbor_items(
         mut menu: PopupMenu,
         desk: &Entity<Desk>,
@@ -174,29 +292,35 @@ impl Desk {
         cx: &App,
     ) -> PopupMenu {
         let d = desk.read(cx);
-        let Some(row) = Row::capture(d, hit).map(Rc::new) else {
+        let Some(row) = Row::capture(d, hit, true).map(Rc::new) else {
             return menu;
         };
         for (side, label) in Side::labels(d) {
-            let count = row.targets(side).count();
+            let (count, pages, graphs) = row.counts(side);
             if count == 0 {
                 continue;
             }
             let row = row.clone();
             let desk = desk.clone();
-            menu = menu.item(PopupMenuItem::new(format!("{label} · {count}")).on_click(
-                move |_, w, cx| {
-                    desk.update(cx, |d, cx| {
-                        if let Err((closed, reason)) = row.run(d, side, w, cx) {
-                            d.status = format!(
-                                "{} {closed}/{count} · {reason}",
-                                d.appearance.language.text("Закрыто", "Closed")
-                            );
-                            cx.notify();
-                        }
-                    });
-                },
-            ));
+            let lang = d.appearance.language;
+            let mut title = format!("{label} · {count}");
+            if pages > 0 {
+                title.push_str(&format!(" · {} {pages}", lang.text("страниц", "pages")));
+            }
+            if graphs > 0 {
+                title.push_str(&format!(" · {} {graphs}", lang.text("графов", "graphs")));
+            }
+            menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
+                desk.update(cx, |d, cx| {
+                    if let Err((closed, reason)) = row.run(d, side, w, cx) {
+                        d.status = format!(
+                            "{} {closed}/{count} · {reason}",
+                            d.appearance.language.text("Закрыто", "Closed")
+                        );
+                        cx.notify();
+                    }
+                });
+            }));
         }
         menu
     }
@@ -208,8 +332,15 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> chekakobs_mcp::Reply {
         let (side, preview) = Side::request(args)?;
-        let row = Row::capture(self, &hit).ok_or("Choose a document or start tab")?;
-        let count = row.targets(side).count();
+        let whole = match args.get("scope").and_then(Value::as_str) {
+            Some("group") => true,
+            Some("documents") => false,
+            None if args.get("scope").is_none() => false,
+            _ => return Err("Choose documents or group scope"),
+        };
+        let row = Row::capture(self, &hit, whole)
+            .ok_or("Choose a main strip tab. Pages and graphs require group scope")?;
+        let (count, pages, graphs) = row.counts(side);
         let (closed, stopped) = if preview {
             (0, None)
         } else {
@@ -219,6 +350,40 @@ impl Desk {
                 Err((n, e)) => (n, Some(e)),
             }
         };
-        Ok(json!({"preview":preview,"count":count,"closed":closed,"stopped":stopped}))
+        Ok(
+            json!({"preview":preview,"count":count,"closed":closed,"stopped":stopped,
+            "documents":count-pages-graphs,"pages":pages,"graphs":graphs}),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_group_counts_preserve_pivot_and_protected_tabs() {
+        let tab = |place| Hit::new(place, Pick::Current, "", "");
+        let row = Row {
+            group: std::sync::Weak::new(),
+            items: vec![
+                tab(Place::Main(PaneTarget::Active)),
+                tab(Place::Web),
+                tab(Place::Web),
+                tab(Place::Web),
+                tab(Place::Graph),
+                tab(Place::Graph),
+            ],
+            pivot: 2,
+            protected: vec![false, true, false, false, true, false],
+            whole: true,
+        };
+        assert_eq!(row.counts(Side::Left), (1, 0, 0));
+        assert_eq!(row.counts(Side::Right), (2, 1, 1));
+        assert_eq!(row.counts(Side::Others), (3, 1, 1));
+        assert_eq!(
+            row.targets(Side::Others).rev().collect::<Vec<_>>(),
+            vec![5, 3, 0]
+        );
     }
 }

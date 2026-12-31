@@ -3,8 +3,8 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
-import platform
 import plistlib
 import re
 import shutil
@@ -15,11 +15,11 @@ import tempfile
 import tomllib
 import zipfile
 
-from release_set import BINS, TARGETS, TLS_NOTICES, check_image, check_notices, filename
+from release_set import require_native, BINS, TARGETS, TLS_NOTICES, check_image, check_notices, filename, mac_requirements, check_windows_paths, check_windows_sizes
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ["-p", "chekakobs-desktop", "-p", "chekakobs-mcp"]
-LOCAL = {"chekakobs-desktop", "chekakobs-mcp", "vault"}
+LOCAL = {"chekakobs-desktop", "chekakobs-mcp", "chekakobs-drop", "vault"}
 
 
 def output(*args):
@@ -155,14 +155,67 @@ def notices(target, destination, offline):
         print("  Review", item)
 
 
-def app_bundle(root, version):
+def build_native(build, host, offline, mac):
+    command = ["cargo", "build", "--release", "--locked", *offline, *PACKAGES,
+               "--target", host, "--target-dir", build]
+    if not mac:
+        subprocess.run(command, cwd=ROOT, check=True)
+        return None
+    # Cargo reports the active OUT_DIR even when the build script is cached.
+    # Never pick an iconset by globbing older builds in the target directory.
+    desktop = output("cargo", "pkgid", "--locked", *offline, "-p", "chekakobs-desktop").strip()
+    messages = output(*command, "--message-format=json-render-diagnostics")
+    dirs = {Path(msg["out_dir"]) for msg in map(json.loads, messages.splitlines())
+            if msg.get("reason") == "build-script-executed" and msg["package_id"] == desktop}
+    if len(dirs) != 1:
+        raise ValueError("Missing or ambiguous desktop build directory for macOS icon")
+    return dirs.pop() / "CheKakObs.iconset"
+
+
+def app_bundle(root, version, iconset, minimum):
     app = root / "CheKakObs.app"
     contents = app / "Contents"
-    contents.mkdir(parents=True)
+    resources = contents / "Resources"
+    resources.mkdir(parents=True)
+    subprocess.run(["iconutil", "-c", "icns", "-o", resources / "CheKakObs.icns", iconset], check=True)
     numeric = version.split("+", 1)[0].split("-", 1)[0]
     info = dict(CFBundleName="CheKakObs", CFBundleDisplayName="CheKakObs",
+                CFBundleIconFile="CheKakObs.icns", LSMinimumSystemVersion=minimum,
                 CFBundleExecutable="CheKakObs", CFBundlePackageType="APPL",
                 CFBundleIdentifier="pro.kosenkov.chekakobs",
+                CFBundleDocumentTypes=[dict(CFBundleTypeName="Markdown",
+                                             CFBundleTypeRole="Editor",
+                                             LSHandlerRank="Alternate",
+                                             LSItemContentTypes=["net.daringfireball.markdown"]),
+                                       dict(CFBundleTypeName="Canvas", CFBundleTypeRole="Editor",
+                                            LSHandlerRank="Alternate", LSItemContentTypes=["pro.kosenkov.chekakobs.canvas"]),
+                                       dict(CFBundleTypeName="Bases", CFBundleTypeRole="Editor",
+                                            LSHandlerRank="Alternate", LSItemContentTypes=["pro.kosenkov.chekakobs.base"]),
+                                       dict(CFBundleTypeName="PDF", CFBundleTypeRole="Viewer",
+                                            LSHandlerRank="Alternate", LSItemContentTypes=["com.adobe.pdf"]),
+                                       dict(CFBundleTypeName="Image", CFBundleTypeRole="Viewer",
+                                            LSHandlerRank="Alternate",
+                                            LSItemContentTypes=["public.png", "public.jpeg", "com.microsoft.bmp",
+                                                                "com.compuserve.gif", "org.webmproject.webp",
+                                                                "public.svg-image"]),
+                                       dict(CFBundleTypeName="Audio", CFBundleTypeRole="Viewer",
+                                            LSHandlerRank="Alternate",
+                                            LSItemContentTypes=["public.mp3", "public.mpeg-4-audio",
+                                                                "com.microsoft.waveform-audio", "org.xiph.flac",
+                                                                "org.xiph.ogg-audio"]),
+                                       dict(CFBundleTypeName="Video", CFBundleTypeRole="Viewer",
+                                            LSHandlerRank="Alternate",
+                                            LSItemContentTypes=["public.mpeg-4", "com.apple.quicktime-movie",
+                                                                "org.matroska.mkv", "org.xiph.ogg-video"])],
+                UTImportedTypeDeclarations=[
+                    dict(UTTypeIdentifier=f"pro.kosenkov.chekakobs.{ext}", UTTypeConformsTo=[parent],
+                         UTTypeDescription=label, UTTypeTagSpecification={"public.filename-extension": [ext]})
+                    for ext, parent, label in [("canvas", "public.json", "JSON Canvas"),
+                                               ("base", "public.plain-text", "Bases")]]
+                + [dict(UTTypeIdentifier="net.daringfireball.markdown",
+                        UTTypeConformsTo=["public.plain-text"],
+                        UTTypeTagSpecification={"public.filename-extension": ["md"],
+                                                "public.mime-type": ["text/markdown"]})],
                 CFBundleURLTypes=[dict(CFBundleURLName="pro.kosenkov.chekakobs",
                                        CFBundleURLSchemes=["chekakobs"], CFBundleTypeRole="Viewer")],
                 CFBundleShortVersionString=numeric, CFBundleVersion=numeric,
@@ -172,7 +225,51 @@ def app_bundle(root, version):
     return contents / "MacOS"
 
 
-def quick_start(root, bindir, version, host, windows, mac):
+def finish_mac_bundle(root, identity, profile):
+    """Keep redistributable notices with the installed app, then seal its resources."""
+    app = root / "CheKakObs.app"
+    legal = app / "Contents/Resources/Legal"
+    legal.mkdir()
+    shutil.copyfile(root / "LICENSE", legal / "LICENSE")
+    shutil.copytree(root / "licenses", legal / "licenses")
+    (legal / "docs").mkdir()
+    for path in (root / "docs").glob("*LICENSE*"):
+        shutil.copyfile(path, legal / "docs" / path.name)
+    import mac_signing
+    return mac_signing.sign(app, identity, profile)
+
+
+def windows_requirements(root, bindir, version, mcp_version):
+    from windows_runtime import inventory
+    records = inventory(bindir, version, mcp_version)
+    (root / "windows-runtime.json").write_text(
+        json.dumps(records, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+
+def linux_requirements(root, bindir):
+    """Report direct requirements of each shipped ELF without loading it."""
+    records = {}
+    for binary in BINS:
+        path = bindir / binary
+        report = subprocess.check_output(
+            ["readelf", "--wide", "--program-headers", "--dynamic", "--version-info", path],
+            env={**os.environ, "LC_ALL": "C"}, encoding="utf-8", errors="replace")
+        loader = re.search(r"Requesting program interpreter: ([^\]]+)\]", report)
+        needed = sorted(set(re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", report)))
+        if not loader or not needed:
+            raise ValueError(f"{binary}: missing ELF interpreter or shared library metadata")
+        if any("/" in name for name in needed):
+            raise ValueError(f"{binary}: non-portable shared library path in {needed}")
+        versions = {tuple(map(int, v.split("."))) for v in
+                    re.findall(r"Name: GLIBC_(\d+(?:\.\d+)+)\b", report)}
+        records[binary] = dict(sha256=sha(path), interpreter=loader[1], needed=needed,
+                               glibc=".".join(map(str, max(versions))) if versions else None)
+    (root / "linux-runtime.json").write_text(
+        json.dumps(records, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return records
+
+
+def quick_start(root, bindir, version, host, windows, mac, minimum):
     """Use the actual staged paths, so the guide follows changes to the archive layout."""
     gui, cli, server = [
         (bindir / (name + (".exe" if windows else ""))).relative_to(root)
@@ -188,22 +285,97 @@ def quick_start(root, bindir, version, host, windows, mac):
         "Просмотр и печать используют системный WebKit. Для печати из окна просмотра нужна macOS 11 или новее." if mac else
         "Для запуска графического клиента нужны GTK 3 и WebKitGTK 4.1. Для сохранения PDF выберите печать в файл в системном диалоге."
     )
+    if mac:
+        preview += "\n\nМинимальная версия macOS по данным сборки для каждого компонента\n\n"
+        preview += "\n".join(f"- {name} — macOS {minimum[name]}" for name in BINS)
+    elif windows and host == TARGETS["windows-x64"]:
+        windows_requirements(root, bindir, version, mcp_version)
+        preview += ("\n\nВ windows-runtime.json для каждой программы указаны подсистема, SHA-256 "
+                    "и имена DLL из отчёта MSVC. При ошибке запуска сверяйте имя недостающей "
+                    "библиотеки со списком dependencies нужной программы. Системные компоненты, "
+                    "загружаемые во время работы, могут отсутствовать в этом списке."
+                    "\n\nВ доверенной распакованной папке выполните в 64-разрядном PowerShell"
+                    " перед первым запуском или после обновления.\n\n"
+                    "~~~powershell\n.\\chekakobs-uri.ps1 -Action Doctor\n~~~\n\n"
+                    "Команда сверяет файлы с SHA256SUMS, заголовки x64 и подсистемы трёх программ. "
+                    "Поле ProductVersion показывает версию из свойств EXE. Версия MCP независима от версии приложения. "
+                    "Она не устанавливает подлинность архива. "
+                    "NotFoundInSystem32 показывает зависимости, не найденные в системной папке. "
+                    "Контракты API пропускаются. Команда не запускает программы и не меняет реестр."
+                    "\n\nДля быстрой сверки после запуска откройте «Настройки → Обновления → "
+                    "Файлы установки Windows → Сверить файлы». Приложение сверит девять "
+                    "основных файлов, сведения о кандидате при их наличии, перечень и файлы лицензий, "
+                    "ресурсы и архитектуру трёх программ. Сверка состава папок выявляет "
+                    "посторонние файлы и папки без чтения их содержимого. "
+                    "Распаковывайте каждую версию в отдельную пустую папку.")
+    elif not windows:
+        records = linux_requirements(root, bindir)
+        preview += "\n\nВерсии символов glibc, требуемые программами в комплекте\n\n"
+        preview += "\n".join(f"- {name} — {record['glibc'] or 'не определено'}"
+                             for name, record in records.items())
+        preview += ("\n\nПрямые зависимости перечислены в linux-runtime.json. "
+                    "Для диагностики в доверенной распакованной сборке выполните "
+                    "python3 linux-desktop.py doctor или python3 linux-desktop.py doctor --component mcp. "
+                    "Доступны gui, cli и mcp. Команда использует ldd без sudo и не меняет регистрацию.")
     uri_hint = (
-        "Для регистрации ссылок chekakobs:// у текущего пользователя запустите в PowerShell .\\chekakobs-uri.ps1 -Action Register. Перед переносом папки выполните .\\chekakobs-uri.ps1 -Action Unregister." if windows else
-        "Обработчик chekakobs:// объявлен в CheKakObs.app. Для открытия ссылки выберите хранилище в приложении." if mac else
-        "Для ссылок chekakobs:// добавьте bin в PATH графической сессии и установите файл из share/applications по инструкции docs/AUTOMATION.md."
+        "Перед регистрацией скрипт автоматически проверит комплект и наличие перечисленных системных DLL, "
+        "кроме контрактов API. При ошибке проверьте вывод Doctor. Для просмотра текущих привязок откройте "
+        "«Настройки → Обновления → Сверить файлы». "
+        "Для ярлыка в меню «Пуск» выполните в PowerShell из папки архива после распаковки следующую команду.\n\n"
+        "~~~powershell\n.\\chekakobs-uri.ps1 -StartMenu -Action Register\n~~~\n\n"
+        "Для добавления приложения в меню «Открыть с помощью» замените -StartMenu на -Documents. "
+        "Для регистрации ссылок chekakobs:// запустите сценарий с -Action Register без этих параметров. "
+        "Перед переносом папки для каждого выбранного варианта повторите его команду с -Action Unregister. "
+        "\n\n### Upgrade · Переход на новую версию Windows\n\n"
+        "Распакуйте доверенный ZIP в новую пустую папку. Сохраните прежнюю папку до завершения перехода. "
+        "Сначала проверьте новую версию. В 64-разрядном PowerShell из новой папки укажите прежнюю папку приложения. "
+        "Для переноса ранее зарегистрированных ссылок chekakobs:// выполните предварительный просмотр.\n\n"
+        "~~~powershell\n.\\chekakobs-uri.ps1 -Action Upgrade -PreviousDirectory 'D:\\Apps\\CheKakObs-old' -WhatIf\n~~~\n\n"
+        "Для ярлыка добавьте -StartMenu. Для «Открыть с помощью» добавьте -Documents либо -Markdown согласно прежней регистрации. "
+        "Каждый вариант запускается отдельно. Проверьте указанные пути и повторите выбранную команду без -WhatIf. "
+        "Absent означает, что регистрация отсутствует. Проверьте результат через -Action Status с тем же вариантом "
+        "без -PreviousDirectory. Настройки MCP с абсолютным путём обновите отдельно.\n\n"
+        "### Rollback · Возврат прежней привязки Windows\n\n"
+        "Закройте приложение. Запускайте возврат из той же новой папки, оставив прежний путь. "
+        "Сначала проверьте направление переключения.\n\n"
+        "~~~powershell\n.\\chekakobs-uri.ps1 -Action Rollback -PreviousDirectory 'D:\\Apps\\CheKakObs-old' -WhatIf\n~~~\n\n"
+        "Повторите без -WhatIf для выбранной привязки. Для ярлыка и «Открыть с помощью» используйте тот же "
+        "параметр, что при Upgrade. Для старого комплекта без windows-runtime.json доступен только возврат "
+        "chekakobs://. Проверьте Status из прежней папки. Профиль и хранилища остаются на месте." if windows else
+        "Переносите CheKakObs.app целиком. Внутри пакета находятся утилиты CLI и MCP в Contents/MacOS и лицензии в Contents/Resources/Legal. "
+        "Обработчик chekakobs:// объявлен в CheKakObs.app. Для открытия ссылки выберите хранилище в приложении. "
+        "После переноса приложения выполняйте приведённые ниже команды из папки, где теперь находится CheKakObs.app." if mac else
+        "Для добавления приложения в меню Linux выполните python3 linux-desktop.py install из корня распакованного архива без sudo. "
+        "Перед переносом папки выполните python3 linux-desktop.py uninstall. Настройка ссылок chekakobs:// описана в docs/AUTOMATION.md."
     )
+    limits = ("Перед переносом данных прочитайте [ограничения Windows](docs/WINDOWS-LIMITATIONS.md)."
+              if windows else "")
     guide = f"""# CheKakObs {version}
 
 Сборка {host}. Распакуйте весь архив в новую папку. Для запуска откройте {launch}.
 Автосохранение включено. Используйте отдельную папку с тестовыми копиями заметок.
+{limits}
+
+## Первое знакомство
+
+1. На стартовом экране нажмите «Создать хранилище…». Если папка уже открыта, используйте меню хранилища.
+2. Укажите свободное имя, например «Моя прогулка». Выберите расположение вне папки программы.
+3. Отметьте «Добавить учебные материалы» и нажмите «Создать и открыть».
+4. Откройте «01 Начало». Перейдите к заметке о прогулке, отметьте задачу и вернитесь к первой заметке.
+5. По ссылкам откройте холст «Маршрут» и таблицу «Заметки».
+
+С английским интерфейсом первая заметка называется «01 Start here». Примеры сохраняются на диске как обычные файлы. Без отметки создаётся пустая папка.
+
+## Открытие файлов
+
+Для открытия файла .md, .canvas, .base, .pdf, изображения, аудио или видео через системное меню «Открыть с помощью» выберите папку хранилища, содержащего этот файл. Настройка описана в docs/AUTOMATION.md.
 {preview}
 
 {uri_hint}
 
 ## Командная строка
 
-Откройте терминал в папке этого файла. Версия ckobs в комплекте — {version},
+Откройте терминал в папке {'с CheKakObs.app' if mac else 'этого файла'}. Версия ckobs в комплекте — {version},
 версия сервера MCP — {mcp_version}. Номера версий у них независимы.
 
 ~~~{shell}
@@ -224,7 +396,22 @@ def quick_start(root, bindir, version, host, windows, mac):
 Клиент сможет читать все доступные заметки в папке, включая закрытые для публикации.
 При перемещении программ или папки повторно сформируйте конфигурацию.
 
-[Команды](docs/AUTOMATION.md) · [MCP](docs/MCP.md) · [Ограничения](docs/KNOWN-ISSUES.md)
+## Управление отдельным окном через MCP
+
+Только для доверенного клиента. При подключении он сможет изменять файлы и настройки,
+читать и менять буфер обмена и открывать внешние приложения. Выбранная папка
+не ограничивает эти права. Включите подтверждение действий в клиенте.
+
+~~~{shell}
+{prefix}{cli} --vault {folder} mcp:config --desktop
+~~~
+
+Команда выводит JSON с записью chekakobs-window. Клиент запускает {gui} в отдельном
+окне с управлением через stdio. Для доступа только на чтение используйте предыдущую команду без --desktop.
+
+[CheKak Store](https://chekak.store/) · [Установка Web Clipper для Chrome и Edge](apps/clipper/README.md)
+
+[Команды](docs/AUTOMATION.md) · [MCP](docs/MCP.md) · [Действия Windows](docs/WINDOWS-MCP.md) · [Сервер синхронизации](docs/SYNC-SERVER.md) · [Шифрование](docs/SYNC-ENCRYPTION.md) · [Публикация](docs/PUBLISH.md) · [Ограничения](docs/KNOWN-ISSUES.md)
 """
     (root / "START.md").write_text(guide, encoding="utf-8", newline="\n")
 
@@ -232,6 +419,8 @@ def quick_start(root, bindir, version, host, windows, mac):
 def archive(root, dest, windows):
     files = sorted(p for p in root.rglob("*") if p.is_file())
     if windows:
+        check_windows_paths(path.relative_to(root.parent).as_posix() for path in files)
+        check_windows_sizes((path.relative_to(root).as_posix(), path.stat().st_size) for path in files)
         with zipfile.ZipFile(dest, mode="x", compression=zipfile.ZIP_DEFLATED) as z:
             for path in files:
                 info = zipfile.ZipInfo(path.relative_to(root.parent).as_posix())
@@ -252,37 +441,49 @@ def archive(root, dest, windows):
 
 def release_revision():
     paths = ["Cargo.toml", "Cargo.lock", "apps", "crates", "vendor", "prototypes",
-             "examples/extensions", "scripts/package-desktop.py", "scripts/release_set.py", "scripts/chekakobs-uri.ps1",
+             "examples/extensions", "scripts/package-resources.txt", "scripts/local_windows.py", "scripts/windows_runtime.py", "scripts/package-desktop.py", "scripts/release_set.py", "scripts/tls-notices.json", "scripts/mac_signing.py",
+             "scripts/chekakobs-uri.ps1", "scripts/linux-desktop.py", "scripts/windows_signing.py",
              "LICENSE", "README.md", "README.ru.md", "docs/upstream", "docs/*LICENSE*",
              "docs/DISTRIBUTION.md", "docs/EXTENSIONS.md", "docs/AUTOMATION.md",
-             "docs/MCP.md", "docs/KNOWN-ISSUES.md"]
+             "docs/MCP.md", "docs/KNOWN-ISSUES.md", "docs/SYNC-SERVER.md", "docs/GIT-SYNC.md", "docs/S3-SYNC.md", "docs/SYNC-ENCRYPTION.md", "docs/PUBLISH.md"]
+    paths.extend((ROOT / "scripts/package-resources.txt").read_text("utf-8").splitlines())
     changes = output("git", "status", "--porcelain", "--untracked-files=normal", "--", *paths)
     if changes:
         raise ValueError(f"Uncommitted release inputs. Use local mode for development:\n{changes}")
     return output("git", "rev-parse", "--verify", "HEAD").strip()
 
 
-def require_native(key, host):
-    target = TARGETS[key]
-    os_name = {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform)
-    machine = platform.machine().lower()
-    cpu = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
-    if host != target or key.split("-")[0] != os_name or cpu != target.split("-")[0]:
-        raise ValueError(f"{key} requires native {target}, found {host} on {sys.platform}/{machine}")
-    if sys.platform == "darwin":
-        translated = output("/usr/sbin/sysctl", "-in", "sysctl.proc_translated").strip()
-        if translated == "1":
-            raise ValueError("Use native macOS hardware for this candidate, not Rosetta")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--windows-signer", help="Current user signing certificate thumbprint (40 hex digits)")
+    parser.add_argument("--windows-timestamp", help="HTTPS RFC 3161 timestamp service for Windows signing")
+    parser.add_argument("--developer-id", help="macOS full Developer ID Application identity. Contacts Apple for timestamps.")
+    parser.add_argument("--notary-profile", help="Upload the signed app to Apple using this Keychain profile and staple the ticket")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--local-windows", action="store_true",
+                      help="Bind a local Windows x64 ZIP to current working files for regression")
     mode.add_argument("--release-target", choices=TARGETS,
-                      help="Prepare a versioned archive for a native four-platform release set")
+                      help="Prepare one versioned native archive for the selected target")
     mode.add_argument("--notices-only", metavar="TARGET", help="Only collect Cargo notices for this target")
+    parser.add_argument("--unpack-local", action="store_true",
+                        help="Also stage a fresh Windows app directory and package.json for Win19")
     options = parser.parse_args()
+    if options.unpack_local and not options.local_windows:
+        parser.error("--unpack-local requires --local-windows")
+    win_options = None
+    if options.windows_signer is not None or options.windows_timestamp is not None:
+        if sys.platform != "win32" or options.notices_only or options.offline:
+            parser.error("Authenticode requires online Windows packaging")
+        import windows_signing
+        win_options = windows_signing.signing_options(options.windows_signer, options.windows_timestamp)
+    if options.developer_id is not None or options.notary_profile is not None:
+        if sys.platform != "darwin" or options.notices_only or options.offline:
+            parser.error("Developer ID requires online macOS packaging")
+        if not options.developer_id or options.notary_profile == "":
+            parser.error("Supply --developer-id and omit --notary-profile unless using a named profile")
+        import mac_signing
+        mac_signing.team_id(options.developer_id)
     offline = ["--offline"] if options.offline else []
     rust = output("rustc", "-vV")
     host = re.search(r"^host: (\S+)$", rust, re.M)[1]
@@ -296,10 +497,16 @@ def main():
         notices(target, folder / "licenses", offline)
         print(folder)
         return
+    if options.local_windows:
+        if require_native(host) != "windows-x64":
+            parser.error("--local-windows requires native Windows x64")
+        import local_windows
+        source = local_windows.fingerprint()
     version = tomllib.loads((ROOT / "apps/desktop/Cargo.toml").read_text("utf-8"))["package"]["version"]
     key = options.release_target
     if key:
-        require_native(key, host)
+        if require_native(host) != key:
+            parser.error(f"{key} requires native {TARGETS[key]}, found {host}")
         revision = release_revision()
     windows = sys.platform == "win32"
     mac = sys.platform == "darwin"
@@ -308,11 +515,18 @@ def main():
     if key and (dist / filename(version, key)).exists():
         parser.error("Versioned candidate already exists. Preserve it separately before rebuilding.")
     build = ROOT / "target" / "candidate-build"
-    subprocess.run(["cargo", "build", "--release", "--locked", *offline, *PACKAGES,
-                    "--target", host, "--target-dir", build], cwd=ROOT, check=True)
+    iconset = build_native(build, host, offline, mac)
     with tempfile.TemporaryDirectory(dir=dist) as work:
         root = Path(work) / name
-        bindir = app_bundle(root, version) if mac else root if windows else root / "bin"
+        minimum = {}
+        if mac:
+            platform_key = next(k for k, triple in TARGETS.items() if triple == host)
+            for binary in BINS:
+                with (build / host / "release" / binary).open("rb") as stream:
+                    minimum[binary] = mac_requirements(stream, platform_key, binary)
+            bindir = app_bundle(root, version, iconset, minimum[BINS[0]])
+        else:
+            bindir = root if windows else root / "bin"
         bindir.mkdir(parents=True)
         for binary in BINS:
             exe = binary + (".exe" if windows else "")
@@ -321,42 +535,57 @@ def main():
             if key:
                 with (bindir / exe).open("rb") as stream:
                     check_image(stream, key, exe)
-        if mac:
-            for binary in BINS[1:]:
-                subprocess.run(["codesign", "--force", "--sign", "-", bindir / binary], check=True)
-            subprocess.run(["codesign", "--force", "--sign", "-", root / "CheKakObs.app"], check=True)
-            for item in [*(bindir / binary for binary in BINS), root / "CheKakObs.app"]:
-                subprocess.run(["codesign", "--verify", "--strict", "--verbose=2", item], check=True)
-        elif windows:
+        if windows:
+            # Sign copies before quick_start records the executable hashes.
+            signer = windows_signing.sign(bindir, win_options) if win_options else None
             shutil.copyfile(ROOT / "scripts/chekakobs-uri.ps1", root / "chekakobs-uri.ps1")
-        else:
+        elif not mac:
+            shutil.copyfile(ROOT / "scripts/linux-desktop.py", root / "linux-desktop.py")
+            icon = root / "share/icons/hicolor/scalable/apps/pro.kosenkov.chekakobs.svg"
+            icon.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / "apps/desktop/app-icon.svg", icon)
+            mime = root / "share/mime/packages/pro.kosenkov.chekakobs.xml"
+            mime.parent.mkdir(parents=True)
+            shutil.copyfile(ROOT / "apps/desktop/documents.xml", mime)
             desktop = root / "share/applications/pro.kosenkov.chekakobs.desktop"
             desktop.parent.mkdir(parents=True)
             desktop.write_text("[Desktop Entry]\nType=Application\nName=CheKakObs\n"
-                               "Exec=CheKakObs --open-uri %u\nTryExec=CheKakObs\nTerminal=false\n"
+                               "Exec=CheKakObs --open-item %u\nTryExec=CheKakObs\nTerminal=false\n"
+                               "Icon=pro.kosenkov.chekakobs\n"
                                "StartupWMClass=pro.kosenkov.chekakobs\n"
-                               "MimeType=x-scheme-handler/chekakobs;\n"
+                               "MimeType=x-scheme-handler/chekakobs;text/markdown;application/pdf;application/x-chekakobs-canvas;application/x-chekakobs-base;image/png;image/jpeg;image/bmp;image/gif;image/webp;image/svg+xml;audio/x-wav;audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/webm;audio/3gpp;video/mp4;video/quicktime;video/x-matroska;video/ogg;\n"
                                "Categories=Office;TextEditor;\n", encoding="utf-8")
-        quick_start(root, bindir, version, host, windows, mac)
-        for file in ("LICENSE", "Cargo.lock", "README.md", "README.ru.md", "docs/DISTRIBUTION.md",
-                     "docs/upstream/index.json", "docs/EXTENSIONS.md", "docs/AUTOMATION.md", "docs/MCP.md", "docs/KNOWN-ISSUES.md"):
+        quick_start(root, bindir, version, host, windows, mac, minimum)
+        resources = (ROOT / "scripts/package-resources.txt").read_text("utf-8").splitlines()
+        missing = {f"docs/{p.name}" for p in (ROOT / "docs").glob("*LICENSE*")} - set(resources)
+        if missing:
+            raise ValueError(f"Add license documents to package-resources.txt: {sorted(missing)}")
+        for file in ["LICENSE", "Cargo.lock", *resources]:
+            if not file or any(part in ("", ".", "..") for part in file.split("/")) or ":" in file or "\\" in file:
+                raise ValueError(f"Invalid resource path: {file}")
             (root / file).parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(ROOT / file, root / file)
-        for path in (ROOT / "docs").glob("*LICENSE*"):
-            shutil.copyfile(path, root / "docs" / path.name)
-        for folder, files in [("apps/clipper", ["manifest.json", "popup.html", "popup.css", "popup.js", "README.md", "web-clip.md"]),
-                              ("examples/extensions", ["review.json", "manifest.json", "schema.json"])]:
-            (root / folder).mkdir(parents=True)
-            for file in files:
-                shutil.copyfile(ROOT / folder / file, root / folder / file)
         notices(host, root / "licenses", offline)
-        (root / "BUILD.txt").write_text(rust + output("cargo", "-V"), encoding="utf-8", newline="\n")
+        if mac:
+            signature = finish_mac_bundle(root, options.developer_id, options.notary_profile)
+        build_info = rust + output("cargo", "-V")
+        if options.local_windows:
+            mcp = tomllib.loads((ROOT / "apps/mcp/Cargo.toml").read_text("utf-8"))
+            manifest = dict(version=version, target=target, source_sha256=source,
+                            mcp_version=mcp["package"]["version"], windows_signer=signer)
+            build_info += "\n" + local_windows.MARKER + json.dumps(manifest, sort_keys=True) + "\n"
+        (root / "BUILD.txt").write_text(build_info, encoding="utf-8", newline="\n")
         if key:
             if release_revision() != revision:
                 raise ValueError("Source revision changed during packaging")
             mcp = tomllib.loads((ROOT / "apps/mcp/Cargo.toml").read_text("utf-8"))
             manifest = dict(version=version, target=target, commit=revision,
                             mcp_version=mcp["package"]["version"])
+            if windows:
+                manifest["windows_signer"] = signer
+            if mac:
+                manifest["macos_minimum"] = minimum
+                manifest["macos_signature"] = signature
             (root / "CANDIDATE.json").write_text(
                 json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
         sums = "".join(f"{sha(p)}  {p.relative_to(root).as_posix()}\n"
@@ -364,6 +593,12 @@ def main():
         (root / "SHA256SUMS").write_text(sums, encoding="utf-8", newline="\n")
         temp = Path(work) / (name + suffix)
         archive(root, temp, windows)
+        if options.local_windows:
+            from release_set import inspect
+            verified = {} if options.unpack_local else None
+            identity = inspect(temp, "windows-x64", version, local_source=source, verified_files=verified)
+            if identity != (source, sha(ROOT / "Cargo.lock"), manifest["mcp_version"]) or local_windows.fingerprint() != source:
+                raise ValueError("Local Windows inputs changed during packaging")
         digest = sha(temp)
         result = dist / (filename(version, key) if key else name + "-" + digest[:16] + suffix)
         if result.exists():
@@ -371,6 +606,9 @@ def main():
                 raise ValueError("Existing archive has a different hash")
         else:
             result.hardlink_to(temp)
+        if options.unpack_local:
+            receipt = local_windows.unpack_candidate(Path(work), result, digest, source, name, verified)
+            print("Windows package receipt:", receipt)
         print(result, digest)
 
 

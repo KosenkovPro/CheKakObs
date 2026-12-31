@@ -3,37 +3,226 @@ use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub(super) fn display_names(a:&Value)->Result<std::collections::BTreeMap<String,String>,&'static str>{
-    let mut names=std::collections::BTreeMap::new();
-    if let Some(raw)=a.get("displayNamesJson"){
-        let pairs:Vec<(String,String)>=serde_json::from_str(raw.as_str().ok_or("Expected displayNamesJson text")?).map_err(|_|"Expected JSON array of [key, title] pairs")?;
-        for (key,title) in pairs {
-            if names.insert(key,title).is_some(){return Err("Duplicate display name key");}
+pub(super) fn formula_catalog(doc: &Document, a: &Value, mut reply: Value) -> Reply {
+    let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+    let catalog = doc
+        .formula_catalog()
+        .map_err(|_| "Unsupported formula definitions")?;
+    let query = match a.get("filter") {
+        None => "",
+        Some(v) => v.as_str().ok_or("Expected a formula filter")?,
+    };
+    let focus = a
+        .get("formulaName")
+        .map(|v| v.as_str().ok_or("Expected exact formula name"))
+        .transpose()?;
+    let issues = match a.get("issuesOnly") {
+        None => false,
+        Some(v) => v.as_bool().ok_or("Expected boolean issuesOnly")?,
+    };
+    if focus.is_some() && (a.get("filter").is_some() || a.get("issuesOnly").is_some()) {
+        return Err("Specify filter/issue criteria or formulaName");
+    }
+    let snapshot = mcp_session::digest_hex(
+        &json!([
+            "formulas",
+            reply["token"],
+            a["row"],
+            a["view"],
+            query,
+            focus,
+            issues
+        ])
+        .to_string(),
+    );
+    let continuing = offset > 0 || a.get("itemOffset").is_some();
+    if (a.get("snapshot").is_some()
+        || (continuing && (focus.is_some() || !query.is_empty() || issues)))
+        && a["snapshot"] != snapshot
+    {
+        return Err("Formula query changed. Restart at offset zero.");
+    }
+    let matches = if let Some(name) = focus {
+        vec![
+            catalog
+                .entries
+                .get_key_value(name)
+                .ok_or("Unknown formula")?,
+        ]
+    } else {
+        catalog
+            .matching(query)
+            .filter(|(_, info)| !issues || info.has_issue())
+            .collect::<Vec<_>>()
+    };
+    let total = matches.len();
+    if offset > total {
+        return Err("Invalid formula offset");
+    }
+    let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+    let records = matches
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(name, info)| {
+            let mut record = json!(info);
+            record["name"] = json!(name);
+            record["key"] = json!(format!("formula.{name}"));
+            if focus.is_some() {
+                record["affectedViews"] = json!(catalog.affected(name));
+            }
+            record
+        });
+    let (items, next) = mcp_session::record_page(a, offset, total, records)?;
+    reply["section"] = json!("formulas");
+    reply["snapshot"] = json!(snapshot);
+    reply["total"] = json!(total);
+    reply["items"] = json!(items);
+    reply["nextOffset"] = json!(next);
+    reply["incomplete"] = json!(catalog.incomplete);
+    Ok(reply)
+}
+
+pub(super) fn formula_suggestions(
+    doc: &Document,
+    index: usize,
+    a: &Value,
+    mut reply: Value,
+) -> Reply {
+    if a.get("filter").is_some() || a.get("issuesOnly").is_some() {
+        return Err("Supply expression instead of a formula filter");
+    }
+    let source = a["expression"].as_str().ok_or("Missing expression")?;
+    let cursor = match a.get("cursor") {
+        None => source.len(),
+        Some(n) => n
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("Expected UTF-8 byte cursor")?,
+    };
+    let current = a["formulaName"].as_str();
+    let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+    // The owner token covers all blocks on a page. Also bind the cursor
+    // to the chosen block so a second table cannot reuse a previous page.
+    let snapshot = mcp_session::digest_hex(
+        &json!([reply["token"], a["row"], source, cursor, current]).to_string(),
+    );
+    if (offset > 0 || a.get("itemOffset").is_some() || a.get("snapshot").is_some())
+        && a["snapshot"] != snapshot
+    {
+        return Err("Suggestions changed. Restart at offset zero");
+    }
+    let columns = doc
+        .columns_at(&index)
+        .map_err(|_| "Cannot read Base columns")?;
+    let suggestions = doc
+        .formula_catalog()
+        .map_err(|_| "Cannot read Base formulas")?
+        .suggestions(&columns, source, cursor, current)
+        .map_err(|_| "Check formula size and UTF-8 cursor boundary")?;
+    let total = suggestions.len();
+    if offset > total {
+        return Err("Suggestion offset out of bounds");
+    }
+    let limit = a["limit"].as_u64().unwrap_or(32).clamp(1, 100) as usize;
+    let records = suggestions
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|item| json!(item));
+    let (items, next) = mcp_session::record_page(a, offset, total, records)?;
+    reply["section"] = json!("suggestions");
+    reply["snapshot"] = json!(snapshot);
+    reply["total"] = json!(total);
+    reply["items"] = Value::Array(items);
+    reply["nextOffset"] = json!(next);
+    Ok(reply)
+}
+
+pub(super) fn moved_order(view: &View, a: &Value) -> Result<Vec<String>, &'static str> {
+    let key = a["property"]
+        .as_str()
+        .ok_or("Supply exact property from columnKeys")?;
+    let to = a["index"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or("Missing destination index")?;
+    let doc = view
+        .data
+        .as_ref()
+        .and_then(|d| d.as_ref().ok())
+        .ok_or("Refresh the view")?;
+    let table = doc
+        .table
+        .as_ref()
+        .ok()
+        .filter(|t| t.presentation == Presentation::Table)
+        .ok_or("Choose a table")?;
+    let mut keys = doc
+        .columns_at(&view.index)
+        .map_err(|_| "Cannot read column order")?
+        .order;
+    if keys.len() != table.headers.len()
+        || keys
+            .iter()
+            .enumerate()
+            .any(|(i, k)| table.column_key(i) != Some(k.as_str()))
+    {
+        return Err("Refresh the table and check columnKeys");
+    }
+    let from = keys
+        .iter()
+        .position(|k| k == key)
+        .ok_or("Unknown property")?;
+    if to >= keys.len() || to == from || keys.iter().filter(|k| *k == key).count() != 1 {
+        return Err("Choose a unique property and a different valid destination index");
+    }
+    let moved = keys.remove(from);
+    keys.insert(to, moved);
+    Ok(keys)
+}
+
+pub(super) fn display_names(
+    a: &Value,
+) -> Result<std::collections::BTreeMap<String, String>, &'static str> {
+    let mut names = std::collections::BTreeMap::new();
+    if let Some(raw) = a.get("displayNamesJson") {
+        let pairs: Vec<(String, String)> =
+            serde_json::from_str(raw.as_str().ok_or("Expected displayNamesJson text")?)
+                .map_err(|_| "Expected JSON array of [key, title] pairs")?;
+        for (key, title) in pairs {
+            if names.insert(key, title).is_some() {
+                return Err("Duplicate display name key");
+            }
         }
     }
     Ok(names)
 }
 
-pub(super) fn appearance_settings(style:vault::bases::Appearance)->Value{
+pub(super) fn appearance_settings(style: vault::bases::Appearance) -> Value {
     match style.presentation {
-                        Presentation::Table => Value::Null,
-                        Presentation::Cards {
-                            width,
-                            aspect,
-                            contain,
-                        } => {
-                            json!({"cardWidth":width,"aspectPercent":aspect*100.0,"contain":contain,"image":style.image})
-                        }
-                        Presentation::List {
-                            marker,
-                            indent,
-                            separator,
-                        } => {
-                            json!({"marker":match marker {Marker::Bullet=>"bullets",Marker::Number=>"numbers",Marker::None=>"none"},"indent":indent,"separator":separator})
-                        }
-                    }
+        Presentation::Table => Value::Null,
+        Presentation::Cards {
+            width,
+            aspect,
+            contain,
+        } => {
+            json!({"cardWidth":width,"aspectPercent":aspect*100.0,"contain":contain,"image":style.image})
+        }
+        Presentation::List {
+            marker,
+            indent,
+            separator,
+        } => {
+            json!({"marker":match marker {Marker::Bullet=>"bullets",Marker::Number=>"numbers",Marker::None=>"none"},"indent":indent,"separator":separator})
+        }
+    }
 }
-pub(super) fn update_appearance(next:&mut vault::bases::Appearance,a:&Value,params:impl Fn(&[&str])->Result<(),&'static str>)->Result<(),&'static str>{
+pub(super) fn update_appearance(
+    next: &mut vault::bases::Appearance,
+    a: &Value,
+    params: impl Fn(&[&str]) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     match &mut next.presentation {
         Presentation::Cards {
             width,
@@ -80,19 +269,30 @@ pub(super) fn update_appearance(next:&mut vault::bases::Appearance,a:&Value,para
     Ok(())
 }
 
-pub(super) fn update_filters(next:&mut vault::bases::Filters,a:&Value)->Result<(),&'static str>{
-    if a.get("commonJson").is_none() && a.get("localJson").is_none(){
+pub(super) fn update_filters(
+    next: &mut vault::bases::Filters,
+    a: &Value,
+) -> Result<(), &'static str> {
+    if a.get("commonJson").is_none() && a.get("localJson").is_none() {
         return Err("Supply commonJson or localJson");
     }
-    for (key,value) in [("commonJson",&mut next.common),("localJson",&mut next.local)]{
-        if let Some(raw)=a.get(key){
-            *value=serde_json::from_str(raw.as_str().ok_or("Expected filter JSON text")?).map_err(|_|"Invalid filter JSON")?;
+    for (key, value) in [
+        ("commonJson", &mut next.common),
+        ("localJson", &mut next.local),
+    ] {
+        if let Some(raw) = a.get(key) {
+            *value = serde_json::from_str(raw.as_str().ok_or("Expected filter JSON text")?)
+                .map_err(|_| "Invalid filter JSON")?;
         }
     }
     Ok(())
 }
 
-pub(super) fn update_grouping(next: &mut vault::bases::Grouping, a: &Value, legacy_zero: bool) -> Result<(), &'static str> {
+pub(super) fn update_grouping(
+    next: &mut vault::bases::Grouping,
+    a: &Value,
+    legacy_zero: bool,
+) -> Result<(), &'static str> {
     if let Some(property) = a.get("property") {
         let key = property.as_str().ok_or("Expected a property key")?;
         if key != next.property {
@@ -108,7 +308,10 @@ pub(super) fn update_grouping(next: &mut vault::bases::Grouping, a: &Value, lega
         next.order = serde_json::from_str(raw.as_str().ok_or("Expected orderJson")?)
             .map_err(|_| "Expected JSON array or null")?;
     }
-    let clear = a.get("clearLimit").map(|v| v.as_bool().ok_or("Expected boolean clearLimit")).transpose()?;
+    let clear = a
+        .get("clearLimit")
+        .map(|v| v.as_bool().ok_or("Expected boolean clearLimit"))
+        .transpose()?;
     if clear == Some(true) {
         if a.get("rowLimit").is_some() {
             return Err("Omit rowLimit with clearLimit");
@@ -131,30 +334,67 @@ pub(super) fn update_grouping(next: &mut vault::bases::Grouping, a: &Value, lega
     Ok(())
 }
 
-pub(super) fn summary_page(table:&vault::bases::Table,offset:usize,count:usize)->Value {
+pub(super) fn summary_page(table: &vault::bases::Table, offset: usize, count: usize) -> Value {
     // Include a group spanning the start of this page and totals at zero on an empty table.
     if offset >= table.rows.len() && (offset != 0 || !table.rows.is_empty()) {
         return json!({});
     }
-    let first=table.summaries.range(..=offset).next_back().map(|(i,_)|*i).unwrap_or(offset);
-    json!(table.summaries.range(first..offset.saturating_add(count.max(1))).collect::<std::collections::BTreeMap<_,_>>())
+    let first = table
+        .summaries
+        .range(..=offset)
+        .next_back()
+        .map(|(i, _)| *i)
+        .unwrap_or(offset);
+    json!(
+        table
+            .summaries
+            .range(first..offset.saturating_add(count.max(1)))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    )
 }
 
 impl View {
-    pub(super) fn mcp_columns(&self,doc:&Document,a:&Value,mut reply:Value)->Reply{
-        if ["filter","snapshot","formulaName","issuesOnly"].iter().any(|key|a.get(*key).is_some()){
+    pub(super) fn mcp_columns(&self, doc: &Document, a: &Value, mut reply: Value) -> Reply {
+        if ["filter", "snapshot", "formulaName", "issuesOnly"]
+            .iter()
+            .any(|key| a.get(*key).is_some())
+        {
             return Err("Columns and sorting do not take search options");
         }
-        let offset=a["offset"].as_u64().unwrap_or(0) as usize;
-        let limit=a["limit"].as_u64().unwrap_or(25) as usize;
-        let sort=a["section"]=="sort";
-        let (columns,dirs)=if sort{
-            doc.sorting_at(&self.index).map_err(|_|"Cannot read saved sorting")?
-        }else{(doc.columns_at(&self.index).map_err(|_|"Cannot read columns")?,Default::default())};
-        let keys=columns.order.iter().enumerate().map(|(i,k)|(Some(i),k))
-            .chain(columns.titles.keys().filter(|k|!columns.order.contains(k)).map(|k|(None,k)));
-        let total=columns.order.len()+columns.titles.keys().filter(|k|!columns.order.contains(k)).count();
-        if offset>total{return Err("Invalid column offset");}
+        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+        let sort = a["section"] == "sort";
+        let (columns, dirs) = if sort {
+            doc.sorting_at(&self.index)
+                .map_err(|_| "Cannot read saved sorting")?
+        } else {
+            (
+                doc.columns_at(&self.index)
+                    .map_err(|_| "Cannot read columns")?,
+                Default::default(),
+            )
+        };
+        let keys = columns
+            .order
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (Some(i), k))
+            .chain(
+                columns
+                    .titles
+                    .keys()
+                    .filter(|k| !columns.order.contains(k))
+                    .map(|k| (None, k)),
+            );
+        let total = columns.order.len()
+            + columns
+                .titles
+                .keys()
+                .filter(|k| !columns.order.contains(k))
+                .count();
+        if offset > total {
+            return Err("Invalid column offset");
+        }
         let (items,next)=mcp_session::record_page(a,offset,total,keys.skip(offset).take(limit).map(|(position,key)|{
             let mut row=json!({"key":key,"title":columns.titles[key],"position":position,
                 "customTitle":columns.custom_titles.get(key),"defaultTitle":vault::bases::Columns::default_title(key)});
@@ -162,47 +402,68 @@ impl View {
             else if let Ok(table)=&doc.table && table.presentation==Presentation::Table
                 && let Some(i)=position && table.column_key(i)==Some(key.as_str()){
                 row["pixels"]=json!(table.widths.get(i));
+                row["cellFormat"]=json!(self.column_format(table,i).id());
             }
             row
         }))?;
-        reply["total"]=json!(total);
-        reply["items"]=json!(items);
-        reply["section"]=a["section"].clone();
-        reply["nextOffset"]=json!(next);
+        reply["total"] = json!(total);
+        reply["items"] = json!(items);
+        reply["section"] = a["section"].clone();
+        reply["nextOffset"] = json!(next);
         Ok(reply)
     }
 
-    pub(super) fn mcp_summaries(&self,doc:&Document,a:&Value,mut reply:Value)->Reply {
-        if ["filter","snapshot","formulaName","issuesOnly"].iter().any(|key|a.get(*key).is_some()){
+    pub(super) fn mcp_summaries(&self, doc: &Document, a: &Value, mut reply: Value) -> Reply {
+        if ["filter", "snapshot", "formulaName", "issuesOnly"]
+            .iter()
+            .any(|key| a.get(*key).is_some())
+        {
             return Err("Summaries do not take search options");
         }
-        let offset=a["offset"].as_u64().unwrap_or(0) as usize;
-        let limit=a["limit"].as_u64().unwrap_or(25) as usize;
+        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = a["limit"].as_u64().unwrap_or(25) as usize;
         if a["section"] == "summaryDefinitions" {
-            let definitions=doc.summary_definitions().map_err(|_|"Cannot read summary definitions")?;
-            let total=definitions.len();
-            if offset>total { return Err("Invalid definition offset"); }
-            let (items,next)=mcp_session::record_page(a,offset,total,definitions.into_iter().skip(offset).take(limit))?;
-            reply["section"]=json!("summaryDefinitions");
-            reply["items"]=json!(items);
-            reply["nextOffset"]=json!(next);
-            reply["totalDefinitions"]=json!(total);
+            let definitions = doc
+                .summary_definitions()
+                .map_err(|_| "Cannot read summary definitions")?;
+            let total = definitions.len();
+            if offset > total {
+                return Err("Invalid definition offset");
+            }
+            let (items, next) = mcp_session::record_page(
+                a,
+                offset,
+                total,
+                definitions.into_iter().skip(offset).take(limit),
+            )?;
+            reply["section"] = json!("summaryDefinitions");
+            reply["items"] = json!(items);
+            reply["nextOffset"] = json!(next);
+            reply["totalDefinitions"] = json!(total);
             return Ok(reply);
         }
-        let table=doc.table.as_ref().map_err(|_|"Table unavailable")?;
-        let (rules,names)=doc.summary_options_at(self.index).map_err(|_|"Choose a table view")?;
-        let total=table.summaries.len();
-        if offset>total { return Err("Invalid summary offset"); }
+        let table = doc.table.as_ref().map_err(|_| "Table unavailable")?;
+        let (rules, names) = doc
+            .summary_options_at(self.index)
+            .map_err(|_| "Choose a table view")?;
+        let total = table.summaries.len();
+        if offset > total {
+            return Err("Invalid summary offset");
+        }
         let records=table.summaries.iter().skip(offset).take(limit).map(|(&start,cells)| {
             json!({"start":start,"cells":cells,"groupState":self.group_state(table,start)})
         });
-        let (items,next)=mcp_session::record_page(a,offset,total,records)?;
-        reply["section"]=json!("summaries");
-        reply["items"]=json!(items);
-        reply["nextOffset"]=json!(next);
-        reply["totalSummaries"]=json!(total);
-        reply["columnKeys"]=json!((0..table.headers.len()).map(|i|table.column_key(i)).collect::<Vec<_>>());
-        reply["summary"]=json!({"rules":rules,"definitions":names,"functions":rename::summaries::FUNCTIONS.map(|(k,_)|k)});
+        let (items, next) = mcp_session::record_page(a, offset, total, records)?;
+        reply["section"] = json!("summaries");
+        reply["items"] = json!(items);
+        reply["nextOffset"] = json!(next);
+        reply["totalSummaries"] = json!(total);
+        reply["columnKeys"] = json!(
+            (0..table.headers.len())
+                .map(|i| table.column_key(i))
+                .collect::<Vec<_>>()
+        );
+        reply["summary"] = json!({"rules":rules,"definitions":names,"functions":rename::summaries::FUNCTIONS.map(|(k,_)|k)});
         Ok(reply)
     }
 
@@ -215,30 +476,51 @@ impl View {
     }
 
     pub(super) fn group_state(&self, table: &vault::bases::Table, i: usize) -> Value {
-        let Some(range) = table.group_range(i) else { return Value::Null };
+        let Some(range) = table.group_range(i) else {
+            return Value::Null;
+        };
         json!({"start":range.start,"count":range.len(),"collapsed":self.folds.hidden(table, i)})
     }
 
     pub(super) fn mcp_views(&self, doc: &Document, a: &Value, mut reply: Value) -> Reply {
-        let filter = a.get("filter").map_or(Ok(""), |v| v.as_str().ok_or("Expected view filter"))?;
+        let filter = a
+            .get("filter")
+            .map_or(Ok(""), |v| v.as_str().ok_or("Expected view filter"))?;
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
         let limit = a["limit"].as_u64().unwrap_or(25) as usize;
-        let snapshot = mcp_session::digest_hex(&json!(["views",reply["token"],a["row"],filter]).to_string());
-        if (a.get("snapshot").is_some() || (!filter.is_empty() && (offset > 0 || a.get("itemOffset").is_some())))
-            && a["snapshot"] != snapshot {
+        let issues_only = match a.get("issuesOnly") {
+            Some(value) => value.as_bool().ok_or("issuesOnly must be boolean")?,
+            None => false,
+        };
+        let snapshot = mcp_session::digest_hex(
+            &json!(["views", reply["token"], a["row"], filter, issues_only]).to_string(),
+        );
+        if (a.get("snapshot").is_some()
+            || ((issues_only || !filter.is_empty())
+                && (offset > 0 || a.get("itemOffset").is_some())))
+            && a["snapshot"] != snapshot
+        {
             return Err("View search changed. Restart at offset zero");
         }
         let query = find::Query::new(filter);
-        let indices = query.views(doc);
+        let mut indices = query.views(doc);
+        if issues_only {
+            indices.retain(|&i| doc.view_issue(i).is_some());
+        }
+        reply["issuesOnly"] = json!(issues_only);
         let repeated = repeated_views(doc);
         let total = indices.len();
-        if offset > total {return Err("View offset out of range")}
+        if offset > total {
+            return Err("View offset out of range");
+        }
         let records = indices.into_iter().skip(offset).take(limit).map(|i| {
             let name = &doc.views[i];
-            json!({"viewIndex":i,"name":name,"kind":doc.view_kind(i),"duplicateName":repeated.contains(name.as_str()),"active":i==self.index,"matches":query.spans(name)})
+            json!({"viewIndex":i,"name":name,"kind":doc.view_kind(i),"kindSupported":doc.supported_view_kind(i),"viewIssue":doc.view_issue(i),"duplicateName":repeated.contains(name.as_str()),"active":i==self.index,"matches":query.spans(name)})
         });
-        let (items,next) = mcp_session::record_page(a,offset,total,records)?;
-        if let Some(fields) = reply.as_object_mut() {fields.remove("views");}
+        let (items, next) = mcp_session::record_page(a, offset, total, records)?;
+        if let Some(fields) = reply.as_object_mut() {
+            fields.remove("views");
+        }
         reply["section"] = json!("views");
         reply["snapshot"] = json!(snapshot);
         reply["viewCount"] = json!(doc.views.len());
@@ -250,29 +532,56 @@ impl View {
 
     pub(super) fn mcp_rows(&self, doc: &Document, a: &Value, mut reply: Value) -> Reply {
         let table = doc.table.as_ref().map_err(|_| "Table unavailable")?;
-        let filter = a.get("filter").map_or(Ok(""), |v| v.as_str().ok_or("Expected row filter"))?;
+        let filter = a
+            .get("filter")
+            .map_or(Ok(""), |v| v.as_str().ok_or("Expected row filter"))?;
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
         let limit = a["limit"].as_u64().unwrap_or(25) as usize;
-        let snapshot = mcp_session::digest_hex(&json!([reply["token"], a["row"], filter]).to_string());
+        let snapshot =
+            mcp_session::digest_hex(&json!([reply["token"], a["row"], filter]).to_string());
         if (offset > 0 || a.get("itemOffset").is_some() || a.get("snapshot").is_some())
-            && a["snapshot"] != snapshot {
+            && a["snapshot"] != snapshot
+        {
             return Err("Row search changed. Restart at offset zero");
         }
-        let query = find::Query::new(filter);
+        let query = find::RowQuery::new(filter, doc);
         let indices = query.rows(doc);
         let total = indices.len();
-        if offset > total { return Err("Row offset out of range"); }
+        if offset > total {
+            return Err("Row offset out of range");
+        }
         let records = indices.into_iter().skip(offset).take(limit).map(|index| {
             let r = &table.rows[index];
             let mut hits = query.row_hits(r);
             let more = hits.len() > 64;
             hits.truncate(64);
-            json!({"index":index,"page":index/PAGE,"path":r.path,"group":r.group,"groupState":self.group_state(table,index),"cells":r.cells,"cellLinks":r.link_cells,"cover":cards::describe_cover(r),"matches":hits,"matchesTruncated":more})
+            json!({"index":index,"page":index/PAGE,"path":r.path,"group":r.group,"groupState":self.group_state(table,index),"cells":r.cells,"displayOverrides":self.cell_overrides(table,r),"propertyPresent":(0..r.cells.len()).map(|i|r.property_present(i)).collect::<Vec<_>>(),"cellLinks":r.link_cells,"imageCells":r.image_cells,"iconCells":r.icon_cells,"groupIcons":r.group_icons,"htmlCells":r.html_cells,"groupHtml":r.group_html,"cover":cards::describe_cover(r),"matches":hits,"matchingColumns":query.matching_columns(r),"matchesTruncated":more})
         });
         let (items, next) = mcp_session::record_page(a, offset, total, records)?;
         reply["section"] = json!("rows");
         reply["snapshot"] = json!(snapshot);
         reply["headers"] = json!(table.headers);
+        reply["cellFormats"] = json!(
+            (0..table.headers.len())
+                .map(|i| self.column_format(table, i).id())
+                .collect::<Vec<_>>()
+        );
+        reply["columnKeys"] = json!(
+            (0..table.headers.len())
+                .map(|i| table.column_key(i))
+                .collect::<Vec<_>>()
+        );
+        reply["filterError"] = json!(query.issue.map(find::Issue::code));
+        reply["propertyNames"] = json!(
+            (0..table.headers.len())
+                .map(|i| table.property_name(i))
+                .collect::<Vec<_>>()
+        );
+        reply["columnPrefixes"] = json!(
+            (0..table.headers.len())
+                .map(|i| find::column_prefix(table, i))
+                .collect::<Vec<_>>()
+        );
         reply["items"] = json!(items);
         reply["total"] = json!(total);
         reply["nextOffset"] = json!(next);
@@ -283,13 +592,16 @@ impl View {
 impl Desk {
     pub(crate) fn mcp_base(
         &mut self,
+        pending: &mut Option<FileRequest>,
         name: &str,
         a: &Value,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Reply {
         let navigate = name == "desktop_base_navigate";
-        if !self.workspace.bases || (navigate && (self.zoom.is_some() || self.mcp_dialog_open() || self.jump_busy(cx))) {
+        if !self.workspace.bases
+            || (navigate && (self.zoom.is_some() || self.mcp_dialog_open() || self.jump_busy(cx)))
+        {
             return Err("Bases disabled or workspace busy");
         }
         let v = self
@@ -312,27 +624,56 @@ impl Desk {
             return Err("Base changed. Restart desktop_base at offset zero");
         }
         if !navigate {
+            if a["section"] == "suggestions" {
+                return formula_suggestions(
+                    doc,
+                    v.index,
+                    a,
+                    json!({
+                        "path":v.path, "revision":revision, "token":token
+                    }),
+                );
+            }
+            if a.get("cursor").is_some() || a.get("expression").is_some() {
+                return Err("Use section=suggestions for expression and cursor");
+            }
+            if let Some(scope) = CsvScope::read(a) {
+                if a["token"] != token {
+                    return Err("Supply token from desktop_base");
+                }
+                return self.csv_downloads.page(v, &self.v, scope, a, cx);
+            }
             let scroll = v.displayed_scroll();
             let pos = scroll.offset();
             let max = scroll.max_offset();
-            let mut answer = json!({"path":v.path,"revision":revision,"token":token,"interruptedRange":v.interrupted_range,"propertyHistory":self.property_steps.state(&v.path,doc),"selection":v.range_state(),"linkPanel":v.link_panel(),"viewIndex":v.index,"viewKind":doc.view_kind(v.index),"views":doc.views,"linkName":doc.link_name(),
+            let mut answer = json!({"randomSample":v.random_sample(),"tableHeader":v.header_state(),"customDisplay":v.custom_display(),"csvFormatted":v.csv_formatted(),"csvSeparator":v.csv_separator.name(),"csvExport":v.csv_status(),"path":v.path,"revision":revision,"token":token,"interruptedRange":v.interrupted_range,"propertyHistory":self.property_steps.state(&v.path,doc),"selection":v.range_state(),"linkPanel":v.link_panel(),"viewIndex":v.index,"viewKind":doc.view_kind(v.index),"kindSupported":doc.supported_view_kind(v.index),"views":doc.views,"linkName":doc.link_name(),
                 "x":-f32::from(pos.x),"y":-f32::from(pos.y),"maxX":f32::from(max.x),"maxY":f32::from(max.y),
-                "cardLayout":v.card_metrics(),"search":v.search_state(doc),"found":v.found,"hiddenRows":v.folds.hidden_rows,"page":v.offset/PAGE,"pageSize":PAGE,"sourceVisible":v.source,"checking":v.checking,"externalChange":v.external.is_some(),
+                "cardLayout":v.card_metrics(),"search":v.search_state(doc),"found":v.found,"hiddenRows":v.folds.hidden_rows,"page":v.offset/PAGE,"pageSize":PAGE,"sourceVisible":v.source,"checking":v.checking,"rowsPending":v.row_writes.pending(),"externalChange":v.external.is_some(),
                 "sort":v.sort.map(|(column,descending)|json!({"column":column,"descending":descending}))});
+            answer["viewIssue"] = json!(doc.view_issue(v.index));
+            answer["cellConflict"] = json!(v.cell.as_ref().is_some_and(|cell| cell.conflict));
             if let Some(section) = a.get("section") {
-                if section=="columns" || section=="sort" {
-                    return v.mcp_columns(doc,a,answer);
+                if section == "columns" || section == "sort" {
+                    return v.mcp_columns(doc, a, answer);
                 }
                 if section == "summaries" || section == "summaryDefinitions" {
-                    return v.mcp_summaries(doc,a,answer);
+                    return v.mcp_summaries(doc, a, answer);
                 }
                 if section == "source" {
-                    if ["filter", "snapshot", "formulaName", "issuesOnly"].iter().any(|key| a.get(*key).is_some()) {
+                    if ["filter", "snapshot", "formulaName", "issuesOnly"]
+                        .iter()
+                        .any(|key| a.get(*key).is_some())
+                    {
                         return Err("Source does not take search options");
                     }
-                    if offset > 1 { return Err("Invalid source offset"); }
+                    if offset > 1 {
+                        return Err("Invalid source offset");
+                    }
                     let (items, next) = mcp_session::record_page(
-                        a, offset, 1, std::iter::once(json!({"source":doc.source})).skip(offset)
+                        a,
+                        offset,
+                        1,
+                        std::iter::once(json!({"source":doc.source})).skip(offset),
                     )?;
                     answer["section"] = json!("source");
                     answer["items"] = json!(items);
@@ -340,76 +681,23 @@ impl Desk {
                     return Ok(answer);
                 }
                 if section == "rows" || section == "views" {
-                    if a.get("formulaName").is_some() || a.get("issuesOnly").is_some() {
+                    if a.get("formulaName").is_some()
+                        || (section != "views" && a.get("issuesOnly").is_some())
+                    {
                         return Err("Formula options require section=formulas");
                     }
-                    if section == "views" {return v.mcp_views(doc,a,answer)}
+                    if section == "views" {
+                        return v.mcp_views(doc, a, answer);
+                    }
                     return v.mcp_rows(doc, a, answer);
                 }
                 if section != "formulas" {
                     return Err("Unknown base section");
                 }
-                let catalog = doc
-                    .formula_catalog()
-                    .map_err(|_| "Unsupported formula definitions")?;
-                let query = match a.get("filter") {
-                    None => "",
-                    Some(v) => v.as_str().ok_or("Expected a formula filter")?,
-                };
-                let focus = a
-                    .get("formulaName")
-                    .map(|v| v.as_str().ok_or("Expected exact formula name"))
-                    .transpose()?;
-                let issues = match a.get("issuesOnly") {
-                    None => false,
-                    Some(v) => v.as_bool().ok_or("Expected boolean issuesOnly")?,
-                };
-                if focus.is_some() && (a.get("filter").is_some() || a.get("issuesOnly").is_some()) {
-                    return Err("Specify filter/issue criteria or formulaName");
-                }
-                let snapshot =
-                    mcp_session::digest_hex(&json!([token, query, focus, issues]).to_string());
-                let continuing = offset > 0 || a.get("itemOffset").is_some();
-                if (a.get("snapshot").is_some()
-                    || (continuing && (focus.is_some() || !query.is_empty() || issues)))
-                    && a["snapshot"] != snapshot
-                {
-                    return Err("Formula query changed. Restart at offset zero.");
-                }
-                let matches = if let Some(name) = focus {
-                    vec![
-                        catalog
-                            .entries
-                            .get_key_value(name)
-                            .ok_or("Unknown formula")?,
-                    ]
-                } else {
-                    catalog
-                        .matching(query)
-                        .filter(|(_, info)| !issues || info.has_issue())
-                        .collect::<Vec<_>>()
-                };
-                let total = matches.len();
-                if offset > total {
-                    return Err("Invalid formula offset");
-                }
-                let limit = a["limit"].as_u64().unwrap_or(25) as usize;
-                let records = matches
-                    .into_iter()
-                    .skip(offset)
-                    .take(limit)
-                    .map(|(name, info)| {
-                        let mut record = json!(info);
-                        record["name"] = json!(name);
-                        record["key"] = json!(format!("formula.{name}"));
-                        if focus.is_some() {
-                            record["affectedViews"] = json!(catalog.affected(name));
-                        }
-                        record
-                    });
-                let (items, next) = mcp_session::record_page(a, offset, total, records)?;
-                return Ok(
-                    json!({"path":v.path,"revision":revision,"token":token,"section":"formulas","snapshot":snapshot,"total":total,"items":items,"nextOffset":next,"incomplete":catalog.incomplete}),
+                return formula_catalog(
+                    doc,
+                    a,
+                    json!({"path":v.path,"revision":revision,"token":token}),
                 );
             }
             if ["filter", "formulaName", "snapshot", "issuesOnly"]
@@ -449,11 +737,11 @@ impl Desk {
                     };
                     let records =
                         t.rows.iter().enumerate().skip(offset).take(limit).map(
-                            |(index, row)| json!({"index":index,"path":row.path,"group":row.group,"groupState":v.group_state(t,index),"cells":row.cells,"cellLinks":row.link_cells,"cover":cards::describe_cover(row)}),
+                            |(index, row)| json!({"index":index,"path":row.path,"group":row.group,"groupState":v.group_state(t,index),"cells":row.cells,"displayOverrides":v.cell_overrides(t,row),"propertyPresent":(0..row.cells.len()).map(|i|row.property_present(i)).collect::<Vec<_>>(),"cellLinks":row.link_cells,"imageCells":row.image_cells,"iconCells":row.icon_cells,"groupIcons":row.group_icons,"htmlCells":row.html_cells,"groupHtml":row.group_html,"cover":cards::describe_cover(row)}),
                         );
                     let (rows, next) = mcp_session::record_page(a, offset, t.rows.len(), records)?;
-                    let summaries = summary_page(t,offset,rows.len());
-                    answer["table"] = json!({"presentation":kind,"headers":t.headers,"noteKeys":(0..t.headers.len()).map(|i|t.note_key(i)).collect::<Vec<_>>(),"widths":t.widths,"rows":rows,
+                    let summaries = summary_page(t, offset, rows.len());
+                    answer["table"] = json!({"presentation":kind,"cellFormats":(0..t.headers.len()).map(|i|v.column_format(t,i).id()).collect::<Vec<_>>(),"headers":t.headers,"propertyNames":(0..t.headers.len()).map(|i|t.property_name(i)).collect::<Vec<_>>(),"noteKeys":(0..t.headers.len()).map(|i|t.note_key(i)).collect::<Vec<_>>(),"widths":t.widths,"rows":rows,
                         "summaries":summaries,"groupLabel":t.group_label,"skipped":t.skipped,"incompleteYaml":t.incomplete_yaml,
                         "incompleteBacklinks":t.incomplete_backlinks,"total":t.rows.len()});
                     answer["nextOffset"] = json!(next);
@@ -461,32 +749,97 @@ impl Desk {
             }
             return Ok(answer);
         }
-        if ["searchAction", "viewIndex", "page", "sortColumn", "restoreOrder", "copyViewLink", "copyBlock", "copyTsv", "sourceVisible", "refresh", "openCover", "openRow", "revealRow", "foldGroup", "foldAll", "rangeAction", "linkAction", "x"]
-            .iter()
-            .filter(|k| a.get(**k).is_some())
-            .count()
+        if [
+            "searchAction",
+            "viewIndex",
+            "page",
+            "sortColumn",
+            "restoreOrder",
+            "copyViewUri",
+            "copyViewLink",
+            "copyBlock",
+            "exportCsv",
+            "csvFormatted",
+            "csvSeparator",
+            "resetDisplay",
+            "copyTsv",
+            "copyMarkdown",
+            "sourceVisible",
+            "refresh",
+            "openCover",
+            "openRow",
+            "revealRow",
+            "revealColumn",
+            "measureColumn",
+            "formatColumn",
+            "foldGroup",
+            "foldAll",
+            "rangeAction",
+            "linkAction",
+            "x",
+        ]
+        .iter()
+        .filter(|k| a.get(**k).is_some())
+        .count()
             != 1
-            || (a.get("searchAction").is_none() && ["filter","resultIndex","resultPath","resultColumn","resultName"].iter().any(|k|a.get(*k).is_some()))
+            || (a.get("resultByteOffset").is_some()
+                && !matches!(
+                    a["searchAction"].as_str(),
+                    Some("readResultCell" | "readMatch" | "showResultCell")
+                ))
+            || (a.get("searchAction").is_none()
+                && [
+                    "filter",
+                    "resultIndex",
+                    "resultPath",
+                    "resultColumn",
+                    "resultName",
+                    "occurrence",
+                ]
+                .iter()
+                .any(|k| a.get(*k).is_some()))
+            || a.get("formatColumn").is_some() != a.get("cellFormat").is_some()
             || a.get("x").is_some() != a.get("y").is_some()
             || a.get("coverPath").is_some() != a.get("openCover").is_some()
-            || a.get("rowPath").is_some() != (a.get("openCover").is_some() || a.get("linkAction").is_some() || a.get("openRow").is_some() || a.get("revealRow").is_some() || a.get("foldGroup").is_some())
+            || a.get("rowPath").is_some()
+                != (a.get("openCover").is_some()
+                    || a.get("linkAction").is_some()
+                    || a.get("openRow").is_some()
+                    || a.get("revealRow").is_some()
+                    || a.get("foldGroup").is_some())
             || !super::selection::valid_range_fields(a, a.get("rangeAction").is_some())
             || !super::cell_links::valid_fields(a, a.get("linkAction").is_some())
+            || (a.get("paneType").is_some()
+                && a.get("openRow").is_none()
+                && a["linkAction"] != "follow")
             || a.get("collapsed").is_some() != a.get("foldGroup").is_some()
             || cx.has_active_drag()
             || (a.get("descending").is_some() && a.get("sortColumn").is_none())
         {
             return Err("Choose one navigation action");
         }
+        if v.row_writes.pending() && v.can_reload() && a.get("refresh").is_none() {
+            return Err("Wait for pending Base rows and read desktop_base again");
+        }
         if let Some(value) = a.get("openCover") {
-            let index=value.as_u64().and_then(|n|usize::try_from(n).ok()).ok_or("Expected absolute row index")?;
-            let weak=Arc::downgrade(&v.generation);
-            self.open_card_cover(None,&weak,index,a["rowPath"].as_str().ok_or("Missing rowPath")?,
-                a["coverPath"].as_str().ok_or("Missing coverPath")?,w,cx)?;
+            let index = value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("Expected absolute row index")?;
+            let weak = Arc::downgrade(&v.generation);
+            self.open_card_cover(
+                None,
+                &weak,
+                index,
+                a["rowPath"].as_str().ok_or("Missing rowPath")?,
+                a["coverPath"].as_str().ok_or("Missing coverPath")?,
+                w,
+                cx,
+            )?;
             return Ok(json!({"dispatched":true,"path":a["coverPath"]}));
         }
         if a.get("searchAction").is_some() {
-            return self.mcp_base_search(a,w,cx);
+            return self.mcp_base_search(a, w, cx);
         }
         if a.get("refresh").is_some() {
             if a["refresh"] != true {
@@ -501,7 +854,7 @@ impl Desk {
         }
         if a.get("rangeAction").is_some() {
             let weak = Arc::downgrade(&v.generation);
-            return self.mcp_range(None, &weak, a, w, cx);
+            return self.mcp_range(pending, None, &weak, a, w, cx);
         }
         if a.get("linkAction").is_some() {
             let weak = Arc::downgrade(&v.generation);
@@ -509,47 +862,118 @@ impl Desk {
         }
         if let Some(value) = a.get("foldAll") {
             v.set_fold(None, value.as_bool().ok_or("Expected boolean foldAll")?)?;
-        } else if let Some(value) = a.get("openRow").or_else(|| a.get("revealRow")).or_else(|| a.get("foldGroup")) {
+        } else if let Some(value) = a
+            .get("openRow")
+            .or_else(|| a.get("revealRow"))
+            .or_else(|| a.get("foldGroup"))
+        {
             let index = value.as_u64().ok_or("Expected absolute row index")? as usize;
             let table = doc.table.as_ref().map_err(|_| "No table")?;
-            let row = table.rows.get(index)
-                .filter(|r| a["rowPath"] == r.path).ok_or("Check row index and exact rowPath")?;
+            let row = table
+                .rows
+                .get(index)
+                .filter(|r| a["rowPath"] == r.path)
+                .ok_or("Check row index and exact rowPath")?;
             if a.get("foldGroup").is_some() {
-                v.set_fold(Some(index), a["collapsed"].as_bool().ok_or("Expected boolean collapsed")?)?;
+                v.set_fold(
+                    Some(index),
+                    a["collapsed"]
+                        .as_bool()
+                        .ok_or("Expected boolean collapsed")?,
+                )?;
             } else if a.get("openRow").is_some() {
-                if v.source || !(v.offset..v.offset + PAGE).contains(&index)
-                    || v.folds.hidden(table, index) {
+                if v.source
+                    || !(v.offset..v.offset + PAGE).contains(&index)
+                    || v.folds.hidden(table, index)
+                {
                     return Err("Reveal this row first");
                 }
                 let path = row.path.clone();
-                if !self.v.contains_note(&path) && !self.v.is_board(&path) && !self.v.is_base(&path) {
+                if !self.v.contains_note(&path)
+                    && !self.v.is_board(&path)
+                    && !self.v.is_base(&path)
+                    && self.v.local_media(&path) != Some(vault::LocalMedia::Pdf)
+                {
                     return Err("Unsupported row target");
                 }
-                self.action(Cmd::Open(path), w, cx);
+                if !self.place_base_target(
+                    None,
+                    path,
+                    String::new(),
+                    super::cell_links::pane_type(a)?,
+                    w,
+                    cx,
+                ) {
+                    return Err("Row destination unavailable");
+                }
             } else if !v.reveal_row(index, w, cx) {
                 return Err("Row unavailable");
             }
+        } else if let Some(index) = a.get("formatColumn") {
+            let column = index.as_u64().ok_or("Expected column index")? as usize;
+            return v.set_column_format(
+                column,
+                a["cellFormat"].as_str().ok_or("Specify cellFormat")?,
+                cx,
+            );
+        } else if let Some(index) = a.get("measureColumn") {
+            let column = index.as_u64().ok_or("Expected column index")? as usize;
+            return Ok(
+                json!({"column":column,"pixels":v.fit_pixels(column,w)?,"page":v.offset/PAGE}),
+            );
+        } else if let Some(index) = a.get("revealColumn") {
+            v.reveal_column(index.as_u64().ok_or("Expected column index")? as usize)?;
         } else if a.get("x").is_some() {
             let scroll = v.displayed_scroll();
             let max = scroll.max_offset();
             let x = px(a["x"].as_u64().ok_or("Expected x in pixels")? as f32).min(max.x);
             let y = px(a["y"].as_u64().ok_or("Expected y in pixels")? as f32).min(max.y);
             scroll.set_offset(point(-x, -y));
+        } else if a.get("copyViewUri").is_some() {
+            if a["copyViewUri"] != true || v.checking {
+                return Err("Use copyViewUri=true after refresh");
+            }
+            return copy_view_uri(&self.v, &v.path, doc, cx);
         } else if a.get("copyViewLink").is_some() {
             if a["copyViewLink"] != true || v.checking {
                 return Err("Use copyViewLink=true after refresh");
             }
             return copy_view_link(&self.v, &v.path, doc, self.workspace.links.markdown, cx);
-        } else if a.get("copyTsv").is_some() {
-            if a["copyTsv"] != true || v.checking || v.source {
-                return Err("Use copyTsv=true in a refreshed table");
+        } else if let Some(value) = a.get("resetDisplay") {
+            if value != true {
+                return Err("Use resetDisplay=true");
             }
-            return copy_result(doc, cx);
+            return v.reset_display(cx);
+        } else if let Some(value) = a.get("csvFormatted") {
+            return v
+                .set_csv_formatted(value.as_bool().ok_or("Use csvFormatted=true or false")?, cx);
+        } else if let Some(value) = a.get("csvSeparator") {
+            let separator = match value.as_str() {
+                Some("comma") => vault::bases::CsvSeparator::Comma,
+                Some("semicolon") => vault::bases::CsvSeparator::Semicolon,
+                _ => return Err("Choose comma or semicolon"),
+            };
+            return v.set_csv_separator(separator, cx);
+        } else if a.get("exportCsv").is_some() {
+            if a["exportCsv"] != true {
+                return Err("Use exportCsv=true");
+            }
+            return v.start_csv(self.v.clone(), CsvScope::View, cx);
+        } else if a.get("copyTsv").is_some() || a.get("copyMarkdown").is_some() {
+            let markdown = a.get("copyMarkdown").is_some();
+            if a[if markdown { "copyMarkdown" } else { "copyTsv" }] != true
+                || v.checking
+                || v.source
+            {
+                return Err("Use copyTsv=true or copyMarkdown=true in a refreshed table");
+            }
+            return copy_result(doc, markdown, cx);
         } else if a.get("copyBlock").is_some() {
             if a["copyBlock"] != true || v.checking {
                 return Err("Use copyBlock=true after refresh");
             }
-            let text = vault::base_markdown(&doc.source).map_err(|_| "Review unsupported Base fields before copying as Markdown")?;
+            let text = vault::base_markdown(&doc.source)
+                .map_err(|_| "Review unsupported Base fields before copying as Markdown")?;
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             return Ok(json!({"copied":true}));
         } else if let Some(value) = a.get("sourceVisible") {
@@ -594,6 +1018,20 @@ impl View {
         hash.update(self.path.as_bytes());
         hash.update(revision.as_bytes());
         hash.update(self.folds.version.to_le_bytes());
+        hash.update([
+            self.csv_separator.symbol() as u8,
+            u8::from(self.csv_formatted()),
+        ]);
+        if let Some(formats) = self.formats.get(&self.index) {
+            for (key, format) in formats {
+                hash.update(key.len().to_le_bytes());
+                hash.update(key.as_bytes());
+                hash.update(format.id().as_bytes());
+            }
+        }
+        if let Some(sample) = self.random_sample() {
+            hash.update(sample.as_bytes());
+        }
         if let Some(stamp) = self.search_stamp() {
             hash.update(stamp.as_bytes());
         }
@@ -612,8 +1050,13 @@ impl View {
             .collect::<String>()
     }
     pub(super) fn mcp_idle(&self) -> bool {
-        self.external.is_none()
-            && self.paste.is_none()
+        self.external.is_none() && self.can_reload()
+    }
+
+    // Refresh is allowed to recover an externally changed Base, but must
+    // never discard an open definition, summary or cell draft.
+    pub(super) fn can_reload(&self) -> bool {
+        self.paste.is_none()
             && self.summary.is_none()
             && !self.editing_cursor()
             && self.cell.is_none()
@@ -631,7 +1074,12 @@ impl Desk {
         let view = self
             .base
             .as_ref()
-            .filter(|v| self.workspace.bases && v.path == a["path"] && v.mcp_idle())
+            .filter(|v| {
+                self.workspace.bases
+                    && v.path == a["path"]
+                    && v.mcp_idle()
+                    && !v.row_writes.pending()
+            })
             .ok_or("Base unavailable or busy")?;
         let doc = view
             .data
@@ -690,12 +1138,18 @@ impl Desk {
                 self.v
                     .plan_base_width(path, doc, index()?, (width != 0).then_some(width))
             }
+            "moveColumn" => {
+                params(&["property", "index"])?;
+                let keys = moved_order(view, a)?;
+                self.v.plan_base_columns(path, doc, &keys)
+            }
             "columns" | "sort" => {
                 let keys = serde_json::from_value::<Vec<String>>(a["keys"].clone())
                     .map_err(|_| "Missing keys")?;
                 if operation == "columns" {
-                    params(&["keys","displayNamesJson"])?;
-                    self.v.plan_base_columns_and_titles(path,doc,&keys,&display_names(a)?)
+                    params(&["keys", "displayNamesJson"])?;
+                    self.v
+                        .plan_base_columns_and_titles(path, doc, &keys, &display_names(a)?)
                 } else {
                     params(&["keys", "descendingKeys"])?;
                     let descending: std::collections::BTreeSet<String> = a
@@ -713,20 +1167,26 @@ impl Desk {
             "filters" => {
                 params(&["commonJson", "localJson"])?;
                 let mut next = doc.filters().map_err(|_| "Cannot load filters")?;
-                update_filters(&mut next,a)?;
+                update_filters(&mut next, a)?;
                 self.v.plan_base_filters(path, doc, &next)
             }
             "grouping" => {
-                params(&["property", "descending", "orderJson", "rowLimit", "clearLimit"])?;
+                params(&[
+                    "property",
+                    "descending",
+                    "orderJson",
+                    "rowLimit",
+                    "clearLimit",
+                ])?;
                 let mut next = doc.grouping().map_err(|_| "Cannot load grouping")?;
-                update_grouping(&mut next,a,true)?;
+                update_grouping(&mut next, a, true)?;
                 self.v.plan_base_grouping(path, doc, &next)
             }
             "appearance" => {
                 let mut next = doc
                     .appearance()
                     .map_err(|_| "Cannot load view appearance")?;
-                update_appearance(&mut next,a,params)?;
+                update_appearance(&mut next, a, params)?;
                 self.v.plan_base_appearance(path, doc, &next)
             }
             "summary" => {
@@ -796,16 +1256,39 @@ impl Desk {
     }
 }
 
-pub(super) fn copy_view_link(vault: &Vault, path: &str, doc: &Document, markdown: bool, cx: &mut App) -> Reply {
-    let text = vault.clipboard_base_view(path, doc, markdown)
+pub(super) fn copy_view_uri(vault: &Vault, path: &str, doc: &Document, cx: &mut App) -> Reply {
+    let text = vault
+        .base_view_uri(path, doc)
+        .map_err(|_| "Refresh the file and choose a unique named base view")?;
+    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    Ok(json!({"copied":true,"text":text,"baseView":doc.link_name()}))
+}
+
+pub(super) fn copy_view_link(
+    vault: &Vault,
+    path: &str,
+    doc: &Document,
+    markdown: bool,
+    cx: &mut App,
+) -> Reply {
+    let text = vault
+        .clipboard_base_view(path, doc, markdown)
         .map_err(|_| "Refresh the file and choose a unique, unambiguous named base view")?;
     cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
     Ok(json!({"copied":true,"text":text,"markdown":markdown,"baseView":doc.link_name()}))
 }
 
-pub(super) fn copy_result(doc: &Document, cx: &mut App) -> Reply {
+pub(super) fn copy_result(doc: &Document, markdown: bool, cx: &mut App) -> Reply {
     let table = doc.table.as_ref().map_err(|_| "No table")?;
-    let text = table.clipboard_tsv()?;
+    let text = if markdown {
+        table.clipboard_markdown()?
+    } else {
+        table.clipboard_tsv()?
+    };
+    let bytes = text.len();
     cx.write_to_clipboard(ClipboardItem::new_string(text));
-    Ok(json!({"copied":true,"rows":table.rows.len(),"columns":table.headers.len()}))
+    Ok(
+        json!({"copied":true,"rows":table.rows.len(),"columns":table.headers.len(),
+        "headers":true,"bytes":bytes,"format":if markdown {"markdown"} else {"tsv"}}),
+    )
 }

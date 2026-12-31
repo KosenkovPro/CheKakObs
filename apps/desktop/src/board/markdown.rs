@@ -164,6 +164,7 @@ impl View {
                 .or_insert_with(|| (source, Default::default()))
                 .1
                 .insert(block, collapsed);
+            self.invalidate_find_display();
             self.refresh_card_images();
         }
     }
@@ -210,12 +211,20 @@ impl Desk {
                     } else {
                         lang.text("Показать исходный текст", "Show source")
                     };
+                    let matched = view.preview_mark(&node.id, range.clone()).is_some();
                     let content = if source {
                         div()
                             .min_w_0()
                             .max_w_full()
                             .font_family(crate::fonts::mono())
-                            .child(line.text[range.clone()].to_owned())
+                            .child(run(range.clone()))
+                            .into_any_element()
+                    } else if matched {
+                        div()
+                            .min_w_0()
+                            .max_w_full()
+                            .child(run(range.clone()))
+                            .child(image)
                             .into_any_element()
                     } else {
                         image
@@ -262,6 +271,8 @@ impl Desk {
             }
             start = range.end;
             let viewport = view.bounds.clone();
+            let generation = view.generation.clone();
+            let index = Arc::downgrade(&self.v);
             let id = node.id.clone();
             let offset = range.start;
             let pic = pic.clone();
@@ -282,6 +293,9 @@ impl Desk {
                 .when(pic.link.is_some(), |d| {
                     d.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint).build(w, cx))
                 })
+                .when(view.preview_mark(&node.id, range.clone()).is_some(), |el| {
+                    el.child(div().min_w_0().max_w_full().child(run(range.clone())))
+                })
                 .child(image)
                 .child(
                     canvas(move |b, _, _| painted.set(b), |_, _, _, _| {})
@@ -291,11 +305,11 @@ impl Desk {
                 .on_mouse_up(
                     MouseButton::Left,
                     cx.listener(move |s, e: &MouseUpEvent, w, cx| {
-                        let Some(v) = s
-                            .board
-                            .as_mut()
-                            .filter(|v| std::rc::Rc::ptr_eq(&v.bounds, &viewport))
-                        else {
+                        let Some(v) = s.board.as_mut().filter(|v| {
+                            std::rc::Rc::ptr_eq(&v.bounds, &viewport)
+                                && Arc::ptr_eq(&generation, &v.generation)
+                                && index.ptr_eq(&Arc::downgrade(&s.v))
+                        }) else {
                             return;
                         };
                         let Some((origin, _)) = v.drag else { return };
@@ -317,14 +331,14 @@ impl Desk {
                         v.gesture = None;
                         cx.stop_propagation();
                         if !v.previews.get(&id).is_some_and(|p| {
-                            p.spans.iter().any(|(r, a)| {
+                            p.visible_spans().any(|(r, a)| {
                                 r.start == offset
                                     && matches!(a,vault::Inline::Picture(current) if current==&pic)
                             })
                         }) {
                             return;
                         }
-                        if matches!(n.kind, Kind::File { .. }) && v.cards.changed(&s.v) {
+                        if v.stale_card(n, &s.v) {
                             s.status = s
                                 .appearance
                                 .language
@@ -334,10 +348,12 @@ impl Desk {
                             cx.notify();
                             return;
                         }
-                        let target = if !e.modifiers.alt
+                        let target = if (!e.modifiers.alt || open::placement_chord(e.modifiers))
                             && let Some(link) = open::Destination::picture_link(v, n, &s.v, &pic)
                         {
                             link
+                        } else if s.v.is_board(&pic.path) {
+                            open::Destination::Canvas(pic.path.clone())
                         } else {
                             open::Destination::Picture(pic.path.clone())
                         };
@@ -362,6 +378,17 @@ impl Desk {
         preview: &CardPreview,
         cx: &Context<Self>,
     ) -> AnyElement {
+        self.card_blocks(view, node, preview, None, cx)
+    }
+
+    fn card_blocks(
+        &self,
+        view: &View,
+        node: &Node,
+        preview: &CardPreview,
+        excerpt: Option<&vault::board::NoteExcerpt>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let render = |range| self.card_text(view, node, &preview.line, range, cx);
         if preview.blocks.is_empty() {
             return render(0..preview.text.len());
@@ -371,7 +398,7 @@ impl Desk {
             .selected_node
             .is_some_and(|i| view.data.nodes.get(i).is_some_and(|n| n.id == node.id))
             && view.multi.is_empty();
-        let height = if selected {
+        let height = if selected || view.preview_hit(&node.id).is_some() {
             f32::INFINITY
         } else {
             f32::from(view.screen(node).size.height)
@@ -393,6 +420,19 @@ impl Desk {
         let light = self.appearance.light;
         let em = 16. * scale;
         for (index, block) in preview.visible_blocks() {
+            // Excerpts retain their original block IDs for search, gestures
+            // and folding. Render each exactly once in its owning cell.
+            if let Some(e) = excerpt {
+                if block.text.start > e.end_byte {
+                    break;
+                }
+                if block.text.start < e.start_byte {
+                    continue;
+                }
+            }
+            if preview.cell_at(&block.text).map(|e| e.start_byte) != excerpt.map(|e| e.start_byte) {
+                continue;
+            }
             let body = block.text.start + block.marker..block.text.end;
             let header = matches!(block.style, CardStyle::Callout(_));
             let owner = if header { Some(index) } else { block.parent };
@@ -425,6 +465,7 @@ impl Desk {
                     if let Some(collapsed) = c.fold {
                         let id = node.id.clone();
                         let bounds = view.bounds.clone();
+                        let generation = view.generation.clone();
                         let lang = self.appearance.language;
                         let label = if collapsed {
                             lang.text("Развернуть выноску", "Expand callout")
@@ -454,7 +495,14 @@ impl Desk {
                                 if let Some(v) = s
                                     .board
                                     .as_mut()
-                                    .filter(|v| std::rc::Rc::ptr_eq(&v.bounds, &bounds))
+                                    .filter(|v| {
+                                        std::rc::Rc::ptr_eq(&v.bounds, &bounds)
+                                            && Arc::ptr_eq(&v.generation, &generation)
+                                            && v.previews.get(&id).is_some_and(|card| {
+                                                card.visible_blocks().any(|(i, b)| i == index
+                                                    && matches!(&b.style, CardStyle::Callout(c) if c.fold == Some(collapsed)))
+                                            })
+                                    })
                                 {
                                     v.set_card_fold(&id, index, !collapsed);
                                     cx.notify();
@@ -488,6 +536,7 @@ impl Desk {
                     {
                         let id = node.id.clone();
                         let bounds = view.bounds.clone();
+                        let generation = view.generation.clone();
                         let label = preview.text[body.clone()]
                             .chars()
                             .take(120)
@@ -512,7 +561,14 @@ impl Desk {
                                 cx.stop_propagation();
                                 if s.board
                                     .as_ref()
-                                    .is_some_and(|v| std::rc::Rc::ptr_eq(&v.bounds, &bounds))
+                                    .is_some_and(|v| {
+                                        std::rc::Rc::ptr_eq(&v.bounds, &bounds)
+                                            && Arc::ptr_eq(&v.generation, &generation)
+                                            && v.previews.get(&id).is_some_and(|card| {
+                                                card.visible_blocks().any(|(i, b)| i == index
+                                                    && matches!(b.style, CardStyle::Task { line: l, done: d } if l == line && d == done))
+                                            })
+                                    })
                                 {
                                     if let Some(task) = &linked {
                                         s.click_note_task(id.clone(), task, w, cx);
@@ -537,11 +593,12 @@ impl Desk {
                         3 => 20.,
                         _ => 17.,
                     };
+                    let style = crate::reading::colors::tasks(light);
+                    let size = style.heading_size(*level, 16.).unwrap_or(size);
                     line_height = size + 7.;
-                    item = item
+                    item = crate::reading::lists::heading_text(item, style, *level, 16., size)
                         .text_size(px(size * scale))
                         .line_height(px(line_height * scale))
-                        .font_weight(FontWeight::SEMIBOLD)
                         .child(render(body));
                 }
                 CardStyle::Code(code) => {
@@ -549,9 +606,32 @@ impl Desk {
                         render(block.text.clone())
                     } else {
                         let text = block.displayed(&preview.text);
-                        StyledText::new(text.to_owned())
-                            .with_highlights(syntax::styles(Some(&code.info), text, 0, light))
-                            .into_any_element()
+                        let mark = view.preview_mark(
+                            &node.id,
+                            block.text.start..block.text.start + text.len(),
+                        );
+                        let label =
+                            StyledText::new(text.to_owned()).with_highlights(combine_highlights(
+                                syntax::styles(Some(&code.info), text, 0, light),
+                                mark.clone().into_iter().map(|r| {
+                                    (
+                                        r,
+                                        HighlightStyle {
+                                            background_color: Some(
+                                                colors::color(
+                                                    light,
+                                                    "--text-selection",
+                                                    self.accent().opacity(0.38),
+                                                )
+                                                .into(),
+                                            ),
+                                            ..Default::default()
+                                        },
+                                    )
+                                }),
+                            ));
+                        view.track_preview(&label, mark);
+                        label.into_any_element()
                     };
                     item = item
                         .bg(colors::color(light, "--code-background", shade))
@@ -560,14 +640,7 @@ impl Desk {
                         })
                         .rounded_sm()
                         .p(px(6. * scale))
-                        .child(self.card_code_header(
-                            view,
-                            node,
-                            index,
-                            code,
-                            preview.truncated,
-                            cx,
-                        ))
+                        .child(self.card_code_header(view, node, index, code, cx))
                         .child(view.code_body(
                             node,
                             index,
@@ -588,6 +661,7 @@ impl Desk {
                     alternate,
                     align,
                     cells,
+                    object_columns,
                 } => {
                     let palette = colors::TablePalette::resolve(*header, *alternate, |name| {
                         colors::get(light, name)
@@ -602,9 +676,11 @@ impl Desk {
                         .when(*header, |d| {
                             d.border_t_1().bg(shade).font_weight(FontWeight::SEMIBOLD)
                         });
+                    let mut extra = 0.0_f32;
                     for (col, (range, alignment)) in cells.iter().zip(align.iter()).enumerate() {
                         let mut cell = div()
                             .flex()
+                            .flex_col()
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
@@ -613,21 +689,88 @@ impl Desk {
                             .border_r_1()
                             .border_color(stroke)
                             .px(px(5. * scale))
-                            .py(px(2. * scale))
-                            .when(*alignment == ColumnAlignment::Right, |d| d.justify_end())
-                            .when(*alignment == ColumnAlignment::Center, |d| {
-                                d.justify_center()
-                            });
+                            .py(px(2. * scale));
                         if !range.is_empty() {
-                            cell = cell
+                            let line = div()
+                                .flex()
+                                .min_w_0()
+                                .w_full()
+                                .flex_none()
+                                .when(*alignment == ColumnAlignment::Right, |d| d.justify_end())
+                                .when(*alignment == ColumnAlignment::Center, |d| {
+                                    d.justify_center()
+                                })
                                 .child(div().min_w_0().max_w_full().child(render(range.clone())));
+                            cell = cell.child(line);
                         }
+                        let mut added = 0.;
+                        let mut notes = preview
+                            .excerpts
+                            .iter()
+                            .filter(|e| e.table_block == Some(index) && e.column == Some(col))
+                            .peekable();
+                        let documents = block.visible_objects();
+                        for slot in 0..=documents.len() {
+                            while let Some(child) = notes.next_if(|e| e.before_slot == Some(slot)) {
+                                cell =
+                                    cell.child(div().flex_none().w_full().min_w_0().child(
+                                        self.card_blocks(view, node, preview, Some(child), cx),
+                                    ));
+                            }
+                            if object_columns.get(slot) == Some(&col)
+                                && let Some(object) = documents.get(slot)
+                                && let Some((element, h)) =
+                                    self.canvas_document(view, node, index, slot, object, scale, cx)
+                            {
+                                cell =
+                                    cell.child(self.document_button(
+                                        view, node, index, slot, object, element, cx,
+                                    ));
+                                added += h;
+                            }
+                        }
+                        extra = extra.max(added);
                         item = item.child(cell);
                     }
+                    top += extra;
                 }
             }
             top += line_height * scale;
-            stack = stack.child(item);
+            // The enclosing table already carries its own indentation.
+            // Draw only the levels added inside the current cell.
+            let outer = excerpt.map_or(0, |e| e.depth - 1);
+            let levels = preview
+                .excerpt_at(&block.text)
+                .map_or(0, |e| e.depth.saturating_sub(outer));
+            let indent = |mut row: Div| {
+                for _ in 0..levels {
+                    row = div()
+                        .min_w_0()
+                        .w_full()
+                        .flex_none()
+                        .border_l(px((2. * scale).max(1.)))
+                        .border_color(stroke)
+                        .pl(px(7. * scale))
+                        .child(row);
+                }
+                row
+            };
+            stack = stack.child(indent(item));
+            if matches!(block.style, CardStyle::Table { .. }) {
+                continue;
+            }
+            for (slot, object) in block.visible_objects().iter().enumerate() {
+                if top >= height {
+                    break;
+                }
+                if let Some((element, h)) =
+                    self.canvas_document(view, node, index, slot, object, scale, cx)
+                {
+                    let button = self.document_button(view, node, index, slot, object, element, cx);
+                    stack = stack.child(indent(div().min_w_0().w_full().flex_none().child(button)));
+                    top += h;
+                }
+            }
         }
         stack.into_any_element()
     }

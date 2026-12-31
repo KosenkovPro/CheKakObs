@@ -28,14 +28,26 @@ impl Popout {
         self.install_picture(id, path, w, cx);
     }
 
-    pub(crate) fn open_block_picture(&mut self, id: EntityId, path: String, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.owns_picture(id) || self.picture.is_some() { return; }
+    pub(crate) fn open_block_picture(
+        &mut self,
+        id: EntityId,
+        path: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.owns_picture(id) || self.picture.is_some() {
+            return;
+        }
         if self.blank.active.is_none() {
             self.enlarge_picture(path, w, cx);
-        } else if self.desk.read_with(cx, |d, _| {
-            d.v.local_media(&path) == Some(vault::LocalMedia::Picture)
-                && d.visible_link_editor(id, Some(w.window_handle())).is_some()
-        }).unwrap_or(false) {
+        } else if self
+            .desk
+            .read_with(cx, |d, _| {
+                d.v.local_media(&path) == Some(vault::LocalMedia::Picture)
+                    && d.visible_link_editor(id, Some(w.window_handle())).is_some()
+            })
+            .unwrap_or(false)
+        {
             self.clear_preview(w, cx);
             self.install_picture(id, path, w, cx);
         }
@@ -60,7 +72,9 @@ impl Popout {
     }
     pub(super) fn close_picture(&mut self, cx: &mut Context<Self>) {
         self.picture = None;
-        if self.blank.active.is_some() { self.link_focus = None; }
+        if self.blank.active.is_some() {
+            self.link_focus = None;
+        }
         self.resume_editor = true;
         cx.notify();
     }
@@ -183,7 +197,7 @@ impl Popout {
         }
         if let Ok(Some(press)) = self.desk.read_with(cx, |d, cx| {
             let t = d.window_tab(w.window_handle())?;
-            if !d.workspace.live || t.e.entity_id() != id {
+            if !d.live_for(id) || t.e.entity_id() != id {
                 return None;
             }
             t.window_press(&d.v, ev, cx)
@@ -216,7 +230,7 @@ impl Popout {
         w.prevent_default();
         let hit = self.desk.update(cx, |d, cx| {
             let t = d.window_tab(w.window_handle())?;
-            if !d.workspace.live || t.e.entity_id() != id {
+            if !d.live_for(id) || t.e.entity_id() != id {
                 return None;
             }
             t.window_release(press, ev, d.workspace.properties, w, cx)
@@ -248,14 +262,34 @@ impl Popout {
                 );
                 self.play_window_media(anchor, &path, time, w, cx);
             }
-            live::WindowHit::Picture(path) => self.enlarge_picture(path, w, cx),
-            live::WindowHit::PictureLink(cmd) => self.route_embedded_link(cmd,None,w,cx),
+            live::WindowHit::Picture(path)
+            | live::WindowHit::Card(_, live_cards::Action::Picture(path)) => {
+                let window = w.window_handle();
+                if self
+                    .desk
+                    .read_with(cx, |d, _| d.v.is_board(&path))
+                    .unwrap_or(false)
+                {
+                    let _ = self.desk.update(cx, |d, cx| {
+                        if d.workspace.canvas && d.workspace.page_preview {
+                            let _ = d.preview_visit(
+                                vault::PreviewTarget::File(path, None),
+                                Some(window),
+                                w,
+                                cx,
+                            );
+                        }
+                    });
+                } else {
+                    self.enlarge_picture(path, w, cx);
+                }
+            }
+            live::WindowHit::PictureLink(cmd) => self.route_embedded_link(cmd, None, w, cx),
             live::WindowHit::Mark(at) => {
                 if let Ok(result) = self.desk.update(cx, |d, cx| d.toggle_live(id, at, w, cx)) {
                     self.format_error = result.err();
                 }
             }
-            live::WindowHit::Card(_, live_cards::Action::Picture(path)) => self.enlarge_picture(path, w, cx),
             live::WindowHit::Card(page, live_cards::Action::Link(from, target, mods)) => {
                 self.route_embedded_link(
                     Cmd::clicked_link(from, target, mods, false),
@@ -314,7 +348,7 @@ impl Popout {
         let h = w.window_handle();
         let origin = marker.origin.clone();
         let current = move |d: &Desk, cx: &App| {
-            d.workspace.live
+            d.live_for(id)
                 && d.window_tab(h).is_some_and(|t| {
                     t.e.entity_id() == id
                         && !t.opening
@@ -374,26 +408,45 @@ impl Popout {
         target: crate::mcp_session::embeds::Target,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(attachment) = target.live else { return };
+    ) -> bool {
+        let Some(attachment) = target.live else {
+            return false;
+        };
         let h = w.window_handle();
         let id = target.editor.entity_id();
-        if self.link_focus != Some(id) || self.blank.active.is_none()
-            || self.picture.is_some() || self.palette.is_some() || self.link_choice.is_some()
-            || self.field_sheet.is_some() || self.blank.quick.is_some()
-            || self.blank.input.read(cx).is_composing() || self.search.input.read(cx).is_composing()
-            || cx.has_active_drag() || !self.desk.read_with(cx, |d, cx| {
-                !d.jump_busy(cx) && !d.mcp_dialog_open() && attachment.mirror_id() == Some(id)
-                    && attachment.valid_window(d, h, cx)
-            }).unwrap_or(false)
+        if self.link_focus != Some(id)
+            || self.blank.active.is_none()
+            || self.picture.is_some()
+            || self.palette.is_some()
+            || self.link_choice.is_some()
+            || self.field_sheet.is_some()
+            || self.blank.quick.is_some()
+            || self.blank.input.read(cx).is_composing()
+            || self.search.input.read(cx).is_composing()
+            || cx.has_active_drag()
+            || !self
+                .desk
+                .read_with(cx, |d, cx| {
+                    !d.jump_busy(cx)
+                        && !d.mcp_dialog_open()
+                        && attachment.mirror_id() == Some(id)
+                        && attachment.valid_window(d, h, cx)
+                })
+                .unwrap_or(false)
         {
-            return;
+            return false;
         }
         attachment.reveal(&target.editor, cx);
         self.media_request = std::rc::Rc::new(());
-        let anchor = web::WindowAnchor::live(std::rc::Rc::downgrade(&self.media_request),
-            h, self.owner, id, target.row, attachment);
-        self.play_window_media(anchor, &target.path, target.time, w, cx);
+        let anchor = web::WindowAnchor::live(
+            std::rc::Rc::downgrade(&self.media_request),
+            h,
+            self.owner,
+            id,
+            target.row,
+            attachment,
+        );
+        self.play_window_media(anchor, &target.path, target.time, w, cx)
     }
 
     pub(super) fn play_window_media(
@@ -403,7 +456,7 @@ impl Popout {
         time: vault::MediaTime,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let result = self.owner.update(cx, |_, main, cx| {
             self.desk.update(cx, |d, cx| -> vault::Result<()> {
                 if !anchor.valid(d, cx) || d.move_progress.is_some() || d.review.is_some() {
@@ -435,6 +488,7 @@ impl Popout {
             _ => Some("Главное окно недоступно".into()),
         };
         cx.notify();
+        self.format_error.is_none()
     }
 
     pub(super) fn card_task(
@@ -461,7 +515,7 @@ impl Popout {
                     .filter(|t| t.e.entity_id() == id)
                     .ok_or("Вкладка изменилась")?;
                 let e = t.e.read(cx);
-                if !d.workspace.live
+                if !d.live_for(id)
                     || t.opening
                     || t.conflict.is_some()
                     || e.is_composing()
@@ -523,7 +577,7 @@ impl Popout {
             _ => return false,
         };
         let Ok(true) = self.desk.read_with(cx, |d, cx| {
-            d.workspace.live
+            d.live_for(history.id)
                 && d.window_tab(w.window_handle()).is_some_and(|t| {
                     let e = t.e.read(cx);
                     history.id == t.e.entity_id()
@@ -641,6 +695,41 @@ impl Popout {
                 }
                 cx.notify();
                 return Ok(serde_json::json!({"dispatched":true,"kind":"pdf"}));
+            }
+            ResultPage::Canvas { row, path, marker } => {
+                if let Some(at) = marker {
+                    let editor = self
+                        .desk
+                        .read_with(cx, |d, _| d.window_tab(h).map(|t| t.e.clone()))
+                        .ok()
+                        .flatten()
+                        .ok_or("Window note changed")?;
+                    live::video::reveal_embed(at, &editor, cx);
+                } else {
+                    let reader = self.readers.get_mut(&id).ok_or("Reader closed")?;
+                    Desk::reveal_reading_row(&mut reader.rows, row);
+                    reader.scroll.remember_folds(&reader.rows);
+                    reader.scroll.scroll_to_top_of_item(row);
+                }
+                cx.notify();
+                match a["operation"].as_str() {
+                    Some("reveal") => {}
+                    Some("preview") => {
+                        return self
+                            .desk
+                            .update(cx, |d, cx| {
+                                d.preview_visit(
+                                    vault::PreviewTarget::File(path, None),
+                                    Some(h),
+                                    w,
+                                    cx,
+                                )
+                            })
+                            .map_err(|_| "Owner closed")?;
+                    }
+                    _ => self.route_from(Cmd::Open(path), None, None, w, cx),
+                }
+                return Ok(serde_json::json!({"dispatched":true,"kind":"canvas"}));
             }
             ResultPage::Picture { row, path, marker } => {
                 if let Some(marker) = marker {

@@ -7,6 +7,9 @@ pub(crate) struct Plan {
     pub(super) session: Arc<()>,
     pub(crate) preview: Preview,
     digest: String,
+    modules: bool,
+    network_pages: Option<(String, usize, usize)>,
+    files: Vec<file_modules::Impact>,
 }
 
 impl Plan {
@@ -18,15 +21,85 @@ impl Plan {
             } else {
                 Preview::parse(&d.v, &d.workspace, source)?
             },
+            modules,
+            files: [file_modules::Kind::Canvas, file_modules::Kind::Bases]
+                .into_iter()
+                .filter(|kind| modules && kind.module().current(&d.workspace))
+                .map(|kind| kind.capture(d))
+                .collect(),
+            network_pages: (modules && d.workspace.web).then(|| {
+                let (pages, windows) = d.network_page_count();
+                (d.network_page_stamp(), pages, windows)
+            }),
             digest: format!("{modules}:{}", crate::mcp_session::digest_hex(source)),
         })
     }
+    fn closing_files(&self) -> impl Iterator<Item = &file_modules::Impact> {
+        self.files.iter().filter(|impact| self.preview.items.iter().any(|i| {
+            i.selected && matches!(&i.after, Some(Change::Module(m, false)) if *m == impact.kind.module())
+        }))
+    }
+
+    pub(super) fn files_unchanged(&self, d: &Desk) -> bool {
+        self.closing_files()
+            .all(|impact| *impact == impact.kind.capture(d))
+    }
+
+    pub(crate) fn file_impact(&self) -> Vec<serde_json::Value> {
+        self.closing_files().map(|impact| impact.record()).collect()
+    }
+
+    fn disables_web(&self) -> bool {
+        self.preview.items.iter().any(|i| {
+            i.selected
+                && matches!(i.before, Change::Module(Module::Web, true))
+                && matches!(i.after, Some(Change::Module(Module::Web, false)))
+        })
+    }
+
+    pub(crate) fn web_impact(&self) -> Option<serde_json::Value> {
+        let (_, pages, windows) = self
+            .network_pages
+            .as_ref()
+            .filter(|_| self.disables_web())?;
+        Some(serde_json::json!({"pages":pages,"detached":windows,"preservesLocalVideo":true}))
+    }
+
+    pub(super) fn web_unchanged(&self, d: &Desk) -> bool {
+        !self.disables_web()
+            || self
+                .network_pages
+                .as_ref()
+                .is_some_and(|(stamp, _, _)| *stamp == d.network_page_stamp())
+    }
+
+    pub(crate) fn selected_exclusions(&self) -> Option<(&str, &str)> {
+        self.preview
+            .items
+            .iter()
+            .find_map(|item| match (&item.before, item.after.as_ref()) {
+                (Change::Exclusions(old), Some(Change::Exclusions(new))) if item.selected => {
+                    Some((old.as_str(), new.as_str()))
+                }
+                _ => None,
+            })
+    }
+
+    pub(super) fn review_kind(&self) -> &'static str {
+        if self.modules {
+            "corePlugins"
+        } else {
+            "editor"
+        }
+    }
     pub(crate) fn token(&self) -> String {
         crate::mcp_session::digest_hex(&format!(
-            "{:p}:{}:{:?}",
+            "{:p}:{}:{:?}:{:?}:{:?}",
             Arc::as_ptr(&self.session),
             self.digest,
-            self.preview
+            self.preview,
+            self.network_pages.as_ref().filter(|_| self.disables_web()),
+            self.closing_files().collect::<Vec<_>>()
         ))
     }
 }
@@ -41,35 +114,10 @@ pub(super) fn view_label(view: vault::DefaultView, lang: vault::UiLanguage) -> &
 
 fn label(change: &Change, lang: vault::UiLanguage) -> &'static str {
     match change {
-        Change::Module(module, _) => match module {
-            Module::Files => lang.text("Файловый менеджер", "File explorer"),
-            Module::Search => lang.text("Поиск", "Search"),
-            Module::Quick => lang.text("Быстрый переход", "Quick switcher"),
-            Module::Graph => lang.text("Граф", "Graph view"),
-            Module::Backlinks => lang.text("Обратные ссылки", "Backlinks"),
-            Module::Canvas => "Canvas",
-            Module::Outgoing => lang.text("Исходящие ссылки", "Outgoing links"),
-            Module::Tags => lang.text("Теги", "Tags"),
-            Module::Properties => lang.text("Свойства", "Properties view"),
-            Module::Preview => lang.text("Предпросмотр", "Page preview"),
-            Module::Daily => lang.text("Ежедневные заметки", "Daily notes"),
-            Module::Templates => lang.text("Шаблоны", "Templates"),
-            Module::Composer => lang.text("Компоновщик заметок", "Note composer"),
-            Module::Palette => lang.text("Палитра команд", "Command palette"),
-            Module::Slash => lang.text("Команды через косую черту", "Slash commands"),
-            Module::Bookmarks => lang.text("Закладки", "Bookmarks"),
-            Module::Unique => lang.text("Уникальная заметка", "Unique note creator"),
-            Module::Random => lang.text("Случайная заметка", "Random note"),
-            Module::Outline => lang.text("Структура", "Outline"),
-            Module::Words => lang.text("Статистика текста", "Word count"),
-            Module::Slides => lang.text("Презентации", "Slides"),
-            Module::Recorder => lang.text("Диктофон", "Audio recorder"),
-            Module::Workspaces => lang.text("Рабочие пространства", "Workspaces"),
-            Module::Recovery => lang.text("Восстановление файлов", "File recovery"),
-            Module::Web => lang.text("Веб-просмотр", "Web viewer"),
-            Module::Footnotes => lang.text("Сноски", "Footnotes"),
-            Module::Bases => "Bases",
-        },
+        Change::Exclusions(_) => {
+            lang.text("Исключённые файлы и папки", "Excluded files and folders")
+        }
+        Change::Module(module, _) => crate::command_modules::module_title(*module, lang),
         Change::Notes(_) => lang.text("Папка новых заметок", "New note folder"),
         Change::Attachments(_) => lang.text("Папка новых вложений", "New attachment folder"),
         Change::DefaultView(_) => lang.text("Режим новых вкладок", "Default view for new tabs"),
@@ -79,13 +127,21 @@ fn label(change: &Change, lang: vault::UiLanguage) -> &'static str {
         Change::Guides(_) => lang.text("Направляющие отступов", "Indentation guides"),
         Change::HardTabs(_) => lang.text("Табуляция вместо пробелов", "Use tabs instead of spaces"),
         Change::Indent(_) => lang.text("Ширина табуляции", "Tab size"),
-        Change::SpellingLanguages(_) => lang.text("Языки проверки орфографии", "Spellcheck languages"),
+        Change::SpellingLanguages(_) => {
+            lang.text("Языки проверки орфографии", "Spellcheck languages")
+        }
         Change::Spellcheck(_) => lang.text("Проверка орфографии", "Spellcheck"),
         Change::FoldHeading(_) => lang.text("Сворачивание заголовков", "Fold heading"),
         Change::FoldIndent(_) => lang.text("Сворачивание отступов", "Fold indent"),
+        Change::Vim(_) => lang.text("Клавиши Vim", "Vim key bindings"),
         Change::SmartLists(_) => lang.text("Умные списки", "Smart lists"),
-        Change::ConvertHtml(_) => lang.text("Преобразование HTML в Markdown", "Convert pasted HTML to Markdown"),
-        Change::PairMarkdown(_) => lang.text("Парные символы Markdown", "Auto-pair Markdown syntax"),
+        Change::ConvertHtml(_) => lang.text(
+            "Преобразование HTML в Markdown",
+            "Convert pasted HTML to Markdown",
+        ),
+        Change::PairMarkdown(_) => {
+            lang.text("Парные символы Markdown", "Auto-pair Markdown syntax")
+        }
         Change::CloseBrackets(_) => lang.text("Автозакрытие скобок", "Auto-pair brackets"),
         Change::Readable(_) => lang.text("Читаемая ширина строки", "Readable line length"),
         Change::Title(_) => lang.text("Заголовок в заметке", "Inline title"),
@@ -102,7 +158,9 @@ fn value(change: &Change, lang: vault::UiLanguage) -> String {
             "./" => lang.text("Папка заметки", "Note folder"),
             _ => return format!("«{path}»"),
         },
-        Change::DefaultView(v) => view_label(*v,lang),
+        Change::Exclusions(s) if s.is_empty() => lang.text("Нет исключений", "No exclusions"),
+        Change::Exclusions(s) => return s.clone(),
+        Change::DefaultView(v) => view_label(*v, lang),
         Change::Live(true) => "Live Preview",
         Change::Live(false) => lang.text("Исходник", "Source"),
         Change::Properties(vault::PropertyDisplay::Visible) => lang.text("Показывать", "Visible"),
@@ -111,7 +169,7 @@ fn value(change: &Change, lang: vault::UiLanguage) -> String {
         Change::LinkPath(vault::LinkPath::Shortest) => lang.text("Кратчайший", "Shortest"),
         Change::LinkPath(vault::LinkPath::Vault) => lang.text("От корня", "From vault root"),
         Change::LinkPath(vault::LinkPath::Relative) => lang.text("От заметки", "Relative to note"),
-        Change::SpellingLanguages(v) => super::dictionary::label(*v,lang),
+        Change::SpellingLanguages(v) => super::dictionary::label(*v, lang),
         Change::Indent(n) => return n.to_string(),
         _ if change.value() == "true" => lang.text("Вкл.", "On"),
         _ => lang.text("Выкл.", "Off"),
@@ -119,7 +177,38 @@ fn value(change: &Change, lang: vault::UiLanguage) -> String {
     .into()
 }
 
+pub(super) fn web_notice(lang: vault::UiLanguage, pages: usize, windows: usize) -> String {
+    format!(
+        "{} {pages}, {} {windows}. {}",
+        lang.text(
+            "При отключении закроются веб-страницы ·",
+            "Disabling closes web pages ·"
+        ),
+        lang.text("из них в отдельных окнах ·", "including detached pages ·"),
+        lang.text(
+            "Локальные видео останутся открыты.",
+            "Local videos will stay open."
+        )
+    )
+}
+
 impl Preferences {
+    pub(super) fn import_exclusions_ready(&self, plan: &Plan, cx: &App) -> bool {
+        plan.selected_exclusions().is_none_or(|(old, _)| {
+            let input = self.fields[11].read(cx);
+            !input.is_composing() && input.value().as_ref() == old
+        })
+    }
+
+    pub(super) fn load_imported_exclusions(
+        &self,
+        raw: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fields[11].update(cx, |input, cx| input.set_value(raw, w, cx));
+    }
+
     pub(super) fn editor_import_panel(&self, bg: Rgba, muted: Rgba, cx: &Context<Self>) -> Div {
         let lang = self.language;
         let modules = self.page == 6;
@@ -215,6 +304,18 @@ impl Preferences {
                 lang.text("Пропущено полей", "Ignored fields"),
                 plan.preview.ignored
             )));
+        for notice in plan
+            .closing_files()
+            .filter_map(|impact| impact.notice(lang))
+        {
+            panel = panel.child(div().text_sm().child(notice));
+        }
+        if plan.disables_web()
+            && let Some((_, pages, windows)) = &plan.network_pages
+            && *pages > 0
+        {
+            panel = panel.child(div().text_sm().child(web_notice(lang, *pages, *windows)));
+        }
         if modules
             && plan.preview.items.iter().any(|i| {
                 matches!(i.before, Change::Module(Module::Recovery, true))
@@ -232,6 +333,10 @@ impl Preferences {
                 panel = panel.child(div().text_color(muted).child(format!(
                     "{name} · {}",
                     match item.before {
+                        Change::Exclusions(_) => lang.text(
+                            "Список не импортирован. Проверьте пути, выражения и размер списка.",
+                            "List not imported. Check paths, regular expressions and list size.",
+                        ),
                         Change::Notes(_) | Change::Attachments(_) => lang.text(
                             "Папка недоступна или задана неверно",
                             "Folder unavailable or invalid"
@@ -245,6 +350,12 @@ impl Preferences {
             if after == &item.before {
                 panel = panel.child(div().text_color(muted).child(format!("{name} · {old}")));
                 continue;
+            }
+            if matches!(item.before, Change::Exclusions(_)) {
+                panel = panel.child(div().text_xs().text_color(muted).child(lang.text(
+                    "Выбор заменит весь список исключений для поиска, графа и быстрого перехода. Ранее скрытые файлы могут появиться в выдаче.",
+                    "Selecting this replaces all search, graph and quick switcher exclusions. Previously hidden files may reappear.",
+                )));
             }
             let expected = token.clone();
             panel = panel.child(
@@ -274,8 +385,7 @@ impl Preferences {
                 .bg(bg)
                 .child(lang.text("Отмена", "Cancel"))
                 .on_click(cx.listener(|s, _, _, cx| {
-                    s.editor_import = None;
-                    s.error.clear();
+                    s.cancel_review("editor");
                     cx.notify();
                 })),
         );
@@ -294,13 +404,25 @@ impl Preferences {
                     .rounded_md()
                     .bg(bg)
                     .child(format!("{} · {count}", lang.text("Применить", "Apply")))
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                    .on_click(cx.listener(move |s, _, w, cx| {
                         let Some(plan) = &s.editor_import else { return };
                         if plan.token() != token {
                             return;
                         }
+                        if !s.import_exclusions_ready(plan, cx) {
+                            s.error = s.language.text(
+                                "Сначала сохраните изменения исключений или снимите выбор этого пункта.",
+                                "Save your exclusion edits first or deselect this item.",
+                            ).into();
+                            cx.notify();
+                            return;
+                        }
+                        let filters = plan.selected_exclusions().map(|(_, new)| new.to_owned());
                         s.apply(Setting::ImportEditor(Box::new(plan.clone())), cx);
                         if s.error.is_empty() {
+                            if let Some(raw) = filters {
+                                s.load_imported_exclusions(raw, w, cx);
+                            }
                             s.editor_import = None
                         }
                         s.body_scroll.set_offset(Point::default());

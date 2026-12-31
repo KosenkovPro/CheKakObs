@@ -62,6 +62,11 @@ fn pdf_action(
 }
 
 pub(crate) enum ResultPage {
+    Canvas {
+        row: usize,
+        path: String,
+        marker: Option<usize>,
+    },
     Pdf(PdfOccurrence),
     List(Value),
     Open(Target),
@@ -74,6 +79,10 @@ pub(crate) enum ResultPage {
 const STALE: &str = "Embed or document changed. Read desktop_media_embeds again.";
 
 impl Desk {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep layout inputs separate from the state of the rendered view"
+    )]
     pub(crate) fn media_catalog(
         &self,
         t: &Tab,
@@ -104,6 +113,7 @@ impl Desk {
                        marker: Option<usize>| {
             let kind = match self.v.local_media(path) {
                 Some(vault::LocalMedia::Picture) if time.is_none() => "image",
+                _ if time.is_none() && self.workspace.canvas && self.v.is_board(path) => "canvas",
                 _ if time.is_none() => return,
                 Some(vault::LocalMedia::Video) => "video",
                 Some(vault::LocalMedia::Audio) if vault::mixed_container(path) => "mixed",
@@ -116,8 +126,16 @@ impl Desk {
                 item["startMs"] = json!(start);
                 item["endMs"] = json!(end);
             }
+            if kind == "canvas" {
+                item["markerByte"] = json!(marker);
+                item["canPreview"] = json!(self.workspace.page_preview);
+            }
             records.push(item);
-            if a["row"] == row && a["path"] == path {
+            if a["row"] == row
+                && a["path"] == path
+                && (a.get("markerByte").is_none()
+                    || kind == "canvas" && marker.is_some_and(|at| a["markerByte"] == at))
+            {
                 selected = Some(match time {
                     Some(time) => ResultPage::Open(Target {
                         row,
@@ -126,6 +144,11 @@ impl Desk {
                         live,
                         editor: field.clone(),
                     }),
+                    None if kind == "canvas" => ResultPage::Canvas {
+                        row,
+                        path: path.to_owned(),
+                        marker,
+                    },
                     None => ResultPage::Picture {
                         row,
                         path: path.to_owned(),
@@ -148,14 +171,12 @@ impl Desk {
                         None,
                     );
                 }
-                for pic in line
-                    .picture
-                    .iter()
-                    .chain(line.spans.iter().filter_map(|(_, span)| match span {
+                for pic in line.picture.iter().chain(line.canvas.iter()).chain(
+                    line.spans.iter().filter_map(|(_, span)| match span {
                         vault::Inline::Picture(pic) => Some(pic),
                         _ => None,
-                    }))
-                {
+                    }),
+                ) {
                     add(
                         row,
                         &origin.path,
@@ -168,7 +189,7 @@ impl Desk {
                 }
             }
         } else {
-            if !self.workspace.live {
+            if !self.live_for(surface.e.entity_id()) {
                 return Err("Use Reading or Live Preview");
             }
             let media = surface.media_rows(
@@ -281,7 +302,30 @@ impl Desk {
         }
         if name == "desktop_open_embed" {
             let target = selected.ok_or(STALE)?;
-            if !matches!(target, ResultPage::Pdf(_))
+            if a.get("markerByte").is_some()
+                && !matches!(
+                    target,
+                    ResultPage::Canvas {
+                        marker: Some(_),
+                        ..
+                    }
+                )
+            {
+                return Err("markerByte requires a visible Live Preview Canvas");
+            }
+            if matches!(target, ResultPage::Canvas { .. }) {
+                if a["operation"] == "preview" && !self.workspace.page_preview {
+                    return Err("Enable page preview first");
+                }
+                if a.get("page").is_some()
+                    || !matches!(
+                        a["operation"].as_str(),
+                        None | Some("open" | "preview" | "reveal")
+                    )
+                {
+                    return Err("Canvas supports open, reveal or preview");
+                }
+            } else if !matches!(target, ResultPage::Pdf(_))
                 && (a.get("page").is_some()
                     || a.get("operation").is_some() && a["operation"] != "open")
             {
@@ -396,6 +440,34 @@ impl Desk {
                 }
                 cx.notify();
                 return Ok(json!({"dispatched":true,"kind":"pdf"}));
+            }
+            ResultPage::Canvas { row, path, marker } => {
+                if let Some(at) = marker {
+                    live::video::reveal_embed(at, &field, cx);
+                } else {
+                    self.reveal_note_row(pane, row)?;
+                }
+                match a["operation"].as_str() {
+                    Some("reveal") => cx.notify(),
+                    Some("preview") => {
+                        return self.preview_visit(
+                            vault::PreviewTarget::File(path, None),
+                            None,
+                            w,
+                            cx,
+                        );
+                    }
+                    _ if marker.is_some()
+                        && (pane == PaneTarget::Active || pane.focus(self, w, cx)) =>
+                    {
+                        self.action(Cmd::Open(path), w, cx)
+                    }
+                    _ if marker.is_none() && self.focus_reader(pane, w, cx) => {
+                        self.action(Cmd::Open(path), w, cx)
+                    }
+                    _ => return Err(STALE),
+                }
+                return Ok(json!({"dispatched":true,"kind":"canvas"}));
             }
             ResultPage::Picture { row, path, marker } => {
                 if self.zoom.is_some() {

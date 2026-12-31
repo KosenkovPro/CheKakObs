@@ -4,15 +4,11 @@ use crate::{
     Note,
     properties::{Action, Field, Format},
 };
-pub use range::{RangeHistory, RangeMode, RangeOutcome, RangePlan};
+pub use range::{PasteArea, RangeHistory, RangeMode, RangeOutcome, RangePlan};
 
 impl Table {
     pub fn note_key(&self, column: usize) -> Option<&str> {
-        let key = self.keys.get(column)?.as_str();
-        if key.starts_with("file.") || key.starts_with("formula.") || key.starts_with("this.") {
-            return None;
-        }
-        let name = key.strip_prefix("note.").unwrap_or(key);
+        let name = self.property_name(column)?;
         (!name.is_empty()
             && name.trim() == name
             && name
@@ -30,6 +26,59 @@ pub struct CellDraft {
     revision: String,
 }
 impl CellDraft {
+    fn scalar_text(&self) -> Option<&str> {
+        let field = self.field.as_ref()?;
+        let [value] = field.values.as_slice() else {
+            return None;
+        };
+        (field.key == self.key
+            && !field.read_only
+            && !field.list
+            && value.kind == properties::Kind::Text
+            && !value.text.contains(['\n', '\r', '\0']))
+        .then_some(value.text.as_str())
+    }
+
+    pub fn exact_cell_text(&self, shown: &str) -> Option<&str> {
+        self.scalar_text().filter(|text| *text == shown)
+    }
+
+    /// Only offer a left-to-right replacement when the selected occurrence
+    /// belongs to the non-overlapping set that will actually be replaced.
+    pub fn text_repetitions(&self, span: std::ops::Range<usize>) -> Option<usize> {
+        let text = self.scalar_text()?;
+        let needle = text.get(span.clone()).filter(|s| !s.is_empty())?;
+        let mut selected = false;
+        let mut count = 0;
+        for (start, _) in text.match_indices(needle) {
+            selected |= start == span.start;
+            count += 1;
+        }
+        selected.then_some(count)
+    }
+
+    pub fn repeated_text_value(
+        &self,
+        span: std::ops::Range<usize>,
+        edited: &str,
+    ) -> Result<String> {
+        let count = self
+            .text_repetitions(span.clone())
+            .ok_or("Недоступное или пересекающееся совпадение")?;
+        let text = self.scalar_text().ok_or("Нет текстового свойства")?;
+        let replacement = edited
+            .strip_prefix(&text[..span.start])
+            .and_then(|tail| tail.strip_suffix(&text[span.end..]))
+            .filter(|s| !s.contains(['\n', '\r', '\0']))
+            .ok_or("Для замены всех повторов измените только выделенный фрагмент")?;
+        let needle = &text[span];
+        let kept = text.len() - count * needle.len();
+        if kept.saturating_add(count.saturating_mul(replacement.len())) > properties::MAX_HEADER {
+            return Err("Результат замены слишком велик для YAML".into());
+        }
+        Ok(text.replace(needle, replacement))
+    }
+
     pub fn check_closed_note(&self, v: &Vault) -> Result<()> {
         if crate::pair::has_draft(v, &self.note.path)? {
             return Err("Для заметки есть черновик. Проверьте его перед правкой ячейки".into());

@@ -8,8 +8,12 @@ use crate::{
 use pulldown_cmark::{Event, Parser};
 use std::collections::BTreeSet;
 
-fn body<'a>(source: &'a str, note: &Footnote, document: &Defined<'a>) -> (String, Defined<'a>, Vec<(usize,usize)>) {
-    let mut origins=Vec::new();
+fn body<'a>(
+    source: &'a str,
+    note: &Footnote,
+    document: &Defined<'a>,
+) -> (String, Defined<'a>, Vec<(usize, usize)>) {
+    let mut origins = Vec::new();
     let mut text = String::new();
     let mut local = Defined::default();
     let mut index = document
@@ -36,7 +40,7 @@ fn body<'a>(source: &'a str, note: &Footnote, document: &Defined<'a>) -> (String
             }
             index += 1;
         }
-        origins.push((start,line.len()));
+        origins.push((start, line.len()));
         text.push_str(line);
     }
     (text, local, origins)
@@ -87,21 +91,37 @@ impl Explanation<'_> {
                 // Code is display-only, including query and base fences.
                 let mut info = crate::LiveCode::from_block(&block, note.row, false, false);
                 let mut lines = block.text.lines().peekable();
-                let mut at = if block.text.is_empty() { block.start } else { block.content_start };
+                let mut at = if block.text.is_empty() {
+                    block.start
+                } else {
+                    block.content_start
+                };
                 loop {
                     let content = lines.next().unwrap_or("");
-                    info.offset = if content.is_empty() {0} else {content.as_ptr() as usize - block.text.as_ptr() as usize};
+                    info.offset = if content.is_empty() {
+                        0
+                    } else {
+                        content.as_ptr() as usize - block.text.as_ptr() as usize
+                    };
                     let last = lines.peek().is_none();
                     info.last = last;
                     rows.push(ReadingLine {
                         source_row: at as u32,
                         depth,
                         text: content.to_owned(),
-                        source_map: origins.get(at).and_then(|&(start,len)|{
-                            let raw=&self.source[start..start+len];
-                            (!content.is_empty() && raw.ends_with(content)).then(||vec![(0..content.len(),start+len-content.len())])
-                        }).unwrap_or_default(),
-                        code: Some(CodeLine { info: info.clone(), header: None, last }),
+                        source_map: origins
+                            .get(at)
+                            .and_then(|&(start, len)| {
+                                let raw = &self.source[start..start + len];
+                                (!content.is_empty() && raw.ends_with(content))
+                                    .then(|| vec![(0..content.len(), start + len - content.len())])
+                            })
+                            .unwrap_or_default(),
+                        code: Some(CodeLine {
+                            info: info.clone(),
+                            header: None,
+                            last,
+                        }),
                         ..Default::default()
                     });
                     if last || rows.len() >= 5000 {
@@ -151,7 +171,11 @@ impl Explanation<'_> {
                 source_row: row as u32,
                 depth,
                 text: output.text,
-                source_map: output.source_map.into_iter().map(|(r,pos)|(r,origins[row].0+(pos-start))).collect(),
+                source_map: output
+                    .source_map
+                    .into_iter()
+                    .map(|(r, pos)| (r, origins[row].0 + (pos - start)))
+                    .collect(),
                 spans: output.spans,
                 formats: output.formats,
                 ..Default::default()
@@ -175,7 +199,8 @@ impl Explanation<'_> {
                 break;
             }
             let join = j > 0
-                && (wraps.contains(&part.source_row) || rows.last().is_some_and(|p|p.layout.code_break.is_some()))
+                && (wraps.contains(&part.source_row)
+                    || rows.last().is_some_and(|p| p.layout.code_break.is_some()))
                 && plain(&part)
                 && rows.last().is_some_and(plain);
             part.source_row += note.row;
@@ -186,14 +211,18 @@ impl Explanation<'_> {
                     let at = prev.text.len();
                     prev.text.push(' ');
                     if prev.layout.code_break == Some(true) {
-                        prev.formats.push((at..at+1, crate::Format::Code));
+                        prev.formats.push((at..at + 1, crate::Format::Code));
                     }
                 }
                 prev.layout.code_break = part.layout.code_break;
                 let offset = prev.text.len();
                 prev.text.push_str(&part.text);
-                prev.source_map.extend(part.source_map.into_iter().map(|(r,at)|(r.start+offset..r.end+offset,at)));
-                prev.layout.last_source_row=Some(part.source_row);
+                prev.source_map.extend(
+                    part.source_map
+                        .into_iter()
+                        .map(|(r, at)| (r.start + offset..r.end + offset, at)),
+                );
+                prev.layout.last_source_row = Some(part.source_row);
                 for (r, action) in part.spans {
                     prev.spans.push((r.start + offset..r.end + offset, action));
                 }

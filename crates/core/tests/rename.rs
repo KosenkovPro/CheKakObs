@@ -266,3 +266,86 @@ fn move_captioned_image_keeps_dimensions() {
         "![Вид|48x32](<../рис%20%281%29.svg> \"Схема\")"
     );
 }
+
+#[test]
+fn ambiguous_attachment_review_keeps_every_candidate_and_never_guesses() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for folder in ["A", "B", "C"] {
+        fs::create_dir(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("A B.png"), folder).unwrap();
+    }
+    let raw = "![[A B.png|64]] ![img](A%20B.png) ![[C/A B.png|32]]";
+    let card = r#"{"nodes":[{"type":"text","id":"card","text":"![[A B.png]]"}]}"#;
+    fs::write(root.join("Index.md"), raw).unwrap();
+    fs::write(root.join("Map.canvas"), card).unwrap();
+    let mut vault = Vault::open(root).unwrap();
+    let plan = vault.plan_rename("C/A B.png", "C/Changed.png").unwrap();
+    assert_eq!(
+        plan.name_matches(),
+        &[
+            ("A/A B.png".to_owned(), true, true),
+            ("B/A B.png".to_owned(), true, true),
+            ("C/A B.png".to_owned(), true, false),
+        ]
+    );
+    let item = &plan.document_links()[0];
+    assert_eq!(item.before, None);
+    assert_eq!(item.after, None);
+    assert_eq!(item.alternative_before.as_deref(), Some("C/A B.png"));
+    assert!(item.alternative_after.is_some());
+    assert_eq!(plan.count(), 1);
+    vault.apply_rename(plan, Once).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("Index.md")).unwrap(),
+        raw.replace("C/A B", "C/Changed")
+    );
+    assert_eq!(fs::read_to_string(root.join("Map.canvas")).unwrap(), card);
+    vault.undo_rename().unwrap();
+    assert_eq!(fs::read_to_string(root.join("Index.md")).unwrap(), raw);
+}
+
+#[test]
+fn new_attachment_duplicate_qualifies_the_previous_target_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for folder in ["A", "B"] {
+        fs::create_dir(root.join(folder)).unwrap();
+    }
+    fs::write(root.join("A/one.pdf"), "a").unwrap();
+    fs::write(root.join("B/two.pdf"), "b").unwrap();
+    fs::write(
+        root.join("Index.md"),
+        "![[one.pdf#page=3|Title]] [[B/one.pdf]]",
+    )
+    .unwrap();
+    let mut vault = Vault::open(root).unwrap();
+    let plan = vault.plan_rename("B/two.pdf", "B/one.pdf").unwrap();
+    assert_eq!(plan.name_matches().len(), 2);
+    assert!(plan.warnings().iter().any(|w| w.contains("B/one.pdf")));
+    vault.apply_rename(plan, Once).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("Index.md")).unwrap(),
+        "![[A/one.pdf#page=3|Title]] [[B/one.pdf]]"
+    );
+}
+
+#[test]
+fn percent_encoded_separator_is_qualified_unless_a_literal_filename_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for folder in ["A", "B"] {
+        fs::create_dir(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("Note.md"), folder).unwrap();
+    }
+    fs::write(root.join("Index.md"), "[[A%2FNote#Title|See]]").unwrap();
+    let vault = Vault::open(root).unwrap();
+    let plan = vault.plan_rename("A/Note.md", "A/Moved.md").unwrap();
+    assert_eq!(plan.count(), 1);
+    assert!(plan.name_matches().is_empty());
+    for folder in ["A", "B"] {
+        fs::write(root.join(folder).join("A%2FNote.md"), folder).unwrap();
+    }
+    let vault = Vault::open(root).unwrap();
+    assert_eq!(vault.link_targets("Index.md", "A%2FNote#Title").len(), 2);
+}

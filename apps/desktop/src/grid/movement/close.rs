@@ -19,7 +19,11 @@ impl Desk {
     ) -> impl Fn(&E, &mut Window, &mut App) + 'static {
         let group = Arc::downgrade(&row.group);
         let editor = match &key {
-            Pick::Note(path) => self.tabs.iter().find(|t| t.n.path == *path).map(|t| t.e.entity_id()),
+            Pick::Note(path) => self
+                .tabs
+                .iter()
+                .find(|t| t.n.path == *path)
+                .map(|t| t.e.entity_id()),
             _ => None,
         };
         let slot = match key {
@@ -30,7 +34,10 @@ impl Desk {
             cx.stop_propagation();
             let Some(group) = group.upgrade() else { return };
             if let Pick::Note(path) = &key
-                && !s.tabs.iter().any(|t| t.n.path == *path && Some(t.e.entity_id()) == editor)
+                && !s
+                    .tabs
+                    .iter()
+                    .any(|t| t.n.path == *path && Some(t.e.entity_id()) == editor)
             {
                 return;
             }
@@ -63,12 +70,17 @@ impl Desk {
             if s.close_main_view(role, key.clone(), w, cx).is_err() && s.status == before {
                 let lang = s.appearance.language;
                 s.status = if s.graph.as_ref().is_some_and(|g| g.busy(cx)) {
-                    lang.text("Завершите действие в графе перед закрытием вкладки",
-                        "Finish editing the graph before closing this tab")
+                    lang.text(
+                        "Завершите действие в графе перед закрытием вкладки",
+                        "Finish editing the graph before closing this tab",
+                    )
                 } else {
-                    lang.text("Не удалось закрыть вкладку. Проверьте незавершённые операции и конфликты",
-                        "Could not close the tab. Check pending operations and conflicts")
-                }.into();
+                    lang.text(
+                        "Не удалось закрыть вкладку. Проверьте незавершённые операции и конфликты",
+                        "Could not close the tab. Check pending operations and conflicts",
+                    )
+                }
+                .into();
                 cx.notify();
             }
         })
@@ -183,7 +195,7 @@ impl Desk {
     fn record_file_close(&mut self, path: &str, view: FileView, other: bool) {
         let place = Place::file_in(self, path, other);
         self.main_links[other as usize].file_pins.remove(path);
-        self.remember_closed(Closed::File(view, place));
+        self.remember_closed(Closed::File(Box::new(view), place));
     }
 
     fn remove_file_storage(&mut self, path: &str) {
@@ -213,7 +225,8 @@ impl Desk {
                     .ok_or("Note closed")?;
                 // A graph retains an editor index as its fallback. Closing that
                 // editor must not run the foreground neighbor-selection path.
-                if self.graph.is_none() && !self.special_view()
+                if self.graph.is_none()
+                    && !self.special_view()
                     && self.tabs.get(self.active).is_some_and(|t| t.n.path == path)
                 {
                     self.close_group_tab(w, cx);

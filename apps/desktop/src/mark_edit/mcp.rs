@@ -34,8 +34,17 @@ fn target(item: &MarkItem) -> Value {
         },
     }
 }
-fn row_info(i: usize, row: &MarkRow, visible: bool) -> Value {
-    json!({"index":i,"title":row.title,"depth":row.depth,"folded":row.folded,"visible":visible,"target":target(&row.item)})
+fn row_info(i: usize, row: &MarkRow, visible: bool, panel: bool, d: &Desk) -> Value {
+    let lang = d.appearance.language;
+    let can_reveal = panel
+        && visible
+        && d.mark_edit.is_none()
+        && bookmarks::reveal::available(d, &row.item).is_some();
+    let additional = bookmarks::open::extra_panes(d, &row.item)
+        .iter()
+        .map(|(key, _)| *key)
+        .collect::<Vec<_>>();
+    json!({"additionalPaneTypes":additional,"index":i,"title":row.title,"label":bookmarks::clipboard::label(row,lang),"copyParts":bookmarks::clipboard::copy_parts(&row.item),"depth":row.depth,"folded":row.folded,"visible":visible,"canReveal":can_reveal,"target":target(&row.item)})
 }
 
 impl Desk {
@@ -54,9 +63,18 @@ impl Desk {
             .as_ref()
             .filter(|d| self.valid_mark_drag(d))
             .map(|d| &d.item);
-        digest_hex(&json!([snapshot.stamp(), form, moving]).to_string())
+        digest_hex(
+            &json!([
+                snapshot.stamp(),
+                self.appearance.language,
+                form,
+                moving,
+                self.document_pane_signature()
+            ])
+            .to_string(),
+        )
     }
-    fn check_mark_action(
+    pub(crate) fn check_mark_action(
         &self,
         a: &Value,
         cx: &App,
@@ -84,12 +102,39 @@ impl Desk {
         }
         Ok(snapshot)
     }
+    pub(crate) fn checked_bookmark_reveal(
+        &self,
+        a: &Value,
+        cx: &App,
+    ) -> Result<String, &'static str> {
+        check_parameters(a, &["index", "view"])?;
+        if self.mark_edit.is_some() || a.get("path").is_some() {
+            return Err(INVALID);
+        }
+        let snapshot = self.check_mark_action(a, cx)?;
+        let i = index(a, "index")?;
+        let pos = snapshot
+            .rows
+            .binary_search_by_key(&i, |(at, _)| *at)
+            .map_err(|_| INVALID)?;
+        bookmarks::reveal::available(self, &snapshot.rows[pos].1.item)
+            .map(str::to_owned)
+            .ok_or("Bookmark path unavailable or file explorer disabled")
+    }
+
     pub(crate) fn checked_mark_open(
         &self,
         a: &Value,
         cx: &App,
-    ) -> Result<(std::rc::Rc<bookmarks::Rows>, MarkItem), &'static str> {
-        check_parameters(a, &["index", "view", "duplicate", "url"])?;
+    ) -> Result<
+        (
+            std::rc::Rc<bookmarks::Rows>,
+            MarkItem,
+            crate::search_panel::SearchOpen,
+        ),
+        &'static str,
+    > {
+        check_parameters(a, &["index", "view", "duplicate", "paneType", "url"])?;
         if a["operation"] != "open" || self.mark_edit.is_some() || a.get("path").is_some() {
             return Err(INVALID);
         }
@@ -118,19 +163,24 @@ impl Desk {
         if item.group() {
             return Err("Use fold for groups");
         }
-        if a["duplicate"] == true
-            && !matches!(&item,MarkItem::File(p) if self.v.contains_note(p))
-            && !matches!(
-                item,
-                MarkItem::Target(Bookmark::Heading { .. } | Bookmark::Block { .. })
-            )
+        let open = bookmarks::open::request(a)?;
+        if open != crate::search_panel::SearchOpen::Current
+            && !bookmarks::open::supports(self, &item, open)
         {
             return Err(INVALID);
         }
-        Ok((snapshot, item))
+        Ok((snapshot, item, open))
     }
 
-    fn read_bookmarks(&self, a: &Value, cx: &App) -> Reply {
+    pub(crate) fn read_bookmarks(
+        &self,
+        a: &Value,
+        cursor: &bookmarks::Cursor,
+        scroll: &UniformListScrollHandle,
+        visible: bool,
+        w: &Window,
+        cx: &App,
+    ) -> Reply {
         if !self.workspace.bookmarks_enabled {
             return Err("Enable bookmarks first");
         }
@@ -145,8 +195,12 @@ impl Desk {
         }
         let rows = self.workspace.mark_rows();
         let position = |item: &MarkItem| rows.iter().position(|r| r.item == *item);
-        let mut out = json!({"token":token,"panel":self.left&&self.bookmarks,"visibleCount":snapshot.rows.len(),
+        let mut out = json!({"token":token,"panel":visible,"visibleCount":snapshot.rows.len(),
             "moving":self.mark_transfer.as_ref().filter(|d|self.valid_mark_drag(d)).and_then(|d|position(&d.item))});
+        out["style"] = crate::tree_style::Style::new(self).describe();
+        if visible {
+            out["navigation"] = cursor.describe(&snapshot, scroll, self, w, &a["view"]);
+        }
         let mut removed = None;
         if let Some(e) = &self.mark_edit {
             let at = e.key.as_ref().and_then(position);
@@ -161,7 +215,7 @@ impl Desk {
                 removed = Some((i, e.removal_count().ok_or(STALE)?))
             }
             let title = e.input.read(cx).value();
-            out["form"] = json!({"mode":if e.removing{"removeGroup"}else if e.items.is_empty(){if at.is_some(){"renameGroup"}else{"newGroup"}}else if at.is_some(){"edit"}else{"add"},
+            out["form"] = json!({"inWindow":e.in_window(w),"separateWindow":self.has_window(e.window),"modified":e.pending(cx),"mode":if e.removing{"removeGroup"}else if e.items.is_empty(){if at.is_some(){"renameGroup"}else{"newGroup"}}else if at.is_some(){"edit"}else{"add"},
                 "index":at,"parent":e.parent.and_then(|id|position(&MarkItem::Group(id))),
                 "title":(title.len()<=4096).then_some(title.as_ref()),"error":e.error,"current":current,
                 "composing":e.input.read(cx).is_composing(),"count":removed.map_or(e.items.len(),|(_,n)|n)});
@@ -174,7 +228,7 @@ impl Desk {
                     .enumerate()
                     .skip(offset)
                     .take(limit)
-                    .map(|(i, r)| row_info(i + at, r, snapshot.visible(i + at)));
+                    .map(|(i, r)| row_info(i + at, r, snapshot.visible(i + at), visible, self));
                 (n, record_page(a, offset, n, records)?)
             } else {
                 let n = e.items.len();
@@ -194,7 +248,7 @@ impl Desk {
                 .enumerate()
                 .skip(offset)
                 .take(limit)
-                .map(|(i, r)| row_info(i, r, snapshot.visible(i)));
+                .map(|(i, r)| row_info(i, r, snapshot.visible(i), visible, self));
             (rows.len(), record_page(a, offset, rows.len(), records)?)
         };
         if offset > total {
@@ -214,32 +268,90 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Reply {
         if name == "desktop_bookmarks" {
-            return self.read_bookmarks(a, cx);
+            return self.read_bookmarks(
+                a,
+                &self.mark_cursor,
+                &self.mark_scroll,
+                self.left && self.bookmarks,
+                w,
+                cx,
+            );
+        }
+        if self
+            .mark_edit
+            .as_ref()
+            .is_some_and(|edit| !edit.in_window(w))
+        {
+            return Err("Use the window that owns the bookmark form");
         }
         let op = a["operation"].as_str().ok_or(INVALID)?;
-        if op == "open" {
-            if a["duplicate"] == true {
-                return Err("Duplicate requires a separate note window");
+        if matches!(
+            op,
+            "navigate" | "select" | "clearSelection" | "focus" | "returnFocus" | "scroll"
+        ) {
+            if !self.left || !self.bookmarks {
+                return Err("Show bookmarks first");
             }
-            let (_, item) = self.checked_mark_open(a, cx)?;
-            let cmd = match item {
-                MarkItem::File(path) => Cmd::Open(path),
-                MarkItem::Target(mark) => Cmd::VisitMark(mark),
+            let rows = self.check_mark_action(a, cx)?;
+            let step = self
+                .mark_cursor
+                .command(&rows, &self.mark_scroll, self, a, w)?;
+            match step {
+                bookmarks::Step::Select(pos) => {
+                    self.mark_cursor.select(pos, &rows, &self.mark_scroll)
+                }
+                bookmarks::Step::Focus => self.mark_cursor.focus.focus(w, cx),
+                bookmarks::Step::Exit => self.focus_document(w, cx),
+                bookmarks::Step::Scroll(y) => self
+                    .mark_scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(point(px(0.), -y)),
+                bookmarks::Step::Fold(item) => {
+                    if !self.save_mark_change(vault::MarkChange::Fold(item), cx) {
+                        return Ok(json!({"state":"error","error":self.status}));
+                    }
+                }
                 _ => return Err(INVALID),
-            };
-            self.action(cmd, w, cx);
+            }
+            cx.notify();
+            return Ok(json!({"state":"dispatched"}));
+        }
+        if op == "reveal" {
+            if !self.left || !self.bookmarks {
+                return Err("Show bookmarks first");
+            }
+            let path = self.checked_bookmark_reveal(a, cx)?;
+            if !self.try_reveal_tree_path(path.clone(), w, cx) {
+                return Err("Bookmark path unavailable");
+            }
+            cx.notify();
+            return Ok(json!({"state":"revealed","path":path}));
+        }
+        if op == "open" {
+            let (_, item, open) = self.checked_mark_open(a, cx)?;
+            if open == crate::search_panel::SearchOpen::Current {
+                self.open_mark_item(item, open, w, cx);
+            } else if let Err(message) = self.place_bookmark(&item, open, w, cx) {
+                return Ok(json!({"state":"error","error":message}));
+            }
+            cx.notify();
             return Ok(json!({"state":"dispatched"}));
         }
         let snapshot = self.check_mark_action(a, cx)?;
         let allowed: &[&str] = match op {
-            "file" | "folder" | "group" | "cancel" | "cancelMove" => &[],
-            "edit" | "pickUp" => &["index"],
-            "remove" => &["index", "reviewed"],
-            "fold" => &["index", "folded"],
-            "foldAll" => &["folded"],
-            "move" => &["index", "before", "inside"],
-            "set" => &["title", "parent", "root"],
-            "apply" => &["reviewed", "count"],
+            "file" | "folder" | "group" | "cancel" => &["view"],
+            "cancelMove" => &["view"],
+            "edit" => &["view", "index"],
+            "copy" => &["view", "index", "part"],
+            "pickUp" => &["view", "index"],
+            "remove" => &["view", "index", "reviewed"],
+            "fold" => &["view", "index", "folded"],
+            "foldAll" => &["view", "folded"],
+            "move" => &["view", "index", "before", "inside"],
+            "set" => &["view", "title", "parent", "root"],
+            "apply" => &["view", "reviewed", "count"],
             _ => return Err(INVALID),
         };
         check_parameters(a, allowed)?;
@@ -311,6 +423,18 @@ impl Desk {
             }
         }
         let change = match op {
+            "copy" => {
+                if !self.has_window(w.window_handle()) && !(self.left && self.bookmarks) {
+                    return Err("Show bookmarks first");
+                }
+                let i = index(a, "index")?;
+                let row = rows.get(i).filter(|_| snapshot.visible(i)).ok_or(INVALID)?;
+                let part = a["part"].as_str().ok_or(INVALID)?;
+                if !bookmarks::clipboard::copy(row, self.appearance.language, part, cx) {
+                    return Err(INVALID);
+                }
+                return Ok(json!({"state":"copied","index":i,"part":part}));
+            }
             "file" | "folder" => {
                 let path = a["path"].as_str().ok_or(INVALID)?;
                 let target = if op == "folder" {
@@ -383,21 +507,9 @@ impl Desk {
             }
             "pickUp" => {
                 let row = rows.get(index(a, "index")?).ok_or(INVALID)?;
-                let label = if !row.title.is_empty() {
-                    row.title.clone()
-                } else {
-                    match &row.item {
-                        MarkItem::Target(m) => bookmarks::target_label(m),
-                        MarkItem::File(p) => p.clone(),
-                        _ => return Err(INVALID),
-                    }
-                };
-                self.mark_transfer = Some(std::rc::Rc::new(Drag {
-                    snapshot: std::rc::Rc::downgrade(&snapshot),
-                    item: row.item.clone(),
-                    label,
-                }));
-                cx.notify();
+                if !self.pick_up_mark(&snapshot, row, cx) {
+                    return Err(INVALID);
+                }
                 return Ok(json!({"state":"moving"}));
             }
             "cancelMove" => {

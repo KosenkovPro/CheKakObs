@@ -1,0 +1,92 @@
+{
+  "api": 1,
+  "id": "editor-tools",
+  "name": "Редактор и навигация",
+  "version": "1.0.0",
+  "author": "CheKakObs",
+  "commands": [
+    {
+      "id": "editor",
+      "name": "Состояние редактора",
+      "action": {
+        "type": "view",
+        "widgets": [
+          {
+            "type": "note"
+          },
+          {
+            "type": "metrics"
+          },
+          {
+            "type": "selection"
+          },
+          {
+            "type": "saveState"
+          },
+          {
+            "type": "actions",
+            "commands": [
+              "quick-switcher",
+              "bookmarks",
+              "calendar",
+              "footnotes",
+              "global-graph",
+              "all-properties"
+            ]
+          },
+          {
+            "type": "activity",
+            "events": [
+              "activeNote",
+              "selectionChanged",
+              "saveStateChanged",
+              "revisionChanged"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "quick-switcher",
+      "name": "Быстрое переключение",
+      "action": {
+        "type": "quickSwitcher"
+      }
+    },
+    {
+      "id": "bookmarks",
+      "name": "Закладки",
+      "action": {
+        "type": "bookmarks"
+      }
+    },
+    {
+      "id": "calendar",
+      "name": "Календарь",
+      "action": {
+        "type": "calendar"
+      }
+    },
+    {
+      "id": "footnotes",
+      "name": "Сноски",
+      "action": {
+        "type": "footnotes"
+      }
+    },
+    {
+      "id": "global-graph",
+      "name": "Общий граф",
+      "action": {
+        "type": "globalGraph"
+      }
+    },
+    {
+      "id": "all-properties",
+      "name": "Все свойства",
+      "action": {
+        "type": "allProperties"
+      }
+    }
+  ]
+}

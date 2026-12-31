@@ -1,5 +1,9 @@
 use super::*;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GPUI window and entity contexts are passed separately from view state"
+)]
 pub(super) fn spelling_request(
     desk: &Desk,
     tab: &Tab,

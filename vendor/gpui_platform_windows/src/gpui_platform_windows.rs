@@ -17,6 +17,8 @@ mod system_settings;
 mod util;
 mod vsync;
 mod window;
+// CheKakObs: application-wide client zoom independent of monitor DPI.
+pub use window::set_interface_zoom;
 mod wrapper;
 
 pub(crate) use clipboard::*;

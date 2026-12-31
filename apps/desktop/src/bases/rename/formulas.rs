@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::BTreeMap;
+mod completion;
 
 const PAGE_LEN: usize = 50;
 pub(super) struct Editor {
@@ -12,6 +13,8 @@ pub(super) struct Editor {
     report: String,
     pub filter: Entity<InputState>,
     _watch: Subscription,
+    _completion: Subscription,
+    menu: completion::Menu,
     drafts: BTreeMap<Option<String>, (String, bool)>,
     pub selected: Option<String>,
     pub expression: Entity<InputState>,
@@ -44,6 +47,23 @@ impl Editor {
                 }
             },
         );
+        let expression =
+            cx.new(|cx| InputState::new(w, cx).placeholder("Например, file.name.upper()"));
+        let completion = cx.observe(&expression, |s, field, cx| {
+            if let Some(edit) = s.base.as_mut().and_then(|v| v.edit.as_mut())
+                && edit.plan.is_none()
+                && let (Some(f), Some(cols)) = (&mut edit.formula, &edit.columns)
+                && f.expression == field
+            {
+                let name = edit.input.read(cx).value();
+                let current = f.name(&name).to_owned();
+                if f.menu
+                    .refresh(&field, cols, &f.catalog, &current, false, cx)
+                {
+                    cx.notify();
+                }
+            }
+        });
         Self {
             issues_only: false,
             matches: catalog.entries.keys().cloned().collect(),
@@ -59,8 +79,9 @@ impl Editor {
             show: true,
             remove: false,
             rename: None,
-            expression: cx
-                .new(|cx| InputState::new(w, cx).placeholder("Например, file.name.upper()")),
+            expression,
+            _completion: completion,
+            menu: Default::default(),
         }
     }
     pub fn name<'a>(&'a self, input: &'a str) -> &'a str {
@@ -311,7 +332,11 @@ impl Desk {
         }
         area = area
             .child(Input::new(&f.expression))
-            .child("Формула общая для всей базы. Проверка пересчитает затронутые представления.");
+            .when_some(self.completion_menu(f, cx), |d, menu| d.child(menu))
+            .child(div().text_sm().text_color(self.muted_text()).child(self.appearance.language.text(
+                "Ctrl+Пробел · Подсказки     Tab · Вставить     Enter · Проверить формулу для всей базы",
+                "Ctrl+Space · Suggestions     Tab · Insert     Enter · Preview formula across the Base",
+            )));
         let key = format!("formula.{}", f.name(&edit.input.read(cx).value()));
         let tint = self.selected();
         if cols.order.contains(&key) {
@@ -475,6 +500,7 @@ impl Desk {
                         });
                         f.report = name.as_deref().map(|k| f.report(k)).unwrap_or_default();
                         f.selected = name.clone();
+                        f.menu = Default::default();
                         f.show = show;
                         e.error = None;
                         e.stage = Arc::new(());

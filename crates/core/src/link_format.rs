@@ -72,8 +72,11 @@ pub(super) fn encode_trail<'a>(parts: impl IntoIterator<Item = &'a str>, markdow
 }
 
 pub(super) fn valid_view_name(name: &str) -> bool {
-    !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
-        && !name.contains(['[', ']', '|', '\\']) && !name.contains("%%")
+    !name.is_empty()
+        && name.trim() == name
+        && !name.chars().any(char::is_control)
+        && !name.contains(['[', ']', '|', '\\'])
+        && !name.contains("%%")
 }
 
 impl Vault {
@@ -95,17 +98,8 @@ impl Vault {
     /// Keep attachment extensions. A raw or URL-decoded candidate may
     /// coincide with the target itself, never with a second file.
     pub fn clipboard_file_links(&self, paths: &[&str], markdown: bool) -> Result<String> {
-        use std::collections::HashMap;
-        let ambiguous = "Путь неоднозначен. Скопируйте путь от корня хранилища";
-        let mut notes = HashMap::new();
-        let mut attachments = HashMap::new();
-        let mut text = String::new();
-        for &path in paths {
-            let note = self.paths.contains(path);
-            if !(note || self.assets.contains(path) || self.canvases.contains(path))
-                || path.contains(['#', '|', '[', ']', '\r', '\n'])
-                || (!note && (path.contains([':', '\\', '?']) || path.chars().any(char::is_control)))
-            {
+        self.checked_clipboard_links(paths.iter().copied(), |path, note| {
+            if path.contains(['#', '|', '[', ']']) {
                 return Err(format!("Невозможно создать ссылку · {path}"));
             }
             let name = path.rsplit('/').next().unwrap();
@@ -119,16 +113,49 @@ impl Vault {
             } else {
                 format!("[[{short}]]")
             };
+            Ok(link)
+        })
+    }
+
+    /// Validate the exact syntax produced by each caller. Share a single
+    /// suffix scan across the batch, including encoded and literal aliases.
+    pub(crate) fn checked_clipboard_links<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+        render: impl Fn(&str, bool) -> Result<String>,
+    ) -> Result<String> {
+        use std::collections::HashMap;
+        let ambiguous = "Путь неоднозначен. Скопируйте путь от корня хранилища";
+        let mut notes = HashMap::new();
+        let mut attachments = HashMap::new();
+        let mut text = String::new();
+        for path in paths {
+            let note = self.paths.contains(path);
+            if !(note || self.assets.contains(path) || self.canvases.contains(path))
+                || path.contains(['\r', '\n'])
+                || (!note
+                    && (path.contains([':', '\\', '?']) || path.chars().any(char::is_control)))
+            {
+                return Err(format!("Невозможно создать ссылку · {path}"));
+            }
+            let name = path.rsplit('/').next().unwrap();
+            let link = render(path, note)?;
             let (_, _, raw) = graph::inline_links(&link)
                 .find(|(r, _, _)| *r == (0..link.len()))
                 .ok_or_else(|| format!("Не удалось разобрать ссылку · {path}"))?;
             let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
             if note {
-                if self.resolve(path, raw).as_deref() != Some(path) {
+                // Full vault paths need no basename fallback. In particular
+                // avoid scanning every file for each encoded root filename.
+                if self.resolve_with(path, raw, |_| None).as_deref() != Some(path) {
                     return Err(format!("{ambiguous} · {path}"));
                 }
-            } else if (raw != path && decoded != path) || !name.contains('.')
-                || (path.contains('/') && !self.attachment_target(path, raw).is_some_and(|r| r.as_deref() == Ok(path)))
+            } else if (raw != path && decoded != path)
+                || !name.contains('.')
+                || (path.contains('/')
+                    && !self
+                        .attachment_target(path, raw)
+                        .is_some_and(|r| r.as_deref() == Ok(path)))
             {
                 return Err(format!("{ambiguous} · {path}"));
             }
@@ -143,11 +170,16 @@ impl Vault {
                 } else {
                     format!("{candidate}.md")
                 };
-                if notes.insert(key, path).is_some_and(|other| other != path) {
+                if notes
+                    .insert(crate::file_paths::key(&key).into_owned(), path)
+                    .is_some_and(|other| other != path)
+                {
                     return Err(format!("{ambiguous} · {path}"));
                 }
                 if candidate.contains('.')
-                    && attachments.insert(candidate.to_owned(), path).is_some_and(|other| other != path)
+                    && attachments
+                        .insert(crate::file_paths::key(candidate).into_owned(), path)
+                        .is_some_and(|other| other != path)
                 {
                     return Err(format!("{ambiguous} · {path}"));
                 }
@@ -162,7 +194,7 @@ impl Vault {
         }
         for file in &self.paths {
             for i in suffixes(file) {
-                if let Some(target) = notes.get(&file[i..])
+                if let Some(target) = notes.get(crate::file_paths::key(&file[i..]).as_ref())
                     && *target != file.as_str()
                 {
                     return Err(format!("{ambiguous} · {target}"));
@@ -171,12 +203,46 @@ impl Vault {
         }
         if !attachments.is_empty() {
             for file in self.assets.iter().chain(&self.canvases) {
-                if suffixes(file).any(|i| attachments.get(&file[i..]).is_some_and(|p| *p != file.as_str())) {
+                if suffixes(file).any(|i| {
+                    attachments
+                        .get(crate::file_paths::key(&file[i..]).as_ref())
+                        .is_some_and(|p| *p != file.as_str())
+                }) {
                     return Err(format!("{ambiguous} · {file}"));
                 }
             }
         }
         Ok(text)
+    }
+
+    /// A detached PDF has no note to resolve relative paths against.
+    /// Use the same ambiguity checks as other clipboard file links and
+    /// verify the complete destination after attaching the fragment.
+    pub fn clipboard_pdf_fragment(
+        &self,
+        path: &str,
+        fragment: &str,
+        markdown: bool,
+    ) -> Result<String> {
+        if self.local_media(path) != Some(LocalMedia::Pdf)
+            || !fragment.starts_with("#page=")
+            || fragment.contains(['|', '[', ']', '\r', '\n'])
+        {
+            return Err("Не удалось создать ссылку на PDF".into());
+        }
+        let target = PdfTarget::new(path.to_owned()).fragment(fragment)?;
+        let mut link = self.clipboard_file_links(&[path], markdown)?;
+        let end = if markdown { ")" } else { "]]" };
+        let invalid = "Не удалось проверить ссылку на PDF";
+        let at = link.strip_suffix(end).ok_or(invalid)?.len();
+        link.insert_str(at, &encode_trail(fragment.split('#'), markdown));
+        if graph::inline_links(&link).any(|(span, _, raw)| {
+            span == (0..link.len())
+                && self.pdf_target("", raw).and_then(|v| v.ok()).as_ref() == Some(&target)
+        }) {
+            return Ok(link);
+        }
+        Err(invalid.into())
     }
 
     /// Clipboard links may be pasted into a different folder. A shorter
@@ -187,9 +253,13 @@ impl Vault {
         doc: &crate::bases::Document,
         markdown: bool,
     ) -> Result<String> {
-        let name = doc.link_name().ok_or("Нужно уникальное имя представления")?;
+        let name = doc
+            .link_name()
+            .ok_or("Нужно уникальное имя представления")?;
         let revision = doc.file_revision().ok_or("Нужен файл базы")?;
-        if self.base_changed(path, revision) || self.revision(path, doc.source.as_bytes()) != revision {
+        if self.base_changed(path, revision)
+            || self.revision(path, doc.source.as_bytes()) != revision
+        {
             return Err("Обновите базу перед копированием".into());
         }
         let fragment = encode_trail(["", name], markdown);
@@ -199,10 +269,16 @@ impl Vault {
             } else {
                 candidate.to_owned()
             };
-            let shadowed = |file: &str| [candidate, raw.as_str()].iter().any(|suffix| {
-                file == *suffix || file.strip_suffix(*suffix).is_some_and(|s| s.ends_with('/'))
-            });
-            if self.assets.iter().chain(&self.canvases).any(|p| p != path && shadowed(p))
+            let shadowed = |file: &str| {
+                [candidate, raw.as_str()].iter().any(|suffix| {
+                    file == *suffix || file.strip_suffix(*suffix).is_some_and(|s| s.ends_with('/'))
+                })
+            };
+            if self
+                .assets
+                .iter()
+                .chain(&self.canvases)
+                .any(|p| p != path && shadowed(p))
                 || self.paths.iter().any(|p| shadowed(&p[..p.len() - 3]))
             {
                 continue;
@@ -214,8 +290,14 @@ impl Vault {
             };
             if graph::inline_links(&link).any(|(span, _, target)| {
                 span == (0..link.len())
-                    && self.base_target("", target).is_some_and(|p| p.as_deref() == Ok(path))
-                    && crate::bases::view_fragment(target).ok().flatten().as_deref() == Some(name)
+                    && self
+                        .base_target("", target)
+                        .is_some_and(|p| p.as_deref() == Ok(path))
+                    && crate::bases::view_fragment(target)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        == Some(name)
             }) {
                 return Ok(link);
             }
@@ -289,6 +371,326 @@ impl Vault {
         Err(invalid.into())
     }
 
+    /// Build a Markdown list for the document or a subtree, regardless of folds.
+    /// A nonempty title filter retains matching headings and their ancestors.
+    /// Resolve the file once and index earlier heading trails by leaf title.
+    /// Both display and source titles participate in fragment resolution.
+    pub fn clipboard_outline(
+        &self,
+        path: &str,
+        headings: &[Heading],
+        root: Option<usize>,
+        filter: &str,
+        links: Option<bool>,
+    ) -> Result<String> {
+        self.render_outline(Some(path), headings, root, filter, links)
+    }
+
+    fn render_outline(
+        &self,
+        path: Option<&str>,
+        headings: &[Heading],
+        root: Option<usize>,
+        filter: &str,
+        links: Option<bool>,
+    ) -> Result<String> {
+        let (start, end, depth) = if let Some(i) = root {
+            let first = headings.get(i).ok_or("Заголовок не найден")?;
+            (
+                i,
+                headings.partition_point(|h| h.row < first.end),
+                first.depth,
+            )
+        } else {
+            (0, headings.len(), 0)
+        };
+        let query = filter.trim().to_lowercase();
+        let mut include = vec![query.is_empty(); end];
+        if !query.is_empty() {
+            let mut branch = Vec::new();
+            for (i, h) in headings[..end].iter().enumerate().skip(start) {
+                branch.truncate(h.depth.saturating_sub(depth));
+                branch.push(i);
+                if h.title.to_lowercase().contains(&query) {
+                    for &index in &branch {
+                        include[index] = true;
+                    }
+                }
+            }
+        }
+        if !include.iter().skip(start).any(|&v| v) {
+            return Err("Нет заголовков для копирования".into());
+        }
+        let mut output = String::new();
+        let base = links
+            .zip(path)
+            .map(|(markdown, path)| self.clipboard_link(path, markdown))
+            .transpose()?;
+        let address = base
+            .as_ref()
+            .map(|link| {
+                graph::inline_links(link)
+                    .find(|(span, _, _)| *span == (0..link.len()))
+                    .map(|(_, _, target)| target.to_string())
+                    .ok_or("Не удалось разобрать ссылку")
+            })
+            .transpose()?;
+        let address = address.or_else(|| links.map(|_| String::new()));
+        let mut stack = Vec::<usize>::new();
+        // Intern both spellings once so repeated child titles never cause
+        // repeated Unicode folding of potentially long parent headings.
+        let mut symbols = std::collections::HashMap::<String, usize>::new();
+        let mut intern = |text: &str| {
+            let next = symbols.len();
+            *symbols.entry(text.to_lowercase()).or_insert(next)
+        };
+        let mut titles = Vec::<(usize, usize)>::new();
+        let mut prior = std::collections::HashMap::<usize, Vec<usize>>::new();
+        let mut parents = Vec::new();
+        let mut comparisons = 0usize;
+        for (i, h) in headings[..end].iter().enumerate() {
+            stack.truncate(h.depth);
+            parents.push(stack.last().copied());
+            stack.push(i);
+            let (name, source) = if links.is_some() {
+                let name = intern(&h.title);
+                let source = if h.title == h.source_title {
+                    name
+                } else {
+                    intern(&h.source_title)
+                };
+                titles.push((name, source));
+                (name, source)
+            } else {
+                (0, 0)
+            };
+            if i >= start && include[i] {
+                let label = h.title.split_whitespace().collect::<Vec<_>>().join(" ");
+                let invalid = || {
+                    format!(
+                        "Нельзя точно сослаться на заголовок в строке {}. Скопируйте список без ссылок",
+                        h.row + 1
+                    )
+                };
+                output.push_str(&"    ".repeat(h.depth.saturating_sub(depth)));
+                output.push_str("- ");
+                if let (Some(markdown), Some(addr)) = (links, &address) {
+                    if stack.iter().any(|&n| {
+                        let s = &headings[n].title;
+                        s.trim().is_empty()
+                            || s.trim() != s
+                            || s.contains(['|', '[', ']', '\r', '\n', '\\'])
+                    }) || headings[stack[0]].title.starts_with('^')
+                    {
+                        return Err(invalid());
+                    }
+                    // A shorter trail can also match a suffix of an earlier,
+                    // more deeply nested heading. Never link to the wrong row.
+                    if let Some(candidates) = prior.get(&name) {
+                        for &candidate in candidates {
+                            comparisons += 1;
+                            if comparisons > 1_000_000 {
+                                return Err(
+                                    "Слишком много повторов. Скопируйте список без ссылок".into()
+                                );
+                            }
+                            let mut ancestor = parents[candidate];
+                            if stack[..stack.len() - 1].iter().rev().all(|&part| {
+                                let Some(n) = ancestor else { return false };
+                                ancestor = parents[n];
+                                let expected = titles[part].0;
+                                titles[n].0 == expected || titles[n].1 == expected
+                            }) {
+                                return Err(invalid());
+                            }
+                        }
+                    }
+                    let fragment =
+                        encode_trail(stack.iter().map(|&n| headings[n].title.as_str()), markdown);
+                    let target = format!("{addr}#{fragment}");
+                    let link = if markdown {
+                        format!("[{label}]({target})")
+                    } else {
+                        format!("[[{target}|{label}]]")
+                    };
+                    if !graph::inline_links(&link).any(|(span, _, raw)| {
+                        span == (0..link.len()) && references::address(raw) == target
+                    }) {
+                        return Err(invalid());
+                    }
+                    output.push_str(&link);
+                } else {
+                    output.push_str(&label);
+                }
+                output.push('\n');
+                if output.len() > 4 * 1024 * 1024 {
+                    return Err("Оглавление превышает 4 МиБ".into());
+                }
+            }
+            if links.is_some() {
+                if source != name {
+                    prior.entry(source).or_default().push(i);
+                }
+                prior.entry(name).or_default().push(i);
+            }
+        }
+        Ok(output)
+    }
+
+    /// Insert a self-contained Markdown list, or refresh an explicitly
+    /// selected local heading list. Never infer a replacement from the caret.
+    pub fn edit_toc(
+        &self,
+        src: &str,
+        selections: &[(std::ops::Range<usize>, bool)],
+        markdown: bool,
+    ) -> Result<FormatEdit> {
+        use pulldown_cmark::{Event, Options, Parser, Tag};
+        fn standalone_list(src: &str, start: usize, end: usize) -> bool {
+            let body = properties::body(src);
+            let base = src.len() - body.len();
+            let mut depth = 0usize;
+            for (event, span) in
+                Parser::new_ext(body, Options::ENABLE_TABLES | Options::ENABLE_MATH)
+                    .into_offset_iter()
+            {
+                match event {
+                    Event::Start(Tag::List(None)) if depth == 0 && base + span.start == start => {
+                        return base + span.start + body[span].trim_end_matches(['\n', '\r']).len()
+                            == end;
+                    }
+                    Event::Start(_) => depth += 1,
+                    Event::End(_) => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            false
+        }
+        let [(selection, _)] = selections else {
+            return Err("Для оглавления оставьте один курсор или одно выделение".into());
+        };
+        let raw = src.get(selection.clone()).ok_or("Недопустимое выделение")?;
+        templates::check_body_position(src, selection.start)?;
+        let newline = if src.contains("\r\n") { "\r\n" } else { "\n" };
+        let start = selection.start;
+        let mut end = selection.end;
+        if selection.is_empty() {
+            if (start > 0 && !src[..start].ends_with('\n'))
+                || (start < src.len() && !src[start..].starts_with(newline))
+            {
+                return Err("Поставьте курсор на пустую строку для вставки оглавления".into());
+            }
+        } else {
+            let list = raw.strip_suffix(newline).unwrap_or(raw);
+            end = start + list.len();
+            let valid = !list.is_empty()
+                && list.lines().all(|line| {
+                    let item = line.trim_start_matches(' ');
+                    let Some(link) = ["- ", "+ ", "* "]
+                        .iter()
+                        .find_map(|prefix| item.strip_prefix(prefix))
+                    else {
+                        return false;
+                    };
+                    graph::inline_links(link).any(|(span, _, target)| {
+                        span == (0..link.len())
+                            && references::address(target)
+                                .strip_prefix('#')
+                                .is_some_and(|s| !s.is_empty() && !s.starts_with('^'))
+                    })
+                });
+            if !valid || !standalone_list(src, start, end) {
+                return Err("Для обновления выделите весь отдельный список ссылок на заголовки этой заметки".into());
+            }
+        }
+        if delimiters::comment_ranges(src)
+            .iter()
+            .any(|r| r.start < end && start < r.end)
+        {
+            return Err("Оглавление нельзя поместить в комментарий".into());
+        }
+        let headings = references::outline(src);
+        let list = self.render_outline(None, &headings, None, "", Some(markdown))?;
+        let list = list.trim_end_matches('\n').replace('\n', newline);
+        let before = &src[..start];
+        let after = &src[end..];
+        let pad_before = selection.is_empty()
+            && !before.is_empty()
+            && !before
+                .strip_suffix(newline)
+                .is_some_and(|s| s.is_empty() || s.ends_with('\n'));
+        let pad_after = selection.is_empty()
+            && after
+                .strip_prefix(newline)
+                .is_some_and(|s| !s.is_empty() && !s.starts_with(newline));
+        let mut text = String::new();
+        if pad_before {
+            text.push_str(newline);
+        }
+        let first = start + text.len();
+        text.push_str(&list);
+        let last = start + text.len();
+        if pad_after {
+            text.push_str(newline);
+        }
+        let mut edit = FormatEdit {
+            range: start..end,
+            text,
+            selections: vec![(first..last, false)],
+        };
+        // CommonMark can join lists even across a blank line. Keep the existing
+        // bullet on refresh, or choose another bullet to isolate a new list.
+        let preferred = if selection.is_empty() {
+            '-'
+        } else {
+            raw.trim_start().chars().next().unwrap_or('-')
+        };
+        let mut updated = src.to_owned();
+        let mut isolated = false;
+        for bullet in std::iter::once(preferred)
+            .chain(['-', '+', '*'].into_iter().filter(|&b| b != preferred))
+        {
+            let marker = bullet.to_string();
+            let begin = first - start;
+            let finish = last - start;
+            let mut cursor = begin;
+            for line in list.split_inclusive('\n') {
+                let pos = cursor + line.len() - line.trim_start_matches(' ').len();
+                if pos >= finish || !line.trim_start_matches(' ').starts_with("- ") {
+                    return Err("Не удалось собрать список заголовков".into());
+                }
+                edit.text.replace_range(pos..pos + 1, &marker);
+                cursor += line.len();
+            }
+            if !edit.body_only(src) {
+                return Err("Оглавление затрагивает свойства заметки".into());
+            }
+            updated.replace_range(edit.range.clone(), &edit.text);
+            if standalone_list(&updated, first, last) {
+                isolated = true;
+                break;
+            }
+            updated.clear();
+            updated.push_str(src);
+        }
+        if !isolated
+            || delimiters::comment_ranges(&updated)
+                .iter()
+                .any(|r| r.start < last && first < r.end)
+        {
+            return Err("Поместите оглавление вне других блоков Markdown".into());
+        }
+        let next = references::outline(&updated);
+        if next.len() != headings.len()
+            || next.iter().zip(&headings).any(|(a, b)| {
+                a.level != b.level || a.title != b.title || a.source_title != b.source_title
+            })
+        {
+            return Err("Вставка меняет структуру разделов. Выберите другую строку".into());
+        }
+        Ok(edit)
+    }
+
     /// A link copied out of a reading page must work outside that note.
     pub fn clipboard_fragment(
         &self,
@@ -336,7 +738,9 @@ impl Vault {
         format: LinkFormat,
     ) -> Result<String> {
         let encoded = if self.is_base(to) && !fragment.is_empty() {
-            let view = fragment.strip_prefix('#').filter(|name| valid_view_name(name))
+            let view = fragment
+                .strip_prefix('#')
+                .filter(|name| valid_view_name(name))
                 .ok_or("Недопустимое имя представления")?;
             if Self::named_views(&self.read_definition(to)?, view)?.len() != 1 {
                 return Err("Представление отсутствует или имя неоднозначно".into());
@@ -363,14 +767,16 @@ impl Vault {
         if pdf && !fragment.is_empty() {
             PdfTarget::new(to.to_owned()).fragment(fragment)?;
         }
-        if !self.paths.contains(from)
+        if !(self.paths.contains(from) || (note && fragment.is_empty() && self.is_board(from)))
             || !(note || self.assets.contains(to) || self.canvases.contains(to))
         {
             return Err("Не найдена цель ссылки".into());
         }
         if to.contains(['#', '|', '[', ']', '\r', '\n'])
             || !fragment.is_empty()
-                && ((!note && !pdf && !base_view) || !fragment.starts_with('#') || fragment.len() == 1)
+                && ((!note && !pdf && !base_view)
+                    || !fragment.starts_with('#')
+                    || fragment.len() == 1)
             || fragment.contains(['|', '[', ']', '\r', '\n'])
             || caption.is_some_and(|s| s.contains(['[', ']', '\n', '\r']))
         {
@@ -379,24 +785,16 @@ impl Vault {
         let base = to.rsplit('/').next().unwrap();
         let short = if note { &base[..base.len() - 3] } else { base };
         let unique = if note {
-            self.paths
-                .iter()
-                .filter(|p| p.rsplit('/').next() == Some(base))
-                .take(2)
-                .count()
-                == 1
+            self.paths.candidates(base).len() == 1
         } else {
-            self.assets
-                .iter()
-                .chain(&self.canvases)
-                .filter(|p| p.rsplit('/').next() == Some(base))
-                .take(2)
-                .count()
-                == 1
+            self.attachment_candidates(base).take(2).count() == 1
         };
         let local = from == to && !fragment.is_empty();
         let matches = |raw: &str| {
-            if base_view && crate::bases::view_fragment(raw).ok().flatten().as_deref() != fragment.strip_prefix('#') {
+            if base_view
+                && crate::bases::view_fragment(raw).ok().flatten().as_deref()
+                    != fragment.strip_prefix('#')
+            {
                 return false;
             }
             if note {

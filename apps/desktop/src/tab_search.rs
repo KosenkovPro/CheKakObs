@@ -3,9 +3,9 @@ use super::*;
 mod mcp;
 mod menu;
 mod neighbors;
-pub(crate) use neighbors::Side;
 use grid::Pick;
 pub(super) use mcp::Views;
+pub(crate) use neighbors::Side;
 
 #[derive(Clone, Copy)]
 pub(crate) enum MoveTarget {
@@ -41,6 +41,9 @@ pub(super) struct Hit {
     linked_path: Option<String>,
     video_path: Option<String>,
     group_number: Option<usize>,
+    // Includes return headers of detached pages, unlike picker scope.
+    strip_group: Option<usize>,
+    strip_position: Option<usize>,
     window_number: Option<usize>,
     conflict: bool,
     place: Place,
@@ -51,8 +54,8 @@ pub(super) struct Hit {
     web: Option<std::rc::Weak<()>>,
 }
 
-mod query;
 mod highlight;
+mod query;
 pub(super) use query::TabQuery;
 
 impl Hit {
@@ -78,6 +81,8 @@ impl Hit {
             linked_path: None,
             video_path: None,
             group_number: None,
+            strip_group: None,
+            strip_position: None,
             window_number: None,
             conflict: false,
             place,
@@ -88,6 +93,27 @@ impl Hit {
             web: None,
         }
     }
+    pub(crate) fn picker_location(&self) -> (Option<usize>, Option<usize>) {
+        (self.window_number, self.group_number)
+    }
+
+    // Search highlights can expand a file name or folder to its full path.
+    // Compare the underlying target and state, retaining caption checks for
+    // blank tabs, web pages and graphs that do not have a document path.
+    fn matches_picker_row(&self, hit: &Self) -> bool {
+        self.same(hit)
+            && self.document_type() == hit.document_type()
+            && self.linked_path == hit.linked_path
+            && self.video_path == hit.video_path
+            && self.picker_location() == hit.picker_location()
+            && self.pinned == hit.pinned
+            && self.conflict == hit.conflict
+            && (!matches!(self.pick, Pick::Blank(_) | Pick::Current)
+                || self.linked_path.is_some()
+                || self.video_path.is_some()
+                || self.title == hit.title && self.details == hit.details)
+    }
+
     pub(super) fn same(&self, other: &Self) -> bool {
         self.place == other.place
             && self.pick == other.pick
@@ -138,7 +164,12 @@ impl Desk {
                         .is_some_and(|t| t.conflict.is_some());
                     h
                 } else {
-                    let mut h = Hit::new(place, pick.clone(), lang.text("Новая вкладка", "New tab"), section);
+                    let mut h = Hit::new(
+                        place,
+                        pick.clone(),
+                        lang.text("Новая вкладка", "New tab"),
+                        section,
+                    );
                     if !query.is_empty() {
                         h.title = format!("{} · {query}", lang.text("Поиск", "Search"));
                         h.icon = Icon::Search;
@@ -177,17 +208,19 @@ impl Desk {
                 h
             }
             Pick::File(path) => {
-                let mut h=Hit::new(place,pick.clone(),path,section);
-                h.pinned=row.map(|r|r.file_pins.contains(path));
+                let mut h = Hit::new(place, pick.clone(), path, section);
+                h.pinned = row.map(|r| r.file_pins.contains(path));
                 h
             }
             _ => unreachable!(),
         };
         if hit.pinned == Some(true) {
-            hit.details.push_str(lang.text(" · Закреплено", " · Pinned"));
+            hit.details
+                .push_str(lang.text(" · Закреплено", " · Pinned"));
         }
         if hit.conflict && hit.linked_path.is_some() {
-            hit.details.push_str(lang.text(" · Конфликт", " · Conflict"));
+            hit.details
+                .push_str(lang.text(" · Конфликт", " · Conflict"));
         }
         hit.group = row.map(|r| Arc::downgrade(&r.group));
         hit
@@ -195,19 +228,53 @@ impl Desk {
 
     // Keep the existing editor window ordinals. Single-view windows follow
     // them in stable ID order, independent of file hash maps and tab filters.
-    pub(super) fn tab_window_numbers(&self) -> std::collections::HashMap<WindowId,usize> {
-        let mut numbers=self.popouts.iter().enumerate()
-            .map(|(i,h)|(h.window_id(),i+1)).collect::<std::collections::HashMap<_,_>>();
-        let mut separate=self.web.items.iter().filter_map(|p|p.host)
-            .chain(self.media_out.values().filter(|s|s.id.get().is_some()).filter_map(|s|s.window))
-            .chain(self.files_out.values().map(|f|f.window))
-            .map(|h|h.window_id()).collect::<Vec<_>>();
+    pub(super) fn tab_window_numbers(&self) -> std::collections::HashMap<WindowId, usize> {
+        let mut numbers = self
+            .popouts
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (h.window_id(), i + 1))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut separate = self
+            .web
+            .items
+            .iter()
+            .filter_map(|p| p.host)
+            .chain(
+                self.media_out
+                    .values()
+                    .filter(|s| s.id.get().is_some())
+                    .filter_map(|s| s.window),
+            )
+            .chain(self.files_out.values().map(|f| f.window))
+            .map(|h| h.window_id())
+            .collect::<Vec<_>>();
         separate.sort_by_key(WindowId::as_u64);
         for id in separate {
-            let n=numbers.len()+1;
+            let n = numbers.len() + 1;
             numbers.entry(id).or_insert(n);
         }
         numbers
+    }
+
+    pub(crate) fn group_titles(&self, count: usize) -> Vec<Option<String>> {
+        let mut titles = vec![None; count];
+        for hit in self.open_tab_hits() {
+            if let Some(i) = hit.group_number.and_then(|n| n.checked_sub(1))
+                && let Some(title) = titles.get_mut(i)
+                && title.is_none()
+                && hit.selected_in_group(self) == Some(true)
+            {
+                *title = Some(
+                    hit.title
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(96)
+                        .collect(),
+                );
+            }
+        }
+        titles
     }
 
     fn open_tab_hits(&self) -> Vec<Hit> {
@@ -215,7 +282,11 @@ impl Desk {
         let editors = self.tabs.iter().map(|t| (t.n.path.as_str(), t)).collect();
         let mut hits = Vec::new();
         let side = self.split.as_ref().is_some_and(|p| p.state.second_active) as usize;
-        let order = if self.split.is_some() { self.grid.group_order() } else { vec![0] };
+        let order = if self.split.is_some() {
+            self.grid.group_order()
+        } else {
+            vec![0]
+        };
         let number = |id| order.iter().position(|&group| group == id).unwrap() + 1;
         let mut groups = Vec::new();
         let mut page_slots = vec![usize::MAX - 1; self.web.items.len()];
@@ -246,7 +317,8 @@ impl Desk {
                     continue;
                 };
                 groups.push((
-                    n, pos,
+                    n,
+                    pos,
                     self.tab_hit(
                         place,
                         &editors,
@@ -262,7 +334,8 @@ impl Desk {
             let place = Place::Main(PaneTarget::Branch(p.mirror.entity_id()));
             for (pos, (_, _, pick)) in self.branch_items(&p.state).into_iter().enumerate() {
                 groups.push((
-                    n, pos,
+                    n,
+                    pos,
                     self.tab_hit(
                         place,
                         &editors,
@@ -275,7 +348,12 @@ impl Desk {
         }
         let mut detached_pages = Vec::new();
         for g in self.graph_tabs() {
-            let mut h = Hit::new(Place::Graph, Pick::Current, lang.text("Граф", "Graph"), lang.text("Главное окно", "Main window"));
+            let mut h = Hit::new(
+                Place::Graph,
+                Pick::Current,
+                lang.text("Граф", "Graph"),
+                lang.text("Главное окно", "Main window"),
+            );
             h.pinned = Some(g.tab_pinned);
             h.editor = Some(g.query.entity_id());
             h.group = Some(Arc::downgrade(&self.graph_owner(g)));
@@ -286,7 +364,11 @@ impl Desk {
                 h.details = format!("{} · {path}", lang.text("Главное окно", "Main window"));
             }
             h.icon = Icon::Graph;
-            h.details = format!("{} {graph_group} · {}", lang.text("Группа", "Group"), h.details);
+            h.details = format!(
+                "{} {graph_group} · {}",
+                lang.text("Группа", "Group"),
+                h.details
+            );
             groups.push((graph_group, usize::MAX, h));
         }
         let page_groups = self.graph_groups();
@@ -308,30 +390,43 @@ impl Desk {
             } else {
                 lang.text("Главное окно", "Main window")
             };
-            hit.details = format!("{} {} · {section} · {}", lang.text("Веб", "Web"), i + 1, p.url);
+            hit.details = format!(
+                "{} {} · {section} · {}",
+                lang.text("Веб", "Web"),
+                i + 1,
+                p.url
+            );
             let owner = self.page_owner(i);
             hit.group = Some(Arc::downgrade(owner));
+            let group = page_groups
+                .iter()
+                .position(|g| Arc::ptr_eq(g, owner))
+                .map_or_else(|| number(side), |pos| pos + 1);
             if p.host.is_none() {
-                let group = page_groups.iter().position(|g| Arc::ptr_eq(g, owner))
-                    .map_or_else(|| number(side), |pos| pos + 1);
                 hit.group_number = Some(group);
                 hit.details = format!("{} {group} · {}", lang.text("Группа", "Group"), hit.details);
             }
             hit.video_path = p.video.clone();
             hit.web = self.web.key(i);
             hit.pinned = Some(p.pinned);
-            if let Some(group) = hit.group_number {
-                groups.push((group, page_slots[i], hit));
-            } else {
-                detached_pages.push(hit);
-            }
+            groups.push((group, page_slots[i], hit));
         }
         // Keep document order stable and place parked pages before trailing graphs.
         groups.sort_by_key(|(n, pos, _)| (*n, *pos));
-        hits.extend(groups.into_iter().map(|(number, _, mut hit)| {
-            hit.group_number = Some(number);
-            hit
-        }));
+        let mut positions = vec![0; order.len()];
+        for (number, _, mut hit) in groups {
+            positions[number - 1] += 1;
+            hit.strip_group = Some(number);
+            hit.strip_position = Some(positions[number - 1]);
+            if matches!(hit.place, Place::Detached(_)) {
+                detached_pages.push(hit);
+            } else {
+                hit.group_number = Some(number);
+                hits.push(hit);
+            }
+        }
+        // Keep the switcher's original detached-window order.
+        detached_pages.sort_by_cached_key(|hit| hit.page_index(self));
         hits.extend(detached_pages);
         for (i, &h) in self.popouts.iter().enumerate() {
             let notes = self.window_tabs(h);
@@ -345,7 +440,9 @@ impl Desk {
                 } else {
                     Pick::Blank(index - notes.len())
                 };
-                hits.push(self.tab_hit(Place::Window(h), &editors, row, pick, &section));
+                let mut hit = self.tab_hit(Place::Window(h), &editors, row, pick, &section);
+                hit.strip_position = Some(visual + 1);
+                hits.push(hit);
             }
         }
         for (path, slot) in &self.media_out {
@@ -368,26 +465,47 @@ impl Desk {
                 lang.text("Окно файла", "File window"),
             );
             hit.editor = Some(link.view.entity_id());
-            let owner=self.detached_file_row(path);
-            hit.group=Some(Arc::downgrade(&owner.group));
-            hit.pinned=Some(owner.file_pins.contains(path));
-            if hit.pinned==Some(true){hit.details.push_str(lang.text(" · Закреплено", " · Pinned"));}
+            let owner = self.detached_file_row(path);
+            hit.group = Some(Arc::downgrade(&owner.group));
+            hit.pinned = Some(owner.file_pins.contains(path));
+            if hit.pinned == Some(true) {
+                hit.details
+                    .push_str(lang.text(" · Закреплено", " · Pinned"));
+            }
             hits.push(hit);
         }
-        let numbers=self.tab_window_numbers();
+        let numbers = self.tab_window_numbers();
         for hit in &mut hits {
-            if let Place::Window(w)|Place::Detached(w)=hit.place
-                && let Some(&n)=numbers.get(&w.window_id()) {
-                hit.window_number=Some(n);
-                if matches!(hit.place,Place::Detached(_)) {
-                    hit.details=format!("{} {n} · {}",lang.text("Окно","Window"),hit.details);
+            if let Place::Window(w) | Place::Detached(w) = hit.place
+                && let Some(&n) = numbers.get(&w.window_id())
+            {
+                hit.window_number = Some(n);
+                if matches!(hit.place, Place::Detached(_)) {
+                    hit.details = format!("{} {n} · {}", lang.text("Окно", "Window"), hit.details);
                 }
             }
+        }
+        #[cfg(test)]
+        if self.enabled(&Cmd::FindTabs) {
+            let mut expected = std::collections::HashMap::new();
+            for path in hits.iter().filter_map(Hit::document_path) {
+                *expected.entry(path).or_insert(0usize) += 1;
+            }
+            assert_eq!(
+                self.quick_tab_counts(),
+                expected,
+                "quick switcher and open tabs disagree"
+            );
         }
         hits
     }
 
-    pub(super) fn open_tab_rows(&self, query: &str, recent: bool, types: &mut std::collections::BTreeSet<&'static str>) -> Vec<(String, Cmd)> {
+    pub(super) fn open_tab_rows(
+        &self,
+        query: &str,
+        recent: bool,
+        types: &mut std::collections::BTreeSet<&'static str>,
+    ) -> Vec<(String, Cmd)> {
         let query = TabQuery::parse(query).normalized();
         let mut hits = self
             .open_tab_hits()
@@ -395,10 +513,10 @@ impl Desk {
             .filter_map(|mut hit| {
                 types.insert(hit.document_type());
                 let mut label = format!("{} · {}", hit.title, hit.details);
-                let (score,source) = hit.score(&query, &label)?;
-                if !query.text().is_empty(){
-                    hit.mark_match(source,&label,query.text());
-                    label=format!("{} · {}",hit.title,hit.details);
+                let (score, source) = hit.score(&query, &label)?;
+                if !query.text().is_empty() {
+                    hit.mark_match(source, &label, query.text());
+                    label = format!("{} · {}", hit.title, hit.details);
                 }
                 Some((score, label, hit))
             })
@@ -443,6 +561,11 @@ impl Desk {
             return menu;
         };
         let menu = Self::pin_menu_item(menu, desk.clone(), hit.clone(), cx);
+        let menu = if desk.read(cx).v.document_kind_at(path).is_some() {
+            Self::reference_items(menu.separator(), &desk, &hit, None, w, cx)
+        } else {
+            menu
+        };
         if desk.read(cx).files_out.contains_key(path) {
             return menu;
         }
@@ -450,51 +573,154 @@ impl Desk {
         Self::close_tab_item(menu, desk, hit, cx)
     }
 
+    pub(crate) fn other_group_menu(&self, source: &Arc<()>) -> Vec<(String, usize, Arc<()>)> {
+        let lang = self.appearance.language;
+        self.graph_groups()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, group)| !Arc::ptr_eq(group, source))
+            .map(|(index, group)| {
+                let title = format!(
+                    "{} {}",
+                    lang.text("Переместить в группу", "Move to group"),
+                    index + 1
+                );
+                (title, index + 1, group)
+            })
+            .collect()
+    }
+
+    fn page_menu_actions(&self, i: usize) -> Option<(String, Vec<(&'static str, &'static str)>)> {
+        let lang = self.appearance.language;
+        let page = self.web.items.get(i)?;
+        let enable = !page.remembered();
+        let label = if enable {
+            lang.text(
+                "Сохранить адрес вкладки в рабочем пространстве",
+                "Save tab destination in workspace",
+            )
+        } else {
+            lang.text("Не сохранять адрес вкладки", "Stop saving tab destination")
+        };
+        let (info, token) = self.page_session_info(i)?;
+        let mut actions = vec![(label, if enable { "remember" } else { "forget" })];
+        if page.suspended {
+            actions.push((
+                if page.video.is_some() {
+                    lang.text("Загрузить видео", "Load video")
+                } else {
+                    lang.text("Загрузить страницу", "Load page")
+                },
+                "load",
+            ));
+        }
+        if info["canDuplicate"] == true {
+            actions.push((
+                lang.text(
+                    "Дублировать вкладку без загрузки",
+                    "Duplicate tab without loading",
+                ),
+                "duplicate",
+            ));
+        }
+        if info["canSplit"] == true {
+            actions.push((
+                lang.text(
+                    "Разделить вправо без загрузки",
+                    "Split right without loading",
+                ),
+                "splitRight",
+            ));
+            actions.push((
+                lang.text("Разделить вниз без загрузки", "Split down without loading"),
+                "splitDown",
+            ));
+        }
+        Some((token, actions))
+    }
+
     pub(super) fn page_pin_menu(
         menu: gpui_component::menu::PopupMenu,
         owner: &WeakEntity<Desk>,
         key: &std::rc::Weak<()>,
-        cx: &App,
+        w: &mut Window,
+        cx: &mut Context<gpui_component::menu::PopupMenu>,
     ) -> gpui_component::menu::PopupMenu {
-        let Some(desk) = owner.upgrade() else { return menu };
-        let Some(hit) = desk.read(cx).open_tab_hits().into_iter()
-            .find(|h| h.web.as_ref().is_some_and(|k| k.ptr_eq(key)))
-        else { return menu };
-        let mut menu = Self::pin_menu_item(menu, desk.clone(), hit, cx);
-        let s = desk.read(cx);
-        let Some(i) = s.web.locate(key) else { return menu };
-        let lang = s.appearance.language;
-        let source = s.page_owner(i);
-        let page = &s.web.items[i];
-        let enable = !page.remembered();
-        let label = if enable {
-            lang.text("Сохранить адрес вкладки в рабочем пространстве", "Save tab destination in workspace")
-        } else {
-            lang.text("Не сохранять адрес вкладки", "Stop saving tab destination")
+        let Some(desk) = owner.upgrade() else {
+            return menu;
         };
-        let page_key = key.clone();
-        let target = page.destination().to_owned();
-        let desk_owner = owner.clone();
-        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-            let _ = desk_owner.update(cx, |s, cx| {
-                let Some(i) = s.web.locate(&page_key) else { return };
-                if s.web.items[i].destination() != target { return; }
-                if let Err(message) = s.remember_page(i, enable, cx) {
-                    s.status = message.into();
-                    cx.notify();
-                }
-            });
-        }));
-        for (index, group) in s.graph_groups().into_iter().enumerate() {
-            if Arc::ptr_eq(&group, source) { continue; }
-            let title = format!("{} {}", lang.text("Переместить в группу", "Move to group"), index + 1);
+        let Some(hit) = desk
+            .read(cx)
+            .open_tab_hits()
+            .into_iter()
+            .find(|h| h.web.as_ref().is_some_and(|k| k.ptr_eq(key)))
+        else {
+            return menu;
+        };
+        let mut menu = Self::pin_menu_item(menu, desk.clone(), hit.clone(), cx);
+        if hit.video_path.is_some() {
+            menu = Self::reference_items(menu.separator(), &desk, &hit, None, w, cx);
+        }
+        let s = desk.read(cx);
+        let Some(i) = s.web.locate(key) else {
+            return menu;
+        };
+        let source = s.page_owner(i);
+        let Some((token, actions)) = s.page_menu_actions(i) else {
+            return menu;
+        };
+        for (title, operation) in actions {
+            let page_key = key.clone();
+            let token = token.clone();
+            let desk_owner = owner.clone();
+            menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
+                let _ = desk_owner.update(cx, |s, cx| {
+                    let Some(i) = s.web.locate(&page_key) else {
+                        return;
+                    };
+                    if let Err(message) = s.page_session_action(i, &token, operation, w, cx) {
+                        s.status = message.into();
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        if let Some((title, operation)) = s.page_window_menu(i) {
+            let page_key = key.clone();
+            let desk_owner = owner.clone();
+            let host = s.web.items[i].host;
+            let from = Arc::downgrade(source);
+            menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
+                let _ = desk_owner.update(cx, |s, cx| {
+                    let Some(page) = s.web.locate(&page_key) else {
+                        return;
+                    };
+                    if !from.ptr_eq(&Arc::downgrade(s.page_owner(page)))
+                        || host != s.web.items[page].host
+                        || s.page_window_menu(page).map(|(_, op)| op) != Some(operation)
+                        || Views::guard_move(s, cx).is_err()
+                    {
+                        return;
+                    }
+                    if let Err(message) = s.move_page_window(page, operation, w, cx) {
+                        s.status = message.into();
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        for (title, _, group) in s.other_group_menu(source) {
             let owner = owner.clone();
             let from = Arc::downgrade(source);
             let key = key.clone();
             menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
                 let _ = owner.update(cx, |s, cx| {
-                    let Some(page) = s.web.locate(&key) else { return };
-                    if !from.ptr_eq(&Arc::downgrade(s.page_owner(page))) || Views::guard_move(s, cx).is_err() {
+                    let Some(page) = s.web.locate(&key) else {
+                        return;
+                    };
+                    if !from.ptr_eq(&Arc::downgrade(s.page_owner(page)))
+                        || Views::guard_move(s, cx).is_err()
+                    {
                         return;
                     }
                     if let Err(message) = s.place_page(page, &group, w, cx) {
@@ -504,7 +730,7 @@ impl Desk {
                 });
             }));
         }
-        menu
+        Self::neighbor_items(menu, &desk, &hit, cx)
     }
 
     fn pin_menu_item(
@@ -542,7 +768,7 @@ impl Desk {
             || !self
                 .open_tab_hits()
                 .iter()
-                .any(|h| h.same(hit) && h.pinned == hit.pinned && h.linked_path == hit.linked_path)
+                .any(|h| h.matches_picker_row(hit))
         {
             return false;
         }
@@ -559,9 +785,11 @@ impl Desk {
                 };
                 self.web.items[i].pinned = enabled;
             }
-            (Pick::File(path),_)=>{
-                let Some(group)=hit.group.as_ref().and_then(|g|g.upgrade()) else{return false};
-                return self.set_file_pin(&group,path,enabled,cx);
+            (Pick::File(path), _) => {
+                let Some(group) = hit.group.as_ref().and_then(|g| g.upgrade()) else {
+                    return false;
+                };
+                return self.set_file_pin(&group, path, enabled, cx);
             }
             (Pick::Blank(_), _) => {
                 let Some(link) = hit.slot.as_ref().and_then(SlotIdentity::linked_view) else {
@@ -608,7 +836,9 @@ impl Desk {
     }
 
     pub(super) fn tab_still_open(&self, hit: &Hit) -> bool {
-        self.open_tab_hits().iter().any(|current| current.same(hit))
+        self.open_tab_hits()
+            .iter()
+            .any(|current| current.matches_picker_row(hit))
     }
     pub(super) fn jump_open_tab(&mut self, hit: Hit, w: &mut Window, cx: &mut Context<Self>) {
         if self.jump_busy(cx) {
@@ -651,7 +881,10 @@ impl Desk {
                 }
             }
             (Place::Graph, _) => {
-                if let Some(id) = hit.editor && !self.graph_active(id) && let Some(g) = self.graph_by_id(id) {
+                if let Some(id) = hit.editor
+                    && !self.graph_active(id)
+                    && let Some(g) = self.graph_by_id(id)
+                {
                     self.place_graph(id, &self.graph_owner(g), w, cx);
                 }
             }
@@ -722,39 +955,51 @@ impl Visits {
         self.push(Visit::Web(key));
     }
 }
+// Opaque identity for the native package panel. Never expose a web URL
+// or retain a strong reference to an editor, group or browser page.
+pub(super) struct MainVisit(Visit);
+
+impl PartialEq for MainVisit {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same(&other.0)
+    }
+}
+
 impl Desk {
     pub(super) fn remember_main_tab(&self) {
+        if let Some(MainVisit(visit)) = self.main_visit(true) {
+            self.tab_visits.push(visit);
+        }
+    }
+
+    pub(super) fn main_visit(&self, skip_current_file: bool) -> Option<MainVisit> {
         let row = &self.main_links[0];
         let visit = if let Some(graph) = &self.graph {
             Visit::Graph(graph.query.entity_id())
         } else if let Some(i) = self.web.active {
-            let Some(key) = self.web.key(i) else { return };
-            Visit::Web(key)
+            Visit::Web(self.web.key(i)?)
         } else if let Some(i) = self.empty_index() {
             Visit::Blank(SlotIdentity::at(row, i), i)
         } else if self.special_view() {
-            let Some(path) = self
+            let path = self
                 .pdf
                 .active
                 .as_ref()
                 .map(|t| &t.path)
                 .or_else(|| self.board.as_ref().map(|t| &t.path))
-                .or_else(|| self.base.as_ref().map(|t| &t.path))
-            else {
-                return;
-            };
+                .or_else(|| self.base.as_ref().map(|t| &t.path))?;
             let group = Arc::downgrade(&row.group);
-            if matches!(self.tab_visits.0.borrow().front(), Some(Visit::File(g,p)) if g.ptr_eq(&group) && p==path)
+            if skip_current_file
+                && matches!(self.tab_visits.0.borrow().front(), Some(Visit::File(g,p)) if g.ptr_eq(&group) && p==path)
             {
-                return;
+                return None;
             }
             Visit::File(group, path.clone())
-        } else if let Some(t) = self.tabs.get(self.active) {
-            Visit::Note(Arc::downgrade(&row.group), t.e.entity_id())
         } else {
-            return;
+            let t = self.tabs.get(self.active)?;
+            Visit::Note(Arc::downgrade(&row.group), t.e.entity_id())
         };
-        self.tab_visits.push(visit);
+        Some(MainVisit(visit))
     }
     pub(super) fn remember_window_tab(
         &self,
@@ -782,7 +1027,12 @@ impl Desk {
         };
         let label = hotkeys::Command::lookup(&cmd)
             .map(|entry| entry.label(&self.workspace, self.appearance.language))
-            .unwrap_or_else(|| self.appearance.language.text("Открытые вкладки", "Open tabs").into());
+            .unwrap_or_else(|| {
+                self.appearance
+                    .language
+                    .text("Открытые вкладки", "Open tabs")
+                    .into()
+            });
         let hover = self.selected();
         div()
             .id(id)
@@ -800,30 +1050,212 @@ impl Desk {
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label.clone()).build(w, cx))
     }
 
-    pub(crate) fn scoped_tabs(&mut self,query:String,w:&mut Window,cx:&mut Context<Self>)->bool {
-        if self.picker.is_some() || self.web_obscured() || self.jump_busy(cx)
-            || self.mcp_dialog_open() || !self.enabled(&Cmd::FindTabs) {return false;}
-        self.start_picker(picker::Mode::OpenTabs(false),w,cx);
-        let Some(p)=self.picker.as_mut().filter(|p|matches!(p.mode,picker::Mode::OpenTabs(false))) else{return false};
-        p.input.update(cx,|field,cx|{
-            field.set_value(query.clone(),w,cx);
-            field.focus(w,cx);
+    // The quick switcher needs multiplicities, not sorted and localized tab hits.
+    // Borrow live paths for one render so that a rename or transfer needs no cache invalidation.
+    pub(crate) fn quick_tab_counts(&self) -> std::collections::HashMap<&str, usize> {
+        use std::collections::{HashMap, HashSet};
+        fn links<'a>(
+            d: &'a Desk,
+            row: &'a tabs::WindowRow,
+            blanks: usize,
+            counts: &mut HashMap<&'a str, usize>,
+        ) {
+            for (_, link) in row.links.range(..blanks) {
+                *counts.entry(link.path(d)).or_default() += 1;
+            }
+        }
+        let mut counts = HashMap::new();
+        if !self.enabled(&Cmd::FindTabs) {
+            return counts;
+        }
+        if let Some(peer) = &self.split {
+            let open: HashSet<_> = self.tabs.iter().map(|t| t.n.path.as_str()).collect();
+            for path in peer
+                .state
+                .current
+                .iter()
+                .chain(peer.state.other.iter().map(|v| &v.path))
+            {
+                if open.contains(path.as_str()) {
+                    *counts.entry(path.as_str()).or_default() += 1;
+                }
+            }
+            links(
+                self,
+                &self.main_links[1],
+                peer.state.empty_tabs.len(),
+                &mut counts,
+            );
+        } else {
+            for t in &self.tabs {
+                *counts.entry(t.n.path.as_str()).or_default() += 1;
+            }
+        }
+        links(
+            self,
+            &self.main_links[0],
+            self.empty_tabs.len(),
+            &mut counts,
+        );
+        let files = self.file_items();
+        if !files.is_empty() {
+            let assigned: HashSet<_> = self
+                .split
+                .iter()
+                .flat_map(|p| &p.state.file_slots)
+                .map(|(path, _)| path.as_str())
+                .collect();
+            let stored: HashSet<_> = self
+                .file_slots
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect();
+            for (path, _) in files {
+                let other = assigned.contains(path);
+                let main = self.file_in_strip(path, false, other, stored.contains(path));
+                if main || other {
+                    *counts.entry(path).or_default() += usize::from(main) + usize::from(other);
+                }
+            }
+        }
+        for (_, pane) in &self.grid.branches {
+            for doc in &pane.state.other {
+                *counts.entry(doc.path.as_str()).or_default() += 1;
+            }
+            for (path, _) in &pane.state.file_slots {
+                *counts.entry(path.as_str()).or_default() += 1;
+            }
+            links(
+                self,
+                &pane.branch_links,
+                pane.state.empty_tabs.len(),
+                &mut counts,
+            );
+        }
+        let windows: HashSet<_> = self.popouts.iter().map(|w| w.window_id()).collect();
+        if !windows.is_empty() {
+            for tab in &self.tabs {
+                if tab.popout.is_some_and(|w| windows.contains(&w.window_id())) {
+                    *counts.entry(tab.n.path.as_str()).or_default() += 1;
+                }
+            }
+        }
+        for id in windows {
+            if let Some(row) = self.window_rows.get(&id) {
+                links(
+                    self,
+                    row,
+                    self.window_blanks.get(&id).map_or(0, Vec::len),
+                    &mut counts,
+                );
+            }
+        }
+        for path in self
+            .web
+            .items
+            .iter()
+            .filter_map(|p| p.video.as_deref())
+            .chain(self.files_out.keys().map(String::as_str))
+            .chain(
+                self.media_out
+                    .iter()
+                    .filter(|(_, s)| s.window.is_some() && s.id.get().is_some())
+                    .map(|(path, _)| path.as_str()),
+            )
+        {
+            *counts.entry(path).or_default() += 1;
+        }
+        counts
+    }
+
+    pub(crate) fn quick_views(
+        &mut self,
+        path: &str,
+        from_picker: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let lang = self.appearance.language;
+        let error = || {
+            lang.text(
+                "Вкладки изменились. Обновите поиск",
+                "Tabs changed. Refresh search",
+            )
+            .to_owned()
+        };
+        let query = TabQuery::exact_file(path).ok_or_else(error)?;
+        if self.jump_busy(cx)
+            || self.mcp_dialog_except_picker()
+            || (!from_picker && self.web_obscured())
+            || !self.quick_tab_counts().contains_key(path)
+        {
+            return Err(error());
+        }
+        if from_picker {
+            if !self.picker.as_ref().is_some_and(|p| {
+                matches!(p.mode, picker::Mode::Quick) && !p.input.read(cx).is_composing()
+            }) {
+                return Err(error());
+            }
+            self.dismiss_picker(w, cx);
+        }
+        if self.scoped_tabs(query, w, cx) {
+            Ok(())
+        } else {
+            Err(error())
+        }
+    }
+
+    pub(crate) fn scoped_tabs(
+        &mut self,
+        query: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.picker.is_some()
+            || self.web_obscured()
+            || self.jump_busy(cx)
+            || self.mcp_dialog_open()
+            || !self.enabled(&Cmd::FindTabs)
+        {
+            return false;
+        }
+        self.start_picker(picker::Mode::OpenTabs(false), w, cx);
+        let Some(p) = self
+            .picker
+            .as_mut()
+            .filter(|p| matches!(p.mode, picker::Mode::OpenTabs(false)))
+        else {
+            return false;
+        };
+        p.input.update(cx, |field, cx| {
+            field.set_value(query.clone(), w, cx);
+            field.focus(w, cx);
         });
-        self.filter_picker(query,0,cx);
+        self.filter_picker(query, 0, cx);
         true
     }
 
-    pub(super) fn group_tab_picker(&mut self,target:PaneTarget,w:&mut Window,cx:&mut Context<Self>){
-        let group=match target {
-            PaneTarget::Active=>&self.main_links[0].group,
-            PaneTarget::Secondary=>&self.main_links[1].group,
-            PaneTarget::Branch(_)=>{
-                let Some(p)=target.pane(self) else{return};
+    pub(super) fn group_tab_picker(
+        &mut self,
+        target: PaneTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let group = match target {
+            PaneTarget::Active => &self.main_links[0].group,
+            PaneTarget::Secondary => &self.main_links[1].group,
+            PaneTarget::Branch(_) => {
+                let Some(p) = target.pane(self) else { return };
                 &p.branch_links.group
             }
         };
-        if let Some(pos)=self.graph_groups().iter().position(|g|Arc::ptr_eq(g,group)){
-            self.scoped_tabs(format!("group:{} ",pos+1),w,cx);
+        if let Some(pos) = self
+            .graph_groups()
+            .iter()
+            .position(|g| Arc::ptr_eq(g, group))
+        {
+            self.scoped_tabs(format!("group:{} ", pos + 1), w, cx);
         }
     }
 

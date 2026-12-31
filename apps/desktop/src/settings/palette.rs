@@ -27,6 +27,7 @@ impl Desk {
     pub(super) fn palette_settings(&self) -> Vec<Row> {
         let p = &self.workspace;
         let mut rows = hotkeys::shortcut_rows(&self.layouts, p, self.appearance.language)
+            .filter(|(binding, ..)| binding.editable(p))
             .map(|(binding, title, _, _)| {
                 let (kind, id, key, action, toggle, raise) = match binding {
                     Binding::Command(c) => (
@@ -36,6 +37,14 @@ impl Desk {
                         c.action(),
                         PinCommand(c),
                         RaiseCommand(c),
+                    ),
+                    Binding::Package(id) => (
+                        "extension",
+                        id.clone(),
+                        Some(id.clone()),
+                        crate::extensions::command(p, &id).expect("package row from workspace"),
+                        PackagePin(id.clone(), false),
+                        PackagePin(id, true),
                     ),
                     Binding::Layout(name) => (
                         "layout",
@@ -91,6 +100,11 @@ impl Desk {
         digest_hex(
             &json!([
                 format!("{:p}", Arc::as_ptr(&self.vault_session)),
+                self.workspace
+                    .extensions
+                    .iter()
+                    .map(|pack| pack.key())
+                    .collect::<Vec<_>>(),
                 self.workspace.pinned_commands,
                 self.workspace.recent_commands,
                 rows.iter()
@@ -99,6 +113,74 @@ impl Desk {
             ])
             .to_string(),
         )
+    }
+
+    pub(crate) fn palette_page(
+        &self,
+        a: &Value,
+        context: &str,
+        available: impl Fn(&Cmd) -> bool,
+    ) -> chekakobs_mcp::Reply {
+        let rows = self.palette_settings();
+        let token = self.palette_token(&rows);
+        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+        if (offset > 0 || a.get("token").is_some() || a.get("itemOffset").is_some())
+            && a["token"] != token
+        {
+            return Err("Palette changed. Refresh desktop_palette.");
+        }
+        let query = a["filter"].as_str().unwrap_or("").trim().to_lowercase();
+        let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+        let mut filtered = rows
+            .iter()
+            .filter(|r| {
+                r.matches(&query)
+                    && match a["category"].as_str() {
+                        Some("pinned") => r.pin.is_some(),
+                        Some("recent") => r.recent.is_some(),
+                        _ => true,
+                    }
+            })
+            .collect::<Vec<_>>();
+        if a["category"] == "recent" {
+            filtered.sort_by_key(|r| r.recent);
+        }
+        let total = filtered.len();
+        if offset > total {
+            return Err("Invalid offset");
+        }
+        let (items,next)=record_page(a,offset,total,filtered.into_iter().skip(offset).take(limit).map(|r|
+            {
+                let enabled = available(&r.action);
+                let mut item = json!({"kind":r.kind,"id":r.id,"title":r.title,"enabled":enabled,"pinIndex":r.pin,"recentIndex":r.recent,"canRaise":r.raise.is_some(),"canLower":r.lower.is_some()});
+                if let Cmd::Extension(_, command) = &r.action {
+                    item["builtin"] = json!(command.action);
+                    if enabled {
+                        item["targetToken"] = json!(shortcut_token(&token, context, &r.id));
+                    }
+                }
+                item
+            }
+        ))?;
+        Ok(
+            json!({"items":items,"total":total,"nextOffset":next,"token":token,"recentCount":self.workspace.recent_commands.len()}),
+        )
+    }
+
+    pub(crate) fn checked_shortcut(&self, a: &Value, context: &str) -> Result<Cmd, &'static str> {
+        let id = a["id"].as_str().ok_or("Missing shortcut id")?;
+        let rows = self.palette_settings();
+        let token = self.palette_token(&rows);
+        if a["reviewed"] != true
+            || a["token"] != token
+            || a["targetToken"] != shortcut_token(&token, context, id)
+        {
+            return Err("Review the current desktop_palette target first");
+        }
+        rows.into_iter()
+            .find(|r| r.kind == "extension" && r.id == id)
+            .map(|r| r.action)
+            .ok_or("Unknown declarative shortcut")
     }
 
     pub(crate) fn mcp_palette_settings(
@@ -111,42 +193,28 @@ impl Desk {
         if self.v.name().is_none() {
             return Err("Open a workspace first");
         }
-        let rows = self.palette_settings();
-        let token = self.palette_token(&rows);
-        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
-        let write = name == "desktop_palette_control";
-        if (write || offset > 0 || a.get("token").is_some() || a.get("itemOffset").is_some())
-            && a["token"] != token
-        {
-            return Err("Palette changed. Refresh desktop_palette.");
-        }
-        if !write {
-            let query = a["filter"].as_str().unwrap_or("").trim().to_lowercase();
-            let limit = a["limit"].as_u64().unwrap_or(25) as usize;
-            let mut filtered = rows
-                .iter()
-                .filter(|r| {
-                    r.matches(&query)
-                        && match a["category"].as_str() {
-                            Some("pinned") => r.pin.is_some(),
-                            Some("recent") => r.recent.is_some(),
-                            _ => true,
-                        }
-                })
-                .collect::<Vec<_>>();
-            if a["category"] == "recent" {
-                filtered.sort_by_key(|r| r.recent);
-            }
-            let total = filtered.len();
-            if offset > total {
-                return Err("Invalid offset");
-            }
-            let (items,next)=record_page(a,offset,total,filtered.into_iter().skip(offset).take(limit).map(|r|
-                json!({"kind":r.kind,"id":r.id,"title":r.title,"enabled":self.enabled(&r.action),"pinIndex":r.pin,"recentIndex":r.recent,"canRaise":r.raise.is_some(),"canLower":r.lower.is_some()})
-            ))?;
-            return Ok(
-                json!({"items":items,"total":total,"nextOffset":next,"token":token,"recentCount":self.workspace.recent_commands.len()}),
-            );
+        // Bind shortcuts to the main selection without enumerating every tab
+        // or invalidating an agent's independent desktop_views snapshot.
+        let context = std::cell::LazyCell::new(|| {
+            digest_hex(
+                &json!([
+                    self.active,
+                    self.active_file_path(),
+                    self.web.active,
+                    self.empty_index(),
+                    self.graph.as_ref().map(|g| g.tab_key()),
+                    self.selected_link(false)
+                        .map(|link| format!("{:p}", std::rc::Rc::as_ptr(link))),
+                    self.tabs
+                        .get(self.active)
+                        .map(|t| (format!("{:?}", t.e.entity_id()), &t.n.path)),
+                    format!("{:p}", Arc::as_ptr(&self.main_links[0].group))
+                ])
+                .to_string(),
+            )
+        });
+        if name == "desktop_palette" {
+            return self.palette_page(a, &context, |cmd| self.enabled(cmd));
         }
         if self.mcp_dialog_open()
             || self.picker.is_some()
@@ -154,6 +222,32 @@ impl Desk {
             || self.move_progress.is_some()
         {
             return Err("Finish current operation or close the picker first");
+        }
+        if name == "desktop_follow_shortcut" {
+            if self.mcp_dialog_except_picker() || cx.has_active_drag() {
+                return Err("Finish current operation before following a shortcut");
+            }
+            let shortcut = self.checked_shortcut(a, &context)?;
+            let Cmd::Extension(package, command) = &shortcut else {
+                return Err("Expected a declarative shortcut");
+            };
+            if !self.enabled(&shortcut) {
+                return Err("Shortcut no longer available");
+            }
+            // Only dispatch the resolved native action. No plugin runtime or arbitrary command IDs.
+            let action = self
+                .extension_action(package, command)
+                .ok_or("Target unavailable")?;
+            self.remember_command(&shortcut);
+            self.action(action, w, cx);
+            cx.notify();
+            return Ok(
+                json!({"dispatched":true,"id":crate::extensions::command_id(package,command),"builtin":command.action}),
+            );
+        }
+        let rows = self.palette_settings();
+        if a["token"] != self.palette_token(&rows) {
+            return Err("Palette changed. Refresh desktop_palette.");
         }
         let change = if a["operation"] == "clearRecent" {
             if a.get("kind").is_some() || a.get("id").is_some() {
@@ -178,4 +272,8 @@ impl Desk {
             .map_err(|_| "Could not save palette settings. Refresh desktop_palette.")?;
         Ok(json!({"saved":true}))
     }
+}
+
+fn shortcut_token(token: &str, context: &str, id: &str) -> String {
+    digest_hex(&json!([token, context, id]).to_string())
 }

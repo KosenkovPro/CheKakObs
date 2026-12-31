@@ -1,6 +1,10 @@
 use super::*;
 
+mod navigation;
+pub(crate) use self::navigation::DailyAnchor;
+
 pub(crate) struct TemplateReview {
+    pub scroll: ScrollHandle,
     pub plan: vault::TemplateInsertion,
     pub list: Arc<TemplateList>,
 }
@@ -18,15 +22,17 @@ pub(crate) struct TemplateList {
 
 impl TemplateList {
     pub(crate) fn rows(&self, query: &str) -> Vec<(String, Cmd)> {
-        let filter = query.to_lowercase();
-        self.paths
-            .iter()
-            .filter(|p| p.to_lowercase().contains(&filter))
+        vault::quick::ranked_paths(&self.paths, query)
+            .into_iter()
             .map(|path| {
                 let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
                 (
-                    format!("{}   {dir}", name.trim_end_matches(".md")),
-                    Cmd::InsertTemplate(path.clone(), self.target.clone(), self.revision.clone()),
+                    format!("{}   {dir}", name.strip_suffix(".md").unwrap_or(name)),
+                    Cmd::InsertTemplate(
+                        path.to_owned(),
+                        self.target.clone(),
+                        self.revision.clone(),
+                    ),
                 )
             })
             .collect()
@@ -35,62 +41,28 @@ impl TemplateList {
 
 impl Desk {
     pub(super) fn module_available(&self, c: &Cmd) -> bool {
+        // The same tab strip hosts local video even without the web viewer.
         match c {
-            Cmd::Palette => self.workspace.palette,
-            Cmd::Compose(_) | Cmd::CompositionLog | Cmd::UndoComposition => self.workspace.composer,
-            Cmd::Tags => self.workspace.tags,
-            Cmd::CursorTag(_) | Cmd::SearchProperty(_) | Cmd::SearchTag(..) => self.workspace.search_enabled,
-            Cmd::Footnotes => self.workspace.footnotes,
-            Cmd::Outline => self.workspace.outline,
-            Cmd::Properties
-            | Cmd::AllProperties
-            | Cmd::Property(..)
-            | Cmd::AddProperty
-            | Cmd::NoteProperties | Cmd::AddInlineProperty => self.workspace.properties,
-            Cmd::NewBase | Cmd::InsertBase => self.workspace.bases,
-            Cmd::NewCanvas => self.workspace.canvas,
-            Cmd::Backlinks
-            | Cmd::LinkedBacklinks
-            | Cmd::WindowLinked(..)
-            | Cmd::DockLinked(..)
-            | Cmd::SelectLinked(_)
-            | Cmd::CloseLinked(_)
-            | Cmd::DocumentBacklinks
-            | Cmd::DocumentMention(_, _)
-            | Cmd::Unlinked
-            | Cmd::Mention(_) => self.workspace.backlinks,
-            Cmd::Outgoing
-            | Cmd::Suggest(_)
-            | Cmd::LinkPage(_)
-            | Cmd::LinkDetails(..)
-            | Cmd::LinkSource(..) => self.workspace.outgoing,
-            Cmd::PinLinks => self.workspace.backlinks || self.workspace.outgoing,
-            Cmd::History
-            | Cmd::HistoryEdge(_)
-            | Cmd::ReloadHistory
-            | Cmd::HistoryArchive(_)
-            | Cmd::HistoryPeriod
-            | Cmd::PreviewExpiry
-            | Cmd::RecoverExpiry(_)
-            | Cmd::ApplyExpiry(_) => self.workspace.recovery_enabled,
-            Cmd::FilesPane | Cmd::RevealTree | Cmd::VisitMark(vault::Bookmark::Folder(_)) => {
-                self.workspace.files_enabled
-            }
-            Cmd::Search
-            | Cmd::SearchPane
-            | Cmd::SearchPanel(_)
-            | Cmd::Case
-            | Cmd::Clear
-            | Cmd::MarkSearch
-            | Cmd::VisitMark(vault::Bookmark::Search { .. }) => self.workspace.search_enabled,
-            Cmd::Quick => self.workspace.quick_switcher,
-            Cmd::Layouts | Cmd::SaveLayout | Cmd::LoadLayout(_) | Cmd::RemoveLayout(_) => {
-                self.workspace.workspaces
-            }
-            Cmd::Graph(_) | Cmd::LocalGraphWindow | Cmd::ResumeGraph | Cmd::GraphControl(_) => {
-                self.workspace.graph
-            }
-            _ => true,
+            Cmd::WebTab(i) => self
+                .web
+                .items
+                .get(*i)
+                .is_some_and(|p| p.video.is_some() || self.workspace.web),
+            Cmd::WebOp(op) => self
+                .web
+                .active
+                .and_then(|i| self.web.items.get(i))
+                .is_some_and(|p| {
+                    if p.video.is_some() {
+                        matches!(
+                            op,
+                            web::Op::Close | web::Op::Dock | web::Op::Pin | web::Op::Fullscreen
+                        )
+                    } else {
+                        self.workspace.web && !matches!(op, web::Op::Fullscreen)
+                    }
+                }),
+            _ => c.disabled_module(&self.workspace).is_none(),
         }
     }
     pub(super) fn enabled(&self, c: &Cmd) -> bool {
@@ -98,14 +70,35 @@ impl Desk {
             return false;
         }
         match c {
+            Cmd::ToggleRibbon | Cmd::FocusRibbon => {
+                self.file_host.is_none()
+                    && self.graph_host.is_none()
+                    && self.v.name().is_some()
+                    && (matches!(c, Cmd::ToggleRibbon) || self.ribbon_entry().is_some())
+            }
+            Cmd::Split(_) if self.web.active.is_some() => self
+                .web
+                .active
+                .and_then(|i| self.page_session_info(i))
+                .is_some_and(|(info, _)| info["canSplit"] == true),
+            Cmd::PanStack(right) => {
+                self.is_stack(false) && self.main_links[0].stack_step(*right).is_some()
+            }
+            Cmd::CenterStack => {
+                self.is_stack(false) && self.main_links[0].stack_anchor.get().is_some()
+            }
             Cmd::LocalGraphWindow => {
                 self.graph_host.is_none() && self.visible_note().is_some_and(|t| !t.opening)
             }
             _ if self.selected_link(false).is_some() && editor_menu::linked_action(c) => {
-                self.review.is_none() && self.move_progress.is_none()
-                    && self.selected_link(false).is_some_and(|link| link.editor().is_some()
-                        && self.link_source(link.source).is_some_and(|t|
-                            !t.opening && t.conflict.is_none() && !t.picture_paste.pending()))
+                self.review.is_none()
+                    && self.move_progress.is_none()
+                    && self.selected_link(false).is_some_and(|link| {
+                        link.editor().is_some()
+                            && self.link_source(link.source).is_some_and(|t| {
+                                !t.opening && t.conflict.is_none() && !t.picture_paste.pending()
+                            })
+                    })
             }
             Cmd::CursorLink(_) if self.selected_link(false).is_some() => {
                 self.review.is_none()
@@ -117,9 +110,18 @@ impl Desk {
                                 .is_some_and(|t| !t.opening && t.conflict.is_none())
                     })
             }
-            Cmd::NoteProperties => self.visible_note().is_some_and(|t| !t.opening && t.popout.is_none()) && self.review.is_none() && self.move_progress.is_none(),
-            Cmd::RefreshReading => self.preview() && self.visible_note().is_some_and(|t| !t.opening)
-                && self.review.is_none() && self.move_progress.is_none(),
+            Cmd::NoteProperties => {
+                self.visible_note()
+                    .is_some_and(|t| !t.opening && t.popout.is_none())
+                    && self.review.is_none()
+                    && self.move_progress.is_none()
+            }
+            Cmd::RefreshReading => {
+                self.preview()
+                    && self.visible_note().is_some_and(|t| !t.opening)
+                    && self.review.is_none()
+                    && self.move_progress.is_none()
+            }
             Cmd::Read if self.selected_link(false).is_some() => {
                 self.review.is_none()
                     && self.move_progress.is_none()
@@ -157,12 +159,20 @@ impl Desk {
             Cmd::CycleRight(_) => self.can_cycle_right(),
             Cmd::LoadLayout(name) => self.can_switch_layout(name),
             Cmd::NewBase => self.v.name().is_some(),
-            Cmd::FoldAll(_) | Cmd::ToggleFold | Cmd::FoldCursor(_) | Cmd::FoldLevel(_)
+            Cmd::FoldAll(_)
+            | Cmd::ToggleFold
+            | Cmd::FoldCursor(_)
+            | Cmd::FoldBranch(_)
+            | Cmd::FoldLevel(_)
                 if self.selected_link(false).is_some() =>
             {
                 self.enabled(&Cmd::GoToLine)
             }
-            Cmd::FoldAll(_) | Cmd::ToggleFold | Cmd::FoldCursor(_) | Cmd::FoldLevel(_) => {
+            Cmd::FoldAll(_)
+            | Cmd::ToggleFold
+            | Cmd::FoldCursor(_)
+            | Cmd::FoldBranch(_)
+            | Cmd::FoldLevel(_) => {
                 self.graph.is_none()
                     && !self.special_view()
                     && self.empty_index().is_none()
@@ -193,12 +203,20 @@ impl Desk {
                         .get(self.active)
                         .is_some_and(|t| t.popout.is_none())
             }
-            Cmd::GoToLine | Cmd::GoToHeading | Cmd::GoToBlock if self.selected_link(false).is_none() && self.preview() => {
+            Cmd::GoToLine | Cmd::GoToHeading | Cmd::GoToBlock
+                if self.selected_link(false).is_none() && self.preview() =>
+            {
                 self.review.is_none()
                     && self.move_progress.is_none()
-                    && self.visible_note().is_some_and(|t| t.reading && t.popout.is_none() && !t.opening)
+                    && self
+                        .visible_note()
+                        .is_some_and(|t| t.reading && t.popout.is_none() && !t.opening)
             }
-            Cmd::CursorTag(_) | Cmd::GoToLine | Cmd::GoToHeading | Cmd::GoToBlock | Cmd::CycleCursor(_) => {
+            Cmd::CursorTag(_)
+            | Cmd::GoToLine
+            | Cmd::GoToHeading
+            | Cmd::GoToBlock
+            | Cmd::CycleCursor(_) => {
                 self.review.is_none()
                     && self.move_progress.is_none()
                     && self.visible_note().is_some_and(|t| !t.opening)
@@ -206,6 +224,8 @@ impl Desk {
                         .selected_link(false)
                         .map_or_else(|| !self.preview(), |l| l.editor().is_some())
             }
+            Cmd::Pdf(key) => self.pdf_command_enabled(key),
+            Cmd::FindInNote(false) if self.pdf.active.is_some() => self.pdf_command_enabled("find"),
             Cmd::FindInNote(false) if self.active_web_reader().is_some() => {
                 self.review.is_none() && self.move_progress.is_none()
             }
@@ -228,16 +248,37 @@ impl Desk {
                         .visible_note()
                         .is_some_and(|t| !t.opening && t.conflict.is_none())
             }
-            Cmd::OpenExternal | Cmd::CopyUri | Cmd::CopyObsidianUri | Cmd::CopyVaultPath | Cmd::CopyNoteLink => {
-                self.visible_note().is_some()
+            Cmd::OpenExternal => self.visible_note().is_some(),
+            Cmd::CopyUri | Cmd::CopyObsidianUri | Cmd::CopyVaultPath | Cmd::CopyNoteLink => {
+                self.reference_path().is_some()
             }
             Cmd::ExportNote => {
-                self.graph.is_none() && !self.special_view() && self.tabs.get(self.active).is_some()
+                self.graph.is_none()
+                    && !self.special_view()
+                    && self.review.is_none()
+                    && self.tabs.get(self.active).is_some_and(|t| !t.opening)
+            }
+            Cmd::SwitchTheme => true,
+            Cmd::ThemeMode(mode) => settings::Scheme::current(&self.appearance) != *mode,
+            Cmd::InterfaceZoom(step) => {
+                cfg!(windows)
+                    && self.main_caption.is_some()
+                    && self.appearance.zoom_step(*step) != self.appearance.interface_zoom()
             }
             Cmd::FontLarger => self.appearance.font < 32,
             Cmd::FontSmaller => self.appearance.font > 10,
             Cmd::FontReset => self.appearance.font != vault::Appearance::default().font,
-            Cmd::ToggleTitle | Cmd::ToggleHeader | Cmd::ToggleWidth => self.v.name().is_some(),
+            Cmd::ToggleTitle
+            | Cmd::ToggleHeader
+            | Cmd::ToggleWidth
+            | Cmd::ToggleSpellcheck
+            | Cmd::ToggleDefaultView => self.v.name().is_some(),
+            Cmd::DefaultEditorMode => self
+                .visible_note()
+                .is_some_and(|t| !t.opening && t.conflict.is_none() && t.live_override.is_some()),
+            Cmd::ToggleSourceMode => self
+                .visible_note()
+                .is_some_and(|t| !t.opening && t.conflict.is_none()),
             Cmd::LinkedBacklinks if self.selected_link(false).is_some() => {
                 self.visible_note().is_some_and(|t| !t.opening)
             }
@@ -258,36 +299,62 @@ impl Desk {
                         .get(self.active)
                         .is_some_and(|t| t.conflict.is_none() && t.popout.is_none())
             }
-            Cmd::BalanceGroups => self.split.is_some(),
-            Cmd::RotateGroups | Cmd::NextGroup | Cmd::PreviousGroup => self.split.is_some(),
+            Cmd::BalanceGroups | Cmd::RotateGroups => self.split.is_some() && !self.group_zoomed(),
+            Cmd::ToggleGroupZoom | Cmd::NextGroup | Cmd::PreviousGroup => self.split.is_some(),
             Cmd::FocusGroup(direction) => self.adjacent_group(*direction).is_some(),
             Cmd::Spread(_) => self.active_file_path().is_some() && self.split.is_none(),
-            Cmd::LocalLinkHistory(undo) => !self.preview() && self.graph.is_none()
-                && self.review.is_none() && self.visible_note().is_some_and(|t|
-                    t.popout.is_none() && !t.opening && t.conflict.is_none()
-                    && self.wiki.pairs.get(&t.e.entity_id()).is_some_and(|pairs|
-                        pairs.iter().any(|(key,pair)| key.strong_count() > 0 && pair.applied() == *undo))),
+            Cmd::LocalLinkHistory(undo) => {
+                !self.preview()
+                    && self.graph.is_none()
+                    && self.review.is_none()
+                    && self.visible_note().is_some_and(|t| {
+                        t.popout.is_none()
+                            && !t.opening
+                            && t.conflict.is_none()
+                            && self.wiki.pairs.get(&t.e.entity_id()).is_some_and(|pairs| {
+                                pairs.iter().any(|(key, pair)| {
+                                    key.strong_count() > 0 && pair.applied() == *undo
+                                })
+                            })
+                    })
+            }
             Cmd::VisitFootnote
             | Cmd::InsertCallout
+            | Cmd::InsertToken(_)
             | Cmd::Callout(_)
             | Cmd::ToggleComment
             | Cmd::ToggleFence
             | Cmd::InsertMath(_)
+            | Cmd::InsertToc
             | Cmd::InsertMermaid
             | Cmd::InsertQuery
             | Cmd::InsertBaseBlock
             | Cmd::CopyBlockLink(_)
+            | Cmd::CopyFragmentUri(_)
             | Cmd::CursorLink(_)
+            | Cmd::PasteClipboard
             | Cmd::PastePicture
-            | Cmd::PasteText(_) | Cmd::PasteHtml
+            | Cmd::AttachFile
+            | Cmd::PasteText(_)
+            | Cmd::PasteHtml
             | Cmd::ResizeImage(_)
             | Cmd::ToggleEmbed
             | Cmd::EditCaption
+            | Cmd::RemoveAlias
+            | Cmd::SelectLink
+            | Cmd::InlineJump(_)
             | Cmd::EditLink
             | Cmd::RemoveLink
             | Cmd::Occurrence(_)
             | Cmd::CursorVertical(_)
+            | Cmd::SelectionHistory(_)
             | Cmd::ReorderLines(_)
+            | Cmd::ChangeCase(_)
+            | Cmd::IndentLines(_)
+            | Cmd::Tasks(_)
+            | Cmd::FindSelection
+            | Cmd::FindBody
+            | Cmd::SelectionClipboard(_)
             | Cmd::LineClipboard(_)
             | Cmd::PasteLines
             | Cmd::ListEdit(_)
@@ -295,13 +362,26 @@ impl Desk {
             | Cmd::Surround(_)
             | Cmd::CodeLanguage
             | Cmd::CopySection
+            | Cmd::CopySectionBody
             | Cmd::CopyCodeBlock
             | Cmd::SelectCodeBlock
             | Cmd::InsertFootnote(_)
+            | Cmd::ConvertFootnote(_)
+            | Cmd::RenameHeading(_)
+            | Cmd::DefineFootnote
+            | Cmd::FootnoteLabels
+            | Cmd::RenameFootnote(_)
             | Cmd::Format(_)
             | Cmd::Lines(_)
             | Cmd::Table(_)
             | Cmd::Cells(_) => !self.tabs.is_empty() && !self.preview() && self.graph.is_none(),
+            Cmd::RenameHeadingAcrossNotes => {
+                self.workspace.composer
+                    && !self.tabs.is_empty()
+                    && !self.preview()
+                    && self.graph.is_none()
+                    && !self.special_view()
+            }
             Cmd::Compose(extract) => {
                 self.workspace.composer
                     && !self.tabs.is_empty()
@@ -330,6 +410,7 @@ impl Desk {
                         .get(self.active)
                         .is_some_and(|t| t.popout.is_none())
             }
+            Cmd::PauseRecording(pause) => self.audio.can_pause_recording(*pause),
             Cmd::StopRecording | Cmd::CancelRecording => self.audio.busy() && !self.audio.saving,
             Cmd::CopyAudioTime => self.audio.can_copy_time(),
             Cmd::PausePlayback | Cmd::SeekPlayback(_) | Cmd::StopPlayback => self.audio.playing(),
@@ -363,10 +444,14 @@ impl Desk {
             }
             Cmd::CopyTreeLinks => {
                 !self.selection.files.is_empty()
-                    && self.selection.files.iter().all(|p| self.v.visible_file(p, &self.collapsed))
+                    && self
+                        .selection
+                        .files
+                        .iter()
+                        .all(|p| self.v.visible_file(p, &self.collapsed))
             }
             Cmd::MoveTreeFiles => {
-                !self.special_view()
+                self.can_move_tree()
                     && !self.selection.files.is_empty()
                     && self
                         .selection
@@ -376,7 +461,9 @@ impl Desk {
             }
             Cmd::CopyTreePaths | Cmd::ClearSelection => !self.selection.files.is_empty(),
             Cmd::MarkSelection => {
-                self.workspace.bookmarks_enabled && !self.selection.files.is_empty()
+                self.workspace.bookmarks_enabled
+                    && !self.selection.files.is_empty()
+                    && !self.selection.files.iter().any(|p| self.v.is_other_file(p))
             }
             Cmd::MarkTabs => {
                 self.workspace.bookmarks_enabled && (self.can_mark_tab() || !self.tabs.is_empty())
@@ -386,12 +473,6 @@ impl Desk {
                     && self.graph.is_none()
                     && !self.tabs.is_empty()
                     && !self.preview()
-            }
-            Cmd::RandomNote => self.workspace.journal.random,
-            Cmd::UniqueNote => self.workspace.journal.unique,
-            Cmd::Today | Cmd::Nearby(_) => self.workspace.journal.daily,
-            Cmd::Clock(_) | Cmd::Templates | Cmd::InsertTemplate(..) => {
-                self.workspace.journal.templates
             }
             _ => true,
         }
@@ -409,7 +490,6 @@ impl Desk {
         let j = &self.workspace.journal;
         match cmd {
             Cmd::RandomNote => return self.v.random_note(j),
-            Cmd::Nearby(next) => return self.v.nearby_daily(j, current.unwrap_or_default(), *next),
             Cmd::New | Cmd::Today | Cmd::UniqueNote => {}
             _ => return Err("Неизвестная команда заметки".into()),
         }
@@ -431,18 +511,27 @@ impl Desk {
     // Called once after restoring panes and checking both recovery journals.
     // Avoid the interactive command's sync step: startup must not save other tabs.
     pub(super) fn open_startup_daily(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.mcp_dialog_open() || self.jump_busy(cx)
-            || self.layout_error.is_some() || self.move_log.is_some()
-            || self.split.iter().chain(self.grid.branches.iter().map(|(_, p)| p))
+        if self.mcp_dialog_open()
+            || self.jump_busy(cx)
+            || self.layout_error.is_some()
+            || self.move_log.is_some()
+            || self
+                .split
+                .iter()
+                .chain(self.grid.branches.iter().map(|(_, p)| p))
                 .any(|p| p.mirror.read(cx).is_composing())
-            || self.tabs.iter().chain(self.linked_sources.values()).any(|t| {
-                t.e.read(cx).is_composing() || t.e.read(cx).value().as_str() != t.n.text
-            })
+            || self
+                .tabs
+                .iter()
+                .chain(self.linked_sources.values())
+                .any(|t| t.e.read(cx).is_composing() || t.e.read(cx).value().as_str() != t.n.text)
         {
             return;
         }
         let journal = &self.workspace.journal;
-        if !journal.daily || !journal.autorun { return; }
+        if !journal.daily || !journal.autorun {
+            return;
+        }
         match Arc::make_mut(&mut self.v).today(journal) {
             Ok(path) => {
                 self.refresh(cx);
@@ -482,6 +571,10 @@ impl Desk {
             } else {
                 self.tabs.get(self.active).map(|t| t.n.path.clone())
             };
+            if let Cmd::Nearby(next) = c {
+                self.nearby_command(origin, next, w, cx);
+                return Ok(());
+            }
             let path = self.journal_path(&c, origin.as_deref(), w, cx)?;
             if matches!(c, Cmd::RandomNote) {
                 self.navigate(path, w, cx);
@@ -514,21 +607,7 @@ impl Desk {
                 if list.target != target || list.revision != revision {
                     return Err("Заметка изменилась. Откройте список шаблонов снова".into());
                 }
-                let review = self.prepare_template(list, &path, w, cx)?;
-                if review.plan.preview.is_some() {
-                    let p = self
-                        .picker
-                        .as_mut()
-                        .filter(|p| matches!(&p.mode, picker::Mode::Templates { .. }))
-                        .ok_or("Откройте список шаблонов для проверки свойств")?;
-                    p.template = Some(review);
-                    p.rows.clear();
-                    p.error.clear();
-                    p.index = 0;
-                    cx.notify();
-                    return Ok(());
-                }
-                return self.insert_reviewed_template(&review, w, cx);
+                self.pick_main_template(&path, false, w, cx)
             }
             _ => Ok(()),
         }
@@ -556,7 +635,7 @@ impl Desk {
         {
             return Err("Редактор перемещён в другое окно".into());
         }
-        if t.conflict.is_some() || self.v.changed(&t.n.path, &t.n.rev) {
+        if t.conflict.is_some() || self.pending_save.as_ref().is_some_and(|p| p.contains(id)) {
             return Err("Заметка изменилась. Проверьте её перед вставкой".into());
         }
         let editor = t.e.read(cx);
@@ -569,15 +648,62 @@ impl Desk {
             .journal
             .plan_clock(time, &src, &editor.selections())?;
         let target = t.e.clone();
-        apply_insertion(t, &src, &edit, w, cx)?;
+        {
+            let _destination = self.v.guard_journal_target(&t.n)?;
+            apply_insertion(t, &src, &edit, w, cx)?;
+        }
         self.preview_draft(&target, cx);
-        self.status = "Вставлено · Ctrl+Z для отмены".into();
+        self.status = crate::hotkeys::display_chord(
+            self.appearance
+                .language
+                .text("Вставлено · Ctrl+Z для отмены", "Inserted · Ctrl+Z to undo"),
+        );
         self.checkpoint(cx);
         Ok(())
     }
 }
 
 impl Desk {
+    pub(crate) fn pick_main_template(
+        &mut self,
+        path: &str,
+        preview: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let p = self
+            .picker
+            .as_ref()
+            .ok_or("Откройте список шаблонов снова")?;
+        let picker::Mode::Templates { list } = &p.mode else {
+            return Err("Откройте список шаблонов снова".into());
+        };
+        if p.template.is_some()
+            || p.input.read(cx).is_composing()
+            || p.tab_input_pending(cx)
+            || !p.rows.iter().any(
+                |(_, cmd)| matches!(cmd, Cmd::InsertTemplate(candidate,..) if candidate == path),
+            )
+        {
+            return Err("Выберите шаблон снова".into());
+        }
+        let review = self.prepare_template(list, path, w, cx)?;
+        if preview || review.plan.preview.is_some() {
+            self.check_template_source(&review.plan, cx)?;
+            let p = self
+                .picker
+                .as_mut()
+                .ok_or("Откройте список шаблонов снова")?;
+            p.template = Some(review);
+            p.rows.clear();
+            p.error.clear();
+            p.index = 0;
+            cx.notify();
+            return Ok(());
+        }
+        self.insert_reviewed_template(&review, w, cx)
+    }
+
     pub(super) fn confirm_template(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(review) = self.picker.as_ref().and_then(|p| p.template.clone()) else {
             return;
@@ -677,9 +803,12 @@ impl Desk {
             || t.conflict.is_some()
             || !e.is_editable()
             || e.is_composing()
-            || e.value().as_ref() != t.n.text
+            || self
+                .pending_save
+                .as_ref()
+                .is_some_and(|p| p.contains(list.editor))
+            || t.committed_dirty(cx)
             || e.selections() != list.selections
-            || self.v.changed(&t.n.path, &t.n.rev)
         {
             return Err(
                 "Заметка, выделение или настройки изменились. Выберите шаблон снова".into(),
@@ -688,25 +817,43 @@ impl Desk {
         Ok(t)
     }
 
-    fn check_template_source(
+    pub(crate) fn check_template_source(
         &self,
         plan: &vault::TemplateInsertion,
         cx: &App,
     ) -> vault::Result<()> {
-        if self.v.changed(&plan.path, &plan.revision)
-            || self
-                .tabs
-                .iter()
-                .chain(self.linked_sources.values())
-                .any(|tab| {
-                    tab.n.path == plan.path
-                        && (tab.n.rev != plan.revision
-                            || tab.conflict.is_some()
-                            || tab.e.read(cx).is_composing()
-                            || tab.e.read(cx).value().as_ref() != tab.n.text)
-                })
-        {
+        if self.v.changed(&plan.path, &plan.revision) {
             return Err("Шаблон изменился. Проверьте его и откройте список снова".into());
+        }
+        self.check_template_editor(&plan.path, &plan.revision, cx)
+    }
+
+    pub(crate) fn check_template_editor(
+        &self,
+        path: &str,
+        revision: &str,
+        cx: &App,
+    ) -> vault::Result<()> {
+        if self
+            .tabs
+            .iter()
+            .chain(self.linked_sources.values())
+            .any(|tab| {
+                tab.n.path == path
+                    && (tab.opening
+                        || tab.n.rev != revision
+                        || tab.conflict.is_some()
+                        || tab.e.read(cx).is_composing()
+                        || tab.e.read(cx).value().as_ref() != tab.n.text
+                        || self
+                            .pending_save
+                            .as_ref()
+                            .is_some_and(|p| p.contains(tab.e.entity_id())))
+            })
+        {
+            return Err(format!(
+                "Завершите правку шаблона и повторите предпросмотр · {path}"
+            ));
         }
         Ok(())
     }
@@ -717,10 +864,13 @@ impl Desk {
         path: &str,
         w: &Window,
         cx: &App,
-    ) -> vault::Result<Arc<TemplateReview>> {
+    ) -> vault::Result<std::rc::Rc<TemplateReview>> {
         let t = self.template_target(list, w, cx)?;
         if !list.paths.iter().any(|p| p == path) || !self.v.contains_note(path) {
             return Err("Шаблон больше не доступен".into());
+        }
+        if self.v.changed(&t.n.path, &t.n.rev) {
+            return Err("Заметка изменилась. Откройте список шаблонов снова".into());
         }
         let plan = self.v.plan_template_many(
             &list.settings,
@@ -729,10 +879,8 @@ impl Desk {
             &t.n.text,
             &list.selections,
         )?;
-        if plan.preview.is_some() {
-            self.check_template_source(&plan, cx)?;
-        }
-        Ok(Arc::new(TemplateReview {
+        Ok(std::rc::Rc::new(TemplateReview {
+            scroll: ScrollHandle::new(),
             plan,
             list: list.clone(),
         }))
@@ -746,14 +894,21 @@ impl Desk {
     ) -> vault::Result<()> {
         let t = self.template_target(&review.list, w, cx)?;
         let plan = &review.plan;
-        self.check_template_source(plan, cx)?;
+        self.check_template_editor(&plan.path, &plan.revision, cx)?;
         let editor = t.e.clone();
-        apply_insertion(t, &t.n.text, &plan.edit, w, cx)?;
+        {
+            let _source = self.v.guard_insertion(plan)?;
+            let _destination = self.v.guard_journal_target(&t.n)?;
+            apply_insertion(t, &t.n.text, &plan.edit, w, cx)?;
+        }
         if review.list.window.is_none() {
             self.dismiss_picker(w, cx);
         }
         self.preview_draft(&editor, cx);
-        self.status = "Шаблон вставлен · Ctrl+Z для отмены".into();
+        self.status = crate::hotkeys::display_chord(self.appearance.language.text(
+            "Шаблон вставлен · Ctrl+Z для отмены",
+            "Template inserted · Ctrl+Z to undo",
+        ));
         self.checkpoint(cx);
         cx.notify();
         Ok(())

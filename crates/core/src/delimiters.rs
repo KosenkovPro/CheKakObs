@@ -29,15 +29,20 @@ pub(crate) fn comments(visible: &str, base: usize) -> Vec<Range<usize>> {
     std::iter::from_fn(|| Some(markers.next()?..markers.next()? + 2)).collect()
 }
 
-/// Preserve both UTF-8 byte positions and physical line numbers.
-pub(crate) fn project(src: &str) -> (Cow<'_, str>, Vec<Range<usize>>) {
+/// Complete Markdown comments in source order, as UTF-8 byte ranges including delimiters.
+pub fn comment_ranges(src: &str) -> Vec<Range<usize>> {
     if !src.contains("%%") {
-        return (Cow::Borrowed(src), vec![]);
+        return Vec::new();
     }
-    let spans = comments(
+    comments(
         &references::mask_code(src),
         src.len() - properties::body(src).len(),
-    );
+    )
+}
+
+/// Preserve both UTF-8 byte positions and physical line numbers.
+pub fn project(src: &str) -> (Cow<'_, str>, Vec<Range<usize>>) {
+    let spans = comment_ranges(src);
     if spans.is_empty() {
         return (Cow::Borrowed(src), spans);
     }
@@ -163,7 +168,11 @@ pub fn base_markdown(source: &str) -> Result<String> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     crate::bases::check_inline_source(source)?;
     let fence = code_fence(source);
-    let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let end = if source.ends_with('\n') { "" } else { newline };
     let text = format!("{fence}base{newline}{source}{end}{fence}");
     let bases = crate::bases::live_bases(&text);
@@ -305,7 +314,10 @@ fn insert_fenced(
         if kind == Fence::Query {
             inserted += 1;
             if known.len() + inserted > crate::bases::LiveQuery::MAX_BLOCKS {
-                return Err(format!("В заметке доступно до {} блоков поиска", crate::bases::LiveQuery::MAX_BLOCKS));
+                return Err(format!(
+                    "В заметке доступно до {} блоков поиска",
+                    crate::bases::LiveQuery::MAX_BLOCKS
+                ));
             }
             check_query(body)?;
         } else if kind == Fence::Base {
@@ -360,7 +372,10 @@ fn insert_fenced(
                 return Err("Редактор не распознал встроенную базу в этом месте".into());
             }
         } else if !queries.iter().any(|q| q.range == expected) {
-            return Err(format!("Не удалось распознать запрос среди первых {} блоков поиска", crate::bases::LiveQuery::MAX_BLOCKS));
+            return Err(format!(
+                "Не удалось распознать запрос среди первых {} блоков поиска",
+                crate::bases::LiveQuery::MAX_BLOCKS
+            ));
         }
     }
     if src == candidate {

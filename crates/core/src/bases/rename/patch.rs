@@ -87,8 +87,7 @@ pub(super) fn patch(
             .unwrap_or(limit);
     }
     let mut hit = None;
-    for j in start..limit {
-        let (p, pad, line) = offsets[j];
+    for (j, &(p, pad, line)) in offsets.iter().enumerate().take(limit).skip(start) {
         let key = if j == start && index.is_some() {
             line.strip_prefix("- ")
                 .unwrap_or(line)

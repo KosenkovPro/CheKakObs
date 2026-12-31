@@ -1,13 +1,18 @@
 use super::{Board, HashSet, Kind, Read, Result, Vault, err, fs};
 use serde_json::Value;
+mod replace;
+pub use replace::CanvasTextPatch;
 mod arrange;
-pub use arrange::{Arrangement, ArrangementDraft};
+pub use arrange::{Arrangement, ArrangementDraft, ArrangementImpact};
 mod background;
 mod fields;
 use fields::Field;
+mod clip_refs;
 mod connection;
 mod duplicate;
 mod fragment;
+mod groups;
+pub use fragment::{CanvasFragment, CanvasFragmentIndex};
 mod objects;
 mod style;
 mod target;
@@ -17,10 +22,38 @@ pub use style::StyleDraft;
 pub use target::TargetDraft;
 mod history;
 pub use connection::Connection;
-pub use history::{CanvasHistory, CanvasRestore, CanvasSnapshot, CanvasStep};
+pub use history::{
+    CanvasHistory, CanvasObjectCounts, CanvasRestore, CanvasRestoreSummary, CanvasSnapshot,
+    CanvasStep, CanvasTextFormat,
+};
 
 const LIMIT: usize = 8 * 1024 * 1024;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+
+impl Vault {
+    pub(crate) fn check_canvas_move(&self, path: &str, raw: &str) -> Result<()> {
+        self.decode_board(path, raw.as_bytes())?;
+        let (cursor, json) = Cursor::parse(raw, "nodes", HashSet::new())?;
+        if let Some(field) = cursor.extra.first() {
+            return Err(format!(
+                "Проверьте неизвестное поле Canvas · {}",
+                field.label
+            ));
+        }
+        let nodes = json["nodes"]
+            .as_array()
+            .ok_or("Нет списка карточек Canvas")?;
+        if nodes.iter().any(|node| {
+            !matches!(
+                node["type"].as_str(),
+                Some("text" | "file" | "link" | "group")
+            )
+        }) {
+            return Err("Неизвестный тип карточки Canvas".into());
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Geometry {
     pub x: i32,
     pub y: i32,
@@ -35,6 +68,15 @@ impl Geometry {
             && end(self.x, self.width) >= end(other.x, other.width)
             && end(self.y, self.height) >= end(other.y, other.height)
     }
+    pub fn overlaps(self, other: Self) -> bool {
+        let axis = |a: i32, w: u32, b: i32, v: u32| {
+            let (a, b) = (i64::from(a), i64::from(b));
+            a.max(b) < (a + i64::from(w)).min(b + i64::from(v))
+        };
+        axis(self.x, self.width, other.x, other.width)
+            && axis(self.y, self.height, other.y, other.height)
+    }
+
     fn translated(self, dx: i64, dy: i64) -> Option<Self> {
         let shift = |v: i32, d: i64| {
             i32::try_from(i64::from(v) + d)
@@ -73,7 +115,38 @@ impl std::fmt::Display for Geometry {
     }
 }
 pub type EdgeDraft = CardDraft<()>;
+#[derive(Clone)]
+struct MentionTarget {
+    path: String,
+    revision: String,
+    address: String,
+}
+
+impl MentionTarget {
+    fn check(&self, vault: &Vault, source: &str) -> Result<()> {
+        let fresh = vault.rescan(&[])?;
+        let current = fresh.as_ref().unwrap_or(vault);
+        if current.resolve(source, &self.address).as_ref() != Some(&self.path)
+            || current.attachment_target(source, &self.address).is_some()
+            || current.changed(&self.path, &self.revision)
+        {
+            return Err(format!(
+                "Цель ссылки изменилась · {} · скопируйте правки и обновите упоминания",
+                self.path
+            ));
+        }
+        Ok(())
+    }
+
+    fn count(&self, text: &str) -> usize {
+        crate::defined_links::occurrences(text)
+            .filter(|(_, _, raw)| crate::references::address(raw) == self.address)
+            .count()
+    }
+}
+
 pub struct CardDraft<G = Geometry> {
+    mention: Option<MentionTarget>,
     members: Vec<Member>,
     group: bool,
     geometry: G,
@@ -83,23 +156,78 @@ pub struct CardDraft<G = Geometry> {
     id: String,
     text: String,
 }
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementImpact {
+    pub overlapping_cards: usize,
+    pub crossed_groups: usize,
+    pub containing_groups: usize,
+    pub overlap_examples: Vec<String>,
+}
+
+impl PlacementImpact {
+    pub fn has_overlap(&self) -> bool {
+        self.overlapping_cards > 0 || self.crossed_groups > 0
+    }
+}
+
 pub struct CardPlan {
+    mention: Option<MentionTarget>,
+    extract: Option<Box<extract::NewNote>>,
+    inline: Option<Box<extract::InlineNote>>,
     cut: Option<String>,
+    clip_refs: clip_refs::References,
     targets: Vec<crate::CanvasMatch>,
     duplicates: std::collections::HashMap<String, String>,
     image: Option<(String, String)>,
     target_file: Option<String>,
+    file_columns: usize,
+    file_placements: Vec<(String, Geometry)>,
+    impacts: Vec<PlacementImpact>,
+    arrangement: Option<Box<ArrangementImpact>>,
     fragment: Option<fragment::Fragment>,
     path: String,
     rev: String,
     replacement: String,
     extra: Vec<String>,
     removed_fields: usize,
+    copied_fields: usize,
+    field_pages: Vec<fields::Page>,
     token: String,
 }
+mod dependencies;
+mod extract;
 mod tasks;
 pub use tasks::{CardTask, CardTasks};
 impl CardPlan {
+    fn grid_columns(count: usize) -> usize {
+        (count as f64).sqrt().ceil() as usize
+    }
+
+    pub fn arrangement_impact(&self) -> Option<&ArrangementImpact> {
+        self.arrangement.as_deref()
+    }
+
+    pub fn file_impacts(&self) -> &[PlacementImpact] {
+        &self.impacts
+    }
+
+    pub fn file_columns(&self) -> usize {
+        self.file_columns
+    }
+
+    pub fn file_column_options(&self) -> Option<(usize, usize, usize)> {
+        let count = self.file_placements.len();
+        let (_, g) = self.file_placements.first()?;
+        let (min, max) = objects::column_limits(*g, count)?;
+        Some((min, max, Self::grid_columns(count).clamp(min, max)))
+    }
+
+    /// File batch entries in the same order as the new node IDs in selection_targets.
+    pub fn file_placements(&self) -> &[(String, Geometry)] {
+        &self.file_placements
+    }
+
     pub fn cut_fragment(&self) -> Option<&str> {
         self.cut.as_deref()
     }
@@ -114,6 +242,42 @@ impl CardPlan {
     pub fn removed_fields(&self) -> usize {
         self.removed_fields
     }
+    pub fn copied_fields(&self) -> usize {
+        self.copied_fields
+    }
+    pub fn preserved_fields(&self) -> usize {
+        self.extra.len() - self.removed_fields - self.copied_fields
+    }
+    pub fn field_pages(&self) -> usize {
+        self.field_pages.len()
+    }
+    /// Index, action, byte offset, fragment of the review line and continuation flag.
+    pub fn field_page(
+        &self,
+        page: usize,
+    ) -> impl Iterator<Item = (usize, &'static str, usize, &str, bool)> {
+        self.field_pages
+            .get(page)
+            .into_iter()
+            .flatten()
+            .map(|(index, range)| {
+                let action = if *index < self.removed_fields {
+                    "removed"
+                } else if *index < self.extra.len() - self.copied_fields {
+                    "preserved"
+                } else {
+                    "copied"
+                };
+                let line = &self.extra[*index];
+                (
+                    *index,
+                    action,
+                    range.start,
+                    &line[range.clone()],
+                    range.end < line.len(),
+                )
+            })
+    }
     pub fn fields(&self) -> &[String] {
         &self.extra
     }
@@ -125,6 +289,7 @@ impl Board {
     pub fn edge_draft(&self, path: &str, id: &str) -> Option<EdgeDraft> {
         let (index, edge) = self.edges.iter().enumerate().find(|(_, e)| e.id == id)?;
         Some(EdgeDraft {
+            mention: None,
             group: false,
             geometry: (),
             members: vec![],
@@ -164,6 +329,7 @@ impl Board {
             }
         }
         Some(CardDraft {
+            mention: None,
             group: matches!(n.kind, Kind::Group { .. }),
             geometry,
             members,
@@ -176,6 +342,20 @@ impl Board {
     }
 }
 impl CardDraft {
+    pub(crate) fn bind_mention(&mut self, path: &str, revision: &str, address: &str) {
+        self.mention = Some(MentionTarget {
+            path: path.into(),
+            revision: revision.into(),
+            address: address.into(),
+        });
+    }
+
+    pub fn mention_target(&self) -> Option<(&str, &str, &str)> {
+        self.mention
+            .as_ref()
+            .map(|m| (m.path.as_str(), m.revision.as_str(), m.address.as_str()))
+    }
+
     pub fn is_group(&self) -> bool {
         self.group
     }
@@ -220,6 +400,7 @@ struct Cursor<'a> {
     members: Vec<(bool, std::ops::Range<usize>)>,
     color_keys: std::collections::HashMap<usize, usize>,
     spans: std::collections::HashMap<(usize, String), std::ops::Range<usize>>,
+    content_key: Option<std::ops::Range<usize>>,
     side_keys: std::collections::HashMap<(usize, String), std::ops::Range<usize>>,
 }
 #[derive(Clone, Copy)]
@@ -260,6 +441,17 @@ impl Cursor<'_> {
                 while self.peek()? != b'}' {
                     let key_start = self.pos;
                     let key = self.scalar::<String>()?;
+                    if let Scope::Item("nodes", index) = scope
+                        && self.collection == "nodes"
+                        && self.targets.contains(&index)
+                        && self.targets.len() == 1
+                        && matches!(
+                            (v["type"].as_str(), key.as_str()),
+                            (Some("text"), "text") | (Some("file"), "file")
+                        )
+                    {
+                        self.content_key = Some(key_start..self.pos);
+                    }
                     if let Scope::Item("edges", index) = scope
                         && self.collection == "edges"
                         && self.targets.contains(&index)
@@ -303,6 +495,10 @@ impl Cursor<'_> {
                                     key_start..self.pos,
                                 ));
                             }
+                            if self.collection == "replace" && matches!(k, "label" | "text") {
+                                let key_index = i * 2 + usize::from(group == "edges");
+                                self.spans.insert((key_index, key.clone()), start..self.pos);
+                            }
                             if self.collection == "duplicate"
                                 && matches!(k, "id" | "x" | "y" | "fromNode" | "toNode")
                             {
@@ -314,6 +510,7 @@ impl Cursor<'_> {
                                 && matches!(
                                     k,
                                     "color"
+                                        | "type"
                                         | "background"
                                         | "backgroundStyle"
                                         | "url"
@@ -489,8 +686,14 @@ impl Vault {
         if draft.text.contains("\r\n") {
             text = text.replace('\n', "\r\n")
         }
+        if let Some(target) = &draft.mention {
+            if target.count(&text) <= target.count(&draft.text) {
+                return Err("Новая ссылка отсутствует или изменён её адрес. Для другой правки откройте карточку отдельно".into());
+            }
+            target.check(self, &draft.path)?;
+        }
         let token = serde_json::to_string(&text).map_err(err)?;
-        self.plan_card_patch(
+        let mut plan = self.plan_card_patch(
             draft,
             "nodes",
             vec![(
@@ -499,7 +702,9 @@ impl Vault {
                 Value::String(text),
             )],
             token,
-        )
+        )?;
+        plan.mention = draft.mention.clone();
+        Ok(plan)
     }
     pub fn plan_card_geometry(&self, draft: &CardDraft, next: Geometry) -> Result<CardPlan> {
         if next.x.unsigned_abs() > 8_000_000
@@ -530,6 +735,11 @@ impl Vault {
             .chain(draft.members.iter().map(|m| m.index))
             .collect();
         let (mut cursor, mut expected) = Cursor::parse(&raw, collection, targets)?;
+        let original = changes
+            .iter()
+            .any(|(key, _, _)| matches!(*key, "x" | "y" | "width" | "height"))
+            .then(|| arrange::geometry_snapshot(&expected))
+            .transpose()?;
         let node = expected[collection]
             .get_mut(draft.index)
             .ok_or("Нет карточки")?;
@@ -589,15 +799,20 @@ impl Vault {
                 cursor.move_member(member, next, &mut expected, &mut edits, &mut token)?;
             }
         }
-        cursor.finish(&draft.path, &draft.rev, edits, expected, token)
+        let impact = original
+            .as_deref()
+            .map(|before| arrange::arrangement_impact(before, &expected))
+            .transpose()?;
+        let mut plan = cursor.finish(&draft.path, &draft.rev, edits, expected, token)?;
+        plan.arrangement = impact.map(Box::new);
+        Ok(plan)
     }
     fn read_canvas_revision(&self, path: &str, rev: &str) -> Result<String> {
         if !self.is_board(path) {
             return Err("Нет холста".into());
         }
         let mut raw = String::new();
-        fs::File::open(self.checked_entry(path)?)
-            .map_err(err)?
+        self.open_indexed_input(path)?
             .take(LIMIT as u64 + 1)
             .read_to_string(&mut raw)
             .map_err(err)?;
@@ -628,6 +843,7 @@ impl<'a> Cursor<'a> {
             members: vec![],
             color_keys: Default::default(),
             spans: Default::default(),
+            content_key: None,
             side_keys: Default::default(),
             ends: Default::default(),
             extra: Vec::new(),
@@ -666,19 +882,29 @@ impl<'a> Cursor<'a> {
         if actual != expected {
             return Err("Нельзя записать правку холста".into());
         }
-        let (extra, removed_fields) = self.check_fields(&after, &removed)?;
+        let (extra, removed_fields, copied_fields) = self.check_fields(&after, &removed)?;
         Ok(CardPlan {
+            mention: None,
+            extract: None,
+            inline: None,
             cut: None,
+            clip_refs: Default::default(),
             targets: vec![],
             duplicates: Default::default(),
             image: None,
             target_file: None,
+            file_columns: 0,
+            file_placements: Vec::new(),
+            impacts: Vec::new(),
+            arrangement: None,
             fragment: None,
             path: path.into(),
             rev: rev.into(),
             replacement: raw,
+            field_pages: fields::pages(&extra),
             extra,
             removed_fields,
+            copied_fields,
             token,
         })
     }
@@ -698,8 +924,30 @@ impl Vault {
         if !reviewed {
             return Err("Проверьте изменения и дополнительные поля JSON".into());
         }
+        if plan.extract.is_some() {
+            return Err("Создание заметки требует отдельного подтверждения".into());
+        }
+        let _references = plan.clip_refs.hold(self)?;
+        let _inline = plan.check_inline_source(self)?;
+        // Files can disappear or be redirected while the review is open.
+        // Validate the entire batch before history or Canvas writes begin.
+        let mut held = std::collections::BTreeMap::new();
+        for file in plan
+            .file_placements
+            .iter()
+            .map(|(file, _)| file)
+            .chain(plan.target_file.iter())
+            .chain(plan.image.iter().map(|(path, _)| path))
+        {
+            if !held.contains_key(file) {
+                let input = self
+                    .check_card_file(&plan.path, file)
+                    .and_then(|_| self.pin_canvas_input(file))
+                    .map_err(|e| format!("Проверьте файл карточки · {file} · {e}"))?;
+                held.insert(file, input);
+            }
+        }
         if let Some(file) = &plan.target_file {
-            self.check_card_file(&plan.path, file)?;
             plan.check_fragment_snapshot(self, file)?;
         }
         if let Some((path, revision)) = &plan.image
@@ -707,7 +955,13 @@ impl Vault {
         {
             return Err("Изображение изменилось. Проверьте фон заново".into());
         }
-        self.write_canvas_step(&plan.path, &plan.rev, &plan.replacement, None)
+        self.write_canvas_step_checked(
+            &plan.path,
+            &plan.rev,
+            &plan.replacement,
+            None,
+            plan.mention.as_ref(),
+        )
     }
 }
 
@@ -795,12 +1049,24 @@ impl Cursor<'_> {
         if node["id"] != member.id || node["width"] != old.width || node["height"] != old.height {
             return Err("Состав группы изменился".into());
         }
-        let _ = write!(
-            token,
-            "\n{:?} · ({}, {}) → ({}, {})",
-            member.id, old.x, old.y, next.x, next.y
-        );
-        for (key, before, after) in [("x", old.x, next.x), ("y", old.y, next.y)] {
+        if old.width != next.width || old.height != next.height {
+            if !(1..=1_000_000).contains(&next.width) || !(1..=1_000_000).contains(&next.height) {
+                return Err("Размер выходит за границы холста".into());
+            }
+            let _ = write!(token, "\n{:?} · {old} → {next}", member.id);
+        } else {
+            let _ = write!(
+                token,
+                "\n{:?} · ({}, {}) → ({}, {})",
+                member.id, old.x, old.y, next.x, next.y
+            );
+        }
+        for (key, before, after) in [
+            ("x", i64::from(old.x), i64::from(next.x)),
+            ("y", i64::from(old.y), i64::from(next.y)),
+            ("width", i64::from(old.width), i64::from(next.width)),
+            ("height", i64::from(old.height), i64::from(next.height)),
+        ] {
             if node[key] != before {
                 return Err("Узел группы изменился".into());
             }

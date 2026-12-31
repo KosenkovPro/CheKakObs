@@ -33,9 +33,7 @@ struct Preview {
     left: vault::Snapshot,
     right: Option<vault::Snapshot>,
     editor: Rope,
-    mode: HistoryPage,
-    page: usize,
-    scroll: ScrollHandle,
+    cursor: crate::conflict::HistoryCursor,
     data: Option<HistoryPreview>,
     saving: bool,
     saved: Option<String>,
@@ -57,7 +55,10 @@ enum Action {
     Inspect(usize, Option<usize>),
     Back,
     Mode(HistoryPage),
+    Block(bool),
+    SelectBlock(usize),
     Page(usize),
+    CopyText(crate::conflict::CopyText),
     Copy,
 }
 
@@ -72,7 +73,7 @@ fn comparison(base: Option<usize>, i: usize) -> (&'static str, Action) {
 impl WindowHistory {
     fn scroll(&self) -> &ScrollHandle {
         if let Some(p) = &self.preview {
-            &p.scroll
+            &p.cursor.scroll
         } else if let Some(e) = &self.expiry {
             &e.scroll
         } else {
@@ -336,17 +337,25 @@ impl Desk {
                         p.data.is_some() && (mode != HistoryPage::Right || p.right.is_some())
                     })
                     .ok_or(STALE)?;
-                p.mode = mode;
-                p.page = 0;
-                p.scroll = ScrollHandle::new();
+                p.cursor.switch(mode);
             }
             Action::Page(page) => {
                 let p = s.preview.as_mut().ok_or(STALE)?;
-                if page >= p.data.as_ref().ok_or(STALE)?.page_count(p.mode) {
+                if !p.cursor.set_page(page, p.data.as_ref().ok_or(STALE)?) {
                     return Err(STALE);
                 }
-                p.page = page;
-                p.scroll = ScrollHandle::new();
+            }
+            Action::SelectBlock(index) => {
+                let p = s.preview.as_mut().ok_or(STALE)?;
+                if !p.cursor.select_block(p.data.as_ref().ok_or(STALE)?, index) {
+                    return Err(STALE);
+                }
+            }
+            Action::Block(forward) => {
+                let p = s.preview.as_mut().ok_or(STALE)?;
+                if !p.cursor.jump(p.data.as_ref().ok_or(STALE)?, forward) {
+                    return Err(STALE);
+                }
             }
             Action::Inspect(left, right) if (list || expiry_list) && right != Some(left) => {
                 let entry = s.entries().get(left).ok_or(STALE)?.clone();
@@ -364,9 +373,7 @@ impl Desk {
                     left: entry.clone(),
                     right: other.clone(),
                     editor: editor.clone(),
-                    mode: HistoryPage::Diff,
-                    page: 0,
-                    scroll: ScrollHandle::new(),
+                    cursor: crate::conflict::HistoryCursor::new(),
                     data: None,
                     saving: false,
                     saved: None,
@@ -393,7 +400,7 @@ impl Desk {
                     if cancelled() {
                         return Err("Просмотр закрыт".into());
                     }
-                    HistoryPreview::new(snapshot, second, &editor.to_string(), cancelled)
+                    HistoryPreview::new(snapshot, second, editor.to_string().into(), cancelled)
                         .ok_or_else(|| String::from("Просмотр закрыт"))
                 });
                 cx.spawn(async move |this, cx| {
@@ -415,6 +422,13 @@ impl Desk {
                 cx.notify();
                 return Ok(());
             }
+            Action::CopyText(target) => {
+                let p = s.preview.as_ref().ok_or(STALE)?;
+                p.data
+                    .as_ref()
+                    .ok_or(STALE)?
+                    .copy_text(&p.cursor, target, cx)?;
+            }
             Action::Copy => {
                 let p = s
                     .preview
@@ -424,7 +438,7 @@ impl Desk {
                 let snapshot = p
                     .data
                     .as_ref()
-                    .and_then(|d| d.copy_source(p.mode))
+                    .and_then(|d| d.copy_source(p.cursor.mode))
                     .ok_or(STALE)?;
                 let path = s.path.clone();
                 let job = self
@@ -474,9 +488,10 @@ impl Desk {
         r: &Rail,
         cx: &Context<Self>,
     ) -> Div {
+        let lang = self.appearance.language;
         let mut body = div().flex().flex_col().min_h_0().flex_1().gap_1();
         let Some(s) = &r.history else {
-            return body.child("Загрузка…");
+            return body.child(lang.text("Загрузка…", "Loading…"));
         };
         let hover = self.chrome_hover();
         let button = |id: usize, label: String, action: Action| {
@@ -484,6 +499,9 @@ impl Desk {
             div()
                 .id(("history-action", id))
                 .role(Role::Button)
+                .aria_label(label.clone())
+                .tab_index(0)
+                .focus_visible(|d| d.underline())
                 .cursor_pointer()
                 .rounded_sm()
                 .px_1()
@@ -502,20 +520,24 @@ impl Desk {
             body = body.child(div().text_color(self.accent()).child(message.clone()));
         }
         if s.loading {
-            body = body.child("Загрузка…");
+            body = body.child(lang.text("Загрузка…", "Loading…"));
         }
         if !s.busy() {
-            bar = bar.child(button(0, "Обновить".into(), Action::Refresh));
+            bar = bar.child(button(
+                0,
+                lang.text("Обновить", "Refresh").into(),
+                Action::Refresh,
+            ));
         }
-        if s.planning_expiry || s.expiry.is_some() || s.preview.is_some() || s.dates.open {
-            if !s.preview.as_ref().is_some_and(|p| p.saving) {
-                let label = if s.preview.is_some() && s.expiry.is_some() {
-                    "К плану очистки"
-                } else {
-                    "К списку"
-                };
-                bar = bar.child(button(1, label.into(), Action::Back));
-            }
+        if (s.planning_expiry || s.expiry.is_some() || s.preview.is_some() || s.dates.open)
+            && !s.preview.as_ref().is_some_and(|p| p.saving)
+        {
+            let label = if s.preview.is_some() && s.expiry.is_some() {
+                "К плану очистки"
+            } else {
+                "К списку"
+            };
+            bar = bar.child(button(1, label.into(), Action::Back));
         }
         if s.loading {
             return body.child(bar);
@@ -576,22 +598,26 @@ impl Desk {
                 body = body.child("Нет версий старше выбранного срока");
             }
         } else if let Some(p) = &s.preview {
-            let right = p
-                .right
-                .as_ref()
-                .map_or_else(|| "Редактор".to_string(), |item| item.local_time());
+            let right = p.right.as_ref().map_or_else(
+                || lang.text("Редактор", "Editor").to_string(),
+                |item| item.local_time(),
+            );
             body = body.child(format!("{} → {}", p.left.local_time(), right));
             if p.saving {
-                return body.child("Создаём копию…");
+                return body.child(lang.text("Создаём копию…", "Creating a copy…"));
             }
             let Some(data) = &p.data else {
                 return body.child(bar);
             };
-            let count = data.page_count(p.mode);
+            let count = data.page_count(p.cursor.mode);
             for (i, (mode, label)) in [
-                (HistoryPage::Diff, "Различия"),
-                (HistoryPage::Left, "Текст А"),
-                (HistoryPage::Right, "Текст Б"),
+                (HistoryPage::Diff, lang.text("Различия", "Changes")),
+                (HistoryPage::Left, lang.text("Текст А", "Text A")),
+                (HistoryPage::Right, lang.text("Текст Б", "Text B")),
+                (
+                    HistoryPage::Blocks,
+                    lang.text("Список изменений", "Change list"),
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -599,37 +625,88 @@ impl Desk {
                 if mode == HistoryPage::Right && p.right.is_none() {
                     continue;
                 }
-                let title = if p.mode == mode {
+                let title = if p.cursor.mode == mode {
                     format!("✓ {label}")
                 } else {
                     label.into()
                 };
-                bar = bar.child(button(2 + i, title, Action::Mode(mode)));
+                bar = bar.child(button(
+                    if i == 3 { 23 } else { 2 + i },
+                    title,
+                    Action::Mode(mode),
+                ));
             }
             if let Some(path) = &p.saved {
-                body = body.child(format!("Копия · {path}"));
-            } else if data.copy_source(p.mode).is_some() {
-                bar = bar.child(button(5, "Восстановить копию".into(), Action::Copy));
+                body = body.child(format!("{} · {path}", lang.text("Копия", "Copy")));
+            } else if data.copy_source(p.cursor.mode).is_some() {
+                let label = match (p.right.is_some(), p.cursor.mode) {
+                    (true, HistoryPage::Left) => lang.text("Создать копию А", "Create copy of A"),
+                    (true, HistoryPage::Right) => lang.text("Создать копию Б", "Create copy of B"),
+                    _ => lang.text("Восстановить копию", "Restore as copy"),
+                };
+                bar = bar.child(button(5, label.into(), Action::Copy));
             }
-            if p.page > 0 {
-                bar = bar.child(button(6, "←".into(), Action::Page(p.page - 1)));
+            if p.cursor.page > 0 {
+                bar = bar.child(button(6, "←".into(), Action::Page(p.cursor.page - 1)));
             }
-            bar = bar.child(format!("{} / {}", p.page + 1, count));
-            if p.page + 1 < count {
-                bar = bar.child(button(7, "→".into(), Action::Page(p.page + 1)));
+            bar = bar.child(format!("{} / {}", p.cursor.page + 1, count));
+            if p.cursor.page + 1 < count {
+                bar = bar.child(button(7, "→".into(), Action::Page(p.cursor.page + 1)));
             }
-            rows = rows.children(data.window_lines(p.mode, p.page).into_iter().map(
-                |(sign, line)| {
-                    div()
-                        .px_1()
-                        .when(sign > 0, |d| d.bg(rgba(0x429e6328)))
-                        .when(sign < 0, |d| d.bg(rgba(0xd3505028)))
-                        .child(line)
-                },
-            ));
+            if let Some(position) = p.cursor.position(data, lang) {
+                bar = bar
+                    .child(position)
+                    .child(button(
+                        21,
+                        lang.text("↑ Назад", "↑ Previous").into(),
+                        Action::Block(false),
+                    ))
+                    .child(button(
+                        22,
+                        lang.text("↓ Далее", "↓ Next").into(),
+                        Action::Block(true),
+                    ));
+            }
+            if !p.saving {
+                for (i, (target, _)) in data.choices(&p.cursor).into_iter().enumerate() {
+                    bar = bar.child(button(
+                        30 + i,
+                        target.label(lang).into(),
+                        Action::CopyText(target),
+                    ));
+                }
+            }
+            if p.cursor.mode == HistoryPage::Blocks {
+                let labels = data.block_labels(&p.cursor);
+                if labels.is_empty() {
+                    rows = rows.child(lang.text("Текст совпадает", "Identical text"));
+                }
+                for (n, (i, label)) in labels.into_iter().enumerate() {
+                    rows = rows.child(button(200 + n, label, Action::SelectBlock(i)));
+                }
+                return body.child(bar).child(rows);
+            }
+            rows = rows.children(
+                data.window_lines(p.cursor.mode, p.cursor.page)
+                    .into_iter()
+                    .map(|(sign, line, block)| {
+                        div()
+                            .when(p.cursor.highlight(block), |d| {
+                                d.border_l_2().border_color(self.accent())
+                            })
+                            .px_1()
+                            .when(sign > 0, |d| d.bg(rgba(0x429e6328)))
+                            .when(sign < 0, |d| d.bg(rgba(0xd3505028)))
+                            .child(line)
+                    }),
+            );
         } else {
             if s.list_visible() {
-                bar = bar.child(button(19, self.appearance.language.text("Архив…", "Archive…").into(), Action::Archive));
+                bar = bar.child(button(
+                    19,
+                    self.appearance.language.text("Архив…", "Archive…").into(),
+                    Action::Archive,
+                ));
                 bar = bar.child(button(
                     12,
                     format!("Срок в хранилище · {}", self.workspace.retention.label()),
@@ -691,11 +768,7 @@ impl Desk {
                     ));
                 } else {
                     let item = &s.items[i];
-                    let label = if item.draft {
-                        "Черновик"
-                    } else {
-                        "Версия"
-                    };
+                    let label = item.version_label(lang);
                     let mut row = div().flex().items_center().gap_1();
                     if s.items.len() > 1 {
                         let (key, act) = comparison(s.base, i);
@@ -795,15 +868,16 @@ impl Desk {
         )?;
         if name == "desktop_recovery_control" {
             let op = a["operation"].as_str().ok_or(STALE)?;
-            if matches!(op, "applyExpiry" | "recoverExpiry" | "previewExpiry" | "archive")
-                && !a.as_object().is_some_and(|obj| {
-                    obj.keys().all(|k| {
-                        matches!(k.as_str(), "token" | "operation" | "view")
-                            || k == "path" && matches!(op, "applyExpiry" | "recoverExpiry")
-                            || k == "confirmCount" && op == "applyExpiry"
-                    })
+            if matches!(
+                op,
+                "applyExpiry" | "recoverExpiry" | "previewExpiry" | "archive"
+            ) && !a.as_object().is_some_and(|obj| {
+                obj.keys().all(|k| {
+                    matches!(k.as_str(), "token" | "operation" | "view")
+                        || k == "path" && matches!(op, "applyExpiry" | "recoverExpiry")
+                        || k == "confirmCount" && op == "applyExpiry"
                 })
-            {
+            }) {
                 return Err("Unexpected history argument");
             }
             if s.expiry.is_some()
@@ -829,6 +903,9 @@ impl Desk {
                     .ok_or(STALE)
             };
             if op == "scroll" && !s.busy() {
+                if a.get("axis").is_some_and(|axis| axis != "y") {
+                    return Err("Use vertical scrolling for the wrapped history panel");
+                }
                 let scroll = s.scroll();
                 let y = px(number("pixels")? as f32).min(scroll.max_offset().y);
                 scroll.set_offset(point(px(0.), -y));
@@ -863,20 +940,43 @@ impl Desk {
                 Some("inspect") => Action::Inspect(number("index")?, None),
                 Some("compare") => Action::Inspect(number("index")?, Some(number("otherIndex")?)),
                 Some("page") => Action::Page(number("page")?),
+                Some("nextBlock") => Action::Block(true),
+                Some("previousBlock") => Action::Block(false),
+                Some("blocks") => Action::Mode(HistoryPage::Blocks),
+                Some("selectBlock") => {
+                    let data = s
+                        .preview
+                        .as_ref()
+                        .and_then(|p| p.data.as_ref())
+                        .ok_or(STALE)?;
+                    Action::SelectBlock(data.block_arg(a)?)
+                }
                 Some("diff") => Action::Mode(HistoryPage::Diff),
                 Some("text") => Action::Mode(HistoryPage::Left),
                 Some("rightText") => Action::Mode(HistoryPage::Right),
                 Some("back") => Action::Back,
+                Some("copyText") if !s.busy() && a["path"] == s.path => {
+                    let p = s.preview.as_ref().ok_or(STALE)?;
+                    Action::CopyText(
+                        p.data
+                            .as_ref()
+                            .ok_or(STALE)?
+                            .clipboard_target(&p.cursor, a)?,
+                    )
+                }
                 Some("copy") if a["path"] == s.path => Action::Copy,
                 _ => return Err("Unsupported window history action or wrong path"),
             };
             let key = Arc::downgrade(&s.stamp);
             self.window_history_action(h, &key, action, w, cx)?;
+            if op == "copyText" {
+                return Ok(json!({"copied":true}));
+            }
             return Ok(json!({"dispatched":true}));
         }
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
         let limit = a["limit"].as_u64().unwrap_or(25) as usize;
-        let mut out = json!({"panel":"history","token":token,"path":s.path,"companion":companion,
+        let mut out = json!({"panel":"history","token":token,"path":s.path,"revision":s.revision,"companion":companion,
             "pinned":r.pinned_to(s.owner),"interrupted":s.interrupted,"error":s.error,"retention":policy,
             "scrollY":-f32::from(s.scroll().offset().y),"maxScrollY":f32::from(s.scroll().max_offset().y),
             "canOpenArchive":s.list_visible(),"canPreviewExpiry":local && s.can_preview(policy),"canRecoverExpiry":local && s.list_visible() && s.interrupted});
@@ -889,10 +989,11 @@ impl Desk {
             return Ok(out);
         }
         if let Some(p) = &s.preview {
-            let mode = match p.mode {
+            let mode = match p.cursor.mode {
                 HistoryPage::Left => "text",
                 HistoryPage::Right => "rightText",
                 HistoryPage::Diff => "diff",
+                HistoryPage::Blocks => "blocks",
             };
             let phase = if p.saving {
                 "writing"
@@ -909,25 +1010,26 @@ impl Desk {
             out["fromExpiry"] = json!(s.expiry.is_some());
             out["phase"] = json!(phase);
             out["mode"] = json!(mode);
-            out["page"] = json!(p.page);
+            out["page"] = json!(p.cursor.page);
             out["modified"] = json!(entry.local_time());
             out["draft"] = json!(entry.draft);
+            out["interrupted"] = json!(entry.interrupted());
             out["bytes"] = json!(entry.bytes);
             out["other"] =
                 json!(p.right.as_ref().map(|e| {
-                    json!({"modified":e.local_time(),"draft":e.draft,"bytes":e.bytes})
+                    json!({"modified":e.local_time(),"draft":e.draft,"interrupted":e.interrupted(),"bytes":e.bytes})
                 }));
             out["savedPath"] = json!(p.saved);
             if let Some(data) = &p.data {
-                out["pages"] = json!(data.page_count(p.mode));
-                if phase == "preview" && data.copy_source(p.mode).is_some() {
-                    out["copyFrom"] = json!(if p.mode == HistoryPage::Right {
+                out["pages"] = json!(data.page_count(p.cursor.mode));
+                if phase == "preview" && data.copy_source(p.cursor.mode).is_some() {
+                    out["copyFrom"] = json!(if p.cursor.mode == HistoryPage::Right {
                         "right"
                     } else {
                         "left"
                     });
                 }
-                data.describe_page(p.mode, p.page, a, &mut out)?;
+                data.describe_page(&p.cursor, a, &mut out)?;
             }
         } else {
             if offset > s.count() {
@@ -939,7 +1041,7 @@ impl Desk {
                     json!({"index":index,"date":day.date,"firstIndex":day.first,"count":day.count})
                 }else{
                     let item=&s.items[index];
-                    json!({"index":index,"path":item.path,"draft":item.draft,"modified":item.local_time(),"bytes":item.bytes})
+                    json!({"index":index,"path":item.path,"draft":item.draft,"interrupted":item.interrupted(),"modified":item.local_time(),"bytes":item.bytes})
                 }
             });
             let (items, next) = crate::mcp_session::record_page(a, offset, s.count(), rows)?;

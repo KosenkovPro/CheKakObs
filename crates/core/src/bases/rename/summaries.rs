@@ -83,6 +83,10 @@ impl Vault {
         Self::summary_update(path, doc, rules, definition, rev, index)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the document snapshot, target coordinates and edit parameters separate in the Bases API"
+    )]
     pub fn plan_embedded_summary(
         &self,
         path: &str,

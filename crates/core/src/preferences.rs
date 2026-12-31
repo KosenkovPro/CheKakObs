@@ -11,9 +11,14 @@ pub struct Appearance {
     pub system_theme: bool,
     #[serde(skip_serializing_if = "crate::theme_colors::Colors::is_empty")]
     pub theme_colors: crate::theme_colors::Colors,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub css_snippets: Option<crate::theme_colors::snippets::Snippets>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub accent: String,
     pub font: u8,
+    /// Optional note line height as a percentage of the current font size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_height_percent: Option<u16>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub font_wheel: bool,
     pub mono: bool,
@@ -28,23 +33,70 @@ pub struct Appearance {
     pub font_orders: [Vec<String>; 3],
     pub ribbon: bool,
     pub status: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_main_window_title: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interface_zoom_percent: Option<u16>,
 }
 fn empty_font_orders(orders: &[Vec<String>; 3]) -> bool {
     orders.iter().all(Vec::is_empty)
 }
 
 impl Appearance {
+    pub const INTERFACE_ZOOM: std::ops::RangeInclusive<u16> = 80..=150;
+
+    pub fn interface_zoom(&self) -> u16 {
+        self.interface_zoom_percent.unwrap_or(100)
+    }
+
+    pub fn zoom_step(&self, step: i8) -> u16 {
+        let range = Self::INTERFACE_ZOOM;
+        match step {
+            0 => 100,
+            1.. => (self.interface_zoom() + 5).min(*range.end()),
+            _ => self.interface_zoom().saturating_sub(5).max(*range.start()),
+        }
+    }
+
+    pub const LINE_HEIGHT: std::ops::RangeInclusive<u16> = 120..=220;
+
+    pub fn note_line_height(&self) -> Option<f32> {
+        self.line_height_percent
+            .map(|percent| f32::from(percent) / 100.)
+            .or_else(|| self.theme_colors.tasks(self.light).line_height(self.font))
+    }
+
     pub fn valid_font_order(order: &[String]) -> bool {
-        order.len() <= 32 && order.iter().map(String::len).sum::<usize>() <= 4096
-            && order.iter().all(|name| !name.trim().is_empty() && name.len() <= 256
-                && !name.chars().any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')))
+        order.len() <= 32
+            && order.iter().map(String::len).sum::<usize>() <= 4096
+            && order.iter().all(|name| {
+                !name.trim().is_empty()
+                    && name.len() <= 256
+                    && !name.chars().any(|c| {
+                        c.is_control()
+                            || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                    })
+            })
     }
 
     fn validate_fonts(&self) -> Result<()> {
+        if !Self::INTERFACE_ZOOM.contains(&self.interface_zoom()) {
+            return Err("Масштаб интерфейса вне диапазона".into());
+        }
+        if self
+            .line_height_percent
+            .is_some_and(|n| !Self::LINE_HEIGHT.contains(&n))
+        {
+            return Err("Межстрочный интервал вне диапазона".into());
+        }
         if !(10..=32).contains(&self.font) {
             return Err("Размер текста вне диапазона".into());
         }
-        if !self.font_orders.iter().all(|order| Self::valid_font_order(order)) {
+        if !self
+            .font_orders
+            .iter()
+            .all(|order| Self::valid_font_order(order))
+        {
             return Err("Недопустимый список шрифтов".into());
         }
         Ok(())
@@ -99,8 +151,10 @@ impl Default for Appearance {
             light: false,
             system_theme: false,
             theme_colors: Default::default(),
+            css_snippets: None,
             accent: String::new(),
             font: 16,
+            line_height_percent: None,
             font_wheel: false,
             mono: false,
             interface_font: String::new(),
@@ -109,6 +163,8 @@ impl Default for Appearance {
             font_orders: Default::default(),
             ribbon: true,
             status: true,
+            hide_main_window_title: false,
+            interface_zoom_percent: None,
         }
     }
 }
@@ -144,14 +200,24 @@ pub enum DefaultView {
 
 impl DefaultView {
     pub fn key(self) -> &'static str {
-        match self { Self::Inherit => "inherit", Self::Edit => "edit", Self::Read => "read" }
+        match self {
+            Self::Inherit => "inherit",
+            Self::Edit => "edit",
+            Self::Read => "read",
+        }
     }
 
     pub fn reading(self, inherited: bool) -> bool {
-        match self { Self::Inherit => inherited, Self::Edit => false, Self::Read => true }
+        match self {
+            Self::Inherit => inherited,
+            Self::Edit => false,
+            Self::Read => true,
+        }
     }
 
-    fn inherited(&self) -> bool { *self == Self::Inherit }
+    fn inherited(&self) -> bool {
+        *self == Self::Inherit
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -236,6 +302,8 @@ pub struct Workspace {
     pub auto_convert_html: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub smart_lists: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vim_mode: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fold_heading: Option<bool>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -254,6 +322,8 @@ pub struct Workspace {
     pub tree_order: Option<crate::TreeOrder>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub follow_active_file: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_other_files: bool,
     pub header: bool,
     pub bases: bool,
     pub canvas: bool,
@@ -332,6 +402,7 @@ impl Default for Workspace {
             auto_pair_markdown: None,
             auto_convert_html: None,
             smart_lists: None,
+            vim_mode: false,
             fold_heading: None,
             spellcheck: false,
             spelling_languages: Default::default(),
@@ -342,6 +413,7 @@ impl Default for Workspace {
             inline_title: None,
             tree_order: None,
             follow_active_file: false,
+            show_other_files: false,
             header: true,
             bases: true,
             canvas: true,
@@ -527,7 +599,7 @@ impl Workspace {
             (crate::tags::tag_key(key)
                 || key.eq_ignore_ascii_case("aliases")
                 || key.eq_ignore_ascii_case("cssclasses"))
-                .then_some(crate::properties::Format::List)
+            .then_some(crate::properties::Format::List)
         })
     }
 
@@ -626,6 +698,19 @@ impl Vault {
         }
         Ok(())
     }
+    /// Only edit the profile snapshot. Never inspect a removed folder.
+    pub fn forget_recent_vault(&self, shown: &[PathBuf], path: &Path) -> Result<()> {
+        if !shown.iter().any(|entry| entry == path) {
+            return Err("Хранилище не найдено в списке".into());
+        }
+        let next: Vec<_> = shown
+            .iter()
+            .filter(|p| p.as_path() != path)
+            .cloned()
+            .collect();
+        store(&self.recent_dir()?, &shown.to_vec(), &next)
+    }
+
     pub fn clear_recent_vaults(&self, shown: &[PathBuf]) -> Result<()> {
         store(&self.recent_dir()?, &shown.to_vec(), &Vec::new())
     }
@@ -656,23 +741,61 @@ impl Vault {
             .and_then(|p| p.recovery_enabled)
             .unwrap_or(true)
     }
+    pub fn new_base_path(&self, input: &str) -> Result<String> {
+        let path = Self::document_destination(input, None)?;
+        self.available_document_path(path)
+    }
+
+    pub(super) fn available_document_path(&self, path: String) -> Result<String> {
+        let destination = self.entry_destination(&path)?;
+        if self.document_kind_at(&path).is_some() || self.folders.contains(&format!("{path}/")) {
+            return Err("Файл с таким именем уже существует".into());
+        }
+        // Catch files added since indexing, directories, and dangling symlinks.
+        // The atomic no-clobber write remains authoritative after this preview.
+        match std::fs::symlink_metadata(destination) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
+            Err(e) => Err(e.to_string()),
+            Ok(_) => Err("Это имя уже занято".into()),
+        }
+    }
+
     pub fn new_canvas_path(&self, name: &str, folder: &str) -> Result<String> {
+        let path = Self::document_destination(name, Some(folder))?;
+        if !folder.is_empty() && !name.contains(['/', '\\']) {
+            self.check_canvas_folder(folder)?;
+        }
+        self.available_document_path(path)
+    }
+
+    /// Format the picker hint without probing the filesystem during rendering.
+    pub fn document_destination(name: &str, canvas_folder: Option<&str>) -> Result<String> {
         let name = name.trim().replace('\\', "/");
         if name.is_empty() || name.ends_with('/') {
-            return Err("Введите название холста".into());
+            return Err(if canvas_folder.is_some() {
+                "Введите название холста"
+            } else {
+                "Введите название базы"
+            }
+            .into());
         }
+        let Some(folder) = canvas_folder else {
+            return Ok(if name.to_ascii_lowercase().ends_with(".base") {
+                name
+            } else {
+                format!("{name}.base")
+            });
+        };
         let mut path = if name.contains('/') {
             name.strip_prefix("./").unwrap_or(&name).to_owned()
         } else if folder.is_empty() {
             name
         } else {
-            self.check_canvas_folder(folder)?;
             format!("{folder}/{name}")
         };
         if !path.to_ascii_lowercase().ends_with(".canvas") {
             path.push_str(".canvas");
         }
-        self.entry_destination(&path)?;
         Ok(path)
     }
 
@@ -718,6 +841,7 @@ impl Vault {
         }
         if next.pair_selection != old.pair_selection {
             next.pair_selection.folders()?;
+            next.pair_selection.files()?;
         }
         if next.clip_rules != old.clip_rules {
             web::validate_rules(next)?;
@@ -746,6 +870,9 @@ impl Vault {
                 return Err("Проверьте адрес закладки".into());
             }
         }
+        let _policy = (next.pair_selection != old.pair_selection || next.pairing != old.pairing)
+            .then(|| self.pair_lock())
+            .transpose()?;
         store(&self.state_dir("workspace", &self.root)?, old, next)
     }
     pub fn document_path(&self, path: &str) -> Result<PathBuf> {
@@ -819,6 +946,10 @@ pub struct Folding {
 
 impl Default for Folding {
     fn default() -> Self {
-        Self { headings: true, indents: true, tab_size: 4 }
+        Self {
+            headings: true,
+            indents: true,
+            tab_size: 4,
+        }
     }
 }

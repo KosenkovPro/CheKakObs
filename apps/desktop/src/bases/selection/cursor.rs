@@ -2,7 +2,17 @@ use super::*;
 use vault::properties::Format;
 
 #[derive(Clone)]
+struct Repeated {
+    draft: Arc<vault::bases::CellDraft>,
+    span: std::ops::Range<usize>,
+    count: usize,
+}
+
+#[derive(Clone)]
 pub(super) struct Editor {
+    search: Option<(SharedString, Cell, usize)>,
+    repeated: Option<Repeated>,
+    pub(super) replacement_count: Option<usize>,
     pub(super) focus: FocusHandle,
     input: Entity<InputState>,
     owner: embedded::RangeOwner,
@@ -32,6 +42,17 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
+        self.start_cursor_match(at, generation, None, w, cx)
+    }
+
+    pub(in crate::bases) fn start_cursor_match(
+        &mut self,
+        at: Location,
+        generation: &std::sync::Weak<()>,
+        selected: Option<(std::ops::Range<usize>, SharedString, usize)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
         let (view, owner) = self.range_view(at, cx)?;
         let owner = owner.ok_or("Откройте блок")?;
         let (row, column) = view.selection.as_ref().ok_or("Выделите ячейку")?.cursor;
@@ -55,8 +76,33 @@ impl Desk {
         }
         .to_owned();
         let declared = self.workspace.property_type(&key);
-        let (path, revision, value, kind) = if let Some(name) = column_key.strip_prefix("formula.")
-        {
+        let mut repeated = None;
+        let (path, revision, value, kind) = if let Some((span, _, _)) = &selected {
+            let draft = self
+                .v
+                .base_cursor_text(source, doc, row, column, &self.workspace)?;
+            let value = table
+                .rows
+                .get(row)
+                .and_then(|r| r.cells.get(column))
+                .filter(|text| text.get(span.clone()).is_some_and(|s| !s.is_empty()))
+                .ok_or("Совпадение изменилось")?
+                .clone();
+            let target = (
+                draft.note.path.clone(),
+                draft.note.rev.clone(),
+                value,
+                Some(Format::Text),
+            );
+            if let Some(count) = draft.text_repetitions(span.clone()).filter(|n| *n > 1) {
+                repeated = Some(Repeated {
+                    draft: Arc::new(draft),
+                    span: span.clone(),
+                    count,
+                });
+            }
+            target
+        } else if let Some(name) = column_key.strip_prefix("formula.") {
             let expression = doc
                 .base_formulas()?
                 .remove(name)
@@ -76,8 +122,16 @@ impl Desk {
             .panel_mut(at, generation)
             .and_then(|v| v.selection.as_mut())
             .ok_or("Выделение изменилось")?;
-        input.update(cx, |i, cx| i.focus(w, cx));
+        input.update(cx, |i, cx| {
+            i.focus(w, cx);
+            if let Some((span, _, _)) = &selected {
+                i.set_selected_range(span.clone(), cx);
+            }
+        });
         selection.editor = Some(Editor {
+            search: selected.map(|(_, query, n)| (query, (row, column), n)),
+            repeated,
+            replacement_count: None,
             focus,
             input,
             owner,
@@ -96,12 +150,17 @@ impl Desk {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     fn finish_cursor_edit(
         &mut self,
         at: Location,
         generation: &std::sync::Weak<()>,
         id: EntityId,
         review: bool,
+        repeat: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -129,6 +188,25 @@ impl Desk {
                 s.editor = Some(edit);
             } else {
                 s.focus.focus(w, cx);
+                if let (Some(location), Some((query, (row, column), occurrence))) =
+                    (at, edit.search)
+                    && self
+                        .open_inline_search(location, generation, &query, false, w, cx)
+                        .is_ok()
+                    && let Some(field) = self
+                        .panel_mut(at, generation)
+                        .and_then(|v| v.inline_search_id())
+                {
+                    let _ = self.pick_row_result(
+                        field,
+                        row,
+                        Some(column),
+                        Some(occurrence),
+                        false,
+                        w,
+                        cx,
+                    );
+                }
             }
             return;
         }
@@ -197,7 +275,19 @@ impl Desk {
                     "Блок или тип свойства изменился. Скопируйте ввод и обновите таблицу".into(),
                 );
             }
-            let plan = self.plan_paste(at, &text, RangeMode::EditCursor, cx)?;
+            edit.replacement_count = None;
+            let updated;
+            let input = if repeat {
+                let matches = edit.repeated.as_ref().ok_or("Выберите совпадение")?;
+                updated = matches
+                    .draft
+                    .repeated_text_value(matches.span.clone(), &text)?;
+                edit.replacement_count = Some(matches.count);
+                updated.as_str()
+            } else {
+                text.as_ref()
+            };
+            let plan = self.plan_paste(at, input, RangeMode::EditCursor, cx)?;
             if plan.owner.as_ref() != Some(&edit.owner)
                 || plan.patch.selected_notes().next()
                     != Some((edit.path.as_str(), edit.revision.as_str()))
@@ -220,8 +310,7 @@ impl Desk {
             Ok(mut plan) => {
                 edit.error = None;
                 plan.editor = Some(edit);
-                s.focus.focus(w, cx);
-                view.paste = Some(std::rc::Rc::new(plan));
+                view.paste = Some(plan.open(w, cx));
             }
             Err(error) => {
                 edit.error = Some(error);
@@ -366,7 +455,7 @@ impl Desk {
                                     .child(lang.text("К вводу", "Back to editing"))
                                     .on_click(cx.listener(move |desk, _, w, cx| {
                                         cx.stop_propagation();
-                                        desk.finish_cursor_edit(at, &back, id, false, w, cx)
+                                        desk.finish_cursor_edit(at, &back, id, false, false, w, cx)
                                     })),
                             )
                             .when(matches!(edit.evaluation, Some(Ok(_))), |bar| {
@@ -391,7 +480,7 @@ impl Desk {
                             cx.stop_propagation();
                             w.prevent_default();
                             if !e.is_held {
-                                desk.finish_cursor_edit(at, &token, id, false, w, cx)
+                                desk.finish_cursor_edit(at, &token, id, false, false, w, cx)
                             }
                         }
                     })),
@@ -424,7 +513,31 @@ impl Desk {
                     .child(label)
                     .on_click(cx.listener(move |desk, _, w, cx| {
                         cx.stop_propagation();
-                        desk.finish_cursor_edit(at, &generation, id, review, w, cx)
+                        desk.finish_cursor_edit(at, &generation, id, review, false, w, cx)
+                    })),
+            );
+        }
+        if let Some(matches) = &edit.repeated {
+            let label = format!(
+                "{} · {}",
+                lang.text("Проверить все замены", "Preview all replacements"),
+                matches.count
+            );
+            let generation = token.clone();
+            actions = actions.child(
+                div()
+                    .id("cursor-repeat")
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .bg(self.selected())
+                    .child(label)
+                    .on_click(cx.listener(move |desk, _, w, cx| {
+                        cx.stop_propagation();
+                        desk.finish_cursor_edit(at, &generation, id, true, true, w, cx)
                     })),
             );
         }
@@ -450,6 +563,12 @@ impl Desk {
                     ))
                 })
                 .child(Input::new(&edit.input))
+                .when(edit.repeated.is_some(), |d| {
+                    d.child(div().text_xs().child(lang.text(
+                    "Для замены всех точных повторов в ячейке измените только выделенный фрагмент.",
+                    "Edit only the selected text to replace all exact matches in this cell.",
+                )))
+                })
                 .child(actions)
                 .when_some(edit.error.clone(), |d, error| d.child(error))
                 .capture_key_down(cx.listener(move |desk, e: &KeyDownEvent, w, cx| {
@@ -458,7 +577,7 @@ impl Desk {
                         cx.stop_propagation();
                         w.prevent_default();
                         if !e.is_held {
-                            desk.finish_cursor_edit(at, &token, id, key == "enter", w, cx);
+                            desk.finish_cursor_edit(at, &token, id, key == "enter", false, w, cx);
                         }
                     }
                 })),

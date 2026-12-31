@@ -5,8 +5,36 @@ use std::{
     sync::Arc,
 };
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteExcerpt {
+    pub depth: usize,
+    pub path: String,
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_block: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+    /// Insert the excerpt before this document slot in the same row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_slot: Option<usize>,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub truncated: bool,
+}
+
+pub(super) struct CellPosition {
+    pub column: usize,
+    pub before_slot: usize,
+}
+
+pub(super) type Request = (usize, String, String, Option<CellPosition>);
+
 pub struct CardPreview {
     pub line: ReadingLine,
+    pub embedded_note: Option<String>,
+    pub excerpts: Vec<NoteExcerpt>,
+    pub(super) requested: Vec<Request>,
     pub truncated: bool,
     pub blocks: Vec<CardBlock>,
     pub tasks: super::CardTasks,
@@ -14,6 +42,20 @@ pub struct CardPreview {
     pub fold_source: Option<[u8; 32]>,
 }
 impl CardPreview {
+    /// Excerpts are ordered by opening offset, parents before children.
+    pub fn excerpt_at(&self, range: &Range<usize>) -> Option<&NoteExcerpt> {
+        self.excerpts
+            .iter()
+            .rev()
+            .find(|e| e.start_byte <= range.start && range.end <= e.end_byte)
+    }
+
+    pub fn cell_at(&self, range: &Range<usize>) -> Option<&NoteExcerpt> {
+        self.excerpts.iter().rev().find(|e| {
+            e.table_block.is_some() && e.start_byte <= range.start && range.end <= e.end_byte
+        })
+    }
+
     /// Keep original block indices so nested folds and actions remain stable.
     pub fn visible_blocks(&self) -> impl Iterator<Item = (usize, &CardBlock)> {
         let mut hidden = None;
@@ -29,6 +71,10 @@ impl CardPreview {
         })
     }
 
+    pub fn visible_spans(&self) -> impl Iterator<Item = (&Range<usize>, &Inline)> {
+        self.visible_objects(Some)
+    }
+
     fn visible_objects<'a, T: 'a>(
         &'a self,
         select: impl Fn(&'a Inline) -> Option<&'a T> + 'a,
@@ -36,6 +82,9 @@ impl CardPreview {
         let mut blocks = self.visible_blocks().peekable();
         self.spans.iter().filter_map(move |(range, action)| {
             let value = select(action)?;
+            if self.blocks.is_empty() {
+                return Some((range, value));
+            }
             while blocks.next_if(|(_, b)| b.text.end <= range.start).is_some() {}
             blocks
                 .peek()
@@ -51,12 +100,15 @@ impl CardPreview {
         })
     }
 
-    pub fn visible_pictures(&self) -> impl Iterator<Item = &crate::Picture> {
+    pub fn visible_picture_spans(&self) -> impl Iterator<Item = (&Range<usize>, &crate::Picture)> {
         self.visible_objects(|action| match action {
             Inline::Picture(pic) => Some(pic),
             _ => None,
         })
-        .map(|(_, pic)| pic)
+    }
+
+    pub fn visible_pictures(&self) -> impl Iterator<Item = &crate::Picture> {
+        self.visible_picture_spans().map(|(_, pic)| pic)
     }
 }
 impl Deref for CardPreview {
@@ -69,6 +121,9 @@ impl From<ReadingLine> for CardPreview {
     fn from(line: ReadingLine) -> Self {
         Self {
             line,
+            embedded_note: None,
+            excerpts: Vec::new(),
+            requested: Vec::new(),
             truncated: false,
             blocks: vec![],
             note_tasks: Vec::new(),
@@ -77,7 +132,14 @@ impl From<ReadingLine> for CardPreview {
         }
     }
 }
+#[derive(Clone, PartialEq, Eq)]
+pub enum CardObject {
+    Pdf(crate::PdfTarget),
+    Base(crate::bases::Embed),
+}
+
 pub struct CardBlock {
+    pub objects: Vec<CardObject>,
     pub text: Range<usize>,
     pub style: CardStyle,
     pub parent: Option<usize>,
@@ -87,7 +149,7 @@ pub struct CardBlock {
 pub struct CardCode {
     pub info: crate::LiveCode,
     pub folded: bool,
-    pub at_end: bool,
+    pub partial: bool,
 }
 impl CardCode {
     pub fn foldable(&self) -> bool {
@@ -95,6 +157,14 @@ impl CardCode {
     }
 }
 impl CardBlock {
+    pub fn visible_objects(&self) -> &[CardObject] {
+        if matches!(&self.style, CardStyle::Callout(c) if c.fold == Some(true)) {
+            &[]
+        } else {
+            &self.objects
+        }
+    }
+
     pub fn displayed<'a>(&self, text: &'a str) -> &'a str {
         let body = &text[self.text.clone()];
         if matches!(&self.style,CardStyle::Code(c) if c.folded) {
@@ -127,6 +197,7 @@ pub enum CardStyle {
         alternate: bool,
         align: Arc<[crate::ColumnAlignment]>,
         cells: Vec<Range<usize>>,
+        object_columns: Vec<usize>,
     },
 }
 
@@ -149,6 +220,7 @@ fn push_block(
         previous.end = text.end;
     } else {
         blocks.push(CardBlock {
+            objects: Vec::new(),
             text,
             style,
             parent,
@@ -161,12 +233,90 @@ fn push_block(
 // no task revision, transclusion, query execution or file access here.
 #[cfg(test)]
 fn render(from: &str, raw: &str) -> CardPreview {
-    render_with(None, from, raw)
+    render_with(None, from, raw, false)
 }
 
-pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -> CardPreview {
+enum Embedded {
+    Note,
+    Object(CardObject),
+    Label,
+}
+
+/// Resolve mixed embeds without opening any file or starting a decoder.
+/// Keep the original address for the same navigation as an ordinary link.
+fn attachment_label(
+    v: &crate::Vault,
+    from: &str,
+    source: &str,
+    target: &str,
+) -> Option<(String, Embedded)> {
+    use crate::FileTarget;
+    let address = references::address(target);
+    if address.starts_with("//") || references::path_part(target).contains(':') {
+        return None;
+    }
+    let Some(file) = v.file_target(from, target) else {
+        // Keep note embeds as links. Reading another note here would bypass
+        // the board's file and fragment budgets and the file-card watcher.
+        let path = v.resolve(from, target)?;
+        let caption = graph::inline_label(source, target);
+        let title = if caption.trim().is_empty() {
+            path.rsplit('/').next().unwrap_or(&path)
+        } else {
+            caption.trim()
+        };
+        return Some((format!("↳ {title}"), Embedded::Note));
+    };
+    let (path, prefix, embedded) = match file.ok()? {
+        FileTarget::Base(path) => {
+            let name = crate::bases::view_fragment(target).ok()?;
+            let def = crate::bases::Embed::File {
+                from: from.into(),
+                link: target.into(),
+            };
+            (
+                path,
+                name.map_or_else(|| "Bases".into(), |view| format!("Bases · {view}")),
+                Embedded::Object(CardObject::Base(def)),
+            )
+        }
+        FileTarget::Pdf(pdf) => (
+            pdf.path.clone(),
+            format!("PDF · {}", pdf.page),
+            Embedded::Object(CardObject::Pdf(pdf)),
+        ),
+        FileTarget::Audio(path, time) | FileTarget::Video(path, time) => {
+            if let Some((_, part)) = address.split_once('#')
+                && !part.is_empty()
+                && (!part.starts_with("t=") || part.contains(['#', '&']))
+            {
+                return None;
+            }
+            let prefix = if address.contains("#t=") {
+                format!("▶ {}", time.segment_label())
+            } else {
+                "▶".to_owned()
+            };
+            (path, prefix, Embedded::Label)
+        }
+        _ => return None,
+    };
+    let caption = crate::MediaEmbed::new(path, Default::default(), source, target);
+    let name = caption
+        .caption
+        .as_deref()
+        .unwrap_or_else(|| caption.path.rsplit('/').next().unwrap_or(&caption.path));
+    Some((format!("{prefix} · {name}"), embedded))
+}
+
+pub(super) fn render_with(
+    vault: Option<&crate::Vault>,
+    from: &str,
+    raw: &str,
+    truncated: bool,
+) -> CardPreview {
     if !raw.contains([
-        '$', ':', '%', '*', '_', '~', '[', '=', '`', '#', '>', '-', '+', '\n', '\r',
+        '^', '$', ':', '%', '*', '_', '~', '[', '=', '`', '#', '>', '-', '+', '\n', '\r',
     ]) {
         return ReadingLine {
             text: raw.to_owned(),
@@ -183,6 +333,7 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
     let mut blocks = Vec::new();
     let visible = references::scan_code(raw, Some(&mut blocks));
     let tasks = reading::visible_tasks(raw, &visible);
+    let html = references::block_html_comments(&visible, 0);
     let mut quotes = crate::callouts::Quotes::default();
     let mut tags = Vec::new();
     crate::tags::inline_tags(raw, &visible, 0, &mut tags);
@@ -202,7 +353,8 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
     let mut figures = crate::figures(raw).into_iter().peekable();
     let total_rows = raw.lines().count();
     let mut code = blocks.into_iter().peekable();
-    let mut picture_budget = 128usize;
+    let mut embed_budget = 128usize;
+    let mut requested = Vec::new();
     let mut skip = 0;
     let mut first = true;
     for (row, line) in raw.lines().enumerate() {
@@ -218,6 +370,20 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
                     .get(comments.partition_point(|r| r.end <= start))
                     .is_some_and(|r| r.start < end))
         {
+            continue;
+        }
+        // Use the physical source to distinguish real suffixes from masked text.
+        // Never treat a partial last line as a complete marker.
+        let suffix = if table.is_none() && !(truncated && end == raw.len()) {
+            references::block_suffix(&original[start..end], &visible[start..end], start, &html)
+        } else {
+            None
+        };
+        if suffix
+            .as_ref()
+            .is_some_and(|id| line[..id.start].trim().is_empty())
+        {
+            quotes.parse(line, layout.len(), false);
             continue;
         }
         if !first {
@@ -265,7 +431,7 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
                     CardStyle::Code(Box::new(CardCode {
                         info,
                         folded: false,
-                        at_end: block.end >= total_rows,
+                        partial: truncated && block.end >= total_rows,
                     })),
                     quote.parent,
                     0,
@@ -315,8 +481,19 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
         // ATX closers can shorten both ends. Keep token coordinates in the
         // original buffer until we know the exact title slice.
         let offset = body.as_ptr() as usize - raw.as_ptr() as usize;
+        let body = if let Some(id) = suffix
+            && start + id.start >= offset
+            && start + id.end <= offset + body.len()
+        {
+            body[..start + id.start - offset].trim_end()
+        } else {
+            body
+        };
         let end = offset + body.len();
         let mut tokens = Vec::new();
+        let mut cell_embeds = Vec::new();
+        let mut notes = Vec::new();
+        let mut objects = Vec::new();
         while let Some(f) = figures.next_if(|f| f.first == row) {
             if f.last == row
                 && f.range.start >= offset
@@ -337,27 +514,58 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
             if raw[..r.start].ends_with('!') {
                 let span = r.start - 1..r.end;
                 if let Some(v) = vault
-                    && picture_budget > 0
+                    && embed_budget > 0
                     && span.start >= offset
                     && !crate::delimiters::escaped(raw, span.start)
                     && visible.get(span.clone()) == Some(&raw[span.clone()])
-                    && let Some(Ok(pic)) = v.picture_at(
-                        from,
-                        defined
-                            .embed(span.start, &raw[span.clone()])
-                            .as_deref()
-                            .unwrap_or(&raw[span.clone()]),
-                        &span,
-                        table.as_ref(),
-                    )
+                    && table.as_ref().is_none_or(|t| t.contains_span(&span))
                 {
-                    picture_budget -= 1;
-                    let label = pic.path.rsplit('/').next().unwrap_or(&pic.path).to_owned();
-                    tokens.push((
-                        span.start - offset..span.end - offset,
-                        label,
-                        Inline::Picture(pic),
-                    ));
+                    // Unresolved short names can also require a vault-wide lookup.
+                    embed_budget -= 1;
+                    let resolved = defined.embed(span.start, &raw[span.clone()]);
+                    let embed = resolved.as_deref().unwrap_or(&raw[span.clone()]);
+                    let picture = v
+                        .picture_at(from, embed, &span, table.as_ref())
+                        .or_else(|| v.canvas_picture_at(from, embed, &span, table.as_ref()));
+                    let (label, action) = if let Some(Ok(mut pic)) = picture {
+                        // A Canvas tile already opens the file. Only wrapped images
+                        // need a second action for the enclosing link.
+                        if v.is_board(&pic.path) {
+                            pic.link = None;
+                        }
+                        let label = pic.path.rsplit('/').next().unwrap_or(&pic.path).to_owned();
+                        (label, Inline::Picture(pic))
+                    } else {
+                        let target = references::logical(target);
+                        let Some((label, embedded)) =
+                            attachment_label(v, from, &embed[1..], &target)
+                        else {
+                            continue;
+                        };
+                        if !(truncated && end == raw.len()) {
+                            if let Some(row) = &table {
+                                if let Some(col) = row.cells.iter().position(|cell| {
+                                    cell.start <= span.start && span.end <= cell.end
+                                }) {
+                                    cell_embeds.push((col, target.clone(), embedded));
+                                }
+                            } else {
+                                match embedded {
+                                    Embedded::Note => notes.push(target.clone()),
+                                    Embedded::Object(obj) => objects.push((target.clone(), obj)),
+                                    Embedded::Label => {}
+                                }
+                            }
+                        }
+                        (
+                            label,
+                            Inline::Link {
+                                from: from.to_owned(),
+                                target,
+                            },
+                        )
+                    };
+                    tokens.push((span.start - offset..span.end - offset, label, action));
                 }
                 continue;
             }
@@ -367,7 +575,7 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
                 continue;
             }
             if let Some(v) = vault
-                && picture_budget > 0
+                && embed_budget > 0
                 && raw[r.clone()].contains("![")
             {
                 for (span, pic) in v
@@ -380,10 +588,10 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
                         table.as_ref(),
                     )
                     .into_iter()
-                    .take(picture_budget)
+                    .take(embed_budget)
                 {
                     if visible.get(span.clone()) == Some(&raw[span.clone()]) {
-                        picture_budget -= 1;
+                        embed_budget -= 1;
                         tokens.push((
                             span.start - offset..span.end - offset,
                             pic.path.rsplit('/').next().unwrap_or(&pic.path).to_owned(),
@@ -429,6 +637,38 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
                 span.end += offset;
             }
             let out = crate::markdown_rows::render(raw, table, 0, tokens);
+            let mut documents = Vec::new();
+            let mut object_columns = Vec::new();
+            if let Some(row) = &out.table {
+                for (col, name, embedded) in cell_embeds {
+                    let Some(cell) = row.cells.get(col) else {
+                        continue;
+                    };
+                    if !out.spans.iter().any(|(r, action)| {
+                        cell.start <= r.start
+                            && r.end <= cell.end
+                            && matches!(action, Inline::Link { target, .. } if target == &name)
+                    }) {
+                        continue;
+                    }
+                    match embedded {
+                        Embedded::Note => requested.push((
+                            layout.len(),
+                            from.to_owned(),
+                            name,
+                            Some(CellPosition {
+                                column: col,
+                                before_slot: documents.len(),
+                            }),
+                        )),
+                        Embedded::Object(obj) => {
+                            documents.push(obj);
+                            object_columns.push(col);
+                        }
+                        Embedded::Label => {}
+                    }
+                }
+            }
             let shift = |r: Range<usize>| base + r.start..base + r.end;
             result.text.push_str(&out.text);
             result
@@ -443,8 +683,12 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
                     alternate: (t.original.row - t.original.header) % 2 == 1,
                     align: t.original.align,
                     cells: t.cells.into_iter().map(shift).collect(),
+                    object_columns,
                 };
                 push_block(&mut layout, base..result.text.len(), style, quote.parent, 0);
+                if let Some(block) = layout.last_mut() {
+                    block.objects = documents;
+                }
             }
             continue;
         }
@@ -461,6 +705,27 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
             markup.hide_comments(body, &spans);
         }
         let out = markup.render(body, 0, prefix, tokens);
+        notes.retain(|name| {
+            out.spans
+                .iter()
+                .any(|(_, action)| matches!(action, Inline::Link { target, .. } if target == name))
+        });
+        let objects = objects
+            .into_iter()
+            .filter_map(|(name, obj)| {
+                out.spans.iter().any(|(_, action)| {
+                matches!(action, Inline::Link { target, .. } if target == &name)
+            }).then_some(obj)
+            })
+            .collect::<Vec<_>>();
+        let has_notes = !notes.is_empty();
+        let standalone =
+            notes.len() == 1 && out.spans.len() == 1 && out.spans[0].0 == (0..out.text.len());
+        requested.extend(
+            notes
+                .into_iter()
+                .map(|name| (layout.len(), from.to_owned(), name, None)),
+        );
         result.text.push_str(&out.text);
         push_block(
             &mut layout,
@@ -475,10 +740,14 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
             } else {
                 heading.map_or_else(
                     || {
-                        if out
-                            .spans
-                            .iter()
-                            .any(|(_, a)| matches!(a, Inline::Picture(_) | Inline::Formula(_)))
+                        if standalone {
+                            CardStyle::Heading(4)
+                        } else if has_notes
+                            || !objects.is_empty()
+                            || out
+                                .spans
+                                .iter()
+                                .any(|(_, a)| matches!(a, Inline::Picture(_) | Inline::Formula(_)))
                         {
                             CardStyle::Illustrated
                         } else {
@@ -491,6 +760,11 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
             quote.parent,
             marker,
         );
+        if !objects.is_empty()
+            && let Some(block) = layout.last_mut()
+        {
+            block.objects = objects;
+        }
         if (heading.is_some() || quote.header.is_some()) && !out.text.is_empty() {
             result
                 .formats
@@ -531,6 +805,9 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
         tasks: Default::default(),
         fold_source,
         line: result,
+        embedded_note: None,
+        excerpts: Vec::new(),
+        requested,
         truncated: false,
         blocks: layout,
     }
@@ -539,6 +816,105 @@ pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_embeds_keep_destinations_and_display_ranges() {
+        let root = tempfile::tempdir().unwrap();
+        for name in [
+            "Tape.wav",
+            "Film.mp4",
+            "Report.pdf",
+            "Sky.png",
+            "Map.canvas",
+            "Tasks.base",
+            "Log.md",
+        ] {
+            std::fs::write(root.path().join(name), b"").unwrap();
+        }
+        let v = crate::Vault::open(root.path()).unwrap();
+        let line = render_with(
+            Some(&v),
+            "Demo.canvas",
+            concat!(
+                "До ![[Tape.wav#t=1,3|Голос]] и ![Кадр](Film.mp4#t=2) ",
+                "![[Report.pdf#page=4|Лист]] ![[Sky.png]] ![[Map.canvas|120]] ",
+                "![[Tasks.base#Today|Дела]] ![[Log#^entry|День]]"
+            ),
+            false,
+        );
+        let links = line
+            .spans
+            .iter()
+            .filter_map(|(r, a)| match a {
+                Inline::Link { from, target } => {
+                    assert_eq!(from, "Demo.canvas");
+                    Some((&line.text[r.clone()], target.as_str()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            links,
+            [
+                ("▶ 0:01.000 – 0:03.000 · Голос", "Tape.wav#t=1,3|Голос"),
+                ("▶ 0:02.000 → · Кадр", "Film.mp4#t=2"),
+                ("PDF · 4 · Лист", "Report.pdf#page=4|Лист"),
+                ("Bases · Today · Дела", "Tasks.base#Today|Дела"),
+                ("↳ День", "Log#^entry|День"),
+            ]
+        );
+        let objects = line
+            .visible_blocks()
+            .flat_map(|(_, b)| b.visible_objects())
+            .collect::<Vec<_>>();
+        assert_eq!(objects.len(), 2);
+        assert!(matches!(objects[0], CardObject::Pdf(t) if t.page == 4 && t.path == "Report.pdf"));
+        assert!(
+            matches!(objects[1], CardObject::Base(crate::bases::Embed::File { from, link })
+            if from == "Demo.canvas" && link == "Tasks.base#Today|Дела")
+        );
+        let folded = render_with(
+            Some(&v),
+            "Demo.canvas",
+            "> [!note]- Docs\n> ![[Report.pdf#page=4]]\n> ![[Tasks.base]]",
+            false,
+        );
+        assert!(
+            folded
+                .visible_blocks()
+                .all(|(_, b)| b.visible_objects().is_empty())
+        );
+        assert_eq!(
+            folded.blocks.iter().map(|b| b.objects.len()).sum::<usize>(),
+            2
+        );
+        let pictures = line.visible_pictures().collect::<Vec<_>>();
+        assert_eq!(pictures.len(), 2);
+        assert_eq!(pictures[1].path, "Map.canvas");
+        assert!(pictures[1].size.is_some() && pictures[1].link.is_none());
+        let ignored = render_with(
+            Some(&v),
+            "Demo.canvas",
+            concat!(
+                "%% ![[Tape.wav]] %% ![[Tape.wav#t=5,1]] ",
+                "![](https://example.org/Film.mp4) \\![[Report.pdf]]"
+            ),
+            false,
+        );
+        assert!(ignored.spans.is_empty());
+    }
+
+    #[test]
+    fn visible_actions_include_plain_paragraphs_and_skip_closed_bodies() {
+        let plain = render("A.canvas", "Ссылка [[Дом]]");
+        assert_eq!(plain.visible_spans().count(), 1);
+        let card = render("A.canvas", "> [!note]- Дом\n> [[Скрыто]]\n\n[[Видно]]");
+        let labels = card
+            .visible_spans()
+            .map(|(r, _)| &card.text[r.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["Видно"]);
+    }
+
     #[test]
     fn styled_alias_ranges_are_display_bytes() {
         let line = render("A.canvas", "# _Порт_\n🎯 **[[Б|Волна]]**");

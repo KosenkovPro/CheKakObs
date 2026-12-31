@@ -1,4 +1,5 @@
 use super::*;
+use crate::recovery_panel::ArchiveTarget;
 
 // Do not discard an active preview, import or shortcut capture in another window.
 pub(super) fn show_archive(
@@ -7,41 +8,55 @@ pub(super) fn show_archive(
     path: String,
     cx: &mut App,
 ) -> Result<(), &'static str> {
-    handle.update(cx, |_, w, cx| {
-        let view = Root::read(w, cx).view().clone().downcast::<Preferences>()
-            .map_err(|_| "Settings unavailable")?;
-        w.activate_window();
-        view.update(cx, |panel, cx| {
-            if !Arc::ptr_eq(session, &panel.vault_session)
-                || panel.recovery.restoring || panel.recovery.selected.is_some()
-                || panel.recovery.request.is_some() || panel.capture.is_some()
-                || panel.transfer.is_some() || panel.shortcut_import.is_some()
-                || panel.editor_import.is_some() || panel.type_import.is_some()
-                || panel.appearance_import.is_some() || panel.css_review.is_some() || panel.css_pending.is_some()
-                || panel.query.read(cx).is_composing()
-                || panel.fields.iter().any(|field| field.read(cx).is_composing())
-            {
-                return Err("Finish current settings operation first");
-            }
-            panel.select_page(13, w, cx);
-            panel.recovery = Browser::default();
-            let stamp = panel.recovery.generation.clone();
-            panel.fields[14].update(cx, |input, cx| {
-                input.set_value(path, w, cx);
-                input.focus(w, cx);
-            });
-            // The caller still holds Desk mutably during the window update.
-            let target = cx.weak_entity();
-            cx.defer(move |cx| {
-                let _ = target.update(cx, |s, cx| {
-                    if s.page == 13 && Arc::ptr_eq(&stamp, &s.recovery.generation) {
-                        s.browse_recovery(Action::Search, cx);
-                    }
+    handle
+        .update(cx, |_, w, cx| {
+            let view = Root::read(w, cx)
+                .view()
+                .clone()
+                .downcast::<Preferences>()
+                .map_err(|_| "Settings unavailable")?;
+            w.activate_window();
+            view.update(cx, |panel, cx| {
+                if !Arc::ptr_eq(session, &panel.vault_session)
+                    || panel.recovery.restoring
+                    || panel.recovery.selected.is_some()
+                    || panel.recovery.request.is_some()
+                    || panel.capture.is_some()
+                    || panel.transfer.is_some()
+                    || panel.shortcut_import.is_some()
+                    || panel.editor_import.is_some()
+                    || panel.type_import.is_some()
+                    || panel.appearance_import.is_some()
+                    || panel.css_review.is_some()
+                    || panel.css_pending.is_some()
+                    || panel.query.read(cx).is_composing()
+                    || panel
+                        .fields
+                        .iter()
+                        .any(|field| field.read(cx).is_composing())
+                {
+                    return Err("Finish current settings operation first");
+                }
+                panel.select_page(13, w, cx);
+                panel.recovery = Browser::default();
+                let stamp = panel.recovery.generation.clone();
+                panel.fields[14].update(cx, |input, cx| {
+                    input.set_value(path, w, cx);
+                    input.focus(w, cx);
                 });
-            });
-            Ok(())
+                // The caller still holds Desk mutably during the window update.
+                let target = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = target.update(cx, |s, cx| {
+                        if s.page == 13 && Arc::ptr_eq(&stamp, &s.recovery.generation) {
+                            s.browse_recovery(Action::Search, cx);
+                        }
+                    });
+                });
+                Ok(())
+            })
         })
-    }).map_err(|_| "Settings unavailable")?
+        .map_err(|_| "Settings unavailable")?
 }
 
 const LIMIT: usize = 10;
@@ -63,6 +78,7 @@ pub(super) struct Browser {
     request: Option<Arc<()>>,
     message: String,
     saved: Option<String>,
+    destination: Option<Entity<InputState>>,
     pub(super) restoring: bool,
 }
 #[derive(Clone)]
@@ -72,6 +88,10 @@ enum Action {
     Versions(String),
     Preview(usize),
     Restore,
+    RestoreAttachment,
+    ChoosePath,
+    Automatic,
+    RestoreAs(String),
     Copy,
     Back,
     Cancel,
@@ -83,7 +103,50 @@ enum Response {
     Preview(usize, vault::RecoveryPreview),
 }
 
+impl Browser {
+    pub(super) fn composing(&self, cx: &App) -> bool {
+        self.destination
+            .as_ref()
+            .is_some_and(|field| field.read(cx).is_composing())
+    }
+}
+
 impl Preferences {
+    pub(super) fn recovery_destination_key(
+        &mut self,
+        event: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let b = &self.recovery;
+        let Some(field) = b
+            .destination
+            .as_ref()
+            .filter(|f| f.read(cx).focus_handle(cx).is_focused(w))
+        else {
+            return false;
+        };
+        // Leave composition keys to the native input method.
+        if b.composing(cx) {
+            return true;
+        }
+        let k = &event.keystroke;
+        let m = k.modifiers;
+        let action = match k.key.as_str() {
+            "escape" if !m.modified() => Action::Automatic,
+            "enter" if m.control && !m.alt && !m.shift && !m.platform && !m.function => {
+                Action::RestoreAs(field.read(cx).value().to_string())
+            }
+            _ => return false,
+        };
+        cx.stop_propagation();
+        w.prevent_default();
+        if !event.is_held {
+            self.browse_recovery(action, cx);
+        }
+        true
+    }
+
     pub(super) fn filter_recovery(&mut self, cx: &mut Context<Self>) {
         let b = &mut self.recovery;
         let Some(catalog) = b.catalog.clone() else {
@@ -144,6 +207,9 @@ impl Preferences {
         if b.restoring || !Arc::ptr_eq(&self.vault_session, &desk.read(cx).vault_session) {
             return;
         }
+        if b.composing(cx) {
+            return;
+        }
         b.generation = Arc::new(());
         let catalog = if matches!(&action, Action::Versions(_)) {
             b.catalog.clone()
@@ -160,7 +226,10 @@ impl Preferences {
                 if path.is_empty() {
                     b.message = self
                         .language
-                        .text("Укажите путь заметки", "Enter a note path")
+                        .text(
+                            "Укажите путь к заметке или вложению",
+                            "Enter a note or attachment path",
+                        )
                         .into();
                     return;
                 }
@@ -181,7 +250,13 @@ impl Preferences {
                 }
                 return;
             }
+            Action::ChoosePath => return,
+            Action::Automatic => {
+                b.destination = None;
+                return;
+            }
             Action::Back => {
+                b.destination = None;
                 if b.preview.take().is_none() {
                     b.selected = None;
                     b.versions.clear();
@@ -197,19 +272,37 @@ impl Preferences {
                 }
                 return;
             }
-            Action::Restore => {
+            Action::Restore | Action::RestoreAttachment | Action::RestoreAs(_) => {
                 let Some((_, preview)) = &b.preview else {
                     return;
                 };
                 if b.saved.is_some() {
                     return;
                 }
+                let target = match action {
+                    Action::RestoreAs(path)
+                        if b.destination.as_ref().is_some_and(|field| {
+                            field.read(cx).value().as_ref() == path.as_str()
+                        }) =>
+                    {
+                        if let Err(message) = desk.read(cx).v.validate_preview_copy(preview, &path)
+                        {
+                            b.message = message;
+                            return;
+                        }
+                        ArchiveTarget::Exact(path)
+                    }
+                    Action::RestoreAttachment
+                        if b.destination.is_none() && preview.can_restore_attachment() =>
+                    {
+                        ArchiveTarget::OriginalAttachment
+                    }
+                    Action::Restore if b.destination.is_none() => ArchiveTarget::Numbered,
+                    _ => return,
+                };
                 let preview = preview.clone();
                 let job = desk.update(cx, |d, cx| {
-                    d.start_recovery(
-                        move |v| v.recover_preview_copy(&preview).map(|name| (name, None)),
-                        cx,
-                    )
+                    d.start_recovery(move |v| target.restore(v, &preview), cx)
                 });
                 let job = match job {
                     Ok(job) => job,
@@ -291,6 +384,7 @@ impl Preferences {
                         b.version_page = 0;
                     }
                     Ok(Response::Preview(i, p)) => {
+                        b.destination = None;
                         b.preview = Some((i, Arc::new(p)));
                         b.text_page = 0;
                         b.saved = None;
@@ -324,9 +418,46 @@ impl Preferences {
             .bg(rgba(0x88888818))
             .hover(|d| d.bg(rgba(0x88888838)))
             .child(text)
-            .on_click(cx.listener(move |s, _, _, cx| {
-                if Arc::ptr_eq(&generation, &s.recovery.generation) {
-                    s.browse_recovery(action.clone(), cx)
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if !Arc::ptr_eq(&generation, &s.recovery.generation) {
+                    return;
+                }
+                if matches!(action, Action::ChoosePath) {
+                    let b = &mut s.recovery;
+                    if b.preview.is_none()
+                        || b.saved.is_some()
+                        || b.restoring
+                        || b.destination.is_some()
+                    {
+                        return;
+                    }
+                    let field = cx.new(|cx| {
+                        InputState::new(w, cx)
+                            .placeholder(s.language.text("Папка/Имя.ext", "Folder/Name.ext"))
+                            .validate(|value, _| {
+                                value.len() <= 4096 && !value.chars().any(char::is_control)
+                            })
+                    });
+                    cx.subscribe(
+                        &field,
+                        |s, field, event: &gpui_component::input::InputEvent, cx| {
+                            if matches!(event, gpui_component::input::InputEvent::Change)
+                                && s.recovery.destination.as_ref() == Some(&field)
+                            {
+                                s.recovery.generation = Arc::new(());
+                                s.recovery.message.clear();
+                                cx.notify();
+                            }
+                        },
+                    )
+                    .detach();
+                    b.generation = Arc::new(());
+                    b.message.clear();
+                    field.update(cx, |input, cx| input.focus(w, cx));
+                    b.destination = Some(field);
+                    cx.notify();
+                } else {
+                    s.browse_recovery(action.clone(), cx);
                 }
             }))
     }
@@ -349,15 +480,15 @@ impl Preferences {
         let mut area=div().flex().flex_col().gap_2().py_3().min_w_0()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(l.text("Просмотр сохранённых версий", "Saved versions")))
             .child(div().text_xs().text_color(muted).child(if desk.workspace.recovery_enabled{
-                l.text("Доступны снимки заметок, черновики, корзина и предыдущие версии заменённых при синхронизации вложений.", "Browse snapshots, drafts, trash and older copies of attachments replaced during sync.")
-            }else{l.text("Новые снимки заметок отключены. Архив вложений синхронизации, старые версии, черновики и корзина доступны.", "Snapshots are off. Previous versions, drafts, trash and synced attachment backups remain available.")}));
+                l.text("Доступны снимки заметок, черновики, корзина и архив удалённых и заменённых при синхронизации вложений.", "Browse snapshots, drafts, trash and attachments removed from the explorer or replaced during sync.")
+            }else{l.text("Новые снимки заметок отключены. Архив вложений, старые версии, черновики и корзина доступны.", "Snapshots are off. Previous versions, drafts, trash and archived attachments remain available.")}));
         if !b.message.is_empty() {
             area = area.child(div().text_color(desk.accent()).child(b.message.clone()))
         }
         if b.restoring {
             return area.child(l.text(
-                "Проверяем и сохраняем копию…",
-                "Verifying and saving a copy…",
+                "Проверяем и сохраняем файл…",
+                "Verifying and saving the file…",
             ));
         }
         if b.request.is_some() {
@@ -439,7 +570,50 @@ impl Preferences {
                 if let Some(saved) = &b.saved {
                     return area.child(format!(
                         "{} · {saved}",
-                        l.text("Создана копия", "Copy saved")
+                        l.text("Файл сохранён", "File saved")
+                    ));
+                }
+                if let Some(field) = &b.destination {
+                    let path = field.read(cx).value().to_string();
+                    area = area
+                        .child(l.text(
+                            "Укажите существующую папку и свободное имя с тем же расширением. Архив сохранится.",
+                            "Use an existing folder and an unused name with the original extension. The archive is kept.",
+                        ))
+                        .child(Input::new(field))
+                        .child(div().text_xs().text_color(muted).child(l.text(
+                            "Ctrl+Enter — сохранить копию · Esc — отменить выбор пути",
+                            "Ctrl+Enter to save a copy · Esc to cancel path selection",
+                        )))
+                        .child(self.recovery_button(12, l.text("← К вариантам восстановления", "← Restore options"), Action::Automatic, cx));
+                    if path.is_empty() || field.read(cx).is_composing() {
+                        return area;
+                    }
+                    if let Err(message) = desk.v.validate_preview_copy(p, &path) {
+                        return area.child(div().text_sm().child(message));
+                    }
+                    return area.child(self.recovery_button(
+                        11,
+                        format!("{} · {path}", l.text("Сохранить копию", "Save copy")),
+                        Action::RestoreAs(path),
+                        cx,
+                    ));
+                }
+                area = area.child(self.recovery_button(
+                    10,
+                    l.text("Сохранить копию как…", "Save copy as…"),
+                    Action::ChoosePath,
+                    cx,
+                ));
+                if p.can_restore_attachment() {
+                    area = area.child(self.recovery_button(
+                        9,
+                        l.text(
+                            "Вернуть вложение по исходному пути",
+                            "Restore attachment to original path",
+                        ),
+                        Action::RestoreAttachment,
+                        cx,
                     ));
                 }
                 return area

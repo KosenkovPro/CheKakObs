@@ -24,13 +24,56 @@ impl WindowBlocks {
     }
 
     pub(crate) fn linked_live_in(&self, t: &Tab, cx: &App) -> bool {
-        self.active && !t.opening
+        self.active
+            && !t.opening
             && matches!(&self.page,Page::Live(text) if !t.e.read(cx).is_composing()
                 && ropes_are_instances(text,t.e.read(cx).text()) && self.blocks.owner==t.n.path)
     }
 }
 
 impl Desk {
+    // The writer's Live Preview switch also controls its linked editors.
+    // Regular split panes have their own override and are guarded separately.
+    pub(crate) fn pending_live_base(&self, source: EntityId) -> bool {
+        let linked = |pane| self.pane_link(pane).is_some_and(|l| l.source == source);
+        if self.embeds.bases.unfinished_input()
+            && (linked(PaneTarget::Active)
+                || (!self.preview()
+                    && !self.special_view()
+                    && self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|t| t.e.entity_id() == source)))
+        {
+            return true;
+        }
+        if self
+            .split
+            .as_ref()
+            .is_some_and(|p| p.embeds.bases.unfinished_input() && linked(PaneTarget::Secondary))
+            || self.grid.branches.iter().any(|(_, p)| {
+                p.embeds.bases.unfinished_input()
+                    && linked(PaneTarget::Branch(p.mirror.entity_id()))
+            })
+        {
+            return true;
+        }
+        self.window_blocks.iter().any(|(id, v)| {
+            matches!(v.page, Page::Live(_))
+                && v.blocks.unfinished_input()
+                && (*id == source
+                    || self
+                        .window_rows
+                        .get(&v.window.window_id())
+                        .is_some_and(|row| {
+                            row.links.values().any(|l| {
+                                l.source == source
+                                    && l.editor().is_some_and(|e| e.entity_id() == *id)
+                            })
+                        }))
+        })
+    }
+
     // The active tab owns the evaluation queue. Hidden tabs retain completed
     // views, and parsing a newer buffer suspends interaction with old rows.
     pub(crate) fn window_block_panels(
@@ -44,17 +87,28 @@ impl Desk {
     ) -> BTreeMap<usize, Div> {
         let modules = (self.workspace.bases, self.workspace.search_enabled);
         let enabled = modules.0 || modules.1;
-        let allow_live = self.workspace.live && enabled;
-        let mirror = self.window_blanks.get(&window.window_id())
+        let allow_live = enabled;
+        let mirror = self
+            .window_blanks
+            .get(&window.window_id())
             .and_then(|b| b.iter().position(|v| *v))
             .and_then(|i| self.linked_tab(window, i))
-            .filter(|_| allow_live && current.is_none() && live.is_none()
-                && !self.window_slides.contains_key(&window.window_id()))
+            .filter(|link| {
+                allow_live
+                    && self.live_for(link.source)
+                    && current.is_none()
+                    && live.is_none()
+                    && !self.window_slides.contains_key(&window.window_id())
+            })
             .and_then(|link| {
                 let id = link.editor()?.entity_id();
                 let t = self.link_source(link.source)?;
-                let (text, true) = t.window_block_snapshot(modules, cx)? else {return None};
-                if link.inline_preview(cx) != Some(true) || self.linked_input(&link, cx).is_err() {return None;}
+                let (text, true) = t.window_block_snapshot(modules, cx)? else {
+                    return None;
+                };
+                if link.inline_preview(cx) != Some(true) || self.linked_input(&link, cx).is_err() {
+                    return None;
+                }
                 Some((id, link.source, Page::Live(text)))
             });
         let mut empty = None;
@@ -62,7 +116,7 @@ impl Desk {
             .filter(|_| enabled)
             .map(|(id, _, sources)| (id, Page::Reader(Arc::downgrade(sources))))
             .or_else(|| {
-                let id = live.filter(|_| allow_live)?;
+                let id = live.filter(|id| allow_live && self.live_for(*id))?;
                 let t = self.window_tab(window).filter(|t| t.e.entity_id() == id)?;
                 let (text, has_blocks) = t.window_block_snapshot(modules, cx)?;
                 if !has_blocks {
@@ -70,21 +124,34 @@ impl Desk {
                     return None;
                 }
                 Some((id, Page::Live(text)))
-            }).or_else(|| mirror.as_ref().map(|(id, _, page)| (*id, page.clone())));
+            })
+            .or_else(|| mirror.as_ref().map(|(id, _, page)| (*id, page.clone())));
         let mut changed = false;
         self.window_blocks.retain(|id, v| {
             if v.window != window {
                 return true;
             }
-            if v.modules != modules
+            // Toggling Search must not destroy an unrelated Base editor. Keep
+            // the old block state for retain() when rebuilding the query list.
+            if v.modules.0 != modules.0
                 || !enabled
                 || empty == Some(*id)
                 || (!allow_live && matches!(v.page, Page::Live(_)))
-                || (!mirror.as_ref().is_some_and(|(m, _, _)| m == id)
+                // A background linked tab still owns its inline form. Only the
+                // selected mirror is in 'mirror', so look up the whole strip.
+                || (!self.window_rows.get(&window.window_id()).is_some_and(|row| {
+                        row.links.values().any(|l| l.editor().is_some_and(|e| e.entity_id() == *id))
+                    })
                     && !self.tabs.iter().any(|t| t.e.entity_id() == *id && t.popout == Some(window)))
             {
                 changed = true;
                 return false;
+            }
+            if v.modules.1 && !modules.1 {
+                v.queries.stop();
+                v.queries = Default::default();
+                v.modules.1 = false;
+                changed = true;
             }
             // While the parser is busy, keep the selected editor's worker.
             // live_in rejects stale layouts until the new snapshot arrives.
@@ -110,12 +177,16 @@ impl Desk {
         let Some((id, page)) = selected else {
             return BTreeMap::new();
         };
-        let Some(t) = mirror.as_ref().and_then(|(_, source, _)| self.link_source(*source))
-            .or_else(|| self.window_tab(window).filter(|t| t.e.entity_id() == id)) else {
+        let Some(t) = mirror
+            .as_ref()
+            .and_then(|(_, source, _)| self.link_source(*source))
+            .or_else(|| self.window_tab(window).filter(|t| t.e.entity_id() == id))
+        else {
             return BTreeMap::new();
         };
         if !self.window_blocks.get(&id).is_some_and(|v| {
             v.page.same(&page)
+                && v.modules == modules
                 && v.window == window
                 && (!modules.0 || v.blocks.belongs_to(&t.n.path, &self.window_epoch))
         }) {
@@ -190,10 +261,14 @@ impl Desk {
         if let Some((tab, _)) = self.linked_block_host(Host::Window(id), cx) {
             if !v.blocks.belongs_to(&tab.n.path, &self.window_epoch)
                 || !matches!(&v.page, Page::Live(text) if ropes_are_instances(text, tab.e.read(cx).text()))
-            { return None; }
+            {
+                return None;
+            }
         } else {
             let tab = self.window_tab(v.window)?;
-            if tab.e.entity_id() != id || !v.live_in(tab, cx) { return None; }
+            if tab.e.entity_id() != id || !v.live_in(tab, cx) {
+                return None;
+            }
         }
         Some(self.inline_panel(&v.blocks, Host::Window(id), row, cx))
     }
@@ -235,6 +310,11 @@ impl Desk {
                 let _ = desk.update(cx, |s, cx| {
                     if !match action {
                         WindowAction::Base(_) | WindowAction::Computed(_) => s.workspace.bases,
+                        WindowAction::BasePlace(..) | WindowAction::BaseWeb { .. } => {
+                            s.workspace.bases
+                                && vault.ptr_eq(&Arc::downgrade(&s.v))
+                                && main_group.ptr_eq(&Arc::downgrade(&s.main_links[0].group))
+                        }
                         WindowAction::QueryBookmark(_, ref version)
                         | WindowAction::QueryPanel(_, ref version)
                         | WindowAction::Search(_, _, _, ref version) => {
@@ -253,26 +333,47 @@ impl Desk {
                                 && v.window == window
                                 && v.page.same(&page)
                                 && match &v.page {
-                                    Page::Reader(sources) => sources.strong_count() > 0
-                                        && s.window_tab(window).is_some_and(|t| t.e.entity_id() == id),
+                                    Page::Reader(sources) => {
+                                        sources.strong_count() > 0
+                                            && s.window_tab(window)
+                                                .is_some_and(|t| t.e.entity_id() == id)
+                                    }
                                     Page::Live(text) => {
-                                        s.workspace.live && (s.window_tab(window)
-                                            .is_some_and(|t| t.e.entity_id() == id && v.live_in(t, cx))
-                                            || s.linked_block_host(Host::Window(id), cx)
-                                                .is_some_and(|(t, _)| ropes_are_instances(text, t.e.read(cx).text())))
+                                        s.live_for(id)
+                                            && (s.window_tab(window).is_some_and(|t| {
+                                                t.e.entity_id() == id && v.live_in(t, cx)
+                                            }) || s
+                                                .linked_block_host(Host::Window(id), cx)
+                                                .is_some_and(|(t, _)| {
+                                                    ropes_are_instances(text, t.e.read(cx).text())
+                                                }))
                                     }
                                 }
                         })
                     {
                         return;
                     }
+                    if let WindowAction::BaseWeb { agent, opening } = action {
+                        s.launch_base_web(&path, agent, opening, main, cx);
+                        return;
+                    }
+                    if let WindowAction::BasePlace(fragment, opening) = action {
+                        if s.place_base_target(None, path, fragment, opening, main, cx) {
+                            main.activate_window();
+                        }
+                        return;
+                    }
                     if let WindowAction::QueryBookmark(term, _) = action {
                         if s.workspace.bookmarks_enabled && !s.mcp_dialog_open() {
                             main.activate_window();
-                            s.action(Cmd::ToggleMark(vault::Bookmark::Search {
-                                term,
-                                case_sensitive: false,
-                            }), main, cx);
+                            s.action(
+                                Cmd::ToggleMark(vault::Bookmark::Search {
+                                    term,
+                                    case_sensitive: false,
+                                }),
+                                main,
+                                cx,
+                            );
                             cx.notify();
                         }
                         return;
@@ -280,7 +381,10 @@ impl Desk {
                     if let WindowAction::QueryPanel(term, _) = action {
                         main.activate_window();
                         s.visit_mark(
-                            vault::Bookmark::Search { term, case_sensitive: false },
+                            vault::Bookmark::Search {
+                                term,
+                                case_sensitive: false,
+                            },
                             main,
                             cx,
                         );
@@ -290,13 +394,15 @@ impl Desk {
                     if let WindowAction::Search(_, hit, opening, _) = &action
                         && (checked.is_some() || s.v.contains_note(&path))
                     {
-                        if let crate::search_panel::SearchOpen::Split { down } = opening {
+                        if let crate::search_panel::SearchOpen::Place(place) = opening {
                             if !main_group.ptr_eq(&Arc::downgrade(&s.main_links[0].group))
-                                || s.mcp_dialog_open() || (hit.is_some() && checked.is_none())
+                                || s.mcp_dialog_open()
+                                || (hit.is_some() && checked.is_none())
                             {
                                 return;
                             }
-                            match s.split_search_result(&path, *down, checked, main, cx) {
+                            match s.place_search_result(&path, *place, checked, main, cx) {
+                                Ok(()) if *opening == crate::search_panel::SearchOpen::WINDOW => (),
                                 Ok(()) => main.activate_window(),
                                 Err(message) => s.status = message,
                             }
@@ -319,8 +425,31 @@ impl Desk {
                         cx.notify();
                         return;
                     }
+                    if let WindowAction::Search(_, hit, opening, version) = &action
+                        && matches!(opening, crate::search_panel::SearchOpen::Place(_))
+                    {
+                        if main_group.ptr_eq(&Arc::downgrade(&s.main_links[0].group)) {
+                            s.place_file_result(
+                                &path,
+                                hit.as_ref(),
+                                *opening,
+                                crate::search_navigation::ResultOrigin::Search(
+                                    None,
+                                    version.clone(),
+                                ),
+                                main,
+                                cx,
+                            );
+                        }
+                        return;
+                    }
                     if let WindowAction::Search(_, _, opening, _) = &action
-                        && s.search_viewer(&path, *opening != crate::search_panel::SearchOpen::Current, main, cx)
+                        && s.search_viewer(
+                            &path,
+                            *opening != crate::search_panel::SearchOpen::Current,
+                            main,
+                            cx,
+                        )
                     {
                         return;
                     }
@@ -330,9 +459,8 @@ impl Desk {
                         s.resolve_canvas_hit(
                             path,
                             hit,
-                            None,
-                            true,
-                            Some(version.clone()),
+                            crate::search_navigation::ResultOrigin::Search(None, version.clone()),
+                            crate::search_panel::SearchOpen::Current,
                             main,
                             cx,
                         );

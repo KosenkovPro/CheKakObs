@@ -146,6 +146,8 @@ impl Desk {
         let hover = self.selected();
         let mut header = div().flex().flex_wrap().gap_1().items_center();
         let token = source.token.clone();
+        let position = (index.link_start, index.limit, index.expanded);
+        let filter = index.input.read(cx).value();
         let (rows, count) = self.render_footnotes(
             &index.notes,
             &index.link_cursor,
@@ -154,21 +156,48 @@ impl Desk {
             index.limit,
             index.expanded,
             query,
-            move |d, action, _, cx| match action {
-                Action::Duplicate(row, range) => {
-                    d.rail_position(h, token.clone(), row, range, true, cx)
+            move |d, action, _, cx| {
+                if d.mcp_dialog_open()
+                    || d.jump_busy(cx)
+                    || cx.has_active_drag()
+                    || d.rail_source(h, &token, cx).is_none()
+                {
+                    return;
                 }
-                Action::Jump(row, range, edit) => {
-                    d.note_position(h, token.clone(), row, range, edit, cx)
+                let Some(rail) = d.window_mentions.get(&h.window_id()) else {
+                    return;
+                };
+                let idx = &rail.index[RightTab::Footnotes];
+                if idx.input.read(cx).value() != filter
+                    || (idx.link_start, idx.limit, idx.expanded) != position
+                {
+                    return;
                 }
-                Action::Page(i, to) => d.index_action(h, &token, cx, |x| {
-                    x.link_cursor.select(None);
-                    x.expanded = Some((i, to))
-                }),
+                match action {
+                    Action::Copy(range) => {
+                        let Some(source) = idx.source.as_ref() else {
+                            return;
+                        };
+                        let text = source.text.clone();
+                        let _ = d.copy_footnote_range(&text, range, cx);
+                    }
+                    Action::Duplicate(row, range) => {
+                        d.rail_position(h, token.clone(), row, range, true, cx)
+                    }
+                    Action::Jump(row, range, edit) => {
+                        d.note_position(h, token.clone(), row, range, edit, cx)
+                    }
+                    Action::Page(i, to) => d.index_action(h, &token, cx, |x| {
+                        x.link_cursor.select(None);
+                        x.expanded = Some((i, to))
+                    }),
+                }
             },
             cx,
         );
-        header = header.child(format!("Сноски · {count}"));
+        let lang = self.appearance.language;
+        header = header.child(format!("{} · {count}", lang.text("Сноски", "Footnotes")));
+        header = self.footnote_filters(header, &index.notes, &index.input, cx);
         if editing
             && Target::current(self, h) == Some(Target::Editor(source.id))
             && self
@@ -176,8 +205,12 @@ impl Desk {
                 .is_some_and(|t| t.conflict.is_none() && t.e.read(cx).is_editable())
         {
             for (key, label, inline) in [
-                ("new-footnote", "+ Сноска", false),
-                ("new-inline-note", "+ Встроенная", true),
+                ("new-footnote", lang.text("+ Сноска", "+ Footnote"), false),
+                (
+                    "new-inline-note",
+                    lang.text("+ Встроенная", "+ Inline"),
+                    true,
+                ),
             ] {
                 let token = source.token.clone();
                 header = header.child(

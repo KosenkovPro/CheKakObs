@@ -13,6 +13,8 @@ enum Kind {
     Toggle(Setting),
     Options(Vec<(&'static str, Setting)>),
     Font(u8),
+    InterfaceZoom,
+    LineHeight,
     Family(crate::fonts::Family),
     Width,
     CursorMargin,
@@ -22,16 +24,55 @@ enum Kind {
 impl Entry {
     fn describe(&self, appearance: &vault::Appearance) -> Value {
         let mut data = json!({"key":self.key,"value":self.value});
+        if self.key == "inlineTitle" {
+            data["style"] = json!(
+                appearance
+                    .theme_colors
+                    .tasks(appearance.light)
+                    .inline_title(appearance.font)
+            );
+        }
         match &self.kind {
             Kind::Toggle(_) => data["choices"] = json!(["true", "false"]),
             Kind::Options(values) => {
-                if self.key=="accent" {data["custom"]=json!("#RRGGBB");}
+                if self.key == "accent" {
+                    data["custom"] = json!("#RRGGBB");
+                }
                 data["choices"] = json!(values.iter().map(|(key, _)| key).collect::<Vec<_>>())
             }
             Kind::Family(f) => {
-                data["fontOrder"]=json!(f.order(appearance));
-                data["reset"]=json!("default");
-                data["installed"]=json!(self.value=="default" || crate::fonts::resolve(&self.value).is_some());
+                data["fontOrder"] = json!(f.order(appearance));
+                data["reset"] = json!("default");
+                data["installed"] =
+                    json!(self.value == "default" || crate::fonts::resolve(&self.value).is_some());
+            }
+            Kind::InterfaceZoom => {
+                let bounds = vault::Appearance::INTERFACE_ZOOM;
+                data["minimum"] = json!(bounds.start());
+                data["maximum"] = json!(bounds.end());
+                data["reset"] = json!("100");
+                data["unit"] = json!("percent");
+            }
+            Kind::LineHeight => {
+                let bounds = vault::Appearance::LINE_HEIGHT;
+                data["minimum"] = json!(bounds.start());
+                data["maximum"] = json!(bounds.end());
+                data["reset"] = json!("auto");
+                data["unit"] = json!("percent");
+                let theme = appearance.theme_colors.tasks(appearance.light);
+                data["themeValue"] = json!(theme.css(vault::theme_colors::LINE_HEIGHT));
+                data["effectivePercent"] = json!(
+                    appearance
+                        .note_line_height()
+                        .map(|n| (n * 10000.).round() / 100.)
+                );
+                data["source"] = json!(if appearance.line_height_percent.is_some() {
+                    "manual"
+                } else if appearance.note_line_height().is_some() {
+                    "theme"
+                } else {
+                    "default"
+                });
             }
             Kind::Font(_) => {
                 data["minimum"] = json!(10);
@@ -62,15 +103,28 @@ impl Entry {
         let number = || value.parse::<u16>().ok().filter(|n| n.to_string() == value);
         match self.kind {
             Kind::Toggle(action) => matches!(value, "true" | "false").then_some(action),
-            Kind::Options(_) if self.key=="accent" && accent::hex(value).is_some()=>Some(Setting::CustomAccent(value.to_owned())),
+            Kind::Options(_) if self.key == "accent" && accent::hex(value).is_some() => {
+                Some(Setting::CustomAccent(value.to_owned()))
+            }
             Kind::Options(values) => values
                 .into_iter()
                 .find(|(key, _)| *key == value)
                 .map(|(_, setting)| setting),
-            Kind::Family(f)=> {
-                let name=if value=="default"{""}else{crate::fonts::resolve(value)?};
-                Some(Setting::Family(f,name.to_owned()))
+            Kind::Family(f) => {
+                let name = if value == "default" {
+                    ""
+                } else {
+                    crate::fonts::resolve(value)?
+                };
+                Some(Setting::Family(f, name.to_owned()))
             }
+            Kind::InterfaceZoom => number()
+                .filter(|n| vault::Appearance::INTERFACE_ZOOM.contains(n))
+                .map(Setting::InterfaceZoom),
+            Kind::LineHeight if value == "auto" => Some(Setting::LineHeight(None)),
+            Kind::LineHeight => number()
+                .filter(|n| vault::Appearance::LINE_HEIGHT.contains(n))
+                .map(|n| Setting::LineHeight(Some(n))),
             Kind::Font(current) => number()
                 .filter(|n| (10..=32).contains(n))
                 .map(|n| Setting::Font(n as i8 - current as i8)),
@@ -96,6 +150,7 @@ impl Entry {
 
 fn entries(d: &Desk) -> Vec<Entry> {
     use Setting::*;
+    use vault::pair::MediaKind;
     let a = &d.appearance;
     let p = &d.workspace;
     let mut list = Vec::new();
@@ -103,8 +158,13 @@ fn entries(d: &Desk) -> Vec<Entry> {
         ("light", a.light, Theme),
         ("monospace", a.mono, Mono),
         ("fontWheel", a.font_wheel, FontWheel),
-        ("ribbon", a.ribbon, Ribbon),
+        ("ribbon", d.ribbon_shown(), Ribbon),
         ("statusBar", a.status, Status),
+        (
+            "mainWindowTitle",
+            !a.hide_main_window_title,
+            MainWindowTitle,
+        ),
         ("livePreview", p.live, Live),
         ("lineNumbers", p.numbers, Numbers),
         ("indentGuides", p.show_indent_guides(), IndentGuides),
@@ -118,6 +178,7 @@ fn entries(d: &Desk) -> Vec<Entry> {
         ("spellcheck", p.spellcheck, Spellcheck),
         ("foldHeading", p.folding().headings, FoldHeading),
         ("foldIndent", p.folding().indents, FoldIndent),
+        ("vimMode", p.vim_mode, Vim),
         ("smartLists", p.smart_lists_enabled(), SmartLists),
         ("autoConvertHtml", p.convert_html(), ConvertHtml),
         ("autoPairMarkdown", p.pair_markdown(), PairMarkdown),
@@ -138,6 +199,7 @@ fn entries(d: &Desk) -> Vec<Entry> {
             QuickExistingOnly,
         ),
         ("quickAttachments", p.quick_attachments, QuickAttachments),
+        ("showOtherFiles", p.show_other_files, ShowOtherFiles),
         ("workspaces", p.workspaces, Workspaces),
         ("graph", p.graph, GraphView),
         ("bases", p.bases, Bases),
@@ -147,6 +209,26 @@ fn entries(d: &Desk) -> Vec<Entry> {
         ("palette", p.palette, Palette),
         ("recorder", p.recorder, Recorder),
         ("pairing", p.pairing, Pair),
+        (
+            "pairImages",
+            !p.pair_selection.disabled.contains(&MediaKind::Image),
+            PairMedia(MediaKind::Image),
+        ),
+        (
+            "pairPdf",
+            !p.pair_selection.disabled.contains(&MediaKind::Pdf),
+            PairMedia(MediaKind::Pdf),
+        ),
+        (
+            "pairAudio",
+            !p.pair_selection.disabled.contains(&MediaKind::Audio),
+            PairMedia(MediaKind::Audio),
+        ),
+        (
+            "pairVideo",
+            !p.pair_selection.disabled.contains(&MediaKind::Video),
+            PairMedia(MediaKind::Video),
+        ),
         ("publish", p.publish, Publish),
         ("web", p.web, Web),
         ("slides", p.slides, Slides),
@@ -173,14 +255,22 @@ fn entries(d: &Desk) -> Vec<Entry> {
     list.push(Entry {
         key: "spellcheckLanguages",
         value: p.spelling_languages.key().into(),
-        kind: Kind::Options(vault::SpellingLanguages::ALL.into_iter()
-            .map(|language|(language.key(),SpellingLanguages(language))).collect()),
+        kind: Kind::Options(
+            vault::SpellingLanguages::ALL
+                .into_iter()
+                .map(|language| (language.key(), SpellingLanguages(language)))
+                .collect(),
+        ),
     });
     list.push(Entry {
         key: "theme",
         value: Scheme::current(a).key().into(),
-        kind: Kind::Options([Scheme::System,Scheme::Light,Scheme::Dark]
-            .into_iter().map(|scheme|(scheme.key(),SetScheme(scheme))).collect()),
+        kind: Kind::Options(
+            [Scheme::System, Scheme::Light, Scheme::Dark]
+                .into_iter()
+                .map(|scheme| (scheme.key(), SetScheme(scheme)))
+                .collect(),
+        ),
     });
     list.push(Entry {
         key: "language",
@@ -196,8 +286,14 @@ fn entries(d: &Desk) -> Vec<Entry> {
         key: "defaultView",
         value: p.default_view.key().into(),
         kind: Kind::Options(
-            [vault::DefaultView::Edit, vault::DefaultView::Read, vault::DefaultView::Inherit]
-                .into_iter().map(|mode| (mode.key(), DefaultView(mode))).collect(),
+            [
+                vault::DefaultView::Edit,
+                vault::DefaultView::Read,
+                vault::DefaultView::Inherit,
+            ]
+            .into_iter()
+            .map(|mode| (mode.key(), DefaultView(mode)))
+            .collect(),
         ),
     });
     list.push(Entry {
@@ -215,13 +311,25 @@ fn entries(d: &Desk) -> Vec<Entry> {
         ),
     });
     for f in crate::fonts::Family::ALL {
-        let name=f.current(a);
-        list.push(Entry{key:f.key(),value:if name.is_empty(){"default".into()}else{name.into()},kind:Kind::Family(f)});
+        let name = f.current(a);
+        list.push(Entry {
+            key: f.key(),
+            value: if name.is_empty() {
+                "default".into()
+            } else {
+                name.into()
+            },
+            kind: Kind::Family(f),
+        });
     }
     let accent_name = |id: &'static str| if id.is_empty() { "default" } else { id };
     list.push(Entry {
         key: "accent",
-        value: if accent::hex(&a.accent).is_some(){a.accent.clone()}else{accent_name(accent::palette(a).id).into()},
+        value: if accent::hex(&a.accent).is_some() {
+            a.accent.clone()
+        } else {
+            accent_name(accent::palette(a).id).into()
+        },
         kind: Kind::Options(
             accent::PALETTES
                 .iter()
@@ -233,6 +341,19 @@ fn entries(d: &Desk) -> Vec<Entry> {
         key: "fontSize",
         value: a.font.to_string(),
         kind: Kind::Font(a.font),
+    });
+    #[cfg(windows)]
+    list.push(Entry {
+        key: "interfaceZoomPercent",
+        value: a.interface_zoom().to_string(),
+        kind: Kind::InterfaceZoom,
+    });
+    list.push(Entry {
+        key: "lineHeightPercent",
+        value: a
+            .line_height_percent
+            .map_or_else(|| "auto".into(), |n| n.to_string()),
+        kind: Kind::LineHeight,
     });
     list.push(Entry {
         key: "lineWidth",
@@ -304,34 +425,214 @@ fn entries(d: &Desk) -> Vec<Entry> {
     list
 }
 
-pub(super) fn callout_icons(args:&Value)->Reply {
+pub(super) fn callout_icons(args: &Value) -> Reply {
     use vault::theme_colors::LucideIcon;
-    let query=args["query"].as_str().unwrap_or("").trim().to_ascii_lowercase();
-    let query=query.strip_prefix("lucide-").unwrap_or(&query);
-    let offset=usize::try_from(args["offset"].as_u64().unwrap_or(0)).map_err(|_| "Invalid offset")?;
-    let icons=LucideIcon::ALL.iter().filter(|i|query.split_ascii_whitespace().all(|term|
-        i.name().contains(term) || i.tags().iter().any(|tag|tag.contains(term))
-    )).collect::<Vec<_>>();
-    let total=icons.len();
-    if offset>total {return Err("Invalid offset")}
-    let end=(offset+32).min(total);
-    let items=icons[offset..end].iter().map(|i|json!({
-        "name":i.name(),"css":format!("lucide-{}",i.name()),"tags":i.tags()
-    })).collect::<Vec<_>>();
+    let query = args["query"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let query = query.strip_prefix("lucide-").unwrap_or(&query);
+    let offset =
+        usize::try_from(args["offset"].as_u64().unwrap_or(0)).map_err(|_| "Invalid offset")?;
+    let icons = LucideIcon::ALL
+        .iter()
+        .filter(|i| {
+            query.split_ascii_whitespace().all(|term| {
+                i.name().contains(term) || i.tags().iter().any(|tag| tag.contains(term))
+            })
+        })
+        .collect::<Vec<_>>();
+    let total = icons.len();
+    if offset > total {
+        return Err("Invalid offset");
+    }
+    let end = (offset + 32).min(total);
+    let items = icons[offset..end]
+        .iter()
+        .map(|i| {
+            json!({
+                "name":i.name(),"css":format!("lucide-{}",i.name()),"tags":i.tags()
+            })
+        })
+        .collect::<Vec<_>>();
     Ok(json!({"items":items,"total":total,"offset":offset,"nextOffset":(end<total).then_some(end)}))
 }
 
-pub(super) fn fonts(args:&Value)->Reply{
-    let names=crate::fonts::matching(args["query"].as_str().unwrap_or(""));
-    let total=names.len();
-    let offset=usize::try_from(args["offset"].as_u64().unwrap_or(0)).map_err(|_|"Invalid offset")?;
-    if offset>total{return Err("Invalid offset")}
-    let end=(offset+32).min(total);
-    Ok(json!({"items":&names[offset..end],"total":total,"offset":offset,"next":(end<total).then_some(end)}))
+pub(super) fn fonts(args: &Value) -> Reply {
+    let names = crate::fonts::matching(args["query"].as_str().unwrap_or(""));
+    let total = names.len();
+    let offset =
+        usize::try_from(args["offset"].as_u64().unwrap_or(0)).map_err(|_| "Invalid offset")?;
+    if offset > total {
+        return Err("Invalid offset");
+    }
+    let end = (offset + 32).min(total);
+    Ok(
+        json!({"items":&names[offset..end],"total":total,"offset":offset,"next":(end<total).then_some(end)}),
+    )
 }
 
-pub(super) fn snapshot(d: &Desk) -> Value {
-    json!({"settings":entries(d).iter().map(|entry|entry.describe(&d.appearance)).collect::<Vec<_>>()})
+pub(super) fn snapshot(d: &Desk, cx: &App) -> Value {
+    let counts = crate::command_modules::counts(d);
+    let rows = entries(d)
+        .into_iter()
+        .map(|entry| {
+            let mut row = entry.describe(&d.appearance);
+            if let Kind::Toggle(setting) = &entry.kind
+                && let Some(owner) = setting.owner()
+            {
+                row["coreModule"] = json!({
+                    "title":owner.title(d.appearance.language),
+                    "enabled":owner.active(&d.workspace),
+                    "commandCount":counts.get(owner.setting()).copied().unwrap_or_default(),
+                    "shortcutFilter":format!("module:{}",owner.setting()),
+                });
+                use crate::settings::file_modules::Kind as FileModule;
+                if matches!(setting, Setting::Canvas) {
+                    row["coreModule"]["onDisable"] = FileModule::Canvas.report(d, cx);
+                } else if matches!(setting, Setting::Bases) {
+                    row["coreModule"]["onDisable"] = FileModule::Bases.report(d, cx);
+                } else if matches!(setting, Setting::Web) {
+                    let (pages, windows) = d.network_page_count();
+                    row["coreModule"]["onDisable"] =
+                        json!({"pages":pages,"detached":windows,"preservesLocalVideo":true});
+                }
+            }
+            row
+        })
+        .collect::<Vec<_>>();
+    json!({"settings":rows})
+}
+
+pub(super) fn search_exclusions(
+    d: &mut Desk,
+    name: &str,
+    args: &Value,
+    cx: &mut Context<Desk>,
+) -> Reply {
+    if d.v.name().is_none() {
+        return Err("Open a vault first");
+    }
+    let write = name == "desktop_set_search_exclusions";
+    let saved = &d.workspace.search.excluded;
+    let proposed = match args.get("rules") {
+        Some(Value::String(s)) => s,
+        None if !write => saved,
+        _ => return Err("Supply rules as one string"),
+    };
+    if proposed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return Err("Use a single line without control characters");
+    }
+    let rules = vault::Exclusions::parse(proposed)
+        .map_err(|_| "Invalid paths, unsupported regex or more than 8192 UTF-8 bytes")?;
+    let token = digest_hex(
+        &json!([
+            "search-exclusions/v1",
+            format!("{:p}", Arc::as_ptr(&d.vault_session)),
+            saved,
+            proposed
+        ])
+        .to_string(),
+    );
+    let changed = saved != proposed;
+    if write {
+        if args["token"] != token || args["reviewed"] != true {
+            return Err("Preview the same rules again and confirm reviewed=true");
+        }
+        if d.preferences_pending
+            || d.preferences_window.is_some()
+            || d.mcp_dialog_open()
+            || d.recovery_in_progress()
+            || d.q.read(cx).is_composing()
+        {
+            return Err("Finish input and close settings or active dialogs first");
+        }
+        let raw = proposed.clone();
+        d.apply_exclusions(raw, cx)
+            .map_err(|_| "Cannot save exclusions. Refresh settings")?;
+        return Ok(json!({"changed":changed,"saved":d.workspace.search.excluded}));
+    }
+    let mut preview = json!({"saved":saved,"rules":proposed,"changed":changed,"token":token});
+    if let Some(path) = args.get("path") {
+        let path = path
+            .as_str()
+            .filter(|s| vault::Exclusions::valid_sample(s))
+            .ok_or("Expected a vault-relative sample path")?;
+        let matches = rules.matching_rules(path);
+        preview["excluded"] = json!(!matches.is_empty());
+        preview["matchingRules"] = json!(matches);
+    }
+    Ok(preview)
+}
+
+pub(super) fn pair_exclusions(d: &Desk, args: &Value) -> Reply {
+    if d.v.name().is_none() {
+        return Err("Open a vault first");
+    }
+    let scope = &d.workspace.pair_selection;
+    let mut result =
+        json!({"folders":scope.excluded,"files":scope.excluded_files,"disabled":scope.disabled});
+    let mut rules = scope.clone();
+    if let Some(value) = args.get("previewFolders") {
+        rules.excluded = value
+            .as_str()
+            .ok_or("Expected previewFolders text")?
+            .trim()
+            .to_owned();
+    }
+    if let Some(value) = args.get("previewFiles") {
+        rules.excluded_files = value
+            .as_str()
+            .ok_or("Expected previewFiles text")?
+            .trim()
+            .to_owned();
+    }
+    if args.get("previewFolders").is_some() || args.get("previewFiles").is_some() {
+        rules.folders().map_err(|_| "Invalid previewFolders")?;
+        rules.files().map_err(|_| "Invalid previewFiles")?;
+        result["preview"] = json!({"folders":rules.excluded,"files":rules.excluded_files});
+    }
+    for field in ["before", "after"] {
+        if let Some(value) = args.get(field) {
+            let path = value.as_str().ok_or("Expected a relative file path")?;
+            let status = rules
+                .path_status(path)
+                .map_err(|_| "Check relative file path and exclusion lists")?;
+            result[field] = json!({"path":path,"localStatus":status});
+        }
+    }
+    Ok(result)
+}
+
+pub(super) fn set_pair_exclusions(d: &mut Desk, args: &Value, cx: &mut Context<Desk>) -> Reply {
+    if d.v.name().is_none()
+        || d.preferences_pending
+        || d.preferences_window.is_some()
+        || d.mcp_dialog_open()
+        || d.background_pair().is_some()
+        || d.recovery_in_progress()
+    {
+        return Err(
+            "Open a vault and close settings, sync (including background) and other dialogs first",
+        );
+    }
+    let scope = &d.workspace.pair_selection;
+    if args["expectedFolders"] != scope.excluded || args["expectedFiles"] != scope.excluded_files {
+        return Err("Sync exclusions changed. Refresh desktop_pair_exclusions");
+    }
+    let folders = args["folders"].as_str().ok_or("Missing folders")?;
+    let files = args["files"].as_str().ok_or("Missing files")?;
+    let changed = folders.trim() != scope.excluded || files.trim() != scope.excluded_files;
+    d.save_pair_exclusions(folders, files, cx)
+        .map_err(|_| "Cannot save exclusions. Check relative paths, wait for sync in other windows and refresh desktop_pair_exclusions")?;
+    let scope = &d.workspace.pair_selection;
+    Ok(
+        json!({"changed":changed,"pairExclusions":{"folders":scope.excluded,"files":scope.excluded_files}}),
+    )
 }
 
 pub(super) fn apply(d: &mut Desk, args: &Value, w: &mut Window, cx: &mut Context<Desk>) -> Reply {
@@ -349,14 +650,21 @@ pub(super) fn apply(d: &mut Desk, args: &Value, w: &mut Window, cx: &mut Context
     // Choosing the same note face also turns off the monospace override.
     let replacing_order = if let Kind::Family(f) = &entry.kind {
         let order = f.order(&d.appearance);
-        if (!order.is_empty() || args.get("expectedOrder").is_some()) && args["expectedOrder"] != json!(order) {
-            return Err("Supply the current fontOrder from desktop_settings as expectedOrder before replacing a font list.");
+        if (!order.is_empty() || args.get("expectedOrder").is_some())
+            && args["expectedOrder"] != json!(order)
+        {
+            return Err(
+                "Supply the current fontOrder from desktop_settings as expectedOrder before replacing a font list.",
+            );
         }
         !order.is_empty()
     } else {
         false
     };
-    if value == entry.value && !replacing_order && !(matches!(entry.kind, Kind::Family(crate::fonts::Family::Text)) && d.appearance.mono) {
+    if value == entry.value
+        && !replacing_order
+        && !(matches!(entry.kind, Kind::Family(crate::fonts::Family::Text)) && d.appearance.mono)
+    {
         return Ok(json!({"changed":false,"setting":entry.describe(&d.appearance)}));
     }
     let change = entry.change(value).ok_or("Unsupported preference value")?;
@@ -378,44 +686,58 @@ pub(super) fn apply(d: &mut Desk, args: &Value, w: &mut Window, cx: &mut Context
 
 // Items, diagnostics and the normalized stylesheet have independent cursors.
 // Preserve the original single response for smaller themes.
-fn css_page(mut report:Value, args:&Value, token:&str)->Reply {
-    if (args.get("pageToken").is_some() || ["offset","issueOffset","cssOffset"].iter()
-        .any(|k|args[*k].as_u64().unwrap_or(0)!=0)) && args["pageToken"]!=token {
+fn css_page(mut report: Value, args: &Value, token: &str) -> Reply {
+    if (args.get("pageToken").is_some()
+        || ["offset", "issueOffset", "cssOffset"]
+            .iter()
+            .any(|k| args[*k].as_u64().unwrap_or(0) != 0))
+        && args["pageToken"] != token
+    {
         return Err("CSS report expired. Start again without pageToken or offsets");
     }
-    report["pageToken"]=json!(token);
-    for (field,cursor,total,next) in [
-        ("items","offset","total","nextOffset"),
-        ("issues","issueOffset","issueCount","nextIssueOffset")
+    report["pageToken"] = json!(token);
+    for (field, cursor, total, next) in [
+        ("items", "offset", "total", "nextOffset"),
+        ("issues", "issueOffset", "issueCount", "nextIssueOffset"),
     ] {
-        if report.get(field).is_none() {continue}
-        let Value::Array(rows)=report[field].take() else {return Err("Missing CSS report rows")};
-        let count=rows.len();
-        let start=args[cursor].as_u64().unwrap_or(0) as usize;
-        if start>count {return Err("Invalid CSS report offset")}
-        let (page,more)=record_page(args,start,count,rows.into_iter().skip(start))?;
-        report[field]=Value::Array(page);
-        report[cursor]=json!(start);
-        report[total]=json!(count);
-        report[next]=json!(more);
+        if report.get(field).is_none() {
+            continue;
+        }
+        let Value::Array(rows) = report[field].take() else {
+            return Err("Missing CSS report rows");
+        };
+        let count = rows.len();
+        let start = args[cursor].as_u64().unwrap_or(0) as usize;
+        if start > count {
+            return Err("Invalid CSS report offset");
+        }
+        let (page, more) = record_page(args, start, count, rows.into_iter().skip(start))?;
+        report[field] = Value::Array(page);
+        report[cursor] = json!(start);
+        report[total] = json!(count);
+        report[next] = json!(more);
     }
     if report.get("css").is_some() {
-        let Value::String(css)=report["css"].take() else {return Err("Missing CSS export")};
-        let start=args["cssOffset"].as_u64().unwrap_or(0) as usize;
-        if !css.is_char_boundary(start) {return Err("Invalid CSS byte offset")}
-        let end=css.floor_char_boundary((start+32768).min(css.len()));
-        report["css"]=json!(&css[start..end]);
-        report["cssOffset"]=json!(start);
-        report["cssBytes"]=json!(css.len());
-        report["nextCssOffset"]=json!((end<css.len()).then_some(end));
-        report["cssSha256"]=json!(digest_hex(&css));
+        let Value::String(css) = report["css"].take() else {
+            return Err("Missing CSS export");
+        };
+        let start = args["cssOffset"].as_u64().unwrap_or(0) as usize;
+        if !css.is_char_boundary(start) {
+            return Err("Invalid CSS byte offset");
+        }
+        let end = css.floor_char_boundary((start + 32768).min(css.len()));
+        report["css"] = json!(&css[start..end]);
+        report["cssOffset"] = json!(start);
+        report["cssBytes"] = json!(css.len());
+        report["nextCssOffset"] = json!((end < css.len()).then_some(end));
+        report["cssSha256"] = json!(digest_hex(&css));
     }
     Ok(report)
 }
 
-pub(super) fn css_colors(d:&Desk,args:&Value)->Reply {
-    use vault::theme_colors::{keys,supports_alpha};
-    let colors=&d.appearance.theme_colors;
+pub(super) fn css_colors(d: &Desk, args: &Value) -> Reply {
+    use vault::theme_colors::{keys, supports_alpha};
+    let colors = &d.appearance.theme_colors;
     let mut items=keys().chain(colors.callout_keys()).map(|name|{
         let hex=|light|colors.get(light,name).map(|c|format!("#{c:08x}"));
         let mut item=json!({"variable":name,"alpha":supports_alpha(name),"light":hex(true),"dark":hex(false)});
@@ -425,32 +747,49 @@ pub(super) fn css_colors(d:&Desk,args:&Value)->Reply {
         }
         item
     }).collect::<Vec<_>>();
-    let mut borders=colors.callout_style_keys(colors);
+    let mut borders = colors.callout_style_keys(colors);
     borders.extend(vault::theme_colors::CALLOUT_STYLE_KEYS);
     for key in borders {
-        let light_icon=colors.light_callouts.icon_rule(key);
-        let dark_icon=colors.dark_callouts.icon_rule(key);
-        let svg=matches!(&light_icon,Some(vault::theme_colors::CalloutIcon::Svg(_)))
-            || matches!(&dark_icon,Some(vault::theme_colors::CalloutIcon::Svg(_)));
-        let kind=if svg {"calloutIcon"}else if key.ends_with("-icon") {"lucideIcon"}else if key.ends_with("-opacity") {"opacity"}else{"borderWidths"};
-        let mut item=json!({"variable":key,"kind":kind,
+        let light_icon = colors.light_callouts.icon_rule(key);
+        let dark_icon = colors.dark_callouts.icon_rule(key);
+        let svg = matches!(&light_icon, Some(vault::theme_colors::CalloutIcon::Svg(_)))
+            || matches!(&dark_icon, Some(vault::theme_colors::CalloutIcon::Svg(_)));
+        let kind = if svg {
+            "calloutIcon"
+        } else if key.ends_with("-icon") {
+            "lucideIcon"
+        } else if key.ends_with("-opacity") {
+            "opacity"
+        } else {
+            "borderWidths"
+        };
+        let mut item = json!({"variable":key,"kind":kind,
             "light":colors.light_callouts.css(key),"dark":colors.dark_callouts.css(key)});
         if key.ends_with("-icon") {
-            item["lightIcon"]=json!(light_icon.as_ref().map(|i|i.name()));
-            item["darkIcon"]=json!(dark_icon.as_ref().map(|i|i.name()));
+            item["lightIcon"] = json!(light_icon.as_ref().map(|i| i.name()));
+            item["darkIcon"] = json!(dark_icon.as_ref().map(|i| i.name()));
         }
-        if let Some((selector, property))=key.split_once(" / ") {
-            item["selector"]=json!(selector);
-            item["property"]=json!(property);
+        if let Some((selector, property)) = key.split_once(" / ") {
+            item["selector"] = json!(selector);
+            item["property"] = json!(property);
         }
         items.push(item);
     }
     for key in vault::theme_colors::TASK_KEYS {
         let kind = match key {
+            vault::theme_colors::LINE_HEIGHT | vault::theme_colors::TITLE_HEIGHT => "lineHeight",
+            vault::theme_colors::TITLE_STYLE => "fontStyle",
+            vault::theme_colors::TITLE_WEIGHT => "fontWeight",
+            key if vault::theme_colors::HEADING_WEIGHTS.contains(&key) => "fontWeight",
+            key if vault::theme_colors::HEADING_STYLES.contains(&key) => "fontStyle",
             vault::theme_colors::DECORATION => "decoration",
             vault::theme_colors::NUMBERED => "numbering",
             "--nav-item-padding" | "--nav-item-parent-padding" => "padding",
-            "--nav-item-weight" | "--nav-item-weight-hover" | "--nav-item-weight-active" | "--nav-heading-weight" | "--nav-heading-weight-hover" => "fontWeight",
+            "--nav-item-weight"
+            | "--nav-item-weight-hover"
+            | "--nav-item-weight-active"
+            | "--nav-heading-weight"
+            | "--nav-heading-weight-hover" => "fontWeight",
             vault::theme_colors::BULLET_BORDER => "border",
             vault::theme_colors::BULLET_TRANSFORM => "transform",
             _ => "length",
@@ -458,9 +797,23 @@ pub(super) fn css_colors(d:&Desk,args:&Value)->Reply {
         items.push(json!({"variable":key,"kind":kind,
             "light":colors.light_tasks.css(key),"dark":colors.dark_tasks.css(key)}));
     }
-    let css=colors.to_css();
-    let token=digest_hex(&format!("css-export/{:p}/{}/{}",Arc::as_ptr(&d.vault_session),d.appearance.light,css));
-    css_page(json!({"scope":"allVaults","css":css,"active":if d.appearance.light{"light"}else{"dark"},"items":items}),args,&token)
+    let css = colors.to_css();
+    let snippets = crate::settings::css::snippet_report(d.appearance.css_snippets.as_ref());
+    let token = digest_hex(&format!(
+        "css-export/{:p}/{}/{}/{}",
+        Arc::as_ptr(&d.vault_session),
+        d.appearance.light,
+        css,
+        snippets
+    ));
+    let support = json!({"maxSources":vault::theme_colors::MAX_SOURCES,"maxBytes":vault::theme_colors::MAX_BYTES,
+        "orderedSources":true,"media":["screen","all","prefers-color-scheme"],"desktop":true,
+        "isWin":cfg!(windows),"outputColorSpace":"srgb","loadsExternalResources":false});
+    css_page(
+        json!({"scope":"allVaults","import":support,"snippets":snippets,"css":css,"active":if d.appearance.light{"light"}else{"dark"},"items":items}),
+        args,
+        &token,
+    )
 }
 
 pub(super) enum CssRequest {
@@ -468,97 +821,216 @@ pub(super) enum CssRequest {
     Apply(Box<crate::settings::css::Review>),
 }
 
-pub(super) fn prepare_css(baseline:&crate::settings::css::Baseline, name:&str,args:&Value,source:Option<&str>)->Result<CssRequest,&'static str>{
-    use crate::settings::css::{Operation,Review};
-    let operation=match (args["operation"].as_str(),source) {
-        (Some("replace"),Some(_))=>Operation::Replace,
-        (Some("merge"),Some(_))=>Operation::Merge,
-        (Some("reset"),None)=>Operation::Reset,
-        _=>return Err("Use replace or merge with source or reset without source")
+pub(super) fn prepare_css(
+    baseline: &crate::settings::css::Baseline,
+    name: &str,
+    args: &Value,
+    source: Option<&str>,
+) -> Result<CssRequest, &'static str> {
+    use crate::settings::css::{Operation, Review};
+    let batch = if let Some(value) = args.get("sources") {
+        if args.get("source").is_some() || args.get("transferToken").is_some() {
+            return Err("Supply only one of source, sources or transferToken");
+        }
+        let items = value
+            .as_array()
+            .filter(|a| (1..=vault::theme_colors::MAX_SOURCES).contains(&a.len()))
+            .ok_or("Expected 1 to 32 ordered CSS sources")?;
+        items
+            .iter()
+            .map(|s| {
+                s.as_str()
+                    .filter(|v| !v.is_empty())
+                    .ok_or("Expected CSS text")
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
     };
-    let plan=Review::build(baseline,operation,source)?;
-    let mut token=plan.token();
-    if let Some(transfer)=args["transferToken"].as_str() {
-        token=digest_hex(&format!("css-transfer/{transfer}/{token}"));
+    let sources = if batch.is_empty() {
+        source.as_slice()
+    } else {
+        batch.as_slice()
+    };
+    let plan = if args["operation"] == "snippets" {
+        if let Some(names) = args.get("snippetNames") {
+            if ["snippetAction", "snippetIndex", "snippetRevision"]
+                .iter()
+                .any(|k| args.get(k).is_some())
+            {
+                return Err("Do not combine snippetNames with a row operation");
+            }
+            let names = names
+                .as_array()
+                .filter(|v| !v.is_empty() && v.len() == sources.len())
+                .ok_or("Supply one .css name per source in snippetNames")?;
+            let files = names
+                .iter()
+                .zip(sources)
+                .map(|(name, text)| {
+                    Ok((
+                        name.as_str().ok_or("Expected CSS file name")?.to_owned(),
+                        (*text).to_owned(),
+                    ))
+                })
+                .collect::<Result<Vec<_>, &'static str>>()?;
+            Review::add_snippets(baseline, files)?
+        } else {
+            if !sources.is_empty() || args.get("source").is_some() {
+                return Err("Use snippetNames with CSS text");
+            }
+            let action = serde_json::from_value(args["snippetAction"].clone())
+                .map_err(|_| "Expected snippetAction")?;
+            let index = args["snippetIndex"]
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or("Expected snippetIndex")?;
+            let revision = args["snippetRevision"]
+                .as_str()
+                .ok_or("Supply snippets.revision from desktop_css_colors")?;
+            Review::change_snippet(baseline, index, action, Some(revision))?
+        }
+    } else {
+        if [
+            "snippetNames",
+            "snippetAction",
+            "snippetIndex",
+            "snippetRevision",
+        ]
+        .iter()
+        .any(|k| args.get(k).is_some())
+        {
+            return Err("Snippet parameters require operation snippets");
+        }
+        let operation = match (args["operation"].as_str(), sources.is_empty()) {
+            (Some("replace"), false) => Operation::Replace,
+            (Some("merge"), false) => Operation::Merge,
+            (Some("reset"), true) if args.get("source").is_none() => Operation::Reset,
+            _ => return Err("Use replace or merge with CSS, or reset without CSS"),
+        };
+        Review::build_sources(baseline, operation, sources)?
+    };
+    let mut token = plan.token();
+    if let Some(transfer) = args["transferToken"].as_str() {
+        token = digest_hex(&format!("css-transfer/{transfer}/{token}"));
     }
-    if name=="desktop_preview_css_colors" {
-        let mut report=plan.describe();
+    if name == "desktop_preview_css_colors" {
+        let mut report = plan.describe();
         report["treeStyle"] = plan.tree_preview();
-        if !report["token"].is_null() {report["token"]=json!(token)}
-        report["sourceBytes"]=json!(source.map(str::len));
-        report["sourceSha256"]=json!(source.map(digest_hex));
-        let page_token=digest_hex(&format!("css-report/{token}"));
-        return css_page(report,args,&page_token).map(CssRequest::Report);
+        if !report["token"].is_null() {
+            report["token"] = json!(token)
+        }
+        report["sourceBytes"] = json!(source.map(str::len));
+        report["sourceSha256"] = json!(source.map(digest_hex));
+        if !batch.is_empty() {
+            report["sourceBytes"] = json!(batch.iter().map(|s| s.len()).sum::<usize>());
+            report["orderedSourceSha256"] =
+                json!(batch.iter().map(|s| digest_hex(s)).collect::<Vec<_>>());
+        }
+        let page_token = digest_hex(&format!("css-report/{token}"));
+        return css_page(report, args, &page_token).map(CssRequest::Report);
     }
-    if !plan.changed() || args["reviewed"]!=true || args["token"]!=token{
+    if plan.discards_snippets() && args["discardSnippets"] != true {
+        return Err(
+            "Applying this static profile removes stored snippets. Confirm discardSnippets=true",
+        );
+    }
+    if !plan.changed() || args["reviewed"] != true || args["token"] != token {
         return Err("Review the current changes for all vaults first");
     }
     Ok(CssRequest::Apply(Box::new(plan)))
 }
 
 impl CssRequest {
-    pub(super) fn finish(self,d:&mut Desk,w:&mut Window,cx:&mut Context<Desk>)->Reply {
+    pub(super) fn finish(self, d: &mut Desk, w: &mut Window, cx: &mut Context<Desk>) -> Reply {
         match self {
-            Self::Report(value)=>Ok(value),
-            Self::Apply(plan)=>{
-                d.change_setting(Setting::ImportColors(plan),w,cx)
-                    .map_err(|_|"Finish pending operations and review styles again")?;
+            Self::Report(value) => Ok(value),
+            Self::Apply(plan) => {
+                d.change_setting(Setting::ImportColors(plan), w, cx)
+                    .map_err(|_| "Finish pending operations and review styles again")?;
                 Ok(json!({"applied":true,"scope":"allVaults"}))
             }
         }
     }
 }
 
-pub(super) fn appearance(d:&mut Desk,name:&str,args:&Value,w:&mut Window,cx:&mut Context<Desk>)->Reply{
-    let source=args["source"].as_str().ok_or("Supply appearance.json text")?;
-    let mut plan=crate::settings::appearance_import::Plan::build(d,source)?;
-    if let Some(only)=args.get("only"){plan.select(only)?;}
-    if name=="desktop_preview_appearance"{return Ok(plan.describe());}
-    let count=plan.count();
-    if count==0 || args["reviewed"]!=true || args["token"]!=plan.token(){
+pub(super) fn appearance(
+    d: &mut Desk,
+    name: &str,
+    args: &Value,
+    w: &mut Window,
+    cx: &mut Context<Desk>,
+) -> Reply {
+    let source = args["source"]
+        .as_str()
+        .ok_or("Supply appearance.json text")?;
+    let mut plan = crate::settings::appearance_import::Plan::build(d, source)?;
+    if let Some(only) = args.get("only") {
+        plan.select(only)?;
+    }
+    if name == "desktop_preview_appearance" {
+        return Ok(plan.describe());
+    }
+    let count = plan.count();
+    if count == 0 || args["reviewed"] != true || args["token"] != plan.token() {
         return Err("Review a nonempty selection for all vaults first");
     }
-    d.change_setting(Setting::ImportAppearance(Box::new(plan)),w,cx)
-        .map_err(|_|"Finish pending operations and review appearance again")?;
+    d.change_setting(Setting::ImportAppearance(Box::new(plan)), w, cx)
+        .map_err(|_| "Finish pending operations and review appearance again")?;
     Ok(json!({"applied":count,"scope":"allVaults"}))
 }
 
-pub(super) fn property_types(d:&mut Desk,name:&str,args:&Value,cx:&mut Context<Desk>)->Reply {
-    let source=args["source"].as_str().ok_or("Supply types.json text")?;
-    let mut plan=crate::settings::type_import::Plan::build(d,source)?;
-    if let Some(only)=args.get("only") {
-        let mut keys=std::collections::BTreeSet::new();
+pub(super) fn property_types(
+    d: &mut Desk,
+    name: &str,
+    args: &Value,
+    cx: &mut Context<Desk>,
+) -> Reply {
+    let source = args["source"].as_str().ok_or("Supply types.json text")?;
+    let mut plan = crate::settings::type_import::Plan::build(d, source)?;
+    if let Some(only) = args.get("only") {
+        let mut keys = std::collections::BTreeSet::new();
         for entry in only.as_array().ok_or("Expected property names")? {
             if !keys.insert(entry.as_str().ok_or("Expected property name")?) {
                 return Err("Duplicate selection");
             }
         }
         for r in &mut plan.preview.0 {
-            r.selected=r.selectable() && keys.remove(r.name.as_str());
+            r.selected = r.selectable() && keys.remove(r.name.as_str());
         }
-        if !keys.is_empty(){return Err("Use exact selectable names only")}
+        if !keys.is_empty() {
+            return Err("Use exact selectable names only");
+        }
     }
-    let count=plan.preview.count();
-    let token=plan.token();
-    if name=="desktop_import_property_types" {
-        if count==0 || args["reviewed"]!=true || args["token"]!=token {
+    let count = plan.preview.count();
+    let token = plan.token();
+    if name == "desktop_import_property_types" {
+        if count == 0 || args["reviewed"] != true || args["token"] != token {
             return Err("Review a nonempty selection first");
         }
-        plan.apply(d,cx).map_err(|_|"Enable properties, finish pending operations and preview again")?;
+        plan.apply(d, cx)
+            .map_err(|_| "Enable properties, finish pending operations and preview again")?;
         return Ok(json!({"applied":count}));
     }
-    let offset=match args.get("offset") {
-        None=>0,
-        Some(v)=>v.as_u64().and_then(|n|usize::try_from(n).ok()).ok_or("Expected offset")?,
+    let offset = match args.get("offset") {
+        None => 0,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or("Expected offset")?,
     };
-    let total=plan.preview.0.len();
-    if offset>total || offset!=0 && args["token"]!=token {return Err("Refresh property types preview")}
-    let end=(offset+32).min(total);
+    let total = plan.preview.0.len();
+    if offset > total || offset != 0 && args["token"] != token {
+        return Err("Refresh property types preview");
+    }
+    let end = (offset + 32).min(total);
     let items=plan.preview.0[offset..end].iter().map(|r|json!({
         "name":r.name,"before":r.before,"after":r.after,"selectable":r.selectable(),"selected":r.selected,
         "status":if r.after.is_none(){"unsupported"}else if !r.selectable(){"unchanged"}else if r.selected{"change"}else{"excluded"}
     })).collect::<Vec<_>>();
-    Ok(json!({"items":items,"total":total,"offset":offset,"next":(end<total).then_some(end),"changes":count,"token":token,"enabled":d.workspace.properties}))
+    Ok(
+        json!({"items":items,"total":total,"offset":offset,"next":(end<total).then_some(end),"changes":count,"token":token,"enabled":d.workspace.properties}),
+    )
 }
 
 pub(super) fn import(
@@ -568,7 +1040,10 @@ pub(super) fn import(
     w: &mut Window,
     cx: &mut Context<Desk>,
 ) -> Reply {
-    let modules = matches!(name, "desktop_preview_core_plugins" | "desktop_import_core_plugins");
+    let modules = matches!(
+        name,
+        "desktop_preview_core_plugins" | "desktop_import_core_plugins"
+    );
     let source = args["source"].as_str().ok_or("Supply settings JSON text")?;
     let mut plan = crate::settings::editor_import::Plan::build(d, source, modules)?;
     if let Some(only) = args.get("only") {
@@ -592,9 +1067,17 @@ pub(super) fn import(
     }
     let token = plan.token();
     let count = plan.preview.count();
-    if matches!(name,"desktop_import_editor_settings" | "desktop_import_core_plugins") {
+    if matches!(
+        name,
+        "desktop_import_editor_settings" | "desktop_import_core_plugins"
+    ) {
         if args["reviewed"] != true || args["token"] != token || count == 0 {
             return Err("Preview and review a nonempty selection first");
+        }
+        if plan.selected_exclusions().is_some()
+            && (d.preferences_pending || d.preferences_window.is_some())
+        {
+            return Err("Apply exclusions in the open settings review or close settings first");
         }
         d.change_setting(Setting::ImportEditor(Box::new(plan)), w, cx)
             .map_err(|_| "Import rejected. Finish pending operations and preview again.")?;
@@ -616,7 +1099,10 @@ pub(super) fn import(
             "selectable":matches!(status,"change"|"excluded")})
         })
         .collect::<Vec<_>>();
-    Ok(json!({"token":token,"ignored":plan.preview.ignored,"changes":count,"items":items}))
+    Ok(
+        json!({"token":token,"ignored":plan.preview.ignored,"changes":count,"items":items,
+        "webPagesToClose":plan.web_impact(),"filesToClose":plan.file_impact()}),
+    )
 }
 
 pub(super) fn journal(d: &mut Desk, name: &str, args: &Value, cx: &mut Context<Desk>) -> Reply {
@@ -685,8 +1171,26 @@ pub(super) fn journal(d: &mut Desk, name: &str, args: &Value, cx: &mut Context<D
             .map(|n| json!({"count":n})),
         Section::Composer => None,
     };
+    let locale = match section {
+        Section::Daily => Some(draft.journal.daily_locale),
+        Section::Templates => Some(draft.journal.template_locale),
+        Section::Unique => Some(draft.journal.unique_locale),
+        _ => None,
+    };
+    let week = locale.map(|locale| match locale {
+        vault::DateLocale::Ru => json!({"firstDay":"monday","januaryAnchor":4}),
+        vault::DateLocale::En => json!({"firstDay":"sunday","januaryAnchor":1}),
+    });
+    let mut presets = json!({});
+    for field in ["format", "dateFormat", "timeFormat"] {
+        let options = section.format_presets(field);
+        if !options.is_empty() {
+            presets[field] = json!(options);
+        }
+    }
     Ok(
         json!({"token":token,"before":before,"after":after,"example":example,"valid":valid,
+        "formatPresets":presets,"localWeek":week,
         "canSave":can_save,"ignored":draft.ignored,"supplied":draft.supplied}),
     )
 }

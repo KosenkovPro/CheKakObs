@@ -9,6 +9,7 @@ pub(crate) struct UriReview {
     plan: CapturePlan,
     token: String,
     focus: FocusHandle,
+    pub(crate) origin: Option<popout::DailyOrigin>,
 }
 
 pub(super) fn details(p: &CapturePlan) -> Value {
@@ -34,6 +35,9 @@ impl Desk {
         )?;
         if plan.operation == "open" {
             return Ok(plan);
+        }
+        if let Some((path, revision)) = plan.template_source() {
+            self.check_template_editor(path, revision, cx)?;
         }
         if self.linked_sources.values().any(|t| t.n.path == plan.path) {
             return Err("Верните заметку в редактор перед вставкой".into());
@@ -63,6 +67,7 @@ impl Desk {
         &mut self,
         date: &str,
         expected: &str,
+        origin: Option<popout::DailyOrigin>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
@@ -78,13 +83,14 @@ impl Desk {
                 )
                 .into());
         }
-        self.show_uri_review(req, plan, w, cx)
+        self.show_uri_review(req, plan, origin, w, cx)
     }
 
     pub(super) fn show_uri_review(
         &mut self,
         req: Capture,
         plan: CapturePlan,
+        origin: Option<popout::DailyOrigin>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
@@ -106,6 +112,7 @@ impl Desk {
             req,
             plan,
             token,
+            origin,
             focus,
         })));
         cx.notify();
@@ -131,10 +138,27 @@ impl Desk {
         self.focus_document(w, cx);
         cx.notify();
         if !apply {
+            if let Some(source) = review.origin {
+                source.restore_focus(self, cx);
+            }
             return Ok(());
         }
         if self.mcp_dialog_open() || self.jump_busy(cx) || self.recovery_in_progress() {
             return Err("Завершите текущее действие и откройте ссылку повторно".into());
+        }
+        if review
+            .origin
+            .as_ref()
+            .is_some_and(|origin| !origin.current(self))
+        {
+            return Err(self
+                .appearance
+                .language
+                .text(
+                    "Исходная вкладка изменилась. Откройте календарь заново",
+                    "Original tab changed. Reopen the calendar",
+                )
+                .into());
         }
         let plan = self.capture_plan(&review.req, cx)?;
         if details(&plan) != details(&review.plan) {
@@ -155,7 +179,7 @@ impl Desk {
             }
         } else {
             Arc::make_mut(&mut self.v).save_capture(&plan)?;
-            self.after_notes_changed(cx);
+            self.after_notes_changed([plan.path.clone()].into(), cx);
         }
         self.status = format!(
             "{} · {}",
@@ -164,6 +188,13 @@ impl Desk {
                 .text("Заметка сохранена", "Note saved"),
             plan.path
         );
+        if let Some(origin) = review.origin {
+            // Saving succeeded even if the destination window cannot display it.
+            if let Err(message) = origin.open(self, plan.path, w, cx) {
+                self.status = format!("{} · {message}", self.status);
+            }
+            return Ok(());
+        }
         if !plan.silent {
             let action = Action::Open {
                 file: plan.path,
@@ -200,6 +231,9 @@ impl Desk {
             item["token"] = json!(review.token);
             if let Some(date) = review.req.property_date() {
                 item["propertyDate"] = json!(date);
+                item["returnToWindow"] = json!(review.origin.is_some());
+                item["sourceStale"] =
+                    json!(review.origin.as_ref().is_some_and(|o| !o.current(self)));
             }
             return Ok(item);
         }
@@ -285,6 +319,16 @@ impl Desk {
                         }
                         None => lang.text("Заметка из ссылки", "Note from URI").to_owned(),
                     }))
+                    .when_some(review.origin.as_ref(), |d, source| {
+                        d.child(div().text_sm().child(if source.current(self) {
+                            lang.text("Открыть в исходном окне", "Open in original window")
+                        } else {
+                            lang.text(
+                                "Исходная вкладка изменилась. Отмените создание",
+                                "Original tab changed. Cancel creation",
+                            )
+                        }))
+                    })
                     .child(div().text_sm().child(lang.text(
                         "Проверьте путь и текст перед сохранением.",
                         "Review the path and text before saving.",

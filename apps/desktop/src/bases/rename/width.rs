@@ -25,6 +25,11 @@ impl Desk {
     ) -> impl IntoElement {
         let id = Arc::downgrade(&view.generation);
         let color = self.accent();
+        let fit_id = id.clone();
+        let tip = self.appearance.language.text(
+            "Перетащите для изменения ширины. Правая кнопка — по содержимому страницы",
+            "Drag to resize. Right-click to fit the current page",
+        );
         div()
             .absolute()
             .top_0()
@@ -35,6 +40,52 @@ impl Desk {
             .occlude()
             .cursor(CursorStyle::ResizeColumn)
             .hover(move |d| d.bg(color))
+            .aria_label(tip)
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    let Some(v) = s
+                        .panel_mut(at, &fit_id)
+                        .filter(|v| fit_id.ptr_eq(&Arc::downgrade(&v.generation)))
+                    else {
+                        return;
+                    };
+                    if v.interrupted_range
+                        || !v.mcp_idle()
+                        || v.checking
+                        || v.external.is_some()
+                        || v.resize.is_some()
+                    {
+                        return;
+                    }
+                    let Ok(pixels) = v.fit_pixels(column, w) else {
+                        return;
+                    };
+                    let changed = v
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.as_ref().ok())
+                        .and_then(|d| d.table.as_ref().ok())
+                        .and_then(|t| t.widths.get(column))
+                        .is_some_and(|p| p.round() as u16 != pixels);
+                    if at.is_some() {
+                        s.finish_embedded_width(at, &fit_id, column, pixels, changed, w, cx);
+                    } else {
+                        s.rename_step(Step::Width(column, Some(pixels)), w, cx);
+                        if changed
+                            && s.base
+                                .as_ref()
+                                .and_then(|v| v.edit.as_ref())
+                                .is_some_and(|e| e.width == Some(column))
+                        {
+                            s.rename_step(Step::Preview, w, cx);
+                        }
+                    }
+                    cx.notify();
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {

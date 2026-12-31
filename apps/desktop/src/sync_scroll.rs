@@ -2,7 +2,7 @@
 //! keyboard navigation. Never move a caret or activate a different group.
 use super::*;
 use gpui_component::input::Rope;
-use ropey::{LineType, extra::esoterica::ropes_are_instances};
+use ropey::extra::esoterica::ropes_are_instances;
 use std::{cell::RefCell, rc::Rc};
 
 #[derive(Default)]
@@ -42,7 +42,40 @@ struct Sample {
     following: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Anchor {
+    Text((usize, u16)),
+    Block((usize, u16)),
+}
+
 impl Surface {
+    /// Carry the last painted reading position back to the same editor.
+    /// The reader and editor clip different units when a line wraps.
+    pub(crate) fn return_to_editor(
+        viewport: &reading::Viewport,
+        editor: &Entity<EditorState>,
+        cx: &mut App,
+    ) {
+        let state = editor.read(cx);
+        if state.is_composing() {
+            return;
+        }
+        let Some(source) = viewport.painted_source() else {
+            return;
+        };
+        if !ropes_are_instances(&source, state.text()) && &source != state.text() {
+            return;
+        }
+        let target = Self {
+            document: editor.entity_id(),
+            editor: editor.clone(),
+            reader: None,
+        };
+        if let Some(position) = viewport.sync_anchor() {
+            target.follow(Anchor::Block(position), cx);
+        }
+    }
+
     pub(super) fn linked(link: &popout::linked::Linked) -> Option<Self> {
         Some(Self {
             document: link.source,
@@ -73,70 +106,41 @@ impl Surface {
         }
     }
 
-    fn anchor(&self, cx: &App) -> Option<(usize, u16)> {
+    // Keep exact UTF-8 positions between editors whenever the top row
+    // contains text. A reader or a media spacer uses a whole-line fraction.
+    fn anchor(&self, cx: &App) -> Option<Anchor> {
         if let Some(view) = &self.reader {
-            return view.sync_anchor();
+            return view.sync_anchor().map(Anchor::Block);
         }
         let editor = self.editor.read(cx);
-        if editor.scroll_y_f64() >= 0. {
-            Some((0, 0))
-        } else {
-            editor.viewport_anchor()
-        }
+        editor
+            .viewport_anchor()
+            .map(Anchor::Text)
+            .or_else(|| editor.viewport_block_anchor().map(Anchor::Block))
     }
 
-    // The editor clips a single wrapped row, while reading clips the whole
-    // paragraph. Convert only at that boundary, preserving byte anchors between editors.
-    fn translate(&self, dest: &Surface, anchor: (usize, u16), cx: &App) -> Option<(usize, u16)> {
-        if self.reader.is_some() == dest.reader.is_some() || anchor == (0, 0) {
-            return Some(anchor);
-        }
-        let from_editor = self.reader.is_none();
-        let editor = if from_editor {
-            &self.editor
-        } else {
-            &dest.editor
-        }
-        .read(cx);
-        let map = editor.display_map();
-        let text = editor.text();
-        let (byte, part) = anchor;
-        if byte >= text.len() || !text.is_char_boundary(byte) {
-            return None;
-        }
-        let line = text.byte_to_line_idx(byte, LineType::LF);
-        let start = text.line_to_byte_idx(line, LineType::LF);
-        let wraps = map.visible_wrap_row_count_for_buffer_line(line).max(1);
-        let first = map.offset_to_display_row(start, false);
-        if from_editor {
-            let at = map.offset_to_display_row(byte, false).saturating_sub(first);
-            let scaled = (at.min(wraps - 1) * 10000 + part as usize) / wraps;
-            Some((start, scaled as u16))
-        } else {
-            let scaled = part as usize * wraps;
-            let row = first + scaled / 10000;
-            if row >= map.display_row_count() || map.is_spacer_row(row) {
-                return None;
-            }
-            let at = map.display_row_column_to_offset(row, 0);
-            Some((at, (scaled % 10000) as u16))
-        }
-    }
-
-    fn follow(&self, anchor: (usize, u16), cx: &mut App) -> bool {
+    fn follow(&self, anchor: Anchor, cx: &mut App) -> bool {
         if let Some(view) = &self.reader {
-            return view.follow_anchor(anchor);
+            return matches!(anchor, Anchor::Block(position) if view.follow_anchor(position));
         }
-        if self.anchor(cx) == Some(anchor) {
-            return false;
-        }
-        self.editor.update(cx, |editor, cx| {
-            let mut fallback = editor.scroll_offset();
-            if anchor == (0, 0) {
-                fallback.y = px(0.);
+        let state = self.editor.read(cx);
+        match anchor {
+            Anchor::Block(position) => {
+                if state.viewport_block_anchor() == Some(position) {
+                    return false;
+                }
+                self.editor
+                    .update(cx, |editor, cx| editor.restore_block_viewport(position, cx));
             }
-            editor.restore_viewport(fallback, Some(anchor), cx);
-        });
+            Anchor::Text(position) => {
+                if state.viewport_anchor() == Some(position) {
+                    return false;
+                }
+                self.editor.update(cx, |editor, cx| {
+                    editor.restore_viewport(editor.scroll_offset(), Some(position), cx);
+                });
+            }
+        }
         true
     }
 }
@@ -379,8 +383,14 @@ impl Desk {
                             if !same_text(&equal, &text, &other) {
                                 continue;
                             }
-                            let Some(position) = source.translate(target, anchor, cx) else {
-                                continue;
+                            let position = if target.reader.is_some() && source.reader.is_none() {
+                                let Some(block) = source.editor.read(cx).viewport_block_anchor()
+                                else {
+                                    continue;
+                                };
+                                Anchor::Block(block)
+                            } else {
+                                anchor
                             };
                             if target.follow(position, cx) {
                                 sample.following = true;

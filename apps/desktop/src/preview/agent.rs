@@ -4,8 +4,15 @@ use card::{Destination, Navigation};
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 
-fn describe(destination: &Destination) -> Value {
-    match destination {
+fn describe(desk: &Desk, destination: &Destination, available: bool) -> Value {
+    use crate::search_panel::SearchPlace;
+    let mut value = match destination {
+        Destination::Canvas(board::thumbnail::Hit::Node(index)) => {
+            json!({"kind":"canvasNode","index":index})
+        }
+        Destination::Canvas(board::thumbnail::Hit::Edge(index)) => {
+            json!({"kind":"canvasEdge","index":index})
+        }
         Destination::Target(PreviewTarget::PdfPage(path, page)) => {
             json!({"kind":"pdf","path":path,"page":page})
         }
@@ -21,9 +28,17 @@ fn describe(destination: &Destination) -> Value {
         Destination::Target(PreviewTarget::Link(from, link)) => {
             json!({"kind":"link","from":from,"link":link})
         }
-        Destination::Resolved(path,fragment) => json!({"kind":"resolved","path":path,"fragment":fragment}),
+        Destination::Resolved(path, fragment) => {
+            json!({"kind":"resolved","path":path,"fragment":fragment})
+        }
+        Destination::Web { url, .. } => json!({"kind":"web","url":url}),
         Destination::Tag(tag) => json!({"kind":"tag","tag":tag}),
-    }
+    };
+    value["canSplit"] =
+        json!(available && destination.supports_place(desk, SearchPlace::Split { down: false }));
+    value["canOpenWindow"] =
+        json!(available && destination.supports_place(desk, SearchPlace::Window));
+    value
 }
 
 impl Desk {
@@ -54,7 +69,10 @@ impl Desk {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> Reply {
-        if !self.workspace.page_preview || !origin.current(self, cx) || !self.previewable_file(&path) {
+        if !self.workspace.page_preview
+            || !origin.current(self, cx)
+            || !self.previewable_file(&path)
+        {
             return Err("Enable page preview and choose a previewable result");
         }
         let pos = self.agent_preview_position(w, cx)?;
@@ -88,17 +106,19 @@ impl Desk {
             return Err("Preview closed or window changed");
         };
         let token = digest_hex(&format!(
-            "{}/{:?}/{:?}",
+            "{}/{:?}/{:?}/{:?}/{:p}",
             h.serial,
             h.target,
-            window.map(|w| w.window_id())
+            window.map(|w| w.window_id()),
+            self.document_pane_signature(),
+            Arc::as_ptr(&self.main_links[0].group)
         ));
         if (!read || a.get("token").is_some()) && a["token"] != token {
             return Err("Preview changed. Refresh desktop_hover");
         }
         let title = Destination::Target(h.target.clone());
         if read {
-            let mut answer = json!({"active":true,"strictLineBreaks":h.strict_line_breaks,"token":token,"pending":h.result.is_none(),"title":describe(&title),
+            let mut answer = json!({"active":true,"strictLineBreaks":h.strict_line_breaks,"token":token,"pending":h.result.is_none(),"title":describe(self, &title, h.result.as_ref().is_some_and(Result::is_ok)),
                 "rendered":h.bounds.get().is_some(),"x":-f32::from(h.scroll.offset().x),"maxX":f32::from(h.scroll.max_offset().x),"y":-f32::from(h.scroll.offset().y),"maxY":f32::from(h.scroll.max_offset().y)});
             answer["pinned"] = json!(h.pinned);
             answer["moving"] = json!(h.moving());
@@ -117,6 +137,44 @@ impl Desk {
                 Some(Err(message)) => answer["error"] = json!(message),
                 Some(Ok(data)) => {
                     answer["path"] = json!(data.path);
+                    if let Some(canvas) = &data.canvas {
+                        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+                        let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+                        let edges = match a.get("canvasLayer").and_then(Value::as_str) {
+                            None | Some("nodes") => false,
+                            Some("edges") => true,
+                            _ => return Err("Unknown Canvas layer"),
+                        };
+                        let total = if edges {
+                            canvas.edges.len()
+                        } else {
+                            canvas.nodes.len()
+                        };
+                        answer["canvasLayer"] = json!(if edges { "edges" } else { "nodes" });
+                        if (offset > 0 || a.get("itemOffset").is_some()) && a.get("token").is_none()
+                        {
+                            return Err("Supply the token from the first Canvas preview page");
+                        }
+                        if offset > total {
+                            return Err("Invalid Canvas preview offset");
+                        }
+                        let records = (offset..total).take(limit).map(|i| {
+                            if edges {
+                                canvas.edge_record(i)
+                            } else {
+                                canvas.nodes[i].record(i)
+                            }
+                        });
+                        let (items, next) = record_page(a, offset, total, records)?;
+                        answer["canvas"] = canvas.summary.clone();
+                        answer["canvas"]["canSplit"] = json!(self.can_split_quick_file(&data.path));
+                        answer["canvas"]["canOpenWindow"] = json!(
+                            self.workspace.canvas && !self.file_openings.contains_key(&data.path)
+                        );
+                        answer["items"] = json!(items);
+                        answer["total"] = json!(total);
+                        answer["nextOffset"] = json!(next);
+                    }
                     if let Some((_, [width, height])) = &data.picture {
                         answer["image"] =
                             json!({"width":width,"height":height,"description":data.text});
@@ -126,23 +184,25 @@ impl Desk {
                         answer["page"] = json!(data.pages.index);
                         answer["pages"] = json!(data.pages.count());
                         answer["truncated"] = json!(data.pages.truncated);
-                        if let Some(base)=&data.base {
-                            answer["base"]=json!({"viewIndex":base.index,"name":base.name,"revision":base.revision,
+                        if let Some(base) = &data.base {
+                            answer["base"] = json!({"viewIndex":base.index,"name":base.name,"revision":base.revision,
                                 "definitionChanged":self.v.base_changed(&data.path,&base.revision),
-                                "presentation":base.presentation,"appearance":base.appearance(),"covers":base.cover_progress(),"total":base.total,"retained":base.rows.len(),
+                                "randomSample":base.random_sample,"presentation":base.presentation,"appearance":base.appearance(),"covers":base.cover_progress(),"total":base.total,"retained":base.rows.len(),
                                 "groupLabel":base.group_label,"emptySummary":if base.total==0{base.summaries.get(&0)}else{None},
                                 "skipped":base.skipped,"incompleteYaml":base.incomplete_yaml,
                                 "incompleteBacklinks":base.incomplete_backlinks,"savedData":true});
-                            let total=data.pages.indices().count();
-                            if offset>total{return Err("Invalid base preview offset");}
+                            let total = data.pages.indices().count();
+                            if offset > total {
+                                return Err("Invalid base preview offset");
+                            }
                             let records=data.pages.indices().skip(offset).take(limit).map(|row|{
                                 let item=&base.rows[row];
                                 let mut targets=item.destination().map(|dest|json!({"index":0,"available":true,"canPeek":true,"label":item.path,
-                                    "destination":describe(&dest)})).into_iter().collect::<Vec<_>>();
+                                    "destination":describe(self, &dest, true)})).into_iter().collect::<Vec<_>>();
                                 targets.extend(item.cell_targets().map(|(index,column,link)|json!({
                                     "index":index,"column":column,"label":link.label,"available":link.available,
-                                    "canPeek":link.available && (link.fragment.is_empty() || link.fragment.starts_with('#')),
-                                    "destination":{"kind":"resolved","path":link.path,"fragment":link.fragment}
+                                    "canPeek":link.available && !link.web && (link.fragment.is_empty() || link.fragment.starts_with('#')),
+                                    "destination":describe(self, &super::base::cell_destination(link), link.available)
                                 })));
                                 let summary = match &item.range {
                                     Some(range) if row==range.start || data.pages.is_first(row)=>base.summaries.get(&range.start),
@@ -151,21 +211,21 @@ impl Desk {
                                 };
                                 json!({"row":row,"path":item.path,"group":item.group,"headers":base.headers,
                                     "groupRange":item.range,"summary":summary,
-                                    "cells":item.cells,"cover":item.cover_description(),"targets":targets})
+                                    "cells":item.cells,"imageCells":item.images,"iconCells":item.icons,"groupIcons":item.group_icons,"htmlCells":item.html,"groupHtml":item.group_html,"cover":item.cover_description(),"targets":targets})
                             });
-                            let (items,next)=record_page(a,offset,total,records)?;
-                            answer["items"]=json!(items);
-                            answer["nextOffset"]=json!(next);
-                            answer["total"]=json!(total);
+                            let (items, next) = record_page(a, offset, total, records)?;
+                            answer["items"] = json!(items);
+                            answer["nextOffset"] = json!(next);
+                            answer["total"] = json!(total);
                             return Ok(answer);
                         }
                         answer["startRow"] = json!(data.pages.start);
                         let total = data.page_lines().count();
                         let records=data.page_lines().skip(offset).take(limit).map(|(row,line)|{
                             let targets=Navigation::targets(line).iter().enumerate().map(|(index,(range,dest))|{
-                                let column = line.table.as_ref().and_then(|t| t.cells.iter()
-                                    .position(|c| c.start <= range.start && range.end <= c.end));
-                                json!({"index":index,"column":column,"label":line.text.get(range.clone()),"canPeek":dest.preview_target().is_some(),"destination":describe(dest)})
+                                let mut target = json!({"index":index,"column":null,"label":line.text.get(range.clone()),"canPeek":dest.preview_target().is_some(),"destination":describe(self, dest, true)});
+                                cards::table_location(&mut target, line.table.as_ref(), &line.text, range);
+                                target
                             }).collect::<Vec<_>>();
                             let mut item = json!({"row":row,"text":line.text,"targets":targets,
                                 "sourceRow":data.pages.start.saturating_add(line.source_row),
@@ -200,14 +260,38 @@ impl Desk {
             return Ok(answer);
         }
         let op = a["operation"].as_str().ok_or("Missing operation")?;
-        for key in ["x", "y", "row", "index", "column", "formula", "modified", "window", "kind", "collapsed", "nested", "page"] {
+        for key in [
+            "reviewedUrl",
+            "nodeId",
+            "edgeId",
+            "x",
+            "y",
+            "row",
+            "index",
+            "column",
+            "formula",
+            "modified",
+            "window",
+            "split",
+            "kind",
+            "collapsed",
+            "nested",
+            "page",
+        ] {
             if a.get(key).is_some()
                 && !match key {
                     "x" | "y" => matches!(op, "scroll" | "move"),
                     "page" => op == "page",
-                    "row" => matches!(op, "follow" | "peek" | "copyCellText" | "copyCode" | "copyFormula" | "fold"),
+                    "row" => matches!(
+                        op,
+                        "follow" | "peek" | "copyCellText" | "copyCode" | "copyFormula" | "fold"
+                    ),
                     "kind" | "collapsed" | "nested" => op == "fold",
-                    "index" => matches!(op, "follow" | "peek"),
+                    "split" | "window" => matches!(op, "open" | "follow" | "openCard" | "openEdge"),
+                    "reviewedUrl" => op == "follow",
+                    "nodeId" => op == "openCard",
+                    "edgeId" => op == "openEdge",
+                    "index" => matches!(op, "follow" | "peek" | "openCard" | "openEdge"),
                     "column" => op == "copyCellText",
                     "formula" => op == "copyFormula",
                     _ => matches!(op, "open" | "follow"),
@@ -236,10 +320,16 @@ impl Desk {
             return Ok(json!({"pending":true}));
         }
         if matches!(op, "move" | "resetPosition") {
-            if h.result.is_none() { return Err("Wait for preview loading"); }
+            if h.result.is_none() {
+                return Err("Wait for preview loading");
+            }
             let at = if op == "move" {
-                let coord = |key: &str| a[key].as_u64().map(|n| px(n as f32))
-                    .ok_or("Supply both x and y in logical pixels");
+                let coord = |key: &str| {
+                    a[key]
+                        .as_u64()
+                        .map(|n| px(n as f32))
+                        .ok_or("Supply both x and y in logical pixels")
+                };
                 Some(point(coord("x")?, coord("y")?))
             } else {
                 None
@@ -268,7 +358,10 @@ impl Desk {
                 .map(|n| n as usize)
                 .ok_or("Missing preview coordinate or index")
         };
-        if matches!(op,"open"|"follow"|"peek") && let Some(base)=&data.base && self.v.base_changed(&data.path,&base.revision) {
+        if matches!(op, "open" | "follow" | "peek")
+            && let Some(base) = &data.base
+            && self.v.base_changed(&data.path, &base.revision)
+        {
             return Err("Base changed. Reopen preview");
         }
         let dest = match op {
@@ -280,7 +373,13 @@ impl Desk {
             "fold" => {
                 let kind = a["kind"].as_str().ok_or("Expected block or callout")?;
                 let collapsed = a["collapsed"].as_bool().ok_or("Supply collapsed")?;
-                self.set_preview_fold(number("row")?, kind, collapsed, a["nested"].as_bool().unwrap_or(false), cx)?;
+                self.set_preview_fold(
+                    number("row")?,
+                    kind,
+                    collapsed,
+                    a["nested"].as_bool().unwrap_or(false),
+                    cx,
+                )?;
                 return Ok(json!({"collapsed":collapsed}));
             }
             "copyCellText" | "copyCode" | "copyFormula" => {
@@ -293,33 +392,74 @@ impl Desk {
                 return Ok(json!({"copied":true}));
             }
             "scroll" => {
-                let current=h.scroll.offset();
-                let max=h.scroll.max_offset();
+                let current = h.scroll.offset();
+                let max = h.scroll.max_offset();
                 if a.get("x").is_none() && a.get("y").is_none() {
                     return Err("Supply x or y for scrolling");
                 }
-                if a.get("x").is_some() && !data.base.as_ref().is_some_and(|b|matches!(b.style,vault::bases::Presentation::Table)){
+                if a.get("x").is_some()
+                    && !data
+                        .base
+                        .as_ref()
+                        .is_some_and(|b| matches!(b.style, vault::bases::Presentation::Table))
+                {
                     return Err("Horizontal scrolling requires a base table");
                 }
-                let x=if a.get("x").is_some(){-px(number("x")? as f32).min(max.x)}else{current.x};
-                let y=if a.get("y").is_some(){-px(number("y")? as f32).min(max.y)}else{current.y};
-                h.scroll.set_offset(point(x,y));
+                let x = if a.get("x").is_some() {
+                    -px(number("x")? as f32).min(max.x)
+                } else {
+                    current.x
+                };
+                let y = if a.get("y").is_some() {
+                    -px(number("y")? as f32).min(max.y)
+                } else {
+                    current.y
+                };
+                h.scroll.set_offset(point(x, y));
                 cx.notify();
                 return Ok(json!({"dispatched":true}));
+            }
+            "openCard" => {
+                let index = number("index")?;
+                let node = data
+                    .canvas
+                    .as_ref()
+                    .and_then(|c| c.nodes.get(index))
+                    .ok_or("Select an item from the current Canvas preview")?;
+                if a.get("nodeId").is_some() && a["nodeId"] != node.id {
+                    return Err("Canvas node changed. Refresh desktop_hover");
+                }
+                Destination::Canvas(board::thumbnail::Hit::Node(index))
+            }
+            "openEdge" => {
+                let index = number("index")?;
+                let edge = data
+                    .canvas
+                    .as_ref()
+                    .and_then(|c| c.edges.get(index))
+                    .ok_or("Select an edge from the current Canvas preview")?;
+                if a.get("edgeId").is_some() && a["edgeId"] != edge.id {
+                    return Err("Canvas edge changed. Refresh desktop_hover");
+                }
+                Destination::Canvas(board::thumbnail::Hit::Edge(index))
             }
             "open" => title,
             "follow" | "peek" if data.base.is_some() => {
                 let row = number("row")?;
                 let index = number("index")?;
-                if !data.pages.indices().any(|i|i==row) {
+                if !data.pages.indices().any(|i| i == row) {
                     return Err("Select a visible base preview row");
                 }
-                data.base.as_ref().and_then(|b|b.rows.get(row)).and_then(|r|r.destination_at(index))
+                data.base
+                    .as_ref()
+                    .and_then(|b| b.rows.get(row))
+                    .and_then(|r| r.destination_at(index))
                     .ok_or("Base row or cell target unavailable")?
             }
             "follow" | "peek" => {
                 let row = number("row")?;
-                let (_, line) = data.page_lines()
+                let (_, line) = data
+                    .page_lines()
                     .find(|(i, _)| *i == row)
                     .ok_or("Hidden or missing preview row")?;
                 Navigation::targets(line)
@@ -330,20 +470,38 @@ impl Desk {
             }
             _ => return Err("Unknown preview operation"),
         };
+        let dest = match dest {
+            Destination::Web { url, .. } => {
+                if op != "follow" || a["reviewedUrl"] != url || a["modified"] == true {
+                    return Err(
+                        "Web target requires follow with the exact reviewedUrl and no modified flag",
+                    );
+                }
+                Destination::Web { url, agent: true }
+            }
+            _ if a.get("reviewedUrl").is_some() => return Err("Not a web destination"),
+            other => other,
+        };
         if op == "peek" {
             self.travel_preview(Some(dest), false, cx)?;
             return Ok(json!({"pending":true}));
         }
         let pop = a["window"] == true;
-        if pop && !matches!(dest, Destination::Target(PreviewTarget::Link(..))) {
-            return Err("Only links support window");
+        let split = a["split"] == true;
+        if pop && split {
+            return Err("Choose split or window");
         }
         let mods = Modifiers {
-            control: pop || a["modified"] == true,
+            control: pop || split || a["modified"] == true,
             shift: pop,
-            alt: pop,
+            alt: pop || split,
             ..Default::default()
         };
+        if let Some(place) = card::preview_place(mods)
+            && !dest.supports_place(self, place)
+        {
+            return Err("Preview destination unavailable for that pane");
+        }
         let nav = Navigation::new(h, host);
         // Release the Desk borrow before the same callback used by the title and links.
         w.defer(cx, move |w, cx| nav.visit(dest, mods, w, cx));

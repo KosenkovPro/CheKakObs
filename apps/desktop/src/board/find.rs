@@ -35,10 +35,10 @@ impl Scope {
     }
     fn matches(self, field: &str) -> bool {
         match self {
-            Self::All => true,
+            Self::All => field != "rendered",
             Self::Text => field == "text",
             Self::Files => matches!(field, "file" | "subpath"),
-            Self::Preview => field == "preview",
+            Self::Preview => matches!(field, "preview" | "rendered"),
             Self::Url => field == "url",
             Self::Groups => matches!(field, "group" | "background"),
             Self::Edges => field == "label",
@@ -51,18 +51,14 @@ struct Field {
     index: usize,
     name: &'static str,
     text: String,
+    // In All, text nodes already contribute their editable source. Only
+    // search the additional read-only excerpts in the rendered field.
+    all_ranges: Vec<Range<usize>>,
 }
 
 impl Field {
     fn excerpt(&self, range: &Range<usize>) -> search::Excerpt {
-        let start = range.start.saturating_sub(180);
-        let end = (range.end + 180).min(self.text.len());
-        search::Excerpt {
-            location: None,
-            before: self.text[self.text.ceil_char_boundary(start)..range.start].to_owned(),
-            matched: self.text[range.clone()].to_owned(),
-            after: self.text[range.end..self.text.floor_char_boundary(end)].to_owned(),
-        }
+        search::Excerpt::around(&self.text, range)
     }
 }
 
@@ -79,6 +75,7 @@ struct Results {
     nodes: BTreeSet<usize>,
     endpoints: BTreeSet<usize>,
     matched_preview: bool,
+    unsupported_replace: bool,
     truncated: bool,
     invalid: bool,
 }
@@ -118,8 +115,19 @@ fn scan(
         }
         let text = &source.text;
         let mut cursor = search::CardCursor::default();
-        let mut at = 0;
+        let restricted = scope == Scope::All && !source.all_ranges.is_empty();
+        let mut ranges = source.all_ranges.iter();
+        let mut current = restricted.then(|| ranges.next()).flatten();
+        let mut at = current.map_or(0, |r| r.start);
         while let Some(m) = regex.find_at(text, at) {
+            if let Some(range) = current
+                && m.end() > range.end
+            {
+                let Some(next) = ranges.next() else { break };
+                at = next.start;
+                current = Some(next);
+                continue;
+            }
             if alive.strong_count() == 0 {
                 return result;
             }
@@ -131,6 +139,7 @@ fn scan(
                 continue;
             }
             result.matched_preview |= source.name == "preview";
+            result.unsupported_replace |= !matches!(source.name, "text" | "group" | "label");
             indices.insert(source.index);
             if result.hits.len() == LIMIT {
                 result.truncated = true;
@@ -149,7 +158,71 @@ fn scan(
     result
 }
 
+struct SearchSelection {
+    nodes: BTreeSet<String>,
+    edges: BTreeSet<String>,
+}
+
+impl SearchSelection {
+    fn capture(v: &View) -> Option<Self> {
+        let nodes: BTreeSet<_> = v
+            .selection()
+            .into_iter()
+            .map(|index| v.data.nodes.get(index).map(|node| node.id.clone()))
+            .collect::<Option<_>>()?;
+        let mut edges = BTreeSet::new();
+        if let Some(index) = v.selected_edge {
+            edges.insert(v.data.edges.get(index)?.id.clone());
+        }
+        (!nodes.is_empty() || !edges.is_empty()).then_some(Self { nodes, edges })
+    }
+
+    fn current(&self, v: &View) -> bool {
+        self.nodes.iter().all(|id| v.data.index.contains_key(id))
+            && self
+                .edges
+                .iter()
+                .all(|id| v.data.edges.iter().any(|e| e.id == *id))
+    }
+}
+
+struct Anchor {
+    edge: bool,
+    id: String,
+    field: &'static str,
+    offset: usize,
+    matched: String,
+    marked: bool,
+}
+
+struct AfterReplace {
+    step: vault::board::CanvasStep,
+    edge: bool,
+    index: usize,
+    offset: usize,
+}
+
+// Window-local input entities and subscriptions cannot follow the document.
+// Carry only search intent, never old result indices into the new board data.
+pub(crate) struct SavedFind {
+    deferred: bool,
+    revision: String,
+    query: SharedString,
+    selection: Option<SearchSelection>,
+    scope: Scope,
+    sensitive: bool,
+    whole: bool,
+    list: bool,
+    anchor: Option<Anchor>,
+    index: usize,
+}
+
 pub(super) struct Find {
+    after: Option<AfterReplace>,
+    replacement: Option<(SharedString, SharedString)>,
+    anchor: Option<Anchor>,
+    reveal: std::rc::Rc<std::cell::Cell<bool>>,
+    layout: std::cell::Cell<Option<(gpui::TextLayout, usize)>>,
     input: Entity<InputState>,
     _subscription: Subscription,
     fields: Arc<Vec<Field>>,
@@ -157,6 +230,8 @@ pub(super) struct Find {
     sensitive: bool,
     whole: bool,
     scope: Scope,
+    selection: Option<SearchSelection>,
+    missing_selection: bool,
     list: bool,
     results: Results,
     index: usize,
@@ -167,11 +242,16 @@ pub(super) struct Find {
 
 #[derive(Clone, Copy)]
 enum Op {
+    Reveal,
     Next,
     Previous,
     Case,
     Whole,
     Scope,
+    Selection,
+    RefreshSelection,
+    ReplaceCurrent,
+    ReplaceAll,
     List,
     Page(bool),
     SelectCards(SelectionKind),
@@ -185,15 +265,73 @@ enum SelectionKind {
     Endpoints,
 }
 
+impl Find {
+    pub(super) fn last_replacement(&self) -> Option<SharedString> {
+        self.replacement
+            .as_ref()
+            .filter(|(query, _)| query == &self.query)
+            .map(|(_, text)| text.clone())
+    }
+
+    pub(super) fn after_replacement(
+        &mut self,
+        step: &vault::board::CanvasStep,
+        patch: &vault::board::CanvasTextPatch,
+        replacement: &SharedString,
+    ) {
+        self.replacement = Some((self.query.clone(), replacement.clone()));
+        self.after = Some(AfterReplace {
+            step: step.clone(),
+            edge: patch.edge,
+            index: patch.index,
+            offset: patch.spans[0].start + replacement.len(),
+        });
+    }
+}
+
 impl View {
+    fn advance_replacement(&mut self) -> bool {
+        let Some(f) = self.find.as_mut() else {
+            return false;
+        };
+        let Some(next) = f.after.take() else {
+            return false;
+        };
+        if !next.step.matches(&self.path, &self.data) || f.results.hits.is_empty() {
+            return false;
+        }
+        // Fields are scanned in node order followed by edge order. Deleting a
+        // match may remove the field itself, so avoid retaining field indices.
+        f.index = f
+            .results
+            .hits
+            .iter()
+            .position(|hit| {
+                let field = &f.fields[hit.field];
+                // Group backgrounds follow the group's editable label.
+                (
+                    field.edge,
+                    field.index,
+                    field.name == "background",
+                    hit.span.start,
+                ) >= (next.edge, next.index, false, next.offset)
+            })
+            .unwrap_or(0);
+        f.anchor = None;
+        true
+    }
+
     pub(super) fn find_endpoint(&self, index: usize) -> bool {
         self.find
             .as_ref()
             .is_some_and(|f| f.results.endpoints.contains(&index))
     }
-    fn find_fields(&self) -> Vec<Field> {
+    fn find_fields(&self, selection: Option<&SearchSelection>) -> Vec<Field> {
         let mut fields = Vec::new();
         for (index, n) in self.data.nodes.iter().enumerate() {
+            if selection.is_some_and(|s| !s.nodes.contains(&n.id)) {
+                continue;
+            }
             let mut add = |name, text: &str| {
                 if !text.is_empty() {
                     fields.push(Field {
@@ -201,11 +339,35 @@ impl View {
                         index,
                         name,
                         text: text.into(),
+                        all_ranges: Vec::new(),
                     });
                 }
             };
             match &n.kind {
-                Kind::Text { text } => add("text", text),
+                Kind::Text { text } => {
+                    add("text", text);
+                    // Explicit preview searches include the rendered form. All searches
+                    // retain one editable source hit per occurrence.
+                    if let Some(preview) = self.previews.get(&n.id) {
+                        if !preview.excerpts.is_empty() {
+                            fields.push(Field {
+                                edge: false,
+                                index,
+                                name: "preview",
+                                text: preview.text.clone(),
+                                // Parent ranges already include all descendants.
+                                all_ranges: preview
+                                    .excerpts
+                                    .iter()
+                                    .filter(|e| e.depth == 1)
+                                    .map(|e| e.start_byte..e.end_byte)
+                                    .collect(),
+                            });
+                        } else {
+                            add("rendered", &preview.text);
+                        }
+                    }
+                }
                 Kind::Link { url } => add("url", url),
                 Kind::Group {
                     label, background, ..
@@ -229,6 +391,9 @@ impl View {
             }
         }
         for (index, e) in self.data.edges.iter().enumerate() {
+            if selection.is_some_and(|s| !s.edges.contains(&e.id)) {
+                continue;
+            }
             if let Some(label) = &e.label
                 && !label.is_empty()
             {
@@ -237,6 +402,7 @@ impl View {
                     index,
                     name: "label",
                     text: label.clone(),
+                    all_ranges: Vec::new(),
                 });
             }
         }
@@ -253,6 +419,226 @@ impl View {
         })
     }
 
+    pub(super) fn invalidate_find_display(&mut self) {
+        if let Some(f) = self.find.as_mut() {
+            f.serial = f.serial.wrapping_add(1);
+            f.layout.set(None);
+        }
+    }
+
+    pub(super) fn preview_hit(&self, id: &str) -> Option<Range<usize>> {
+        let f = self.find.as_ref()?;
+        if !matches!(&self.marked, Some(vault::CanvasMatch::Node(node)) if node == id) {
+            return None;
+        }
+        let (field, hit, target) = self.result(f.index)?;
+        (target == id && matches!(field.name, "preview" | "rendered")).then(|| hit.span.clone())
+    }
+
+    pub(super) fn preview_mark(&self, id: &str, part: Range<usize>) -> Option<Range<usize>> {
+        let hit = self.preview_hit(id)?;
+        let start = hit.start.max(part.start);
+        let end = hit.end.min(part.end);
+        (start < end).then(|| start - part.start..end - part.start)
+    }
+
+    pub(super) fn track_preview(&self, text: &StyledText, mark: Option<Range<usize>>) {
+        if let Some(f) = &self.find
+            && f.reveal.get()
+            && let Some(mark) = mark
+        {
+            let previous = f.layout.take();
+            f.layout
+                .set(previous.or_else(|| Some((text.layout().clone(), mark.start))));
+        }
+    }
+
+    pub(super) fn preview_layout(
+        &self,
+        id: &str,
+    ) -> Option<(gpui::TextLayout, usize, std::rc::Rc<std::cell::Cell<bool>>)> {
+        self.preview_hit(id)?;
+        let f = self.find.as_ref()?;
+        let (layout, at) = f.layout.take()?;
+        Some((layout, at, f.reveal.clone()))
+    }
+
+    fn reveal_preview_hit(&mut self) {
+        let Some(vault::CanvasMatch::Node(id)) = &self.marked else {
+            return;
+        };
+        let Some(hit) = self.preview_hit(id) else {
+            return;
+        };
+        let Some(card) = self.previews.get(id) else {
+            return;
+        };
+        let id = id.clone();
+        let mut open = BTreeSet::new();
+        let first = card.blocks.partition_point(|b| b.text.end <= hit.start);
+        for (i, b) in card
+            .blocks
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take_while(|(_, b)| b.text.start < hit.end)
+        {
+            if matches!(&b.style,vault::board::CardStyle::Code(c) if c.folded && hit.end > b.text.start+b.displayed(&card.text).len())
+            {
+                open.insert(i);
+            }
+            let mut parent = b.parent;
+            while let Some(p) = parent {
+                let owner = &card.blocks[p];
+                if matches!(&owner.style,vault::board::CardStyle::Callout(c) if c.fold == Some(true))
+                {
+                    open.insert(p);
+                }
+                parent = owner.parent;
+            }
+        }
+        for i in open {
+            self.set_card_fold(&id, i, false);
+        }
+        if let Some(f) = self.find.as_mut() {
+            f.layout.set(None);
+            f.reveal = std::rc::Rc::new(std::cell::Cell::new(true));
+        }
+    }
+
+    fn remember_hit(&mut self) {
+        let Some(f) = self.find.as_ref() else { return };
+        let Some((field, hit, id)) = self.result(f.index) else {
+            return;
+        };
+        let marked = match &self.marked {
+            Some(vault::CanvasMatch::Node(node)) => !field.edge && node == id,
+            Some(vault::CanvasMatch::Edge(edge)) => field.edge && edge == id,
+            None => false,
+        };
+        let anchor = Anchor {
+            edge: field.edge,
+            id: id.into(),
+            field: field.name,
+            offset: hit.span.start,
+            matched: field.text[hit.span.clone()].to_owned(),
+            marked,
+        };
+        self.find.as_mut().unwrap().anchor = Some(anchor);
+    }
+
+    pub(super) fn defer_find(&mut self, mut saved: SavedFind) {
+        if saved.revision != self.data.file_revision() {
+            return;
+        }
+        saved.deferred = true;
+        if let Some(anchor) = &mut saved.anchor {
+            anchor.marked = false;
+        }
+        self.deferred_find = Some(Box::new(saved));
+    }
+
+    pub(super) fn park_find(&mut self, cx: Option<&App>) -> Option<SavedFind> {
+        if self.find.is_none() {
+            return self
+                .deferred_find
+                .take()
+                .filter(|s| s.revision == self.data.file_revision())
+                .map(|s| *s);
+        }
+        let f = self.suspend_find()?;
+        let query = cx.map_or_else(|| f.query.clone(), |cx| f.input.read(cx).value());
+        if query.len() > 4096 {
+            return None;
+        }
+        let current = query == f.query;
+        Some(SavedFind {
+            deferred: false,
+            revision: self.data.file_revision().to_owned(),
+            query,
+            selection: f.selection,
+            scope: f.scope,
+            sensitive: f.sensitive,
+            whole: f.whole,
+            list: f.list,
+            anchor: if current { f.anchor } else { None },
+            index: if current { f.index } else { 0 },
+        })
+    }
+
+    pub(super) fn find_composing(&self, cx: &App) -> bool {
+        self.find
+            .as_ref()
+            .is_some_and(|f| f.input.read(cx).is_composing())
+    }
+
+    pub(super) fn suspend_find(&mut self) -> Option<Find> {
+        self.remember_hit();
+        let mut f = self.find.take()?;
+        // Never attach indices or excerpts from an old revision to new objects.
+        f.generation = Arc::new(());
+        f.fields = Arc::default();
+        f.results = Results::default();
+        Some(f)
+    }
+
+    fn restore_hit(&mut self) {
+        let Some(f) = self.find.as_mut() else { return };
+        // An undo can bring every match back after Replace All.
+        if f.results.hits.is_empty() {
+            return;
+        }
+        let Some(anchor) = f.anchor.take() else {
+            return;
+        };
+        let target = if anchor.edge {
+            self.data.edges.iter().position(|edge| edge.id == anchor.id)
+        } else {
+            self.data.index.get(&anchor.id).copied()
+        };
+        let Some(target) = target else { return };
+        let nearest = f
+            .results
+            .hits
+            .iter()
+            .enumerate()
+            .filter(|(_, hit)| {
+                let field = &f.fields[hit.field];
+                field.edge == anchor.edge && field.index == target && field.name == anchor.field
+            })
+            .min_by_key(|(_, hit)| hit.span.start.abs_diff(anchor.offset));
+        if let Some((index, hit)) = nearest {
+            f.index = index;
+            // Keep the viewport untouched and never arm a different match for editing.
+            if anchor.marked
+                && hit.span.start == anchor.offset
+                && self.marked.is_none()
+                && f.fields[hit.field].text[hit.span.clone()] == anchor.matched
+            {
+                self.mark_hit();
+            }
+        }
+    }
+
+    fn mark_hit(&mut self) -> bool {
+        let Some(f) = &self.find else { return false };
+        let Some((field, hit, id)) = self.result(f.index) else {
+            return false;
+        };
+        let mark = if field.edge {
+            vault::CanvasMatch::Edge(id.into())
+        } else {
+            vault::CanvasMatch::Node(id.into())
+        };
+        let mut excerpt = field.excerpt(&hit.span);
+        excerpt.location = hit
+            .position
+            .map(|(line, column)| (line, column, hit.span.clone()));
+        self.marked = Some(mark);
+        self.excerpt = Some(excerpt);
+        true
+    }
+
     fn result(&self, index: usize) -> Option<(&Field, &Match, &str)> {
         let f = self.find.as_ref()?;
         let hit = f.results.hits.get(index)?;
@@ -265,26 +651,137 @@ impl View {
         Some((field, hit, id))
     }
 
-    fn match_json(&self, i: usize) -> Value {
+    fn can_replace_current(&self, cx: &App) -> bool {
+        !self.read_only
+            && self.mcp_idle()
+            && self.find.as_ref().is_some_and(|f| {
+                !f.pending
+                    && !f.results.invalid
+                    && !f.input.read(cx).is_composing()
+                    && f.input.read(cx).value() == f.query
+                    && self.result(f.index).is_some_and(|(field, hit, _)| {
+                        matches!(field.name, "text" | "group" | "label")
+                            && !field.text[hit.span.clone()].contains(['\r', '\n'])
+                    })
+            })
+    }
+
+    fn can_replace_hits(&self, cx: &App) -> bool {
+        !self.read_only
+            && self.mcp_idle()
+            && self.find.as_ref().is_some_and(|f| {
+                !f.pending
+                    && !f.results.invalid
+                    && !f.results.truncated
+                    && !f.results.unsupported_replace
+                    && !f.results.hits.is_empty()
+                    && !f.input.read(cx).is_composing()
+                    && f.query == f.input.read(cx).value()
+            })
+    }
+
+    pub(super) fn replacement_patches(
+        &self,
+        current: Option<usize>,
+        cx: &App,
+    ) -> Result<Vec<vault::board::CanvasTextPatch>, &'static str> {
+        let f = self.find.as_ref().ok_or("Open search first")?;
+        let hits = if let Some(index) = current {
+            if index != f.index || !self.can_replace_current(cx) {
+                return Err("Choose the current text, group name or edge label match");
+            }
+            std::slice::from_ref(&f.results.hits[index])
+        } else {
+            if !self.can_replace_hits(cx) {
+                return Err(
+                    "Wait for complete results containing only text, group names and edge labels",
+                );
+            }
+            f.results.hits.as_slice()
+        };
+        let mut patches = Vec::new();
+        for group in hits.chunk_by(|a, b| a.field == b.field) {
+            let field = &f.fields[group[0].field];
+            let id = if field.edge {
+                self.data.edges.get(field.index).map(|e| &e.id)
+            } else {
+                self.data.nodes.get(field.index).map(|n| &n.id)
+            }
+            .ok_or("Refresh Canvas")?;
+            patches.push(vault::board::CanvasTextPatch {
+                index: field.index,
+                edge: field.edge,
+                id: id.clone(),
+                before: field.text.clone(),
+                spans: group.iter().map(|h| h.span.clone()).collect(),
+            });
+        }
+        Ok(patches)
+    }
+
+    fn match_json(
+        &self,
+        i: usize,
+        cached: &mut Option<(usize, super::card_scroll::Displayed)>,
+    ) -> Value {
         let Some((field, hit, id)) = self.result(i) else {
             return Value::Null;
         };
         let span = &hit.span;
         let excerpt = field.excerpt(span);
-        json!({"index":i,"id":id,"edge":field.edge,"field":field.name,"startByte":span.start,"endByte":span.end,
+        let mut item = json!({"index":i,"id":id,"edge":field.edge,"field":field.name,"startByte":span.start,"endByte":span.end,
           "line":hit.position.map(|p| p.0),"column":hit.position.map(|p| p.1),
-          "before":excerpt.before,"matched":excerpt.matched,"after":excerpt.after})
+          "before":excerpt.before,"matched":excerpt.matched,"after":excerpt.after});
+        if matches!(field.name, "preview" | "rendered")
+            && let Some(card) = self.previews.get(id)
+        {
+            if cached
+                .as_ref()
+                .is_none_or(|(index, _)| *index != field.index)
+            {
+                *cached = Some((field.index, self.displayed_card(id, card)));
+            }
+            if let Some((_, layout)) = cached.as_ref() {
+                item["display"] = layout.action(card, span.clone());
+                item["previewToken"] = json!(layout.token);
+                item["previewTruncated"] = json!(card.truncated);
+                if let Some(e) = card.excerpt_at(span) {
+                    item["embeddedNote"] = json!(e.path);
+                    item["embedDepth"] = json!(e.depth);
+                    item["embedStartByte"] = json!(e.start_byte);
+                }
+            }
+        }
+        item
     }
 
-    pub(super) fn find_state(&self) -> Value {
+    pub(super) fn find_state(&self, w: &Window, cx: &App) -> Value {
         let mut state = if let Some(f) = &self.find {
-            json!({"open":true,"query":(f.query.len()<=4096).then_some(f.query.as_str()),"caseSensitive":f.sensitive,"wholeWord":f.whole,
+            let field = f.input.read(cx);
+            let (undo, redo) = field.field_history_steps();
+            json!({"open":true,"focused":field.focus_handle(cx).is_focused(w),
+            "fieldSelection":crate::mcp_find::field_selection(field),"undo":undo,"redo":redo,
+            "composing":field.is_composing(),"query":(f.query.len()<=4096).then_some(f.query.as_str()),"caseSensitive":f.sensitive,"wholeWord":f.whole,
+            "canReplaceCurrent":self.can_replace_current(cx),"canReplaceAll":self.can_replace_hits(cx),
+            "selectionOnly":f.selection.is_some(),"selectionMissing":f.missing_selection,
+            "scopeNodes":f.selection.as_ref().map_or(0, |s| s.nodes.len()),
+            "scopeEdges":f.selection.as_ref().map_or(0, |s| s.edges.len()),
             "scope":Scope::ITEMS[f.scope.index()].1,"listOpen":f.list,"pageSize":PAGE,
             "listOffset":(f.list && !f.results.hits.is_empty()).then_some(f.index / PAGE * PAGE),
             "matchedNodes":f.results.nodes.len(),"matchedEdges":f.results.edges.len(),
             "endpointNodes":f.results.endpoints.len(),
             "objects":f.results.edges.len()+f.results.nodes.len(),"pending":f.pending,"invalid":f.results.invalid,"total":f.results.hits.len(),"truncated":f.results.truncated,
             "current":(!f.results.hits.is_empty()).then_some(f.index)})
+        } else if let Some(saved) = self
+            .deferred_find
+            .as_ref()
+            .filter(|s| s.revision == self.data.file_revision())
+        {
+            json!({"open":false,"deferred":{
+                "query":saved.query,"scope":Scope::ITEMS[saved.scope.index()].1,
+                "caseSensitive":saved.sensitive,"wholeWord":saved.whole,"list":saved.list,
+                "selectionOnly":saved.selection.is_some(),"index":saved.index
+            }})
         } else {
             json!({"open":false})
         };
@@ -295,9 +792,16 @@ impl View {
                 self.selected_node,
                 self.selected_edge,
                 self.multi,
-                self.find
-                    .as_ref()
-                    .map(|f| format!("{:?}/{}", f.input.entity_id(), f.serial)),
+                self.deferred_find.as_ref().map(|s| (
+                    s.selection.as_ref().map(|v| (&v.nodes, &v.edges)),
+                    s.anchor
+                        .as_ref()
+                        .map(|a| (a.edge, &a.id, a.field, a.offset, &a.matched, a.marked)),
+                )),
+                self.find.as_ref().map(|f| (
+                    format!("{:?}/{}", f.input.entity_id(), f.serial),
+                    f.input.read(cx).editor_history()
+                )),
                 state
             ])
             .to_string()
@@ -315,6 +819,58 @@ impl Desk {
         else {
             return;
         };
+        let saved = v
+            .deferred_find
+            .take()
+            .map(|s| *s)
+            .or_else(|| self.canvas_cache.take_find(v))
+            .filter(|s| s.revision == v.data.file_revision() && !v.read_only);
+        let restoring = saved.is_some();
+        self.open_canvas_find(saved, w, cx);
+        if restoring && let Some(f) = self.board.as_ref().and_then(|v| v.find.as_ref()) {
+            f.input.update(cx, |field, cx| field.focus(w, cx));
+        }
+    }
+
+    pub(crate) fn resume_canvas_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(v) = self.board.as_mut() else { return };
+        if v.pending.is_some() || v.find.is_some() || v.read_only {
+            return;
+        }
+        if v.deferred_find
+            .as_ref()
+            .is_some_and(|s| s.revision != v.data.file_revision())
+        {
+            v.deferred_find = None;
+        }
+        let Some(saved) = self.canvas_cache.take_find(v) else {
+            return;
+        };
+        if v.data.file_revision() != saved.revision {
+            return;
+        }
+        // Keep explicit destinations in focus. Only a new Ctrl+F or MCP open
+        // should restore this query, even after another tab or window change.
+        if saved.deferred || v.marked.is_some() || !v.mcp_idle() {
+            v.defer_find(saved);
+        } else {
+            self.open_canvas_find(Some(saved), w, cx);
+        }
+    }
+
+    fn open_canvas_find(
+        &mut self,
+        saved: Option<SavedFind>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = self
+            .board
+            .as_mut()
+            .filter(|v| v.viewport_ready() && v.external.is_none() && !v.options_open)
+        else {
+            return;
+        };
         if let Some(f) = &v.find {
             f.input.update(cx, |field, cx| field.focus(w, cx));
             return;
@@ -323,7 +879,12 @@ impl Desk {
             .appearance
             .language
             .text("Найти на холсте", "Find in Canvas");
-        let input = cx.new(|cx| InputState::new(w, cx).placeholder(hint));
+        let query = saved.as_ref().map(|s| s.query.clone()).unwrap_or_default();
+        let input = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder(hint)
+                .default_value(query.clone())
+        });
         let events = cx.subscribe(&input, |s, q, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
                 && s.board
@@ -335,10 +896,21 @@ impl Desk {
             }
         });
         v.find = Some(Find {
+            after: None,
+            replacement: None,
+            anchor: None,
+            reveal: Default::default(),
+            layout: Default::default(),
             input: input.clone(),
             _subscription: events,
-            fields: Arc::new(v.find_fields()),
-            query: SharedString::default(),
+            fields: if saved.is_some() {
+                Arc::default()
+            } else {
+                Arc::new(v.find_fields(None))
+            },
+            selection: None,
+            missing_selection: false,
+            query,
             sensitive: false,
             whole: false,
             scope: Scope::All,
@@ -349,8 +921,35 @@ impl Desk {
             generation: Arc::new(()),
             serial: 0,
         });
-        input.update(cx, |field, cx| field.focus(w, cx));
-        cx.notify();
+        if let Some(saved) = saved {
+            let f = v.find.as_mut().unwrap();
+            f.scope = saved.scope;
+            f.whole = saved.whole;
+            f.sensitive = saved.sensitive;
+            f.list = saved.list;
+            f.selection = saved.selection;
+            f.anchor = saved.anchor;
+            f.index = saved.index;
+            Self::scan_view(v, true, cx);
+        } else {
+            input.update(cx, |field, cx| field.focus(w, cx));
+            cx.notify();
+        }
+    }
+
+    fn scope_canvas_find(&mut self, enabled: bool) -> Result<(), &'static str> {
+        let v = self.board.as_mut().ok_or("Canvas closed")?;
+        let selection = if enabled {
+            Some(SearchSelection::capture(v).ok_or("Select cards or an edge first")?)
+        } else {
+            None
+        };
+        let fields = v.find_fields(selection.as_ref());
+        let f = v.find.as_mut().ok_or("Open search first")?;
+        f.fields = Arc::new(fields);
+        f.selection = selection;
+        f.missing_selection = false;
+        Ok(())
     }
 
     fn scan_canvas(&mut self, cx: &mut Context<Self>) {
@@ -360,20 +959,41 @@ impl Desk {
     }
 
     pub(super) fn scan_view(v: &mut View, refresh: bool, cx: &mut Context<Self>) {
-        let snapshot = refresh.then(|| Arc::new(v.find_fields()));
+        if refresh {
+            v.remember_hit();
+        }
+        let selection = v.find.as_ref().and_then(|f| f.selection.as_ref());
+        let missing = refresh && selection.is_some_and(|s| !s.current(v));
+        let snapshot = refresh.then(|| {
+            if missing {
+                Arc::default()
+            } else {
+                Arc::new(v.find_fields(selection))
+            }
+        });
         let Some(f) = &mut v.find else { return };
         if let Some(fields) = snapshot {
             f.fields = fields;
+            f.missing_selection = missing;
+        }
+        if f.query != f.input.read(cx).value() {
+            f.replacement = None;
+        }
+        if !refresh || f.query != f.input.read(cx).value() {
+            f.anchor = None;
+            f.after = None;
         }
         let previous = if refresh { f.index } else { 0 };
         f.serial = f.serial.wrapping_add(1);
         f.generation = Arc::new(());
         f.results = Results::default();
+        f.reveal.set(false);
+        f.layout.set(None);
         f.query = f.input.read(cx).value();
         f.index = 0;
         v.marked = None;
         v.excerpt = None;
-        f.results.invalid = f.query.len() > 4096;
+        f.results.invalid = f.missing_selection || f.query.len() > 4096;
         f.pending = !f.query.is_empty() && !f.results.invalid;
         cx.notify();
         if !f.pending {
@@ -415,7 +1035,9 @@ impl Desk {
                 f.pending = false;
                 f.index = previous.min(results.hits.len().saturating_sub(1));
                 f.results = results;
-                if active && !refresh {
+                if refresh && !view.advance_replacement() {
+                    view.restore_hit();
+                } else if active {
                     s.reveal_local_match(cx);
                 }
                 cx.notify();
@@ -432,21 +1054,10 @@ impl Desk {
         else {
             return;
         };
-        let Some(f) = &v.find else { return };
-        let Some((field, hit, id)) = v.result(f.index) else {
+        if !v.mark_hit() {
             return;
-        };
-        let mark = if field.edge {
-            vault::CanvasMatch::Edge(id.into())
-        } else {
-            vault::CanvasMatch::Node(id.into())
-        };
-        let mut excerpt = field.excerpt(&hit.span);
-        excerpt.location = hit
-            .position
-            .map(|(line, column)| (line, column, hit.span.clone()));
-        v.marked = Some(mark);
-        v.excerpt = Some(excerpt);
+        }
+        v.reveal_preview_hit();
         let bounds = v.bounds.clone();
         self.center_canvas_match(&bounds, cx);
     }
@@ -473,6 +1084,18 @@ impl Desk {
                 cx.notify();
                 return;
             }
+            Op::ReplaceCurrent | Op::ReplaceAll => {
+                let index = matches!(op, Op::ReplaceCurrent).then_some(f.index);
+                let _ = self.start_canvas_replacement(index, w, cx);
+                return;
+            }
+            Op::Selection | Op::RefreshSelection => {
+                let enabled = matches!(op, Op::RefreshSelection) || f.selection.is_none();
+                if self.scope_canvas_find(enabled).is_ok() {
+                    self.scan_canvas(cx);
+                }
+                return;
+            }
             Op::Scope => {
                 f.scope = Scope::ITEMS[(f.scope.index() + 1) % Scope::ITEMS.len()].0;
                 self.scan_canvas(cx);
@@ -497,6 +1120,7 @@ impl Desk {
                 self.scan_canvas(cx);
                 return;
             }
+            Op::Reveal if n > 0 => {}
             Op::Next if n > 0 => f.index = (f.index + 1) % n,
             Op::Previous if n > 0 => f.index = (f.index + n - 1) % n,
             Op::Select(index) if index < n => {
@@ -531,6 +1155,14 @@ impl Desk {
         if !v.viewport_ready() || v.options_open || self.mcp_dialog_open() || self.jump_busy(cx) {
             return focused;
         }
+        if let Some(f) = f
+            && crate::field_history::field_history_key(&f.input, e, w, cx)
+        {
+            if f.query != f.input.read(cx).value() {
+                self.scan_canvas(cx);
+            }
+            return true;
+        }
         if focused
             && k.key == "enter"
             && (k.modifiers.control || k.modifiers.platform)
@@ -546,6 +1178,20 @@ impl Desk {
                 })
             {
                 self.edit_marked_source(w, cx);
+            }
+            return true;
+        }
+        if focused
+            && hotkeys::chord(k).is_some_and(|key| match self.resolve_shortcut(&key) {
+                Some(Cmd::FindInNote(true)) => true,
+                None => key == "Ctrl+H",
+                _ => false,
+            })
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            if !e.is_held {
+                self.canvas_find_action(Op::ReplaceCurrent, w, cx);
             }
             return true;
         }
@@ -576,6 +1222,14 @@ impl Desk {
                 return true;
             }
             Some(Op::List)
+        } else if focused
+            && k.key == "enter"
+            && k.modifiers.alt
+            && !k.modifiers.shift
+            && !k.modifiers.control
+            && !k.modifiers.platform
+        {
+            Some(Op::Reveal)
         } else if focused
             && f.is_some_and(|f| f.list)
             && !k.modifiers.shift
@@ -616,6 +1270,9 @@ impl Desk {
         let lang = self.appearance.language;
         let caption = if f.pending {
             "…".into()
+        } else if f.missing_selection {
+            lang.text("Выделение изменилось", "Selection changed")
+                .into()
         } else if f.results.invalid {
             lang.text("Слишком длинный запрос", "Query too long").into()
         } else if f.query.is_empty() {
@@ -628,6 +1285,45 @@ impl Desk {
                 f.index + 1,
                 if f.results.truncated { "+" } else { "" }
             )
+        };
+        let hint = lang.text(
+            "Показать текущее совпадение · Alt+Enter",
+            "Reveal current match · Alt+Enter",
+        );
+        let counter = div().text_sm().px_1().whitespace_nowrap().child(caption);
+        let counter = if n > 0 && !f.pending && view.mcp_idle() {
+            let input = f.input.clone();
+            let serial = f.serial;
+            counter
+                .id("canvas-find-current")
+                .role(Role::Button)
+                .aria_label(hint)
+                .cursor_pointer()
+                .rounded_sm()
+                .hover(|d| d.bg(rgba(0x88888848)))
+                .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint).build(w, cx))
+                .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    if s.board
+                        .as_ref()
+                        .filter(|v| v.mcp_idle())
+                        .and_then(|v| v.find.as_ref())
+                        .is_some_and(|f| {
+                            f.input == input
+                                && f.serial == serial
+                                && f.query == input.read(cx).value()
+                        })
+                    {
+                        s.canvas_find_action(Op::Reveal, w, cx);
+                    }
+                }))
+                .into_any_element()
+        } else {
+            counter.into_any_element()
         };
         let mut bar = div()
             .id("canvas-find")
@@ -644,7 +1340,7 @@ impl Desk {
             .px_2()
             .overflow_x_scroll()
             .child(div().flex_1().min_w(px(95.)).child(Input::new(&f.input)))
-            .child(div().text_sm().px_1().whitespace_nowrap().child(caption));
+            .child(counter);
         for (i, (name, hint, op)) in [
             (
                 lang.text(
@@ -653,6 +1349,39 @@ impl Desk {
                 ),
                 lang.text("Сменить область поиска", "Change search scope"),
                 Op::Scope,
+            ),
+            (
+                lang.text("Выделение", "Selection"),
+                if f.selection.is_some() {
+                    lang.text("Снять ограничение по выделению", "Remove selection filter")
+                } else {
+                    lang.text(
+                        "Искать только в выбранных объектах",
+                        "Search only selected objects",
+                    )
+                },
+                Op::Selection,
+            ),
+            (
+                "↻",
+                lang.text("Использовать текущее выделение", "Use current selection"),
+                Op::RefreshSelection,
+            ),
+            (
+                lang.text("Заменить…", "Replace…"),
+                lang.text(
+                    "Проверить замену текущего совпадения",
+                    "Review replacing the current match",
+                ),
+                Op::ReplaceCurrent,
+            ),
+            (
+                lang.text("Заменить всё…", "Replace all…"),
+                lang.text(
+                    "Проверить замену всех совпадений",
+                    "Review replacing all matches",
+                ),
+                Op::ReplaceAll,
             ),
             ("Aa", lang.text("Учитывать регистр", "Match case"), Op::Case),
             (
@@ -687,6 +1416,41 @@ impl Desk {
         .into_iter()
         .enumerate()
         {
+            if matches!(op, Op::ReplaceAll | Op::ReplaceCurrent) && (view.read_only || n == 0) {
+                continue;
+            }
+            let blocked = match op {
+                Op::ReplaceAll => !view.can_replace_hits(cx),
+                Op::ReplaceCurrent => !view.can_replace_current(cx),
+                _ => false,
+            };
+            let hint = if blocked && matches!(op, Op::ReplaceCurrent) {
+                lang.text(
+                    "Выберите совпадение в тексте карточки, названии группы или подписи связи",
+                    "Choose a text card, group name or edge label match",
+                )
+            } else if blocked {
+                lang.text(
+                    "Сузьте поиск до полного списка текстов и подписей",
+                    "Narrow search to complete text and label results",
+                )
+            } else {
+                hint
+            };
+            let selected = view.selected_node.is_some()
+                || view.selected_edge.is_some()
+                || !view.multi.is_empty();
+            if (matches!(op, Op::Selection) && f.selection.is_none() && !selected)
+                || (matches!(op, Op::RefreshSelection) && (f.selection.is_none() || !selected))
+            {
+                continue;
+            }
+            let name = match (&f.selection, op) {
+                (Some(scope), Op::Selection) => {
+                    format!("{name} · {}", scope.nodes.len() + scope.edges.len())
+                }
+                _ => name.to_owned(),
+            };
             let input = f.input.clone();
             let serial = f.serial;
             bar = bar.child(
@@ -694,12 +1458,14 @@ impl Desk {
                     .id(("canvas-find-action", i))
                     .role(Role::Button)
                     .aria_label(hint)
+                    .when(blocked, |d| d.opacity(0.45))
                     .px_2()
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
                     .when(
                         matches!(op, Op::Case) && f.sensitive
+                            || matches!(op, Op::Selection) && f.selection.is_some()
                             || matches!(op, Op::Whole) && f.whole
                             || matches!(op, Op::List) && f.list
                             || matches!(op, Op::Scope) && f.scope != Scope::All,
@@ -709,10 +1475,11 @@ impl Desk {
                     .child(name)
                     .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint).build(w, cx))
                     .on_click(cx.listener(move |s, _, w, cx| {
-                        if s.board
-                            .as_ref()
-                            .and_then(|v| v.find.as_ref())
-                            .is_some_and(|f| f.input == input && f.serial == serial)
+                        if !blocked
+                            && s.board
+                                .as_ref()
+                                .and_then(|v| v.find.as_ref())
+                                .is_some_and(|f| f.input == input && f.serial == serial)
                         {
                             s.canvas_find_action(op, w, cx);
                         }
@@ -754,7 +1521,7 @@ impl Desk {
                     && a["revision"] == v.data.file_revision()
             })
             .ok_or("Focus the current Canvas")?;
-        if a["token"] != v.find_state()["token"]
+        if a["token"] != v.find_state(w, cx)["token"]
             || v.find.as_ref().is_some_and(|f| {
                 f.input.read(cx).is_composing() || f.query != f.input.read(cx).value()
             })
@@ -762,8 +1529,81 @@ impl Desk {
             return Err("Refresh desktop_canvas find state");
         }
         let op = a["operation"].as_str().ok_or("Expected operation")?;
-        if op == "set" {
-            mcp_session::check_parameters(a, &["query", "caseSensitive", "wholeWord", "scope"])?;
+        if op == "startReplaceCurrent" {
+            mcp_session::check_parameters(a, &["index"])?;
+            let index = a["index"].as_u64().ok_or("Supply find.current as index")? as usize;
+            self.start_canvas_replacement(Some(index), w, cx)?;
+            return Ok(json!({"draftOpened":true,"written":false,"index":index}));
+        }
+        if op == "startReplaceAll" {
+            mcp_session::check_parameters(a, &["expectedCount"])?;
+            let f = v.find.as_ref().ok_or("Open search first")?;
+            if a["expectedCount"].as_u64() != Some(f.results.hits.len() as u64) {
+                return Err("Supply expectedCount equal to the full match count");
+            }
+            self.start_canvas_replacement(None, w, cx)?;
+            return Ok(json!({"draftOpened":true,"written":false}));
+        }
+        if matches!(op, "focus" | "replaceSelection" | "undoInput" | "redoInput") {
+            let input = &v.find.as_ref().ok_or("Open search first")?.input;
+            if op == "focus" {
+                mcp_session::check_parameters(a, &["anchor", "head"])?;
+                crate::mcp_find::focus_field(input, a, w, cx)?;
+            } else {
+                use crate::field_history::{FieldEdit, Limit};
+                mcp_session::check_parameters(
+                    a,
+                    if op == "replaceSelection" {
+                        &["text"]
+                    } else {
+                        &[]
+                    },
+                )?;
+                let edit = match op {
+                    "undoInput" => FieldEdit::Undo,
+                    "redoInput" => FieldEdit::Redo,
+                    _ => FieldEdit::Replace(
+                        a["text"]
+                            .as_str()
+                            .filter(|s| s.len() <= 4096 && !s.contains(['\n', '\r', '\0']))
+                            .ok_or("Supply one line up to 4096 UTF-8 bytes")?
+                            .to_owned(),
+                    ),
+                };
+                edit.apply(input, Limit::VaultSearchBytes, w, cx)?;
+                if v.find
+                    .as_ref()
+                    .is_some_and(|f| f.query != input.read(cx).value())
+                {
+                    self.scan_canvas(cx);
+                }
+            }
+        } else if matches!(op, "captureSelection" | "clearSelectionScope") {
+            mcp_session::check_parameters(a, &[])?;
+            let f = v.find.as_ref().ok_or("Open search first")?;
+            if op == "clearSelectionScope" && f.selection.is_none() {
+                return Err("Selection filter is already off");
+            }
+            self.scope_canvas_find(op == "captureSelection")?;
+            self.scan_canvas(cx);
+        } else if op == "set" {
+            mcp_session::check_parameters(
+                a,
+                &[
+                    "query",
+                    "caseSensitive",
+                    "wholeWord",
+                    "scope",
+                    "selectionOnly",
+                ],
+            )?;
+            let selection = a
+                .get("selectionOnly")
+                .map(|v| v.as_bool().ok_or("Expected selectionOnly boolean"))
+                .transpose()?;
+            if selection == Some(true) && SearchSelection::capture(v).is_none() {
+                return Err("Select cards or an edge first");
+            }
             let query = a["query"].as_str().ok_or("Supply query")?;
             if query.len() > 4096 || query.contains(['\n', '\r', '\0']) {
                 return Err("Expected one line up to 4096 UTF-8 bytes");
@@ -778,7 +1618,18 @@ impl Desk {
                         .ok_or("Unknown search scope")
                 })
                 .transpose()?;
-            self.start_canvas_find(w, cx);
+            // An explicit new query on a closed bar starts with default filters.
+            // Only "open" opts into a previously deferred search.
+            if v.find.is_none() {
+                let _ = self.canvas_cache.take_find(v);
+                self.board.as_mut().unwrap().deferred_find = None;
+                self.open_canvas_find(None, w, cx);
+            } else {
+                self.start_canvas_find(w, cx);
+            }
+            if let Some(enabled) = selection {
+                self.scope_canvas_find(enabled)?;
+            }
             let f = self
                 .board
                 .as_mut()
@@ -787,8 +1638,10 @@ impl Desk {
             f.scope = scope.unwrap_or(f.scope);
             f.sensitive = a["caseSensitive"].as_bool().unwrap_or(f.sensitive);
             f.whole = a["wholeWord"].as_bool().unwrap_or(f.whole);
-            f.input
-                .update(cx, |field, cx| field.set_value(query.to_owned(), w, cx));
+            if f.input.read(cx).value().as_ref() != query {
+                f.input
+                    .update(cx, |field, cx| field.replace_all(query.to_owned(), w, cx));
+            }
             self.scan_canvas(cx);
         } else {
             mcp_session::check_parameters(a, if op == "select" { &["index"] } else { &[] })?;
@@ -800,7 +1653,7 @@ impl Desk {
                 };
                 let count = self.select_canvas_matches(kind, w, cx)?;
                 return Ok(
-                    json!({"find":self.board.as_ref().ok_or("Canvas closed")?.find_state(),"selectedNodes":count}),
+                    json!({"find":self.board.as_ref().ok_or("Canvas closed")?.find_state(w, cx),"selectedNodes":count}),
                 );
             }
             if op == "open" {
@@ -824,6 +1677,7 @@ impl Desk {
                     ),
                     "nextPage" => Op::Page(true),
                     "previousPage" => Op::Page(false),
+                    "reveal" => Op::Reveal,
                     "next" => Op::Next,
                     "previous" => Op::Previous,
                     _ => return Err("Unknown find operation"),
@@ -831,12 +1685,18 @@ impl Desk {
                 self.canvas_find_action(action, w, cx);
             }
         }
-        Ok(json!({"find":self.board.as_ref().ok_or("Canvas closed")?.find_state()}))
+        Ok(json!({"find":self.board.as_ref().ok_or("Canvas closed")?.find_state(w, cx)}))
     }
 }
 
 impl View {
-    pub(super) fn find_page(&self, a: &Value, offset: usize) -> chekakobs_mcp::Reply {
+    pub(super) fn find_page(
+        &self,
+        a: &Value,
+        offset: usize,
+        w: &Window,
+        cx: &App,
+    ) -> chekakobs_mcp::Reply {
         let f = self
             .find
             .as_ref()
@@ -844,6 +1704,24 @@ impl View {
             .ok_or("Wait for an active, completed search")?;
         let limit = a["limit"].as_u64().unwrap_or(25) as usize;
         if let Some(kind) = a.get("findObjects") {
+            if kind == "scopeNodes" || kind == "scopeEdges" {
+                let scope = f.selection.as_ref().ok_or("Enable selectionOnly first")?;
+                let edges = kind == "scopeEdges";
+                let ids = if edges { &scope.edges } else { &scope.nodes };
+                let records = ids.iter().skip(offset).take(limit).map(|id| {
+                    let present = if edges {
+                        self.data.edges.iter().any(|e| e.id == *id)
+                    } else {
+                        self.data.index.contains_key(id)
+                    };
+                    json!({"id":id,"present":present})
+                });
+                let (items, next) = mcp_session::record_page(a, offset, ids.len(), records)?;
+                return Ok(
+                    json!({"path":self.path,"revision":self.data.file_revision(),"find":self.find_state(w, cx),
+                    "collection":"findObjects","findObjects":kind,"total":ids.len(),"items":items,"nextOffset":next}),
+                );
+            }
             let edges = kind == "edges";
             let indices = match kind.as_str() {
                 Some("nodes") => &f.results.nodes,
@@ -865,19 +1743,20 @@ impl View {
             });
             let (items, next) = mcp_session::record_page(a, offset, total, records)?;
             return Ok(
-                json!({"path":self.path,"revision":self.data.file_revision(),"find":self.find_state(),
+                json!({"path":self.path,"revision":self.data.file_revision(),"find":self.find_state(w, cx),
                 "collection":"findObjects","findObjects":kind,"total":total,"items":items,"nextOffset":next}),
             );
         }
         let total = f.results.hits.len();
+        let mut cached = None;
         let (items, next) = mcp_session::record_page(
             a,
             offset,
             total,
-            (offset..total.min(offset + limit)).map(|i| self.match_json(i)),
+            (offset..total.min(offset + limit)).map(|i| self.match_json(i, &mut cached)),
         )?;
         Ok(
-            json!({"path":self.path,"revision":self.data.file_revision(),"find":self.find_state(),"collection":"matches","items":items,"nextOffset":next}),
+            json!({"path":self.path,"revision":self.data.file_revision(),"find":self.find_state(w, cx),"collection":"matches","items":items,"nextOffset":next}),
         )
     }
 }

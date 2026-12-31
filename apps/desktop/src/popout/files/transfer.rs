@@ -1,7 +1,7 @@
 use super::*;
 use actions::Drag;
 use gpui_component::menu::PopupMenu;
-use tree_selection::TreeAim;
+use tree_selection::{NoteOrder, TreeAim};
 
 impl Desk {
     pub(crate) fn transfer_explorer(
@@ -16,20 +16,22 @@ impl Desk {
         if !self.has_window(from) || from == target {
             return;
         }
-        let Ok(Some(paths)) = drag.view.read_with(cx, |p, _| {
+        let Ok(Some((paths, rows))) = drag.view.read_with(cx, |p, _| {
             if !drag.matches_snapshot(p) || !p.files.fresh(self) {
                 return None;
             }
             let selected = &p.files.selection.files;
-            Some(if selected.contains(&drag.path) {
+            let paths = if selected.contains(&drag.path) {
                 selected.clone()
             } else {
                 BTreeSet::from([drag.path.clone()])
-            })
+            };
+            Some((paths, p.files.rows.clone()?))
         }) else {
             return;
         };
         if self.receive_tree_drop(
+            &rows,
             &paths,
             &drag.path,
             target,
@@ -42,8 +44,13 @@ impl Desk {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn receive_tree_drop(
         &mut self,
+        rows: &[String],
         paths: &BTreeSet<String>,
         path: &str,
         target: AnyWindowHandle,
@@ -64,15 +71,36 @@ impl Desk {
             || (matches!(aim, TreeAim::Pointer(_))
                 && (self.has_window(target) || (to_main && self.board.is_none())))
         {
-            return self.send_explorer_notes(paths, path, target, None, main, cx);
+            return self.send_explorer_notes(
+                paths,
+                path,
+                target,
+                NoteOrder::Transfer(rows),
+                main,
+                cx,
+            );
         }
         if !self.workspace.canvas {
             return false;
         }
-        let files = std::iter::once(path.to_owned())
-            .chain(paths.iter().filter(|p| *p != path).cloned())
-            .collect();
-        if to_main {
+        let Some(files) = tree_selection::canvas_paths(rows, paths, path) else {
+            return false;
+        };
+        self.receive_canvas_files(files, target, aim, main, cx)
+    }
+
+    pub(crate) fn receive_canvas_files(
+        &mut self,
+        files: Vec<String>,
+        target: AnyWindowHandle,
+        aim: TreeAim,
+        main: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.workspace.canvas || self.jump_busy(cx) || self.mcp_dialog_open() {
+            return false;
+        }
+        if target == main.window_handle() {
             return self.preview_explorer_cards(files, aim, main, cx);
         }
         let Some((canvas, link)) = self
@@ -123,7 +151,7 @@ impl Desk {
         paths: &BTreeSet<String>,
         path: &str,
         target: AnyWindowHandle,
-        local_rows: Option<&[String]>,
+        order: NoteOrder<'_>,
         main: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -139,7 +167,17 @@ impl Desk {
             if !self.has_window(target)
                 || !target
                     .update(cx, |_, other, cx| {
-                        if other.has_active_dialog(cx) {
+                        if other.has_active_dialog(cx)
+                            || self
+                                .window_tab(target)
+                                .is_some_and(|t| t.e.read(cx).is_composing())
+                            || self
+                                .window_mentions
+                                .get(&target.window_id())
+                                .is_some_and(|r| {
+                                    r.visible && (r.report_composing(cx) || r.index.composing(cx))
+                                })
+                        {
                             return false;
                         }
                         let Ok(view) = Root::read(other, cx).view().clone().downcast::<Popout>()
@@ -162,7 +200,7 @@ impl Desk {
         } else if main.has_active_dialog(cx) {
             return false;
         }
-        self.deliver_tree_notes(paths, path, target, local_rows, main, cx)
+        self.deliver_tree_notes(paths, path, target, order, main, cx)
     }
 }
 
@@ -240,14 +278,133 @@ impl Desk {
         Ok((target, path.to_owned(), paths))
     }
 }
+// Leave the source window update before entering the main window. The
+// destination may itself be the source, which GPUI cannot update recursively.
+pub(crate) struct TreeDelivery {
+    from: AnyWindowHandle,
+    drag: Drag,
+    action: DeliveryAction,
+}
+
+enum DeliveryAction {
+    TreeCopy(BTreeSet<String>),
+    Attachment(bool),
+    Open {
+        target: AnyWindowHandle,
+        paths: BTreeSet<String>,
+        rows: Rc<Vec<String>>,
+    },
+    Note {
+        cmd: Cmd,
+        editor: Option<(EntityId, Option<AnyWindowHandle>)>,
+    },
+}
+
+impl TreeDelivery {
+    pub(crate) fn finish(
+        self,
+        d: &mut Desk,
+        main: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> chekakobs_mcp::Reply {
+        if !d.has_window(self.from)
+            || !self
+                .drag
+                .view
+                .read_with(cx, |p, _| self.drag.matches_snapshot(p) && p.files.fresh(d))
+                .unwrap_or(false)
+        {
+            return Err("Explorer changed. Refresh desktop_tree");
+        }
+        let result = match self.action {
+            DeliveryAction::Open {
+                target,
+                paths,
+                rows,
+            } => d.apply_tree_delivery(
+                &paths,
+                &self.drag.path,
+                target,
+                if target == self.from {
+                    NoteOrder::Local(&rows)
+                } else {
+                    NoteOrder::Transfer(&rows)
+                },
+                main,
+                cx,
+            )?,
+            DeliveryAction::TreeCopy(paths) => {
+                let result = d.request_tree_copy(paths, cx)?;
+                main.activate_window();
+                result
+            }
+            DeliveryAction::Attachment(duplicate) => {
+                let result = d.request_attachment(&self.drag.path, duplicate, cx)?;
+                main.activate_window();
+                result
+            }
+            DeliveryAction::Note { cmd, editor } => {
+                if d.tree_editor(&self.drag.path) != editor {
+                    return Err("Source tab changed. Refresh desktop_tree");
+                }
+                if !d.workspace.files_enabled || d.jump_busy(cx) || d.mcp_dialog_open() {
+                    return Err("Finish current operation in the main window");
+                }
+                let result = d.tree_note_action(&self.drag.path, cmd, main, cx)?;
+                main.activate_window();
+                cx.notify();
+                result
+            }
+        };
+        self.drag.clear_selection(cx);
+        Ok(result)
+    }
+}
+
+impl Desk {
+    pub(crate) fn apply_tree_delivery(
+        &mut self,
+        paths: &BTreeSet<String>,
+        path: &str,
+        target: AnyWindowHandle,
+        order: NoteOrder<'_>,
+        main: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        if !self.send_explorer_notes(paths, path, target, order, main, cx) {
+            return Err("Cannot transfer notes. Check destination, conflicts and pending edits");
+        }
+        let in_main = target == main.window_handle();
+        let count = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                t.popout.unwrap_or(main.window_handle()) == target && paths.contains(&t.n.path)
+            })
+            .count();
+        if count != paths.len() {
+            return Err("Not all requested tabs reached the destination. Refresh desktop_views");
+        }
+        let selected = if in_main {
+            self.visible_note()
+                .filter(|_| self.selected_link(false).is_none())
+        } else {
+            self.selected_window_note(target)
+                .and_then(|(t, link)| link.is_none().then_some(t))
+        }
+        .is_some_and(|t| t.n.path == path);
+        Ok(json!({"state":"delivered","dispatched":true,"count":count,"selected":selected}))
+    }
+}
+
 impl Popout {
-    pub(super) fn send_window_tree(
+    pub(super) fn prepare_tree_delivery(
         &mut self,
         a: &Value,
         views: &mut tab_search::Views,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> chekakobs_mcp::Reply {
+    ) -> Result<TreeDelivery, &'static str> {
         self.check_file_input(w, cx)?;
         let parent = self.desk.upgrade().ok_or("Workspace closed")?;
         let d = parent.read(cx);
@@ -262,33 +419,123 @@ impl Popout {
         let (target, path, paths) =
             d.explorer_delivery(a, views, owner, from, rows, &self.files.selection.files)?;
         let drag = Drag::new(self, &path, rows, cx);
-        let local_rows = (target == from).then(|| rows.clone());
-        let count = paths.len();
+        Ok(TreeDelivery {
+            from,
+            drag,
+            action: DeliveryAction::Open {
+                target,
+                paths,
+                rows: rows.clone(),
+            },
+        })
+    }
+
+    pub(super) fn prepare_entry_action(
+        &self,
+        path: &str,
+        op: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<TreeDelivery, &'static str> {
+        self.check_file_input(w, cx)?;
+        let parent = self.desk.upgrade().ok_or("Workspace closed")?;
+        let d = parent.read(cx);
+        let f = &self.files;
+        let rows = f
+            .rows
+            .as_ref()
+            .filter(|_| f.visible && f.fresh(d))
+            .ok_or("Refresh the explorer")?;
+        if (op != "requestTreeCopy"
+            && f.selection.files.len() > 1
+            && f.selection.files.contains(path))
+            || !rows.iter().any(|r| r == path)
+        {
+            return Err("Choose one visible file");
+        }
+        let action = if op == "requestTreeCopy" {
+            if path.ends_with('/') {
+                DeliveryAction::TreeCopy([path.to_owned()].into())
+            } else if f.selection.files.len() > 1
+                && f.selection.files.contains(path)
+                && f.selection.files.iter().all(|p| rows.contains(p))
+            {
+                DeliveryAction::TreeCopy(f.selection.files.clone())
+            } else {
+                return Err("Select visible files or a folder");
+            }
+        } else if let Some(duplicate) = crate::tree_menu::attachment_command(op) {
+            if !d.can_review_attachment(path, duplicate) {
+                return Err("Attachment unavailable");
+            }
+            DeliveryAction::Attachment(duplicate)
+        } else {
+            let cmd = crate::tree_menu::note_command(op).ok_or("Unknown file action")?;
+            if !d.tree_note_target(path)
+                || (matches!(cmd, Cmd::Compose(false)) && !d.workspace.composer)
+            {
+                return Err("Choose an available action on one visible note");
+            }
+            DeliveryAction::Note {
+                cmd,
+                editor: d.tree_editor(path),
+            }
+        };
+        Ok(TreeDelivery {
+            from: w.window_handle(),
+            drag: Drag::new(self, path, rows, cx),
+            action,
+        })
+    }
+
+    pub(super) fn send_window_tree(
+        &mut self,
+        a: &Value,
+        views: &mut tab_search::Views,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let request = self.prepare_tree_delivery(a, views, w, cx)?;
+        self.defer_delivery(request, cx);
+        Ok(())
+    }
+
+    pub(super) fn defer_delivery(&self, request: TreeDelivery, cx: &mut Context<Self>) {
+        let note_action = matches!(
+            request.action,
+            DeliveryAction::Note { .. }
+                | DeliveryAction::Attachment(_)
+                | DeliveryAction::TreeCopy(_)
+        );
+        let owner = self.owner;
+        let parent = self.desk.clone();
+        let view = cx.weak_entity();
         cx.defer(move |cx| {
-            let _ = owner.update(cx, |_, main, cx| {
-                parent.update(cx, |d, cx| {
-                    if !d.has_window(from)
-                        || !drag
-                            .view
-                            .read_with(cx, |p, _| drag.matches_snapshot(p) && p.files.fresh(d))
-                            .unwrap_or(false)
-                    {
-                        return;
-                    }
-                    if d.send_explorer_notes(
-                        &paths,
-                        &path,
-                        target,
-                        local_rows.as_deref().map(Vec::as_slice),
-                        main,
-                        cx,
-                    ) {
-                        drag.clear_selection(cx)
-                    }
-                });
-            });
+            let result = owner
+                .update(cx, |_, main, cx| {
+                    parent
+                        .update(cx, |d, cx| request.finish(d, main, cx))
+                        .unwrap_or(Err("Workspace closed"))
+                })
+                .unwrap_or(Err("Main window closed"));
+            if result.is_err() {
+                let _ =
+                    view.update(cx, |p, cx| {
+                        p.files.message =
+                            p.desk
+                                .read_with(cx, |d, _| {
+                                    d.appearance.language.text(
+                        if note_action { "Не удалось выполнить действие. Проверьте главное окно" }
+                        else { "Не удалось открыть группу. Проверьте вкладки и конфликты" },
+                        if note_action { "Action failed. Check the main window" }
+                        else { "Could not open the group. Check tabs and conflicts" },
+                    )
+                                })
+                                .ok();
+                        cx.notify();
+                    });
+            }
         });
-        Ok(json!({"state":"dispatched","count":count}))
     }
 }
 
@@ -495,19 +742,25 @@ impl MenuTransfer {
                     return;
                 }
                 let local = target == self.from && matches!(aim, TreeAim::Editor);
-                let opened = if local {
-                    let rows = if let Some(drag) = &self.drag {
-                        drag.view
-                            .upgrade()
-                            .and_then(|v| v.read(cx).files.rows.clone())
-                    } else {
-                        Some(d.paths.clone())
-                    };
-                    rows.is_some_and(|rows| {
-                        d.send_explorer_notes(&self.paths, &self.path, target, Some(&rows), w, cx)
-                    })
+                let rows = if let Some(drag) = &self.drag {
+                    drag.view
+                        .upgrade()
+                        .and_then(|v| v.read(cx).files.rows.clone())
                 } else {
-                    d.receive_tree_drop(&self.paths, &self.path, target, aim, w, cx)
+                    Some(d.paths.clone())
+                };
+                let Some(rows) = rows else { return };
+                let opened = if local {
+                    d.send_explorer_notes(
+                        &self.paths,
+                        &self.path,
+                        target,
+                        NoteOrder::Local(&rows),
+                        w,
+                        cx,
+                    )
+                } else {
+                    d.receive_tree_drop(&rows, &self.paths, &self.path, target, aim, w, cx)
                 };
                 if opened {
                     if let Some(drag) = &self.drag {

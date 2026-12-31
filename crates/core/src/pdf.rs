@@ -3,7 +3,7 @@ use super::*;
 use std::io::Read;
 
 mod link;
-pub use link::{PdfLink, PdfRegion, PdfTextSelection};
+pub use link::{PdfLink, PdfListPosition, PdfRegion, PdfSidebarState, PdfTextSelection};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PdfTarget {
@@ -253,6 +253,10 @@ impl Vault {
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PdfAnnotation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
     pub id: String,
     pub bounds: [f32; 4],
     pub lines: Vec<[f32; 4]>,
@@ -278,7 +282,7 @@ impl PdfGeometry {
         if pages.len() != count as usize {
             return None;
         }
-        let page = pages.iter().nth(number.checked_sub(1)? as usize)?;
+        let page = pages.get(number.checked_sub(1)? as usize)?;
         let (w, h) = page.render_dimensions();
         let transform = Affine::scale_non_uniform(1. / f64::from(w), 1. / f64::from(h))
             * page.initial_transform(true).to_kurbo();
@@ -289,6 +293,8 @@ impl PdfGeometry {
         use hayro_interpret::hayro_syntax::object::{Array, Dict};
         let mut marks = Vec::new();
         let mut line_budget = 2048usize;
+        let mut comment_bytes = 64 * 1024usize;
+        let mut seen = std::collections::HashSet::new();
         // Inspect only page-local indirect references, without resolving any
         // actions, file specifications, appearance streams or JavaScript.
         if let Some(list) = page.raw().get::<Array>("Annots") {
@@ -296,6 +302,9 @@ impl PdfGeometry {
                 let Some(id) = item.as_obj_ref() else {
                     continue;
                 };
+                if !seen.insert(id) {
+                    continue;
+                }
                 let Some(dict) = page.xref().get::<Dict>(id.into()) else {
                     continue;
                 };
@@ -331,14 +340,14 @@ impl PdfGeometry {
                         && values.len() % 8 == 0
                         && values.iter().all(|n| n.is_finite())
                     {
-                        for group in values.chunks_exact(8) {
+                        for group in values.as_chunks::<8>().0 {
                             let mut rect = [
                                 f64::INFINITY,
                                 f64::INFINITY,
                                 f64::NEG_INFINITY,
                                 f64::NEG_INFINITY,
                             ];
-                            for xy in group.chunks_exact(2) {
+                            for xy in group.as_chunks::<2>().0 {
                                 for axis in 0..2 {
                                     rect[axis] = rect[axis].min(xy[axis] as f64);
                                     rect[axis + 2] = rect[axis + 2].max(xy[axis] as f64);
@@ -377,7 +386,47 @@ impl PdfGeometry {
                 } else {
                     format!("{}R{}", id.obj_number, id.gen_number)
                 };
+                use hayro_interpret::hayro_syntax::object::{Name, String as PdfString};
+                let subtype = dict.get::<Name>("Subtype");
+                let kind = subtype.as_ref().map(|s| s.as_str()).filter(|s| {
+                    matches!(
+                        *s,
+                        "Text"
+                            | "FreeText"
+                            | "Highlight"
+                            | "Underline"
+                            | "StrikeOut"
+                            | "Squiggly"
+                            | "Ink"
+                            | "Square"
+                            | "Circle"
+                            | "Line"
+                            | "Stamp"
+                            | "Caret"
+                            | "Polygon"
+                            | "PolyLine"
+                            | "Link"
+                            | "Widget"
+                            | "Popup"
+                            | "FileAttachment"
+                    )
+                });
+                // A plain preview of markup only. Never inspect form values, rich text,
+                // attachment payloads or link destinations while listing annotations.
+                let comment = if comment_bytes > 0
+                    && kind.is_some()
+                    && !matches!(kind, Some("Link" | "Widget" | "Popup" | "FileAttachment"))
+                {
+                    dict.get::<PdfString>("Contents")
+                        .map(|s| crate::pdf_outline::plain_text(&s))
+                        .filter(|s| !s.is_empty() && s.len() <= comment_bytes)
+                } else {
+                    None
+                };
+                comment_bytes -= comment.as_ref().map_or(0, String::len);
                 marks.push(PdfAnnotation {
+                    kind: kind.map(str::to_owned),
+                    comment,
                     id: name,
                     lines,
                     bounds,

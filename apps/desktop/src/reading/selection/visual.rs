@@ -224,7 +224,9 @@ impl Selection {
         };
         let selected: Vec<_> = items
             .iter()
-            .filter_map(|(i, range)| self.highlight(page, row, range.clone()).map(|_| *i))
+            .filter_map(|(i, range)| {
+                (!self.highlights(page, row, range.clone()).is_empty()).then_some(*i)
+            })
             .collect();
         let marks = Rc::new(RefCell::new(Vec::<Bounds<Pixels>>::new()));
         let flow = if selected.is_empty() {
@@ -435,6 +437,16 @@ impl Selection {
         } else {
             self.reveal_point(scroll, &self.page, self.head, false, self.trailing)
         }
+    }
+
+    pub(super) fn reveal_cell_head(&self, scroll: &Viewport, page: &Arc<Page>) -> bool {
+        let Some(rect) = self.rectangle(page) else {
+            return false;
+        };
+        if !self.reveal_point(scroll, &self.page, rect.head, true, rect.head > rect.anchor) {
+            scroll.scroll_to_top_of_item(rect.head.0);
+        }
+        true
     }
 
     pub(super) fn reveal_endpoint(

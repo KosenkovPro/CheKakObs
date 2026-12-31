@@ -16,11 +16,12 @@ impl Graph {
             self.hover = None;
             return true;
         }
+        self.link_offset = None;
         self.focused.take().is_some()
     }
 
     pub(super) fn begin(&mut self, pos: Point<Pixels>) {
-        if self.loading || self.frame < self.layout.frames.len() {
+        if self.loading || self.playing() {
             return;
         }
         self.drag = Some(Drag {
@@ -85,19 +86,6 @@ impl Graph {
 }
 
 impl Desk {
-    pub(super) fn graph_pin(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(g) = &mut self.graph else { return };
-        if g.loading || g.drag.is_some() || g.frame < g.layout.frames.len() {
-            return;
-        }
-        let Some(i) = g.hit(pos) else { return };
-        match g.set_position(i, None) {
-            Ok(()) => self.build_graph(false, cx),
-            Err(message) => self.status = message,
-        }
-        cx.notify();
-    }
-
     pub(super) fn finish_graph_drag(
         &mut self,
         e: &MouseUpEvent,
@@ -128,13 +116,149 @@ impl Desk {
         if g.hit(e.position) != Some(i) {
             return;
         }
+        if hotkeys::primary(e.modifiers) && e.modifiers.alt {
+            self.split_graph_document(i, e.modifiers.shift, w, cx);
+            return;
+        }
         if e.modifiers.shift {
             g.link_offset = None;
             g.focused = if g.focused == Some(i) { None } else { Some(i) };
             return;
         }
-        self.activate_graph_node(i, e.modifiers.control, w, cx);
+        self.activate_graph_node(i, hotkeys::primary(e.modifiers), w, cx);
     }
+    pub(crate) fn graph_navigation_key(
+        &mut self,
+        e: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = e.keystroke.key.as_str();
+        let mods = e.keystroke.modifiers;
+        if key == "enter"
+            && hotkeys::primary(mods)
+            && mods.alt
+            && self.view_focus.is_focused(w)
+            && !self.tab_menu
+            && !self.mcp_dialog_open()
+            && !cx.has_active_drag()
+        {
+            let Some(i) = self.graph.as_ref().and_then(|g| g.focused) else {
+                return false;
+            };
+            if !e.is_held {
+                self.split_graph_document(i, mods.shift, w, cx);
+            }
+            w.prevent_default();
+            cx.stop_propagation();
+            return true;
+        }
+        let arrow = matches!(key, "left" | "right" | "up" | "down");
+        let zoom = matches!(key, "+" | "=" | "-");
+        if !(arrow || zoom || matches!(key, "home" | "enter" | "escape"))
+            || mods.control
+            || mods.platform
+            || (mods.alt && !arrow)
+            || (mods.shift && !arrow && !zoom)
+            || self.tab_menu
+            || self.mcp_dialog_open()
+            || cx.has_active_drag()
+        {
+            return false;
+        }
+        let Some(g) = self.graph.as_mut() else {
+            return false;
+        };
+        if !self.view_focus.is_focused(w) {
+            if key != "enter"
+                || !g.panel_open
+                || g.busy(cx)
+                || !g.query.read(cx).focus_handle(cx).is_focused(w)
+            {
+                return false;
+            }
+            if !e.is_held {
+                self.view_focus.focus(w, cx);
+            }
+            w.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+        if g.busy(cx)
+            || g.loading
+            || g.error.is_some()
+            || g.pending.is_some()
+            || g.playing()
+            || g.layout.nodes.is_empty()
+        {
+            return false;
+        }
+        match key {
+            "enter" => {
+                let Some(i) = g.focused.filter(|&i| i < g.layout.nodes.len()) else {
+                    return false;
+                };
+                if !e.is_held {
+                    self.activate_graph_node(i, false, w, cx);
+                }
+            }
+            "escape" => {
+                if !g.cancel_gesture() {
+                    return false;
+                }
+            }
+            _ if zoom => {
+                let step = if mods.shift { 1.5 } else { 1.2 };
+                let ratio = if key == "-" { 1. / step } else { step };
+                g.zoom = (g.zoom * ratio).clamp(0.1, 150.);
+            }
+            _ if arrow && !mods.alt => {
+                let step = px(if mods.shift { 96. } else { 32. });
+                match key {
+                    "left" => g.pan.x -= step,
+                    "right" => g.pan.x += step,
+                    "up" => g.pan.y -= step,
+                    _ => g.pan.y += step,
+                }
+            }
+            _ => {
+                g.navigate_node(key, true);
+            }
+        }
+        w.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+        true
+    }
+
+    fn split_graph_document(
+        &mut self,
+        i: usize,
+        down: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(g) = self.graph.as_ref().filter(|g| g.accepts_node_action(cx)) else {
+            return;
+        };
+        let Some(node) = g
+            .index
+            .as_ref()
+            .and_then(|index| index.nodes.get(g.layout.nodes.get(i)?.id))
+        else {
+            return;
+        };
+        let destination = navigation::Destination::Split { down };
+        if node.kind == Kind::Note
+            || matches!(node.kind, Kind::Canvas | Kind::Attachment)
+                && navigation::Files::for_graph(self, cx)
+                    .is_some_and(|files| files.supports(&node.path, destination))
+        {
+            self.click_graph_document(node.path.clone(), Some(destination), w, cx);
+        }
+    }
+
     pub(super) fn activate_graph_node(
         &mut self,
         i: usize,
@@ -152,7 +276,7 @@ impl Desk {
             return;
         }
         if kind == Kind::Note {
-            self.click_graph_note(path, None, w, cx);
+            self.click_graph_document(path, None, w, cx);
             return;
         }
         if let Some(host) = &self.graph_host {
@@ -160,8 +284,8 @@ impl Desk {
                 move |owner, w, cx| {
                     if kind == Kind::Tag {
                         owner.select_tag(path.trim_start_matches('#'), toggle, w, cx);
-                    } else if kind == Kind::Canvas
-                        || (kind == Kind::Attachment && owner.v.local_media(&path).is_some())
+                    } else if matches!(kind, Kind::Canvas | Kind::Attachment)
+                        && owner.tree_window_available(&path)
                     {
                         owner.action(Cmd::Open(path), w, cx);
                     } else {
@@ -175,8 +299,8 @@ impl Desk {
         }
         if kind == Kind::Tag {
             self.select_tag(path.trim_start_matches('#'), toggle, w, cx)
-        } else if kind == Kind::Canvas
-            || (kind == Kind::Attachment && self.v.local_media(&path).is_some())
+        } else if matches!(kind, Kind::Canvas | Kind::Attachment)
+            && self.tree_window_available(&path)
         {
             self.action(Cmd::Open(path), w, cx)
         } else {

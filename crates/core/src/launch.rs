@@ -4,6 +4,8 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode
 use std::collections::BTreeMap;
 
 mod create;
+#[cfg(windows)]
+mod routing;
 pub use create::{Capture, CapturePlan};
 
 fn pane_type(value: Option<&str>) -> Result<Pane, String> {
@@ -68,45 +70,114 @@ fn decode(s: &str) -> Result<String, String> {
         .map(|x| x.into_owned())
         .map_err(|_| "URI должен быть в UTF-8".into())
 }
+pub fn is_document_path(path: &str) -> bool {
+    std::path::Path::new(path).extension().is_some_and(|ext| {
+        ["md", "canvas", "base"]
+            .iter()
+            .any(|kind| ext.eq_ignore_ascii_case(kind))
+            || Vault::media_extension(path).is_some()
+    })
+}
+
 impl Request {
+    /// Shell documents only address an existing entry of the selected vault.
+    /// No filesystem lookup, anchor interpretation or basename fallback here.
+    pub fn document(path: &str) -> Result<Self, String> {
+        let local = std::path::Path::new(path);
+        if path.len() > 32768
+            || path.chars().any(char::is_control)
+            || !local.is_absolute()
+            || path.starts_with("//")
+            || path.starts_with(r"\\")
+            || !is_document_path(path)
+        {
+            return Err("Ожидается абсолютный локальный путь к файлу .md, .canvas, .base, .pdf или поддерживаемому медиафайлу".into());
+        }
+        Ok(Self {
+            vault: None,
+            action: Action::Open {
+                file: path.to_owned(),
+                exact: true,
+                absolute: true,
+                pane: Pane::Tab,
+            },
+        })
+    }
+
+    /// Keep file URLs separate from in-note links and custom URI handlers.
+    pub fn document_uri(raw: &str) -> Result<Self, String> {
+        let invalid = "Ожидается локальная ссылка file:/// на документ";
+        let (scheme, tail) = raw.split_once("://").ok_or(invalid)?;
+        let (host, encoded) = tail.split_once('/').ok_or(invalid)?;
+        if !scheme.eq_ignore_ascii_case("file")
+            || raw.len() > 32768
+            || raw.contains(['?', '#', '\\'])
+            || !(host.is_empty() || host.eq_ignore_ascii_case("localhost"))
+        {
+            return Err(invalid.into());
+        }
+        for part in encoded.split('/') {
+            let component = decode(part)?;
+            if matches!(component.as_str(), "" | "." | "..") || component.contains(['/', '\\']) {
+                return Err(invalid.into());
+            }
+        }
+        let path = decode(encoded)?;
+        #[cfg(not(windows))]
+        let path = format!("/{path}");
+        Self::document(&path)
+    }
+
     pub fn uri(raw: &str) -> Result<Self, String> {
         let tail = scheme(raw).ok_or("Неизвестная схема URI")?;
         if raw.len() > 32768 || raw.contains('#') {
             return Err("Проверьте длину URI и кодирование # как %23".into());
         }
-        if !tail.contains('?') {
-            if let Some(target) = tail.strip_prefix("vault/") {
+        let (cmd, args) = tail.split_once('?').unwrap_or((tail, ""));
+        // Short forms already identify the destination. Never let a query
+        // override the vault or path, even through open's path precedence.
+        if cmd.starts_with("vault/") || cmd.starts_with('/') {
+            let pane = if args.is_empty() {
+                Pane::Default
+            } else {
+                let value = args
+                    .strip_prefix("paneType=")
+                    .ok_or("Короткий URI принимает только paneType")?;
+                pane_type(Some(&decode(value)?))?
+            };
+            let (vault, file, absolute) = if let Some(target) = cmd.strip_prefix("vault/") {
                 let (vault, file) = target.split_once('/').unwrap_or((target, ""));
                 let vault = decode(vault)?;
                 let file = decode(file)?;
                 if vault.is_empty()
                     || vault.contains(['/', '\\'])
                     || file.starts_with(['/', '\\'])
-                    || vault.chars().chain(file.chars()).any(char::is_control)
+                    || vault.chars().any(char::is_control)
                 {
                     return Err("Некорректный короткий URI хранилища".into());
                 }
-                let action = if file.is_empty() {
-                    Action::Vault
-                } else {
-                    Action::Open {
-                        file,
-                        exact: false,
-                        absolute: false,
-                        pane: Pane::Default,
-                    }
-                };
-                return Ok(Self {
-                    vault: Some(vault),
-                    action,
-                });
+                (Some(vault), file, false)
+            } else {
+                (None, decode(cmd)?, true)
+            };
+            if file.chars().any(char::is_control) {
+                return Err("Некорректный путь в URI".into());
             }
-            if tail.starts_with('/') {
-                let arg = format!("path={tail}");
-                return Self::parse("open", std::iter::once(arg.as_str()), true);
-            }
+            let action = if file.is_empty() {
+                if !matches!(pane, Pane::Default) {
+                    return Err("Для paneType нужен документ".into());
+                }
+                Action::Vault
+            } else {
+                Action::Open {
+                    file,
+                    exact: false,
+                    absolute,
+                    pane,
+                }
+            };
+            return Ok(Self { vault, action });
         }
-        let (cmd, args) = tail.split_once('?').unwrap_or((tail, ""));
         Self::parse(cmd, args.split('&').filter(|_| !args.is_empty()), true)
     }
     pub fn cli(args: &[String]) -> Result<Self, String> {
@@ -190,6 +261,42 @@ impl Request {
         }
         Ok(Self { vault, action })
     }
+    /// Validate the selected root before loading its layout. The argument from
+    /// Explorer or a URI is text only, never a path for filesystem operations.
+    pub fn check_selected_folder(&self, folder: &crate::VaultFolder) -> Result<(), String> {
+        let root = folder.path();
+        self.check_name(root.file_name().and_then(|n| n.to_str()))?;
+        let absolute = match &self.action {
+            Action::Open {
+                file,
+                absolute: true,
+                ..
+            } => file,
+            Action::New(c) if c.absolute => &c.target,
+            _ => return Ok(()),
+        };
+        let relative = Vault::relative_to_selected_root(root, absolute)?;
+        if relative
+            .split('/')
+            .any(|s| s.eq_ignore_ascii_case(".obsidian"))
+        {
+            return Err("Недоступный путь документа".into());
+        }
+        Ok(())
+    }
+
+    pub fn explorer_document(&self) -> Option<&str> {
+        match &self.action {
+            Action::Open {
+                file,
+                absolute: true,
+                exact: true,
+                ..
+            } => Some(file),
+            _ => None,
+        }
+    }
+
     pub fn check_name(&self, name: Option<&str>) -> Result<(), String> {
         if self.vault.as_deref().is_some_and(|v| Some(v) != name) {
             Err("Указано другое хранилище".into())
@@ -202,8 +309,12 @@ impl Vault {
     // Never stat, canonicalize or open the path from an external URI. Only the
     // suffix is used, and it must resolve to an exact entry in this vault.
     fn uri_relative_path(&self, input: &str) -> Result<String, String> {
+        Self::relative_to_selected_root(&self.root, input)
+    }
+
+    fn relative_to_selected_root(folder: &std::path::Path, input: &str) -> Result<String, String> {
         let outside = "Абсолютный путь вне выбранного хранилища";
-        let root = self.root.to_str().ok_or(outside)?;
+        let root = folder.to_str().ok_or(outside)?;
         #[cfg(windows)]
         let (root, input) = {
             let normalize = |s: &str| {
@@ -221,7 +332,7 @@ impl Vault {
             (normalize(root), normalize(input))
         };
         let root = root.trim_end_matches('/');
-        if !self.root.is_absolute()
+        if !folder.is_absolute()
             || !input.get(..root.len()).is_some_and(|prefix| {
                 if cfg!(windows) {
                     prefix.eq_ignore_ascii_case(root)
@@ -240,6 +351,19 @@ impl Vault {
             return Err(outside.into());
         }
         Ok(relative.to_owned())
+    }
+
+    /// Decide whether Explorer should wait for a fresh index. Never probe an
+    /// incoming filename, even if it is missing from the current snapshot.
+    pub fn explorer_needs_scan(&self, file: &str) -> Result<bool, String> {
+        let path = self.uri_relative_path(file)?;
+        if path
+            .split('/')
+            .any(|s| s.starts_with('.') || !crate::new_vault::windows_name(s))
+        {
+            return Err("Недоступный путь документа".into());
+        }
+        Ok(self.document_kind_at(&path).is_none())
     }
 
     pub fn search_uri(&self, term: &str, case: bool, obsidian: bool) -> Result<String, String> {
@@ -270,14 +394,269 @@ impl Vault {
         if !self.contains_note(path) {
             return None;
         }
-        Some(format!(
-            "{scheme}://open?vault={}&file={}",
-            encode(&self.name()?),
-            encode(path)
-        ))
+        self.document_uri(path, scheme == "obsidian")
     }
+
+    pub fn document_kind_at(&self, path: &str) -> Option<&'static str> {
+        if self.contains_note(path) {
+            Some("markdown")
+        } else if self.is_board(path) {
+            Some("canvas")
+        } else if self.is_base(path) {
+            Some("base")
+        } else {
+            match self.local_media(path) {
+                Some(crate::LocalMedia::Pdf) => Some("pdf"),
+                Some(crate::LocalMedia::Picture) => Some("image"),
+                Some(crate::LocalMedia::Audio) => Some("audio"),
+                Some(crate::LocalMedia::Video) => Some("video"),
+                None => None,
+            }
+        }
+    }
+
+    pub fn document_uri(&self, path: &str, obsidian: bool) -> Option<String> {
+        self.document_kind_at(path)?;
+        let name = self.name()?;
+        if name.chars().chain(path.chars()).any(char::is_control) {
+            return None;
+        }
+        let scheme = if obsidian { "obsidian" } else { "chekakobs" };
+        let uri = format!(
+            "{scheme}://open?vault={}&file={}",
+            encode(&name),
+            encode(path)
+        );
+        (uri.len() <= 32768).then_some(uri)
+    }
+    /// An external reader sees the saved file, not a local editor draft.
+    pub fn saved_fragment_uri(&self, mark: &crate::Bookmark, body: &str) -> Result<String, String> {
+        let path = match mark {
+            crate::Bookmark::Heading { path, .. } | crate::Bookmark::Block { path, .. } => path,
+            _ => return Err("Нужен раздел или блок".into()),
+        };
+        if self.read(path)?.text != body {
+            return Err("Сохраните изменения или обновите заметку перед копированием URI".into());
+        }
+        self.note_fragment_uri(mark, body)
+    }
+
+    /// Only offer a deep link if the normal launch path reaches this exact row.
+    pub(crate) fn note_fragment_uri(
+        &self,
+        mark: &crate::Bookmark,
+        body: &str,
+    ) -> Result<String, String> {
+        let (path, address) = match mark {
+            crate::Bookmark::Block { path, id } => (path, id.clone()),
+            crate::Bookmark::Heading { path, trail, .. } => {
+                if trail
+                    .iter()
+                    .any(|part| part.contains('#') || part.trim().is_empty())
+                {
+                    return Err("Неоднозначный адрес заголовка".into());
+                }
+                (path, trail.join("#"))
+            }
+            _ => return Err("Нужен раздел или блок".into()),
+        };
+        let mut uri = self
+            .document_uri(path, false)
+            .ok_or("Документ недоступен")?;
+        uri.push_str(&encode(&format!("#{address}")));
+        if uri.len() > 32768 || address.chars().any(char::is_control) {
+            return Err("Недопустимый адрес фрагмента".into());
+        }
+        let Action::Open {
+            file,
+            exact,
+            absolute,
+            ..
+        } = Request::uri(&uri)?.action
+        else {
+            return Err("Недопустимый адрес заметки".into());
+        };
+        let (resolved, fragment, kind) = self.resolve_desktop_launch(&file, exact, absolute)?;
+        if kind != "markdown"
+            || resolved != *path
+            || fragment.is_empty()
+            || crate::fragment_row(body, &fragment) != Some(mark.row(body)?)
+        {
+            return Err("Неоднозначный адрес фрагмента".into());
+        }
+        Ok(uri)
+    }
+
+    /// Reuse desktop resolution to reject collisions with literal filenames.
+    pub(crate) fn checked_fragment_uri(
+        &self,
+        path: &str,
+        fragment: &str,
+        obsidian: bool,
+    ) -> Result<String, String> {
+        if fragment.trim().is_empty()
+            || fragment.chars().any(char::is_control)
+            || fragment.len() > 4096
+        {
+            return Err("Проверьте адрес фрагмента".into());
+        }
+        let kind = self.document_kind_at(path).ok_or("Документ недоступен")?;
+        let suffix = match kind {
+            "base" => encode(fragment),
+            "markdown" | "audio" | "video" | "pdf" => fragment.to_owned(),
+            _ => return Err("Для этого типа документа переход к фрагменту недоступен".into()),
+        };
+        let address = format!("{path}#{suffix}");
+        let (resolved, part, actual_kind) = self.resolve_desktop_launch(&address, false, false)?;
+        if resolved != path || part.is_empty() || kind != actual_kind {
+            return Err("Адрес совпадает с другим документом".into());
+        }
+        if kind == "markdown" && crate::fragment_row(&self.read(path)?.text, &part).is_none() {
+            return Err("Заголовок или блок не найден в сохранённой заметке".into());
+        }
+        let mut uri = self
+            .document_uri(path, obsidian)
+            .ok_or("Документ недоступен")?;
+        uri.push_str(&encode(&format!("#{suffix}")));
+        if uri.len() > 32768 {
+            return Err("Слишком длинная ссылка на документ".into());
+        }
+        Ok(uri)
+    }
+
+    fn location_uri(&self, path: &str, fragment: &str) -> Result<String, String> {
+        let uri = self
+            .document_uri(path, false)
+            .ok_or("Документ недоступен")?;
+        let location = format!("{path}{fragment}");
+        let (resolved, part, _) = self.resolve_desktop_launch(&location, false, false)?;
+        if resolved != path || part != fragment {
+            return Err("Адрес совпадает с другим документом".into());
+        }
+        let uri = uri + &encode(fragment);
+        if uri.len() > 32768 {
+            return Err("Слишком длинная ссылка на документ".into());
+        }
+        Ok(uri)
+    }
+
+    pub fn media_segment_uri(&self, path: &str, time: crate::MediaTime) -> Result<String, String> {
+        if !matches!(
+            self.local_media(path),
+            Some(crate::LocalMedia::Video | crate::LocalMedia::Audio)
+        ) {
+            return Err("Медиафайл недоступен".into());
+        }
+        let fragment = time.fragment();
+        self.location_uri(
+            path,
+            if fragment.is_empty() {
+                "#t=0.000"
+            } else {
+                &fragment
+            },
+        )
+    }
+
+    pub fn media_time_uri(&self, path: &str, ms: u64) -> Result<String, String> {
+        if !matches!(
+            self.local_media(path),
+            Some(crate::LocalMedia::Video | crate::LocalMedia::Audio)
+        ) {
+            return Err("Медиафайл недоступен".into());
+        }
+        self.location_uri(path, &format!("#t={}.{:03}", ms / 1000, ms % 1000))
+    }
+
+    pub fn pdf_page_uri(&self, path: &str, page: u32) -> Result<String, String> {
+        if self.document_kind_at(path) != Some("pdf") || page == 0 {
+            return Err("Страница PDF недоступна".into());
+        }
+        self.location_uri(path, &format!("#page={page}"))
+    }
+
+    pub fn base_view_uri(
+        &self,
+        path: &str,
+        doc: &crate::bases::Document,
+    ) -> Result<String, String> {
+        let name = doc
+            .link_name()
+            .ok_or("Нужно уникальное имя представления")?;
+        let revision = doc.file_revision().ok_or("Нужен файл базы")?;
+        if self.base_changed(path, revision)
+            || self.revision(path, doc.source.as_bytes()) != revision
+        {
+            return Err("Обновите базу перед копированием".into());
+        }
+        self.location_uri(path, &format!("#{}", encode(name)))
+    }
+
     pub fn launch_target(&self, file: &str, exact: bool) -> Result<(String, String), String> {
         self.resolve_launch(file, exact, false)
+    }
+
+    /// Only a literal indexed path can select a non-Markdown document.
+    /// Keep fuzzy filename and heading resolution confined to notes.
+    pub fn resolve_desktop_launch(
+        &self,
+        file: &str,
+        exact: bool,
+        absolute: bool,
+    ) -> Result<(String, String, &'static str), String> {
+        let relative;
+        let path = if absolute {
+            relative = self.uri_relative_path(file)?;
+            relative.as_str()
+        } else {
+            file
+        };
+        if let Some(kind) = self.document_kind_at(path) {
+            return Ok((path.to_owned(), String::new(), kind));
+        }
+        if exact && absolute {
+            return Err("Документ не найден в выбранном хранилище".into());
+        }
+        if !exact {
+            for (at, _) in path.rmatch_indices('#').take(16) {
+                let (candidate, fragment) = path.split_at(at);
+                let Some(kind) = self.document_kind_at(candidate) else {
+                    continue;
+                };
+                match kind {
+                    "audio" | "video" => {
+                        if !fragment.starts_with("#t=") || fragment[1..].contains(['&', '|', '#']) {
+                            return Err("Укажите один временной диапазон #t=".into());
+                        }
+                        crate::MediaTime::parse(fragment)?;
+                    }
+                    "pdf" => {
+                        if !fragment.starts_with("#page=") {
+                            return Err("Укажите страницу PDF".into());
+                        }
+                        crate::PdfTarget::new(candidate.to_owned()).fragment(fragment)?;
+                    }
+                    "base" => {
+                        let name = crate::bases::view_fragment(fragment)?
+                            .filter(|s| crate::link_format::valid_view_name(s))
+                            .ok_or("Укажите имя представления")?;
+                        self.check_base_view_name(candidate, &name)?;
+                    }
+                    _ => break,
+                }
+                return Ok((candidate.to_owned(), fragment.to_owned(), kind));
+            }
+        }
+        let (path, fragment) = self.resolve_launch(file, exact, absolute)?;
+        Ok((path, fragment, "markdown"))
+    }
+
+    pub fn check_base_view_name(&self, path: &str, name: &str) -> Result<(), String> {
+        let source = self.read_definition(path)?;
+        if Self::named_views(&source, name)?.len() != 1 {
+            return Err("Представление отсутствует или имя неоднозначно".into());
+        }
+        Ok(())
     }
 
     pub fn resolve_launch(
@@ -334,5 +713,284 @@ impl Vault {
             }
         }
         Err("Заметка не найдена в выбранном хранилище".into())
+    }
+}
+
+#[cfg(test)]
+mod image_launch_tests {
+    use super::*;
+
+    #[test]
+    fn split_document_uris_preserve_literal_names_and_locations() {
+        let root = tempfile::tempdir().unwrap();
+        let cases = [
+            ("Plan #1%.canvas", "", "canvas", "{}"),
+            ("Plan #1%.pdf", "#page=7", "pdf", "%PDF-1.7"),
+            (
+                "Plan #1%.base",
+                "#Roadmap",
+                "base",
+                "views:
+  - type: table
+    name: Roadmap
+",
+            ),
+        ];
+        for (path, _, _, body) in cases {
+            std::fs::write(root.path().join(path), body).unwrap();
+        }
+        let vault = Vault::open(root.path()).unwrap();
+        for (path, part, kind, _) in cases {
+            for obsidian in [false, true] {
+                let uri = vault.document_uri(path, obsidian).unwrap();
+                let req = Request::uri(&format!("{uri}{}&paneType=split", encode(part))).unwrap();
+                let Action::Open {
+                    file,
+                    exact,
+                    absolute,
+                    pane: Pane::Split,
+                } = req.action
+                else {
+                    panic!()
+                };
+                let result = vault
+                    .resolve_desktop_launch(&file, exact, absolute)
+                    .unwrap();
+                assert_eq!(result, (path.to_owned(), part.to_owned(), kind));
+            }
+        }
+        assert!(
+            vault
+                .resolve_desktop_launch("Plan #1%.base#Missing", false, false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn saved_fragment_uris_cover_sibling_headings_and_never_create_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = "Notes.md";
+        let body = "# Root\n## A\nFirst ^one\n## B\nLast\n";
+        let file = temp.path().join(path);
+        std::fs::write(&file, body).unwrap();
+        let v = Vault::open(temp.path()).unwrap();
+        let parent = crate::Bookmark::covering_rows(path, body, 2, 4, false).unwrap();
+        assert_eq!(parent.row(body).unwrap(), 0);
+        let uri = v.saved_fragment_uri(&parent, body).unwrap();
+        assert!(uri.ends_with("%23Root"));
+        let block = crate::Bookmark::covering_rows(path, body, 2, 2, true).unwrap();
+        assert!(
+            v.saved_fragment_uri(&block, body)
+                .unwrap()
+                .ends_with("%23%5Eone")
+        );
+        assert!(crate::Bookmark::covering_rows(path, body, 2, 4, true).is_err());
+        assert!(crate::Bookmark::covering_rows(path, body, 4, 4, true).is_err());
+        assert!(
+            v.saved_fragment_uri(&parent, &format!("{body}draft"))
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), body);
+    }
+
+    #[test]
+    fn search_deep_links_reopen_exact_rows_and_reject_stale_hits() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Lab 100%");
+        std::fs::create_dir(&root).unwrap();
+        let path = "Заметка #3.md";
+        let text = "# План\n## Стоимость 50% & сроки\nориентир ^plan-1\n";
+        std::fs::write(root.join(path), text).unwrap();
+        let v = Vault::open(&root).unwrap();
+        let result = v.find("ориентир", 0, false, || false);
+        let hit = &result.groups[0].lines[0];
+        for (block, row) in [(false, 1), (true, 2)] {
+            let uri = v.checked_match_uri(path, hit, block).unwrap().unwrap();
+            let req = Request::uri(&uri).unwrap();
+            req.check_name(Some("Lab 100%")).unwrap();
+            let Action::Open {
+                file,
+                exact,
+                absolute,
+                ..
+            } = req.action
+            else {
+                panic!()
+            };
+            let (resolved, fragment, kind) =
+                v.resolve_desktop_launch(&file, exact, absolute).unwrap();
+            assert_eq!(resolved, path);
+            assert_eq!(kind, "markdown");
+            assert_eq!(crate::fragment_row(text, &fragment), Some(row));
+        }
+        std::fs::write(root.join(path), format!("{text}changed")).unwrap();
+        assert!(v.checked_match_uri(path, hit, false).is_none());
+        assert!(v.checked_match_uri(path, hit, true).is_none());
+    }
+
+    #[test]
+    fn image_launch_requires_exact_indexed_document() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Lab");
+        std::fs::create_dir_all(root.join("Pictures")).unwrap();
+        let relative = "Pictures/Plan #1%20.png";
+        std::fs::write(root.join(relative), b"synthetic index fixture").unwrap();
+        let vault = Vault::open(&root).unwrap();
+        let uri = vault.document_uri(relative, false).unwrap();
+        let Action::Open {
+            file,
+            exact,
+            absolute,
+            ..
+        } = Request::uri(&uri).unwrap().action
+        else {
+            panic!("expected an open request");
+        };
+        let (resolved, fragment, kind) = vault
+            .resolve_desktop_launch(&file, exact, absolute)
+            .unwrap();
+        assert_eq!(resolved, relative);
+        assert!(fragment.is_empty());
+        assert_eq!(kind, "image");
+        assert!(
+            vault
+                .resolve_desktop_launch("Plan #1%20.png", true, false)
+                .is_err()
+        );
+        assert!(
+            vault
+                .resolve_desktop_launch(
+                    root.parent().unwrap().join(relative).to_str().unwrap(),
+                    true,
+                    true
+                )
+                .is_err()
+        );
+        assert!(vault.document_uri("Pictures/Missing.png", false).is_none());
+    }
+
+    #[test]
+    fn media_launch_classifies_indexed_files_and_preserves_literal_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Lab");
+        std::fs::create_dir_all(root.join("Clips")).unwrap();
+        let formats = [
+            (
+                "audio",
+                &["WAV", "mp3", "flac", "ogg", "m4a", "webm", "3gp"][..],
+            ),
+            ("video", &["MP4", "mov", "mkv", "ogv"][..]),
+        ];
+        for (_, extensions) in formats {
+            for ext in extensions {
+                let name = format!("Clips/Clip #1%20.{ext}");
+                assert!(is_document_path(&name));
+                std::fs::write(root.join(name), b"index only").unwrap();
+            }
+        }
+        let vault = Vault::open(&root).unwrap();
+        for (kind, extensions) in formats {
+            for ext in extensions {
+                let name = format!("Clips/Clip #1%20.{ext}");
+                assert_eq!(vault.document_kind_at(&name), Some(kind));
+                for obsidian in [false, true] {
+                    let uri = vault.document_uri(&name, obsidian).unwrap();
+                    let Action::Open {
+                        file,
+                        exact,
+                        absolute,
+                        ..
+                    } = Request::uri(&uri).unwrap().action
+                    else {
+                        panic!("expected an open request");
+                    };
+                    let target = vault
+                        .resolve_desktop_launch(&file, exact, absolute)
+                        .unwrap();
+                    assert_eq!(target, (name.clone(), String::new(), kind));
+                }
+                assert!(
+                    vault
+                        .resolve_desktop_launch(&format!("Clip #1%20.{ext}"), true, false)
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn media_uri_round_trips_segments_with_literal_hash_and_percent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Lab");
+        std::fs::create_dir(&root).unwrap();
+        let paths = ["A #1%20.mp4", "A #1%20.wav"];
+        for path in paths {
+            std::fs::write(root.join(path), b"index only").unwrap();
+        }
+        let vault = Vault::open(&root).unwrap();
+        for path in paths {
+            for at in [0, 1, 12345, 3600001] {
+                let uri = vault.media_time_uri(path, at).unwrap();
+                let Action::Open {
+                    file,
+                    exact,
+                    absolute,
+                    ..
+                } = Request::uri(&uri).unwrap().action
+                else {
+                    panic!("expected open");
+                };
+                let (resolved, fragment, _) = vault
+                    .resolve_desktop_launch(&file, exact, absolute)
+                    .unwrap();
+                assert_eq!(resolved, path);
+                assert_eq!(
+                    crate::MediaTime::parse(&fragment).unwrap().milliseconds(),
+                    (at, None)
+                );
+            }
+            let resolve =
+                |part: &str| vault.resolve_desktop_launch(&format!("{path}{part}"), false, false);
+            let (_, fragment, _) = resolve("#t=1:00.25,1:03").unwrap();
+            assert_eq!(
+                crate::MediaTime::parse(&fragment).unwrap().milliseconds(),
+                (60250, Some(63000))
+            );
+            for bad in ["#t=", "#t=4,3", "#t=2&t=3", "#t=2#t=4", "#t=2|x", "#page=2"] {
+                assert!(resolve(bad).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn image_file_uris_decode_once_and_reject_nonlocal_paths() {
+        let root = if cfg!(windows) {
+            "file:///C:/Lab"
+        } else {
+            "file:///Lab"
+        };
+        for ext in ["png", "jpg", "JPEG", "bmp", "gif", "webp", "svg"] {
+            let request = Request::document_uri(&format!("{root}/Plan%20%231%2520.{ext}")).unwrap();
+            let Action::Open {
+                file,
+                exact: true,
+                absolute: true,
+                ..
+            } = request.action
+            else {
+                panic!("expected a literal local path");
+            };
+            assert!(file.ends_with(&format!("Plan #1%20.{ext}")));
+        }
+        for item in [
+            "%2e%2e/a.png",
+            "a%2fb.png",
+            "a%5cb.png",
+            "a.png.exe",
+            "a.svg#b.png",
+        ] {
+            assert!(Request::document_uri(&format!("{root}/{item}")).is_err());
+        }
+        assert!(Request::document_uri("file://remote/Lab/a.png").is_err());
     }
 }

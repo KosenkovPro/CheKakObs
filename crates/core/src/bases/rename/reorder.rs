@@ -130,7 +130,7 @@ impl Vault {
         doc: &Document,
         from: usize,
         target: Option<usize>,
-        rev: &String,
+        rev: &str,
     ) -> Result<RenamePlan> {
         let raw = &doc.source;
         let source = raw.strip_prefix('\u{feff}').unwrap_or(raw);
@@ -224,7 +224,7 @@ impl Vault {
                     bytes,
                 }),
                 path: path.into(),
-                rev: rev.clone(),
+                rev: rev.to_owned(),
                 original: raw.clone(),
                 replacement,
                 old: format!("{} · {name}", from + 1),
@@ -255,7 +255,7 @@ impl Vault {
         Ok(RenamePlan {
             remap: Some(PositionChange::Views { from, to }),
             path: path.into(),
-            rev: rev.clone(),
+            rev: rev.to_owned(),
             original: raw.clone(),
             replacement,
             extra: fields(&expected),

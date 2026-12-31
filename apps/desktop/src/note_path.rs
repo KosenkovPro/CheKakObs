@@ -1,4 +1,50 @@
 use super::*;
+mod mcp;
+
+#[derive(Default)]
+pub(super) struct LinkPreviews {
+    source: std::sync::Weak<Vault>,
+    rows: std::collections::VecDeque<(String, Option<String>, Option<String>)>,
+}
+
+impl Desk {
+    // Checking a suffix for ambiguity scans the vault. Keep only a short list
+    // of recently inspected rows. Arc::make_mut dissociates old weak references.
+    pub(crate) fn link_preview(&self, path: &str) -> serde_json::Value {
+        let mut cache = self.link_previews.borrow_mut();
+        let source = Arc::downgrade(&self.v);
+        if !cache.source.ptr_eq(&source) {
+            cache.rows.clear();
+            cache.source = source;
+        }
+        let row = cache
+            .rows
+            .iter()
+            .position(|(key, _, _)| key == path)
+            .and_then(|i| cache.rows.remove(i))
+            .unwrap_or_else(|| {
+                (
+                    path.to_owned(),
+                    self.v.clipboard_file_links(&[path], false).ok(),
+                    self.v.clipboard_file_links(&[path], true).ok(),
+                )
+            });
+        let (_, wiki, markdown) = &row;
+        let result = serde_json::json!({"path":path,"copyWiki":wiki,"copyMarkdown":markdown,
+            "copyLink":if self.workspace.links.markdown {markdown} else {wiki}});
+        cache.rows.push_front(row);
+        cache.rows.truncate(32);
+        result
+    }
+}
+
+pub(crate) fn styled_title(row: Div, style: vault::theme_colors::InlineTitle) -> Div {
+    row.text_size(px(style.font_size_px))
+        .font_weight(FontWeight(style.font_weight))
+        .when(style.italic, |d| d.italic())
+        .when_some(style.line_height, |d, h| d.line_height(relative(h)))
+        .when_some(style.margin_bottom_px, |d, margin| d.pb(px(margin)))
+}
 use gpui_component::{
     button::{Button, ButtonVariants},
     menu::DropdownMenu,
@@ -34,11 +80,15 @@ enum Action {
     Move,
     LocalGraph,
     LocalGraphWindow,
+    Export,
     Uri,
     ObsidianUri,
     Relative,
     Link,
+    ExplicitLink(bool),
     ToggleWidth,
+    ToggleSourceMode,
+    DefaultEditorMode,
     ToggleHeader,
     ToggleTitle,
     Absolute,
@@ -156,7 +206,10 @@ impl NotePath {
                 | Cmd::MoveCurrent
                 | Cmd::Graph(true)
                 | Cmd::LocalGraphWindow
+                | Cmd::ExportNote
                 | Cmd::ToggleWidth
+                | Cmd::ToggleSourceMode
+                | Cmd::DefaultEditorMode
                 | Cmd::ToggleTitle
                 | Cmd::ToggleHeader
         )
@@ -176,121 +229,268 @@ impl NotePath {
             Cmd::MoveCurrent => Action::Move,
             Cmd::Graph(true) => Action::LocalGraph,
             Cmd::LocalGraphWindow => Action::LocalGraphWindow,
+            Cmd::ExportNote => Action::Export,
             Cmd::ToggleTitle => Action::ToggleTitle,
             Cmd::ToggleWidth => Action::ToggleWidth,
+            Cmd::ToggleSourceMode => Action::ToggleSourceMode,
+            Cmd::DefaultEditorMode => Action::DefaultEditorMode,
             Cmd::ToggleHeader => Action::ToggleHeader,
             _ => return,
         };
         self.invoke(action, w, cx)
     }
-    fn invoke(&self, action: Action, w: &mut Window, cx: &mut App) {
-        let run = |w: &mut Window, cx: &mut App| {
-            let _ = self.desk.update(cx, |s, cx| {
-                if !self.valid(s)
-                    || s.move_progress.is_some()
-                    || s.review.is_some()
-                    || s.rename.is_some()
-                    || s.picker.is_some()
-                    || s.q.read(cx).is_composing()
-                    || s.tabs.iter().any(|t| t.e.read(cx).is_composing())
-                {
-                    return;
+    fn title_field(&self, w: &mut Window, cx: &mut App) -> Entity<InputState> {
+        // InputState subscribes to focus and IME events on its creating window.
+        let field = cx.new(|cx| InputState::new(w, cx));
+        field.update(cx, |q, cx| q.set_value(self.name(), w, cx));
+        let expected = field.clone();
+        let desk = self.desk.clone();
+        w.defer(cx, move |w, cx| {
+            let current = desk
+                .read_with(cx, |s, _| {
+                    s.rename
+                        .as_ref()
+                        .and_then(|r| r.window_title())
+                        .is_some_and(|(child, _, q)| child == w.window_handle() && q == &expected)
+                })
+                .unwrap_or(false);
+            if current {
+                expected.update(cx, |q, cx| {
+                    q.focus(w, cx);
+                    q.select_all(w, cx);
+                });
+            }
+        });
+        field
+    }
+
+    fn perform(
+        &self,
+        action: Action,
+        field: Option<Entity<InputState>>,
+        s: &mut Desk,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> Result<(), &'static str> {
+        if !self.valid(s)
+            || s.move_progress.is_some()
+            || s.review.is_some()
+            || s.rename.is_some()
+            || s.picker.is_some()
+            || s.q.read(cx).is_composing()
+            || s.tabs.iter().any(|t| t.e.read(cx).is_composing())
+        {
+            return Err("Note action unavailable");
+        }
+        s.dismiss_hover(cx);
+        match action {
+            Action::Reveal(end) => {
+                if !s.workspace.files_enabled {
+                    return Err("Note action unavailable");
                 }
-                s.dismiss_hover(cx);
-                match action {
-                    Action::Reveal(end) => {
-                        if !s.workspace.files_enabled {
-                            return;
-                        }
-                        s.reveal_tree_path(self.path[..end].to_owned(), w, cx);
-                    }
-                    Action::LocalGraphWindow => {
-                        let (source, selected) = match self.origin {
-                            Origin::Window { child, editor, visit, .. } => {
-                                let active = s.selected_window_note(child)
-                                    .is_some_and(|(t, id)| t.e.entity_id() == editor && visit == id);
-                                (Some(child), active)
-                            }
-                            Origin::Group(target) | Origin::Linked(target, ..) => (None, target == PaneTarget::Active),
-                        };
-                        if let Err(message) = s.local_graph_window_at(source, self.path.to_string(), selected, w, cx) {
-                            s.status = message.into();
-                        }
-                    }
-                    Action::LocalGraph => {
-                        if !s.workspace.graph {
-                            return;
-                        }
-                        s.show_graph_at(Some(self.path.to_string()), w, cx);
-                    }
-                    Action::Rename | Action::EditTitle | Action::Move => {
-                        if s.deleting.is_some()
-                            || s.tabs
-                                .iter()
-                                .chain(s.linked_sources.values())
-                                .any(|t| t.n.path == self.path.as_ref() && t.conflict.is_some())
-                        {
-                            return;
-                        }
-                        let inline = match self.origin {
-                            Origin::Group(target)
-                                if matches!(action, Action::EditTitle)
-                                    && s.workspace.show_title() =>
-                            {
-                                Some(target)
-                            }
-                            _ => None,
-                        };
-                        s.rename_title(self.path.to_string(), inline, w, cx);
-                        if matches!(action, Action::Move) {
-                            s.browse_destination(w, cx);
-                        }
-                    }
-                    Action::ToggleTitle | Action::ToggleWidth | Action::ToggleHeader => {
-                        let change = if matches!(action, Action::ToggleTitle) {
-                            settings::Setting::InlineTitle
-                        } else if matches!(action, Action::ToggleHeader) {
-                            settings::Setting::Header
-                        } else {
-                            settings::Setting::Readable
-                        };
-                        if let Err(e) = s.change_setting(change, w, cx) {
-                            s.status = e;
-                        }
-                    }
-                    Action::Uri => s.copy_uri(&self.path, false, cx),
-                    Action::ObsidianUri => s.copy_uri(&self.path, true, cx),
-                    Action::Link | Action::Relative => {
-                        s.copy_note_reference(&self.path, matches!(action, Action::Link), cx);
-                    }
-                    Action::External => s.open_note_external(&self.path, cx),
-                    Action::Absolute | Action::System => match s.v.document_path(&self.path) {
-                        Ok(path) if matches!(action, Action::System) => cx.reveal_path(&path),
-                        Ok(path) => {
-                            let text = path.to_string_lossy();
-                            let normal = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-                                format!(r"\\{unc}")
-                            } else {
-                                text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
-                            };
-                            cx.write_to_clipboard(ClipboardItem::new_string(normal));
-                            s.status = "Путь скопирован".into()
-                        }
-                        Err(e) => s.status = e,
-                    },
+                if !s.try_reveal_tree_path(self.path[..end].to_owned(), w, cx) {
+                    return Err("Cannot reveal this path");
                 }
-                if matches!(self.origin, Origin::Window { .. })
-                    && matches!(
-                        action,
-                        Action::Reveal(_)
-                            | Action::Rename
-                            | Action::EditTitle
-                            | Action::Move
-                            | Action::LocalGraph
-                    )
-                {
+                if matches!(self.origin, Origin::Window { .. }) {
+                    s.tree_focus.focus(w, cx);
                     w.activate_window();
                 }
+            }
+            Action::Export => {
+                if s.mcp_dialog_open() || s.jump_busy(cx) || s.recovery_in_progress() {
+                    return Err("Export unavailable");
+                }
+                let id = match self.origin {
+                    Origin::Window { editor, .. } | Origin::Linked(_, editor, _) => editor,
+                    Origin::Group(_) => s
+                        .tabs
+                        .iter()
+                        .find(|t| !t.opening && t.n.path == self.path.as_ref())
+                        .map(|t| t.e.entity_id())
+                        .ok_or("Note closed")?,
+                };
+                w.activate_window();
+                s.export_editor(id, w, cx);
+                if s.publish.is_none() {
+                    return Err("Export unavailable");
+                }
+            }
+            Action::LocalGraphWindow => {
+                let (source, selected) = match self.origin {
+                    Origin::Window {
+                        child,
+                        editor,
+                        visit,
+                        ..
+                    } => {
+                        let active = s
+                            .selected_window_note(child)
+                            .is_some_and(|(t, id)| t.e.entity_id() == editor && visit == id);
+                        (Some(child), active)
+                    }
+                    Origin::Group(target) | Origin::Linked(target, ..) => {
+                        (None, target == PaneTarget::Active)
+                    }
+                };
+                if let Err(message) =
+                    s.local_graph_window_at(source, self.path.to_string(), selected, w, cx)
+                {
+                    s.status = message.into();
+                    return Err("Cannot open local graph");
+                }
+            }
+            Action::LocalGraph => {
+                if !s.workspace.graph {
+                    return Err("Note action unavailable");
+                }
+                s.show_graph_at(Some(self.path.to_string()), w, cx);
+            }
+            Action::Rename | Action::EditTitle | Action::Move => {
+                if s.deleting.is_some()
+                    || s.tabs
+                        .iter()
+                        .chain(s.linked_sources.values())
+                        .any(|t| t.n.path == self.path.as_ref() && t.conflict.is_some())
+                {
+                    return Err("Note action unavailable");
+                }
+                let inline = match self.origin {
+                    Origin::Group(target)
+                        if matches!(action, Action::EditTitle) && s.workspace.show_title() =>
+                    {
+                        Some(rename::TitleTarget::Group(target))
+                    }
+                    Origin::Window {
+                        child,
+                        editor,
+                        visit: None,
+                        ..
+                    } if matches!(action, Action::EditTitle) && s.workspace.show_title() => {
+                        if !s
+                            .selected_window_note(child)
+                            .is_some_and(|(t, visit)| t.e.entity_id() == editor && visit.is_none())
+                        {
+                            return Err("The selected tab changed");
+                        }
+                        Some(rename::TitleTarget::Window(
+                            child,
+                            editor,
+                            field.ok_or("Title field unavailable")?,
+                        ))
+                    }
+                    _ => None,
+                };
+                if !s.rename_title(self.path.to_string(), inline, w, cx) {
+                    return Err("Could not start rename. Check pending saves");
+                }
+                if matches!(action, Action::Move) {
+                    s.browse_destination(w, cx);
+                }
+            }
+            Action::ToggleSourceMode | Action::DefaultEditorMode => {
+                let id = match self.origin {
+                    Origin::Group(pane) if pane != PaneTarget::Active => {
+                        let live = if matches!(action, Action::DefaultEditorMode) {
+                            s.workspace.live
+                        } else {
+                            !s.live_in_pane(pane)
+                        };
+                        return s.change_split_mode(pane, &self.path, live, cx);
+                    }
+                    Origin::Linked(_, id, _) | Origin::Window { editor: id, .. } => id,
+                    Origin::Group(_) => s
+                        .tabs
+                        .iter()
+                        .find(|t| t.n.path == self.path.as_ref())
+                        .map(|t| t.e.entity_id())
+                        .ok_or("Note closed")?,
+                };
+                let live = if matches!(action, Action::DefaultEditorMode) {
+                    s.workspace.live
+                } else {
+                    !s.live_for(id)
+                };
+                s.change_note_mode(id, live, cx)
+                    .map_err(|_| "Cannot change editor mode")?;
+            }
+            Action::ToggleTitle | Action::ToggleWidth | Action::ToggleHeader => {
+                let change = if matches!(action, Action::ToggleTitle) {
+                    settings::Setting::InlineTitle
+                } else if matches!(action, Action::ToggleHeader) {
+                    settings::Setting::Header
+                } else {
+                    settings::Setting::Readable
+                };
+                if let Err(e) = s.change_setting(change, w, cx) {
+                    s.status = e;
+                    return Err("Preference update failed");
+                }
+            }
+            Action::Uri | Action::ObsidianUri => {
+                if !s.try_copy_uri(&self.path, matches!(action, Action::ObsidianUri), cx) {
+                    return Err("Cannot copy note URI");
+                }
+            }
+            Action::ExplicitLink(markdown) => {
+                if !s.copy_tree_format(&[&self.path], Some(markdown), cx) {
+                    return Err("Cannot copy note link");
+                }
+            }
+            Action::Link | Action::Relative => {
+                if !s.try_copy_note_reference(&self.path, matches!(action, Action::Link), cx) {
+                    return Err("Cannot copy note reference");
+                }
+            }
+            Action::External => {
+                if !s.try_open_note_external(&self.path, cx) {
+                    return Err("External open requires a saved, unchanged Markdown file");
+                }
+            }
+            Action::System => {
+                let path =
+                    s.v.explorer_target(&self.path)
+                        .map_err(|_| "Cannot resolve file path")?;
+                cx.reveal_path(&path);
+            }
+            Action::Absolute => match s.v.document_path(&self.path) {
+                Ok(path) => {
+                    let text = path.to_string_lossy();
+                    let normal = if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+                        format!(r"\\{unc}")
+                    } else {
+                        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+                    };
+                    cx.write_to_clipboard(ClipboardItem::new_string(normal));
+                    s.status = "Путь скопирован".into()
+                }
+                Err(e) => {
+                    s.status = e;
+                    return Err("Cannot resolve file path");
+                }
+            },
+        }
+        if matches!(self.origin, Origin::Window { .. })
+            && matches!(
+                action,
+                Action::Reveal(_) | Action::Rename | Action::Move | Action::LocalGraph
+            )
+        {
+            w.activate_window();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_link_as(&self, markdown: bool, w: &mut Window, cx: &mut App) {
+        self.invoke(Action::ExplicitLink(markdown), w, cx)
+    }
+
+    fn invoke(&self, action: Action, w: &mut Window, cx: &mut App) {
+        let field = (matches!(action, Action::EditTitle)
+            && matches!(self.origin, Origin::Window { child, visit: None, .. } if child == w.window_handle()))
+            .then(|| self.title_field(w, cx));
+        let run = |w: &mut Window, cx: &mut App| {
+            let _ = self.desk.update(cx, |s, cx| {
+                let _ = self.perform(action, field, s, w, cx);
                 cx.notify();
             });
         };
@@ -314,27 +514,142 @@ impl NotePath {
             file.to_owned()
         }
     }
+    fn menu_items(&self) -> impl Iterator<Item = (&'static str, &'static str, Action)> + use<> {
+        let lang = self.language;
+        let files = self.files;
+        [
+            (
+                "rename",
+                lang.text("Переименовать или переместить…", "Rename or move…"),
+                Action::Rename,
+            ),
+            (
+                "reveal",
+                lang.text("Показать в дереве файлов", "Reveal in file explorer"),
+                Action::Reveal(self.path.len()),
+            ),
+            (
+                "exportNote",
+                lang.text(
+                    "Экспорт в PDF, HTML и печать…",
+                    "Export to PDF or HTML and print…",
+                ),
+                Action::Export,
+            ),
+            (
+                "openExternal",
+                lang.text("Открыть во внешней программе", "Open in default app"),
+                Action::External,
+            ),
+            (
+                "revealSystem",
+                lang.text("Показать в проводнике", "Show in system file manager"),
+                Action::System,
+            ),
+            (
+                "copyLink",
+                lang.text("Скопировать ссылку на заметку", "Copy note link"),
+                Action::Link,
+            ),
+            (
+                "copyWiki",
+                lang.text("Копировать вики-ссылку", "Copy wikilink"),
+                Action::ExplicitLink(false),
+            ),
+            (
+                "copyMarkdown",
+                lang.text("Копировать ссылку Markdown", "Copy Markdown link"),
+                Action::ExplicitLink(true),
+            ),
+            (
+                "copyUri",
+                lang.text("Скопировать URI CheKakObs", "Copy CheKakObs URI"),
+                Action::Uri,
+            ),
+            (
+                "copyObsidianUri",
+                lang.text("Скопировать URI Obsidian", "Copy Obsidian URI"),
+                Action::ObsidianUri,
+            ),
+            (
+                "defaultEditorMode",
+                lang.text(
+                    "Использовать режим правки хранилища",
+                    "Use vault default editing mode",
+                ),
+                Action::DefaultEditorMode,
+            ),
+            (
+                "toggleSourceMode",
+                lang.text(
+                    "Переключить Live Preview и исходный режим",
+                    "Toggle Live Preview and source mode",
+                ),
+                Action::ToggleSourceMode,
+            ),
+            (
+                "toggleWidth",
+                lang.text("Сменить ширину текста", "Toggle readable line length"),
+                Action::ToggleWidth,
+            ),
+            (
+                "toggleTitle",
+                lang.text(
+                    "Показать или скрыть заголовок в заметке",
+                    "Toggle inline title",
+                ),
+                Action::ToggleTitle,
+            ),
+            (
+                "copyRelative",
+                lang.text(
+                    "Скопировать путь от корня хранилища",
+                    "Copy vault-relative path",
+                ),
+                Action::Relative,
+            ),
+            (
+                "copyAbsolute",
+                lang.text("Скопировать полный путь", "Copy absolute path"),
+                Action::Absolute,
+            ),
+        ]
+        .into_iter()
+        .filter(move |(_, _, action)| files || !matches!(action, Action::Reveal(_)))
+    }
+
     fn title_button(&self, large: bool) -> impl IntoElement {
         let target = self.clone();
         let menu_target = self.clone();
         let lang = self.language;
-        let tip = if large && matches!(self.origin, Origin::Group(_)) {
-            format!("{}\nИзменить имя · Правая кнопка — меню заметки", self.path)
+        let tip = if large {
+            format!(
+                "{}\n{}",
+                self.path,
+                lang.text(
+                    "Изменить имя · Правая кнопка — меню заметки",
+                    "Edit title · Right-click for note menu",
+                )
+            )
         } else {
-            format!("{}\nПереименовать или переместить", self.path)
+            format!(
+                "{}\n{}",
+                self.path,
+                lang.text("Переименовать или переместить", "Rename or move")
+            )
         };
         let hover = self.hover;
         let name = self.name();
         div()
             .id(if large { "inline-title" } else { "path-file" })
             .role(Role::Button)
-            .aria_label(format!("Переименовать · {name}"))
+            .aria_label(format!("{} · {name}", lang.text("Переименовать", "Rename")))
             .min_w_0()
             .truncate()
             .rounded_sm()
             .px_1()
             .cursor_pointer()
-            .font_weight(FontWeight::SEMIBOLD)
+            .when(!large, |d| d.font_weight(FontWeight::SEMIBOLD))
             .hover(move |d| d.bg(hover))
             .child(name)
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
@@ -351,28 +666,7 @@ impl NotePath {
                 )
             })
             .context_menu(move |mut menu, _, _| {
-                for (title, action) in [
-                    (lang.text("Переименовать или переместить…", "Rename or move…"), Action::Rename),
-                    (
-                        lang.text("Показать в дереве файлов", "Reveal in file explorer"),
-                        Action::Reveal(menu_target.path.len()),
-                    ),
-                    (lang.text("Открыть во внешней программе", "Open in default app"), Action::External),
-                    (lang.text("Показать в проводнике", "Show in system file manager"), Action::System),
-                    (lang.text("Скопировать ссылку на заметку", "Copy note link"), Action::Link),
-                    (lang.text("Скопировать URI CheKakObs", "Copy CheKakObs URI"), Action::Uri),
-                    (lang.text("Скопировать URI Obsidian", "Copy Obsidian URI"), Action::ObsidianUri),
-                    (lang.text("Сменить ширину текста", "Toggle readable line length"), Action::ToggleWidth),
-                    (
-                        lang.text("Показать или скрыть заголовок в заметке", "Toggle inline title"),
-                        Action::ToggleTitle,
-                    ),
-                    (lang.text("Скопировать путь от корня хранилища", "Copy vault-relative path"), Action::Relative),
-                    (lang.text("Скопировать полный путь", "Copy absolute path"), Action::Absolute),
-                ] {
-                    if !menu_target.files && matches!(action, Action::Reveal(_)) {
-                        continue;
-                    }
+                for (_, title, action) in menu_target.menu_items() {
                     let target = menu_target.clone();
                     menu = menu.item(
                         PopupMenuItem::new(title)
@@ -384,7 +678,11 @@ impl NotePath {
     }
     pub(super) fn title(&self, s: &Desk, cx: Option<&Context<Desk>>) -> Div {
         let p = &s.workspace;
-        let font = s.appearance.font;
+        let style = s
+            .appearance
+            .theme_colors
+            .tasks(s.appearance.light)
+            .inline_title(s.appearance.font);
         let row = div()
             .w_full()
             .min_w_0()
@@ -394,7 +692,6 @@ impl NotePath {
             .pt_1()
             .pb_2()
             .when(p.readable, |d| d.max_w(px(p.readable_width() as f32)))
-            .text_size(px((font as f32 * 1.65).clamp(20., 40.)))
             .items_center();
         if let Some(cx) = cx
             && let Origin::Group(target) = self.origin
@@ -404,12 +701,19 @@ impl NotePath {
                 .filter(|r| s.title_target(r) == Some(target) && r.source == self.path.as_ref())
         {
             return row
+                .text_size(px(style.font_size_px))
+                .when_some(style.margin_bottom_px, |d, margin| d.pb(px(margin)))
                 .gap_1()
                 .child(div().min_w_0().flex_1().child(Input::new(&r.input)))
                 .child(s.tool(4130, Icon::Confirm, Cmd::PlanMove, cx))
                 .child(s.tool(4131, Icon::Close, Cmd::Cancel, cx));
         }
-        row.when_some(reading::colors::get(s.appearance.light,"--inline-title-color"),|el,c|el.text_color(c)).child(self.title_button(true))
+        styled_title(row, style)
+            .when_some(
+                reading::colors::get(s.appearance.light, "--inline-title-color"),
+                |el, c| el.text_color(c),
+            )
+            .child(self.title_button(true))
     }
     pub(super) fn trail(&self) -> Stateful<Div> {
         let folders: Vec<_> = self.path.match_indices('/').map(|(i, _)| i + 1).collect();
@@ -430,7 +734,10 @@ impl NotePath {
                     .ghost()
                     .w(px(26.))
                     .label("…")
-                    .tooltip(self.language.text("Все родительские папки", "All parent folders"))
+                    .tooltip(
+                        self.language
+                            .text("Все родительские папки", "All parent folders"),
+                    )
                     .dropdown_menu(move |mut menu, _, _| {
                         for (i, _) in target.path.match_indices('/') {
                             let folder = target.clone();
@@ -493,22 +800,32 @@ impl Desk {
         self.try_copy_note_reference(path, link, cx);
     }
 
-    pub(super) fn try_copy_note_reference(&mut self, path: &str, link: bool, cx: &mut Context<Self>) -> bool {
-        if !self.v.contains_note(path) {
+    pub(super) fn try_copy_note_reference(
+        &mut self,
+        path: &str,
+        link: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.v.document_kind_at(path).is_none() {
             return false;
         }
         let value = if link {
-            self.v.clipboard_link(path, self.workspace.links.markdown)
+            self.v
+                .clipboard_file_links(&[path], self.workspace.links.markdown)
         } else {
             Ok(path.to_owned())
         };
         match value {
             Ok(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                let lang = self.appearance.language;
                 self.status = if link {
-                    "Ссылка на заметку скопирована"
+                    lang.text("Ссылка на документ скопирована", "Document link copied")
                 } else {
-                    "Путь от корня хранилища скопирован"
+                    lang.text(
+                        "Путь от корня хранилища скопирован",
+                        "Vault-relative path copied",
+                    )
                 }
                 .into();
                 true
@@ -525,6 +842,10 @@ impl Desk {
     // This command only hands off an existing, clean Markdown file. Opening
     // an external program must not implicitly save or overwrite a revision.
     pub(super) fn open_note_external(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.try_open_note_external(path, cx);
+    }
+
+    fn try_open_note_external(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
         let result = (|| -> vault::Result<()> {
             let t = self
                 .tabs
@@ -551,10 +872,12 @@ impl Desk {
             cx.open_with_system(&file);
             Ok(())
         })();
+        let sent = result.is_ok();
         self.status = result
             .err()
             .unwrap_or_else(|| "Запрос на открытие заметки передан системе".into());
         cx.notify();
+        sent
     }
 }
 

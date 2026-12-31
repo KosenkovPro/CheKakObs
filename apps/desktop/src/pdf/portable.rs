@@ -18,8 +18,7 @@ pub(super) fn raster(
         return Err(format!("Страница {number} вне документа · всего {count}"));
     }
     let page = pages
-        .iter()
-        .nth(number as usize - 1)
+        .get(number as usize - 1)
         .ok_or("Страница PDF не найдена")?;
     let (width, height) = page.render_dimensions();
     if ![width, height].into_iter().all(|n| n.is_finite() && n > 0.) {

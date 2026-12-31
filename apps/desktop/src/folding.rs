@@ -1,5 +1,6 @@
 use super::*;
 use ropey::LineType;
+pub(crate) mod branches;
 
 impl Desk {
     pub(super) fn fold_document(&mut self, command: Cmd, w: &mut Window, cx: &mut Context<Self>) {
@@ -16,7 +17,14 @@ impl Desk {
             self.focus_document(w, cx);
         } else if let Some(editor) = self.navigation_editor(cx) {
             let sections = self.editor_sections(&editor, cx);
-            if !apply(&editor, command, self.yaml_fold_end(&editor, cx), sections.as_deref().map(Vec::as_slice), Some(w), cx) {
+            if !apply(
+                &editor,
+                command,
+                self.yaml_fold_end(&editor, cx),
+                sections.as_deref().map(Vec::as_slice),
+                Some(w),
+                cx,
+            ) {
                 self.status = "Нет блока для сворачивания".into();
             }
         }
@@ -36,7 +44,9 @@ pub(super) fn apply(
         if editor.is_composing() {
             return false;
         }
-        if let Some(w) = w { editor.focus(w, cx); }
+        if let Some(w) = w {
+            editor.focus(w, cx);
+        }
         match command {
             Cmd::FoldAll(false) => editor.unfold_all(cx),
             Cmd::FoldAll(true) => {
@@ -51,6 +61,11 @@ pub(super) fn apply(
                 }
                 editor.fold_at_level(level, cx);
             }
+            Cmd::FoldBranch(closed) => {
+                if !branches::at_cursors(editor, sections, closed, cx) {
+                    return false;
+                }
+            }
             Cmd::ToggleFold | Cmd::FoldCursor(_) => {
                 let desired = match command {
                     Cmd::FoldCursor(value) => Some(value),
@@ -60,7 +75,9 @@ pub(super) fn apply(
                 if let Some(sections) = sections {
                     let i = sections.partition_point(|h| h.body_row <= row);
                     if let Some(h) = sections.get(i).filter(|h| h.row <= row) {
-                        if h.body_row >= h.end && desired.is_none() { return false; }
+                        if h.body_row >= h.end && desired.is_none() {
+                            return false;
+                        }
                         row = h.header_row;
                     }
                 }
@@ -70,8 +87,11 @@ pub(super) fn apply(
                     .iter()
                     .rev()
                     .find(|r| {
-                        r.start_line <= row && row < r.end_line
-                            && desired.is_none_or(|value| editor.display_map().is_folded_at(r.start_line) != value)
+                        r.start_line <= row
+                            && row < r.end_line
+                            && desired.is_none_or(|value| {
+                                editor.display_map().is_folded_at(r.start_line) != value
+                            })
                     })
                     .copied()
                 else {
@@ -95,13 +115,17 @@ pub(super) fn set_current(
     yaml_end: Option<usize>,
     cx: &mut Context<EditorState>,
 ) -> bool {
-    if editor.is_composing() { return false; }
+    if editor.is_composing() {
+        return false;
+    }
     let changed = if nested {
         editor.set_folded_branch(line, closed, cx)
     } else {
         editor.set_folded(line, closed, cx)
     };
-    if changed { move_hidden_carets(editor, yaml_end, cx); }
+    if changed {
+        move_hidden_carets(editor, yaml_end, cx);
+    }
     changed
 }
 

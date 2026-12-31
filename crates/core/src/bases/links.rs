@@ -132,6 +132,10 @@ impl ViewLinks {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the document snapshot, target coordinates and edit parameters separate in the Bases API"
+    )]
     fn record(
         &mut self,
         path: &str,

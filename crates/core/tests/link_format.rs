@@ -187,6 +187,7 @@ fn persistence_mention_and_extract() {
         .unwrap();
     assert!(n.text.ends_with("[Маршрут](../Темы/Дорога%20%281%29.md)\n"));
     let req = ComposeRequest {
+        heading: None,
         from: SOURCE.into(),
         rev: n.rev,
         to: "Архив/Новая тема.md".into(),

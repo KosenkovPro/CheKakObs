@@ -9,6 +9,94 @@ struct Probe {
     force: bool,
 }
 
+impl View {
+    pub(super) fn cards_pending(&self) -> bool {
+        self.refresh_cards || self.source_check == SourceCheck::Forced
+    }
+
+    pub(super) fn stale_sources(&self, vault: &Vault) -> bool {
+        self.cards_pending() || self.cards.changed(vault)
+    }
+
+    // External tools can reuse a node ID for a different source. Geometry
+    // and colour edits leave the source intact. A linked note may itself
+    // change while the card still points to the same section.
+    fn keep_matching_card_sources(&mut self, old: &Self) {
+        let data = &self.data;
+        let same = |id: &str| {
+            let (Some(&a), Some(&b)) = (old.data.index.get(id), data.index.get(id)) else {
+                return false;
+            };
+            match (&old.data.nodes[a].kind, &data.nodes[b].kind) {
+                (Kind::Text { text: a }, Kind::Text { text: b }) => a == b,
+                (
+                    Kind::File {
+                        file: a,
+                        subpath: x,
+                    },
+                    Kind::File {
+                        file: b,
+                        subpath: y,
+                    },
+                ) => a == b && x == y,
+                _ => false,
+            }
+        };
+        self.card_scroll.get_mut().retain(|id, _| same(id));
+        self.card_folds.retain(|id, _| same(id));
+        self.figure_sources.retain(|id, _| same(id));
+        self.unwrapped.retain(|id, _| same(id));
+    }
+
+    fn retain_scroll_sources(
+        &mut self,
+        next: &std::collections::HashMap<String, vault::board::CardPreview>,
+    ) {
+        use card_scroll::scroll_source;
+        self.card_scroll.get_mut().retain(|id, _| {
+            self.previews
+                .get(id)
+                .zip(next.get(id))
+                .is_some_and(|(a, b)| scroll_source(a) == scroll_source(b))
+        });
+    }
+
+    pub(super) fn restore_scroll_sources(&mut self) {
+        let saved = std::mem::take(&mut self.pending_scroll_sources);
+        self.card_scroll.get_mut().retain(|id, _| {
+            saved
+                .get(id)
+                .zip(self.previews.get(id))
+                .is_some_and(|(source, card)| *source == card_scroll::scroll_source(card))
+        });
+    }
+
+    pub(super) fn take_card_state(&mut self, old: &mut Self) {
+        if self.pending.is_some() {
+            // A local write reloads asynchronously. Keep only the hashes until
+            // the new projection arrives, without retaining the old previews.
+            self.pending_scroll_sources = card_scroll::offsets(&old.card_scroll)
+                .keys()
+                .filter_map(|id| {
+                    let source = old
+                        .previews
+                        .get(id)
+                        .map(card_scroll::scroll_source)
+                        .or_else(|| old.pending_scroll_sources.get(id).copied())?;
+                    Some((id.clone(), source))
+                })
+                .collect();
+        } else {
+            old.retain_scroll_sources(&self.previews);
+        }
+        self.view_group = old.view_group.clone();
+        self.card_folds = std::mem::take(&mut old.card_folds);
+        self.card_scroll = std::mem::take(&mut old.card_scroll);
+        self.figure_sources = std::mem::take(&mut old.figure_sources);
+        self.unwrapped = std::mem::take(&mut old.unwrapped);
+    }
+}
+
 impl Desk {
     pub(super) fn watched_boards(&mut self) -> impl Iterator<Item = &mut View> {
         self.board.iter_mut().chain(
@@ -26,7 +114,11 @@ impl Desk {
         self.poll_board_sources(None, cx)
     }
 
-    pub(super) fn poll_board_sources(&mut self, changed: Option<&str>, cx: &mut Context<Self>) {
+    pub(crate) fn poll_board_sources(
+        &mut self,
+        changed: Option<SourceChanges>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.workspace.canvas || self.move_progress.is_some() {
             return;
         }
@@ -36,42 +128,127 @@ impl Desk {
                 continue;
             }
             let current = vault.clone();
-            let note = changed.map(str::to_owned);
+            let notes = changed.clone();
             let view = link.view.downgrade();
             cx.defer(move |cx| {
                 let _ = view.update(cx, |s, cx| {
                     if s.file_host.is_some() {
                         s.v = current;
-                        s.poll_board_sources(note.as_deref(), cx);
+                        s.poll_board_sources(notes, cx);
                     }
                 });
             });
         }
         // A checkbox edit keeps the file length and may also keep the
         // timestamp on coarse filesystems. Invalidate older in-flight reads.
-        if let Some(path) = changed {
+        if let Some(paths) = changed {
             for v in self.watched_boards() {
-                if v.pending.is_some()
-                    || v.data
-                        .nodes
-                        .iter()
-                        .any(|n| matches!(&n.kind, Kind::File{file,..} if file==path))
-                {
+                if v.pending.is_some() || paths.affects(&v.cards) {
                     v.refresh_cards = true;
                 }
             }
+            self.probe_board_changes(None, true, cx);
+        } else {
+            self.probe_local_boards(None, cx);
         }
+    }
+
+    pub(super) fn notify_canvas_write(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.refresh_canvas_peers(path, true, cx);
+        if let Some(host) = &self.file_host {
+            let path = path.to_owned();
+            host.with_owner(
+                move |desk, _, cx| {
+                    desk.refresh_canvas_peers(&path, false, cx);
+                    desk.after_canvas_write(&path, cx);
+                },
+                cx,
+            );
+            return;
+        }
+        self.after_canvas_write(path, cx);
+        if let Some(link) = self.files_out.get(path) {
+            let child = link.view.downgrade();
+            let path = path.to_owned();
+            cx.defer(move |cx| {
+                let _ = child.update(cx, |desk, cx| {
+                    if desk
+                        .file_host
+                        .as_ref()
+                        .is_some_and(|host| host.path == path)
+                    {
+                        desk.refresh_canvas_peers(&path, false, cx);
+                    }
+                });
+            });
+        }
+    }
+
+    fn after_canvas_write(&mut self, path: &str, cx: &mut Context<Self>) {
+        let changed = std::collections::BTreeSet::from([path.to_owned()]);
+        self.search_index.invalidate_paths(&changed);
+        self.forget_graph_rewrites(&changed, cx);
+        self.poll_base_inputs(Some(SourceChanges::Paths(Arc::new(changed))), cx);
+        self.refresh_content_views(cx);
+    }
+
+    fn refresh_canvas_peers(&mut self, path: &str, writer: bool, cx: &mut Context<Self>) {
+        let active = self
+            .board
+            .as_ref()
+            .filter(|_| writer)
+            .map(|v| v.generation.clone());
+        for v in self.watched_boards().filter(|v| v.path == path) {
+            if active
+                .as_ref()
+                .is_some_and(|id| Arc::ptr_eq(id, &v.generation))
+            {
+                continue;
+            }
+            // Discard the result of reads that began before the commit.
+            if v.source_check != SourceCheck::Idle || v.pending.is_some() {
+                v.refresh_cards = true;
+            }
+        }
+        self.probe_local_boards(Some(path), cx);
+    }
+
+    pub(super) fn probe_local_boards(&mut self, only: Option<&str>, cx: &mut Context<Self>) {
+        self.probe_board_changes(only, false, cx)
+    }
+
+    fn probe_board_changes(
+        &mut self,
+        only: Option<&str>,
+        forced_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace.canvas || self.move_progress.is_some() {
+            return;
+        }
+        self.sync_canvas_bases(true, cx);
+        let vault = self.v.clone();
         let probes = self
             .watched_boards()
-            .filter(|v| !v.checking && v.pending.is_none())
+            .filter(|v| {
+                v.source_check == SourceCheck::Idle
+                    && v.pending.is_none()
+                    && (!forced_only || v.refresh_cards)
+                    && only.is_none_or(|path| path == v.path)
+            })
             .map(|v| {
-                v.checking = true;
+                let force = std::mem::take(&mut v.refresh_cards);
+                v.source_check = if force {
+                    SourceCheck::Forced
+                } else {
+                    SourceCheck::Poll
+                };
                 Probe {
                     identity: Arc::downgrade(&v.generation),
                     path: v.path.clone(),
                     revision: v.data.file_revision().to_owned(),
                     cards: v.cards.clone(),
-                    force: std::mem::take(&mut v.refresh_cards),
+                    force,
                 }
             })
             .collect::<Vec<_>>();
@@ -122,10 +299,19 @@ impl Desk {
         else {
             return;
         };
-        v.checking = false;
-        if !valid || v.refresh_cards {
+        let forced = std::mem::take(&mut v.source_check) == SourceCheck::Forced;
+        if !valid {
+            v.refresh_cards |= forced;
             return;
         }
+        if v.refresh_cards {
+            let path = v.path.clone();
+            self.probe_local_boards(Some(&path), cx);
+            return;
+        }
+        // A sharing violation must not consume the only hint that a
+        // dependency changed without changing its stamp. Retry on next poll.
+        v.refresh_cards = forced && update.is_err();
         let notice = match update {
             Ok(None) => None,
             Err(e) if v.error.is_some() => {
@@ -140,7 +326,9 @@ impl Desk {
             // Replace previews only, preserving the editor and gesture state.
             Ok(Some(ready)) if ready.data.file_revision() == v.data.file_revision() => {
                 v.cards = ready.cards;
+                v.retain_scroll_sources(&ready.previews);
                 v.previews = ready.previews;
+                v.document_nodes = ready.document_nodes;
                 v.images = ready.images;
                 v.primary_images = ready.primary_images;
                 v.code_queue.replace(ready.code_queue);
@@ -156,7 +344,10 @@ impl Desk {
                     || v.history.is_some()
                     || v.gesture.is_some()
                     || v.wire.is_some()
-                    || v.drag.is_some() =>
+                    || v.drag.is_some()
+                    || v.scroll_drag.is_some()
+                    || v.marquee.is_some()
+                    || v.arrange.is_some() =>
             {
                 Some(
                     "Холст изменён извне. Завершите действие или закройте правку для обновления"
@@ -165,38 +356,19 @@ impl Desk {
             }
             Ok(Some(ready)) => {
                 let mut next = ready.into_view();
+                next.steps = std::mem::take(&mut v.steps);
+                next.steps.check(&next.path, &next.data);
                 next.read_only = v.read_only;
                 next.zoom = v.zoom;
                 next.pan = v.pan;
                 next.retain_camera(v);
-                next.card_folds = std::mem::take(&mut v.card_folds);
-                next.card_scroll = std::mem::take(&mut v.card_scroll);
-                next.figure_sources = std::mem::take(&mut v.figure_sources);
-                next.unwrapped = std::mem::take(&mut v.unwrapped);
+                next.take_card_state(v);
+                next.keep_matching_card_sources(v);
                 next.restore_card_folds();
                 next.restore_camera();
-                next.selected_node = v
-                    .selected_node
-                    .and_then(|i| v.data.nodes.get(i))
-                    .and_then(|n| next.data.index.get(&n.id).copied());
-                if !v.multi.is_empty() {
-                    let indices = v
-                        .multi
-                        .iter()
-                        .filter_map(|&i| v.data.nodes.get(i))
-                        .filter_map(|n| next.data.index.get(&n.id).copied())
-                        .collect();
-                    next.set_nodes(indices);
-                }
-                next.selected_edge = v
-                    .selected_edge
-                    .and_then(|i| v.data.edges.get(i))
-                    .and_then(|e| next.data.edges.iter().position(|other| other.id == e.id));
+                next.resume = Some(v.suspend_view());
+                next.resume_view(cx);
                 let summary = next.summary();
-                next.find = v.find.take();
-                if next.find.is_some() {
-                    Self::scan_view(&mut next, true, cx);
-                }
                 *v = next;
                 if active {
                     self.status = format!("{summary} · обновлено извне")

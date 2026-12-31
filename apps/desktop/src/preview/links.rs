@@ -43,7 +43,11 @@ enum LinkEffect {
 }
 
 impl LinkRequest {
-    pub(crate) fn apply(self, desk: &mut Desk, cx: &mut Context<Desk>) -> (Value, Option<NoteAction>) {
+    pub(crate) fn apply(
+        self,
+        desk: &mut Desk,
+        cx: &mut Context<Desk>,
+    ) -> (Value, Option<NoteAction>) {
         match self.0 {
             LinkEffect::List(page) => (page, None),
             LinkEffect::Follow(cmd) => {
@@ -60,6 +64,10 @@ impl LinkRequest {
 }
 
 impl Desk {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn reader_link_preview(
         &mut self,
         editor: Entity<EditorState>,
@@ -122,7 +130,7 @@ impl Desk {
             return Err("Finish editing first");
         }
         if matches!(name, "desktop_note_cards" | "desktop_card_control") {
-            if reader.is_some() || !self.workspace.live {
+            if reader.is_some() || !self.note_live(t) {
                 return Err("Use Live Preview");
             }
             let (reply, action) = self.note_cards(t, t.surface(), None, window, name, a, cx)?;
@@ -144,7 +152,9 @@ impl Desk {
         if matches!(name, "desktop_note_markers" | "desktop_marker_control") {
             return self.note_markers(t, t.surface(), reader, None, name, a, cx);
         }
-        Ok(self.note_link_request(t, t.surface(), reader, window, None, name, a, w, cx)?.apply(self, cx))
+        Ok(self
+            .note_link_request(t, t.surface(), reader, window, None, name, a, w, cx)?
+            .apply(self, cx))
     }
 
     pub(crate) fn split_note_request(
@@ -156,8 +166,14 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Result<(Value, Option<NoteAction>), &'static str> {
         let (tab, p) = self.split_note(pane, cx)?;
-        let surface = self.live_views().find(|s| s.target == pane).ok_or("Pane changed")?;
-        let reader = p.state.reading.then_some((p.page.as_slice(), &p.embeds.sources));
+        let surface = self
+            .live_views()
+            .find(|s| s.target == pane)
+            .ok_or("Pane changed")?;
+        let reader = p
+            .state
+            .reading
+            .then_some((p.page.as_slice(), &p.embeds.sources));
         let id = tab.e.entity_id();
         let revision = tab.n.rev.clone();
         let text = tab.e.read(cx).committed_text().clone();
@@ -165,7 +181,7 @@ impl Desk {
         let field = surface.e.clone();
         let (reply, action) = match name {
             "desktop_note_cards" | "desktop_card_control" => {
-                if reader.is_some() || !self.workspace.live {
+                if reader.is_some() || !self.live_for(surface.e.entity_id()) {
                     return Err("Use Live Preview");
                 }
                 self.note_cards(tab, surface, None, None, name, a, cx)?
@@ -173,9 +189,9 @@ impl Desk {
             "desktop_note_markers" | "desktop_marker_control" => {
                 self.note_markers(tab, surface, reader, None, name, a, cx)?
             }
-            "desktop_note_links" | "desktop_preview_link" | "desktop_follow_link" => {
-                self.note_link_request(tab, surface, reader, None, None, name, a, w, cx)?.apply(self, cx)
-            }
+            "desktop_note_links" | "desktop_preview_link" | "desktop_follow_link" => self
+                .note_link_request(tab, surface, reader, None, None, name, a, w, cx)?
+                .apply(self, cx),
             _ => return Err("Unknown note operation"),
         };
 
@@ -188,8 +204,14 @@ impl Desk {
                 return Ok((reply, None));
             }
             Some(NoteAction::ReaderSource(target, action)) => {
-                self.resolve_reader_action(reading::source::Location::Pane(pane), &target, action, w, cx)
-                    .map_err(|_| "Reader action unavailable. Refresh desktop_note_markers")?;
+                self.resolve_reader_action(
+                    reading::source::Location::Pane(pane),
+                    &target,
+                    action,
+                    w,
+                    cx,
+                )
+                .map_err(|_| "Reader action unavailable. Refresh desktop_note_markers")?;
                 cx.notify();
                 return Ok((reply, None));
             }
@@ -214,16 +236,34 @@ impl Desk {
         if !self.focus_base_host(pane, w, cx) || self.preview() != sources.is_some() {
             return Err("Pane changed. Refresh desktop_views");
         }
-        let tab = self.visible_note().filter(|t| {
-            t.e.entity_id() == id && t.n.rev == revision && !t.opening && t.conflict.is_none()
-                && !t.e.read(cx).is_composing()
-                && ropey::extra::esoterica::ropes_are_instances(&text, t.e.read(cx).committed_text())
-        }).ok_or("Note changed. Refresh desktop_views")?;
+        let tab = self
+            .visible_note()
+            .filter(|t| {
+                t.e.entity_id() == id
+                    && t.n.rev == revision
+                    && !t.opening
+                    && t.conflict.is_none()
+                    && !t.e.read(cx).is_composing()
+                    && ropey::extra::esoterica::ropes_are_instances(
+                        &text,
+                        t.e.read(cx).committed_text(),
+                    )
+            })
+            .ok_or("Note changed. Refresh desktop_views")?;
         let origin = match &action {
-            NoteAction::Command(Cmd::Link(from, _) | Cmd::LinkBeside(from, _) | Cmd::WindowLink(from, _)) =>
-                sources.as_deref().map(|s| (from, s)),
-            NoteAction::CardLink(page, Cmd::Link(from, _) | Cmd::LinkBeside(from, _) | Cmd::WindowLink(from, _)) =>
-                Some((from, &page.sources)),
+            NoteAction::Command(
+                Cmd::Link(from, _)
+                | Cmd::SplitLink(from, _)
+                | Cmd::LinkBeside(from, _)
+                | Cmd::WindowLink(from, _),
+            ) => sources.as_deref().map(|s| (from, s)),
+            NoteAction::CardLink(
+                page,
+                Cmd::Link(from, _)
+                | Cmd::SplitLink(from, _)
+                | Cmd::LinkBeside(from, _)
+                | Cmd::WindowLink(from, _),
+            ) => Some((from, &page.sources)),
             NoteAction::CardTask(page, task) => Some((&task.path, &page.sources)),
             _ => None,
         };
@@ -235,6 +275,10 @@ impl Desk {
         Ok((reply, Some(action)))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn note_link_request(
         &self,
         t: &Tab,
@@ -252,7 +296,7 @@ impl Desk {
         let read = name == "desktop_note_links";
         let mode = if reader.is_some() {
             "reading"
-        } else if self.workspace.live {
+        } else if self.live_for(surface.e.entity_id()) {
             "live"
         } else {
             "source"
@@ -274,14 +318,22 @@ impl Desk {
             window.map(|h| h.window_id()),
             reader.map(|(_, s)| Arc::as_ptr(s))
         ));
-        hash.update(format!("{:p}/{}", Arc::as_ptr(&self.v), self.workspace.bases));
+        hash.update(format!(
+            "{:p}/{}",
+            Arc::as_ptr(&self.v),
+            self.workspace.bases
+        ));
         if mirror.is_some() {
             hash.update(format!("linked/{:?}/{}/", field.entity_id(), t.n.rev));
         }
         hash.update(t.n.path.as_bytes());
         hash.update([0]);
         hash.update(editor.value().as_bytes());
-        let mut emit = |row: usize, range: Range<usize>, from: &str, target: &str, image: Option<&str>| {
+        let mut emit = |row: usize,
+                        range: Range<usize>,
+                        from: &str,
+                        target: &str,
+                        image: Option<&str>| {
             let index = total;
             total += 1;
             for n in [row, range.start, range.end, from.len(), target.len()] {
@@ -302,20 +354,27 @@ impl Desk {
                 } else {
                     editor.text().slice(range.clone()).to_string()
                 };
-                let kind = if vault::launch::is_uri(target) { "uri" }
-                    else if vault::web::address(target).is_ok() { "web" } else { "vault" };
+                let kind = if vault::launch::is_uri(target) {
+                    "uri"
+                } else if vault::web::address(target).is_ok() {
+                    "web"
+                } else {
+                    "vault"
+                };
                 let mut record = json!({"index":index,"row":row,"start":range.start,"end":range.end,
                     "label":label,"from":from,"target":target,"kind":kind});
-                if let Some(path)=image {
-                    record["imagePath"]=json!(path);
-                    record["label"]=json!(path);
+                if let Some(path) = image {
+                    record["imagePath"] = json!(path);
+                    record["label"] = json!(path);
                 }
-                if kind == "vault" && let Some(base) = self.v.base_target(from, target) {
+                if kind == "vault"
+                    && let Some(base) = self.v.base_target(from, target)
+                {
                     let view = vault::bases::view_fragment(target);
                     record["baseEnabled"] = json!(self.workspace.bases);
                     record["basePath"] = json!(base.as_ref().ok());
-                    record["baseView"] = json!(view.as_ref().ok().and_then(|v|v.as_deref()));
-                    record["baseError"] = json!(base.err().or_else(||view.err()));
+                    record["baseView"] = json!(view.as_ref().ok().and_then(|v| v.as_deref()));
+                    record["baseError"] = json!(base.err().or_else(|| view.err()));
                 }
                 records.push(record);
             }
@@ -325,8 +384,10 @@ impl Desk {
                 for (range, span) in &line.spans {
                     if let vault::Inline::Link { from, target } = span {
                         emit(row, range.clone(), from, target, None)
-                    } else if let vault::Inline::Picture(pic)=span && let Some((from,target))=&pic.link {
-                        emit(row,range.clone(),from,target,Some(&pic.path))
+                    } else if let vault::Inline::Picture(pic) = span
+                        && let Some((from, target)) = &pic.link
+                    {
+                        emit(row, range.clone(), from, target, Some(&pic.path))
                     }
                 }
             }
@@ -368,19 +429,15 @@ impl Desk {
             {
                 return Err("Finish the current interaction first");
             }
-            let cmd = match a["destination"].as_str().unwrap_or("current") {
-                "current" => Cmd::Link(from, target),
-                "tab" => Cmd::LinkBeside(from, target),
-                "window" => Cmd::WindowLink(from, target),
-                _ => return Err("Unknown destination"),
-            };
+            let cmd = self.checked_link_command(from, target, a["destination"].as_str())?;
             return Ok(LinkRequest(LinkEffect::Follow(cmd)));
         }
         if !self.workspace.page_preview {
             return Err("Enable page preview first");
         }
         let pos = if let Some(handle) = window.filter(|_| mirror.is_some()) {
-            handle.update(cx, |_, other, cx| self.agent_preview_position(other, cx))
+            handle
+                .update(cx, |_, other, cx| self.agent_preview_position(other, cx))
                 .map_err(|_| "Window changed")??
         } else {
             self.agent_preview_position(w, cx)?
@@ -392,6 +449,10 @@ impl Desk {
             window,
             reader: reader.map(|(_, s)| Arc::downgrade(s)),
         };
-        Ok(LinkRequest(LinkEffect::Preview(PreviewTarget::Link(from, target), pos, source)))
+        Ok(LinkRequest(LinkEffect::Preview(
+            PreviewTarget::Link(from, target),
+            pos,
+            source,
+        )))
     }
 }

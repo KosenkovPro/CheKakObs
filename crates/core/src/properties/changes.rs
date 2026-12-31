@@ -140,7 +140,12 @@ fn remove(src: &str, field: &Field, start: usize) -> Result<(Range<usize>, Strin
     Ok((start..end, keep))
 }
 
-fn append(src: &str, field: &Field, start: usize, tokens: &[String]) -> Result<(Range<usize>, String)> {
+fn append(
+    src: &str,
+    field: &Field,
+    start: usize,
+    tokens: &[String],
+) -> Result<(Range<usize>, String)> {
     let where_value = start + field.key.len() + 1;
     let token = tokens.join(", ");
     if !field.list {
@@ -166,7 +171,10 @@ fn append(src: &str, field: &Field, start: usize, tokens: &[String]) -> Result<(
         + 1;
     let prefix = &src[line..last.span.start];
     let i = src[last.span.end..].find('\n').ok_or("Нет конца строки")? + last.span.end + 1;
-    let lines = tokens.iter().map(|value| format!("{prefix}{value}\n")).collect();
+    let lines = tokens
+        .iter()
+        .map(|value| format!("{prefix}{value}\n"))
+        .collect();
     Ok((i..i, lines))
 }
 
@@ -175,7 +183,9 @@ impl Field {
     /// (including special list keys) must not flag existing scalar notes.
     pub fn type_mismatch(&self, workspace: &crate::Workspace) -> Option<Format> {
         let actual = self.format()?;
-        workspace.property_type(&self.key).filter(|kind| *kind != actual)
+        workspace
+            .property_type(&self.key)
+            .filter(|kind| *kind != actual)
     }
 
     pub fn conversion_target(&self, workspace: &crate::Workspace) -> Option<Format> {
@@ -354,7 +364,13 @@ pub fn change(src: &str, action: Action, key: &str, value: &str) -> Result<(Rang
 
 /// A list draft produces one insertion in source coordinates. No splitting
 /// on punctuation, and the empty input after staging is not another item.
-pub fn change_staged(src: &str, action: Action, key: &str, value: &str, staged: &[String]) -> Result<(Range<usize>, String)> {
+pub fn change_staged(
+    src: &str,
+    action: Action,
+    key: &str,
+    value: &str,
+    staged: &[String],
+) -> Result<(Range<usize>, String)> {
     if !staged.is_empty() && !matches!(action, Action::Add(Format::List) | Action::Append) {
         return Err("Сначала завершите редактирование списка".into());
     }
@@ -375,10 +391,17 @@ pub fn change_staged(src: &str, action: Action, key: &str, value: &str, staged: 
     if !value.is_empty() || staged.is_empty() {
         items.push(value);
     }
-    let tokens = || items.iter().map(|s| encode(Format::Text, s)).collect::<Result<Vec<_>>>();
+    let tokens = || {
+        items
+            .iter()
+            .map(|s| encode(Format::Text, s))
+            .collect::<Result<Vec<_>>>()
+    };
     let (span, token) = if let Action::Add(format) = action {
         check_name(&data, key, None)?;
-        let encoded = if staged.is_empty() { encode(format, value)? } else {
+        let encoded = if staged.is_empty() {
+            encode(format, value)?
+        } else {
             format!("[{}]", tokens()?.join(", "))
         };
         let line = format!("{key}: {encoded}\n");
@@ -423,11 +446,23 @@ pub fn change_staged(src: &str, action: Action, key: &str, value: &str, staged: 
         return Err("Не удалось сохранить структуру документа".into());
     }
     if !staged.is_empty() {
-        let old = data.iter().find(|f| f.key == key).map_or(&[][..], |f| f.values.as_slice());
-        let list = next.iter().find(|f| f.key == key && f.list).ok_or("Список не распознан")?;
+        let old = data
+            .iter()
+            .find(|f| f.key == key)
+            .map_or(&[][..], |f| f.values.as_slice());
+        let list = next
+            .iter()
+            .find(|f| f.key == key && f.list)
+            .ok_or("Список не распознан")?;
         if list.values.len() != old.len() + items.len()
-            || old.iter().zip(&list.values).any(|(a,b)| a.kind != b.kind || a.text != b.text)
-            || list.values[old.len()..].iter().zip(items).any(|(v,s)| v.kind != Kind::Text || v.text != s)
+            || old
+                .iter()
+                .zip(&list.values)
+                .any(|(a, b)| a.kind != b.kind || a.text != b.text)
+            || list.values[old.len()..]
+                .iter()
+                .zip(items)
+                .any(|(v, s)| v.kind != Kind::Text || v.text != s)
         {
             return Err("Не удалось сохранить значения списка без изменений".into());
         }

@@ -98,7 +98,7 @@ fn list_page(
         revision,
         Some(token),
         a,
-        rows.iter().map(|row| (row.id(), row.label())),
+        rows.iter().map(|row| (row.id(), row.label(), row.origin())),
         cancelled,
     )
 }
@@ -108,7 +108,7 @@ pub(super) fn snapshot_page<'a>(
     revision: &str,
     token: Option<&str>,
     a: &Value,
-    rows: impl Iterator<Item = (&'a str, String)>,
+    rows: impl Iterator<Item = (&'a str, String, &'a str)>,
     cancelled: impl Fn() -> bool,
 ) -> Reply {
     let query = a["filter"]
@@ -117,12 +117,12 @@ pub(super) fn snapshot_page<'a>(
         .trim()
         .to_ascii_lowercase();
     let mut entries = Vec::new();
-    for (id, label) in rows {
+    for (id, label, origin) in rows {
         if cancelled() {
             return Err("History expired");
         }
         if id.contains(&query) || label.to_ascii_lowercase().contains(&query) {
-            entries.push((id, label));
+            entries.push((id, label, origin));
         }
     }
     let snapshot = digest_hex(&json!([path, revision, token, query, entries]).to_string());
@@ -140,7 +140,7 @@ pub(super) fn snapshot_page<'a>(
         .iter()
         .skip(offset)
         .take(limit)
-        .map(|(id, label)| json!({"snapshotId":id,"label":label}));
+        .map(|(id, label, origin)| json!({"snapshotId":id,"label":label,"originPath":origin}));
     let (items, next) = record_page(a, offset, entries.len(), records)?;
     let mut result = json!({"path":path,"revision":revision,"section":"history",
         "snapshot":snapshot,"total":entries.len(),"items":items,"nextOffset":next});

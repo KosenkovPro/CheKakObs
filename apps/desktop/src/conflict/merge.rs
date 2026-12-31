@@ -20,6 +20,11 @@ impl Desk {
         let editor_id = tab.e.entity_id();
         let popout = tab.popout;
         let alternate = self.review.as_ref().and_then(|r| r.alternate.clone());
+        let copy_in_root = self
+            .review
+            .as_ref()
+            .and_then(|r| r.data.as_ref())
+            .is_some_and(|data| data.copy_in_root);
         let mut adjusted = false;
         let (base, local, merge_input, expected, token) = if let Some(r) = &mut self.review {
             if r.saving || r.written || r.id != editor_id || r.picker.is_some() {
@@ -29,7 +34,7 @@ impl Desk {
             if !merge && (r.preview.is_some() || r.preparing) {
                 return;
             }
-            if alternate.is_some() && data.disk_format.is_err() {
+            if !data.copy_allowed(alternate.is_some()) {
                 return;
             }
             let input = if merge {
@@ -82,6 +87,7 @@ impl Desk {
             )
         };
         let layout = self.window_epoch.clone();
+        let session = self.vault_session.clone();
         // Detach the approved checkpoint. New input can only get a new slot.
         let mut slot = tab.draft.take();
         let job = self.start_prepared_recovery(
@@ -89,12 +95,17 @@ impl Desk {
                 // Only a reviewed copy depends on the state of the disk side.
                 // Validate after staging and before publication, on this worker.
                 let mut stale = false;
+                let mut original_pin = None;
                 let result = (|| {
                     if adjusted && v.rescan(&[])?.is_some() {
-                        return Err("Дерево изменилось. Обновите сравнение и пересчитайте ссылки.".into());
+                        return Err(
+                            "Дерево изменилось. Обновите сравнение и пересчитайте ссылки.".into(),
+                        );
                     }
                     let text = if let Some(target) = &merge_input {
-                        v.preserve_buffer(&base, &local, &mut slot)?;
+                        // The merged copy need not contain all of the local
+                        // text. Keep its exact original until GPUI adopts it.
+                        original_pin = Some(v.preserve_buffer_pinned(&base, &local, &mut slot)?);
                         target
                     } else {
                         &local
@@ -104,6 +115,9 @@ impl Desk {
                             v.reviewed_moved_copy(&base, text, destination, revision)?
                         }
                         (_, Some(_)) => return Err("Проверьте выбранный файл".into()),
+                        (Some(disk), None) if copy_in_root => {
+                            v.reviewed_root_copy(&base, text, disk)?
+                        }
                         (Some(disk), None) => v.reviewed_copy(&base, text, disk)?,
                         (None, None) => Some(v.conflict_copy(&base, text)?),
                     };
@@ -120,7 +134,32 @@ impl Desk {
                     }
                     error
                 });
-                (result, (slot, base, local, stale))
+                let mut published = None;
+                let mut warning = None;
+                let result = result.map(|(path, note)| {
+                    if let Some(copy) = &note {
+                        match v.hold_conflict_copy(copy) {
+                            Ok(guard) => published = Some(guard),
+                            Err(error) => {
+                                // The name was already published. Keep the receipt and
+                                // original editor, even if the new path changed hands.
+                                let mut message = format!("{path} · {error}");
+                                if let Err(e) = v.preserve_buffer(&base, &local, &mut slot) {
+                                    message.push_str(&format!(
+                                        " · Не удалось подтвердить черновик · {e}"
+                                    ));
+                                }
+                                warning = Some(message);
+                                return (path, None);
+                            }
+                        }
+                    }
+                    (path, note)
+                });
+                (
+                    result,
+                    (slot, base, local, stale, (published, original_pin), warning),
+                )
             },
             cx,
         );
@@ -136,99 +175,128 @@ impl Desk {
         };
         let window = w.window_handle();
         cx.spawn(async move |this, cx| {
-            let Some((result, (mut slot, base, local, stale))) = job.await else {
+            let Some((result, (mut slot, base, local, stale, pins, warning))) = job.await else {
                 return;
             };
-            let _ = window.update(cx, |_, w, cx| {
-                let _ = this.update(cx, |d, cx| {
-                    let index = d.tabs.iter().position(|t| {
-                        t.e.entity_id() == editor_id
-                            && t.n.path == base.path
-                            && t.n.rev == base.rev
-                            && t.conflict.is_some()
-                    });
-                    // Closing the comparison must not bypass protection of
-                    // committed input that arrived after the worker started.
-                    let mut changed = false;
-                    if let Some(i) = index {
-                        let tab = &mut d.tabs[i];
-                        let ed = tab.e.read(cx);
-                        let text = if ed.is_composing() {
-                            ed.committed_text()
-                        } else {
-                            ed.text()
-                        };
-                        let edited = text != local.as_ref();
-                        changed = ed.is_composing() || edited;
-                        if edited {
-                            if let Err(e) =
-                                d.v.preserve_buffer(&tab.n, &text.to_string(), &mut tab.draft)
-                            {
-                                let warning =
-                                    format!("Не удалось сохранить новые правки в черновике · {e}");
-                                tab.conflict = Some(warning.clone());
-                                d.status.push_str(&format!(" · {warning}"));
-                            } else {
-                                d.status
-                                    .push_str(" · Новые правки сохранены в отдельном черновике");
-                            }
-                        } else if result.is_err() && tab.draft.is_none() {
-                            tab.draft = slot.take();
-                        }
-                    }
-                    cx.notify();
-                    match (&token, &mut d.review) {
-                        (Some(token), Some(r))
-                            if r.saving && token.ptr_eq(&Arc::downgrade(&r.request)) =>
+            // The initiating window can disappear while recovery runs. Settle
+            // the request and protect late input even without a window to adopt
+            // the copy. Never apply a receipt to a different vault session.
+            let mut finish = Some(move |d: &mut Desk, w: Option<&mut Window>, cx: &mut Context<Desk>| {
+                let _pins = pins;
+                if !Arc::ptr_eq(&session, &d.vault_session) {
+                    return;
+                }
+                let index = d.tabs.iter().position(|t| {
+                    t.e.entity_id() == editor_id
+                        && t.n.path == base.path
+                        && t.n.rev == base.rev
+                        && t.conflict.is_some()
+                });
+                // Closing the comparison must not bypass protection of
+                // committed input that arrived after the worker started.
+                let mut changed = false;
+                if let Some(message) = &warning {
+                    d.status = format!("{} · {message}", d.appearance.language.text(
+                        "Копия создана, но проверить её не удалось. Редактор оставлен на исходной заметке",
+                        "The copy was created but could not be verified. The editor still points to the original",
+                    ));
+                }
+                let same_layout = Arc::ptr_eq(&layout, &d.window_epoch);
+                let still_reviewing = match (&token, &d.review) {
+                    (Some(token), Some(r)) => r.saving && token.ptr_eq(&Arc::downgrade(&r.request)),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if let Some(i) = index {
+                    let tab = &mut d.tabs[i];
+                    let ed = tab.e.read(cx);
+                    let text = if ed.is_composing() {
+                        ed.committed_text()
+                    } else {
+                        ed.text()
+                    };
+                    let edited = text != local.as_ref();
+                    changed = ed.is_composing() || edited;
+                    if edited {
+                        if let Err(e) =
+                            d.v.preserve_buffer(&tab.n, &text.to_string(), &mut tab.draft)
                         {
-                            r.saving = false;
-                            r.request = Arc::new(());
-                            r.written = result.is_ok();
+                            let warning =
+                                format!("Не удалось сохранить новые правки в черновике · {e}");
+                            tab.conflict = Some(warning.clone());
+                            d.status.push_str(&format!(" · {warning}"));
+                        } else {
+                            d.status
+                                .push_str(" · Новые правки сохранены в отдельном черновике");
+                        }
+                    } else if tab.draft.is_none()
+                        && (changed || !same_layout || !still_reviewing || w.is_none()
+                            || tab.opening || tab.popout != popout
+                            || !matches!(&result, Ok((_, Some(_)))))
+                    {
+                        tab.draft = slot.take();
+                    }
+                }
+                cx.notify();
+                if !still_reviewing {
+                    return;
+                }
+                if let Some(r) = &mut d.review {
+                    r.saving = false;
+                    r.request = Arc::new(());
+                    r.written = result.is_ok();
+                    r.notice = d.status.clone();
+                }
+                if changed || !same_layout {
+                    return;
+                }
+                let Some(w) = w else { return };
+                if stale && index.is_some() {
+                    d.refresh_stale_review(w, cx);
+                    return;
+                }
+                let (Some(i), Ok((path, Some(copy)))) = (index, result) else {
+                    return;
+                };
+                let tab = &mut d.tabs[i];
+                if tab.opening || tab.popout != popout {
+                    return;
+                }
+                if merge {
+                    if let Err(reason) = tab.apply_merge(&copy, &local, w, cx) {
+                        d.status = format!("Создана копия «{path}». {reason}");
+                        if let Some(r) = &mut d.review {
                             r.notice = d.status.clone();
                         }
-                        (None, None) => {}
-                        _ => return,
-                    }
-                    if changed || !Arc::ptr_eq(&layout, &d.window_epoch) {
                         return;
                     }
-                    if stale && index.is_some() {
-                        d.refresh_stale_review(w, cx);
-                        return;
-                    }
-                    let (Some(i), Ok((path, Some(copy)))) = (index, result) else {
-                        return;
-                    };
-                    let tab = &mut d.tabs[i];
-                    if tab.opening || tab.popout != popout {
-                        return;
-                    }
-                    if merge {
-                        if let Err(reason) = tab.apply_merge(&copy, &local, w, cx) {
-                            d.status = format!("Создана копия «{path}». {reason}");
-                            if let Some(r) = &mut d.review {
-                                r.notice = d.status.clone();
+                } else {
+                    // Only discard checkpoints after both the write and the
+                    // unchanged editor have been confirmed.
+                    let extra = tab.draft.take();
+                    let v = d.v.clone();
+                    let revision = copy.rev.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            for draft in slot.into_iter().chain(extra) {
+                                let _ =
+                                    v.discard_copied_draft(draft, &base.path, &path, &revision);
                             }
-                            return;
-                        }
-                    } else {
-                        // Only discard checkpoints after both the write and the
-                        // unchanged editor have been confirmed.
-                        let extra = tab.draft.take();
-                        let v = d.v.clone();
-                        let revision = copy.rev.clone();
-                        cx.background_executor()
-                            .spawn(async move {
-                                for draft in slot.into_iter().chain(extra) {
-                                    let _ =
-                                        v.discard_copied_draft(draft, &base.path, &path, &revision);
-                                }
-                            })
-                            .detach();
+                        })
+                        .detach();
+                }
+                d.attach_conflict_copy(i, copy, merge, w, cx);
+            });
+            let _ = window.update(cx, |_, w, app| {
+                let _ = this.update(app, |d, cx| {
+                    if let Some(done) = finish.take() {
+                        done(d, Some(w), cx);
                     }
-                    d.attach_conflict_copy(i, copy, merge, w, cx);
                 });
             });
+            if let Some(done) = finish {
+                let _ = this.update(cx, |d, cx| done(d, None, cx));
+            }
         })
         .detach();
     }

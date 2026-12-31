@@ -8,7 +8,9 @@ impl Hover {
     // Only bridge the gap from the trigger to the near edge of the card.
     // Once inside, leaving the card should immediately restore normal hover.
     pub(crate) fn keep_at(&self, p: Point<Pixels>) -> bool {
-        if self.pinned { return true; }
+        if self.pinned {
+            return true;
+        }
         let Some(b) = self.bounds.get() else {
             return self.position == p;
         };
@@ -52,9 +54,20 @@ pub(super) struct Navigation {
 
 #[derive(Clone)]
 pub(super) enum Destination {
+    Canvas(board::thumbnail::Hit),
     Target(PreviewTarget),
     Tag(String),
     Resolved(String, String),
+    Web { url: String, agent: bool },
+}
+
+pub(super) fn preview_place(mods: Modifiers) -> Option<crate::search_panel::SearchPlace> {
+    use crate::search_panel::SearchPlace;
+    (mods.alt && (mods.control || mods.platform)).then_some(if mods.shift {
+        SearchPlace::Window
+    } else {
+        SearchPlace::Split { down: false }
+    })
 }
 
 impl Navigation {
@@ -65,10 +78,24 @@ impl Navigation {
             generation: Arc::downgrade(&h.generation),
         }
     }
-    pub(super) fn visit_body(&self, dest: Destination, mods: Modifiers, w: &mut Window, cx: &mut App) {
-        if mods.alt && !mods.shift && !mods.control && !mods.platform && dest.preview_target().is_some() {
+    pub(super) fn visit_body(
+        &self,
+        dest: Destination,
+        mods: Modifiers,
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        if mods.alt
+            && !mods.shift
+            && !mods.control
+            && !mods.platform
+            && dest.preview_target().is_some()
+        {
             let _ = self.desk.update(cx, |d, cx| {
-                if d.hover.as_ref().is_some_and(|h| self.generation.ptr_eq(&Arc::downgrade(&h.generation))) {
+                if d.hover
+                    .as_ref()
+                    .is_some_and(|h| self.generation.ptr_eq(&Arc::downgrade(&h.generation)))
+                {
                     let _ = d.travel_preview(Some(dest), false, cx);
                 }
             });
@@ -90,17 +117,99 @@ impl Navigation {
                 {
                     return;
                 }
-                let base = s.hover.as_ref().and_then(|h|h.result.as_ref()?.as_ref().ok())
-                    .and_then(|data|data.base.as_ref().map(|base|(&data.path,base)));
-                if let Some((path,base))=base && s.v.base_changed(path,&base.revision) {
-                    s.dismiss_hover(cx);
-                    s.status = s.appearance.language.text("База изменилась. Откройте предпросмотр заново",
-                        "Base changed. Reopen the preview").into();
+                let place = preview_place(mods);
+                if let Some(place) = place
+                    && (s.jump_busy(cx)
+                        || s.mcp_dialog_open()
+                        || cx.has_active_drag()
+                        || !dest.supports_place(s, place))
+                {
+                    s.status = s
+                        .appearance
+                        .language
+                        .text(
+                            "Не удалось открыть здесь. Обновите предпросмотр",
+                            "Destination unavailable. Refresh preview",
+                        )
+                        .into();
                     cx.notify();
                     return;
                 }
+                let base = s
+                    .hover
+                    .as_ref()
+                    .and_then(|h| h.result.as_ref()?.as_ref().ok())
+                    .and_then(|data| data.base.as_ref().map(|base| (&data.path, base)));
+                if let Some((path, base)) = base
+                    && s.v.base_changed(path, &base.revision)
+                {
+                    s.dismiss_hover(cx);
+                    s.status = s
+                        .appearance
+                        .language
+                        .text(
+                            "База изменилась. Откройте предпросмотр заново",
+                            "Base changed. Reopen the preview",
+                        )
+                        .into();
+                    cx.notify();
+                    return;
+                }
+                let canvas = s.hover.as_ref().and_then(|h| {
+                    let data = h.result.as_ref()?.as_ref().ok()?;
+                    Some((data.path.clone(), data.canvas.clone()?))
+                });
                 s.dismiss_hover(cx);
                 match dest {
+                    Destination::Canvas(hit) => {
+                        if !s.workspace.canvas
+                            || s.jump_busy(cx)
+                            || s.mcp_dialog_open()
+                            || cx.has_active_drag()
+                        {
+                            return;
+                        }
+                        let Some((path, overview)) = canvas else {
+                            return;
+                        };
+                        let target = match hit {
+                            board::thumbnail::Hit::Node(i) => overview
+                                .nodes
+                                .get(i)
+                                .map(|n| vault::CanvasMatch::Node(n.id.clone())),
+                            board::thumbnail::Hit::Edge(i) => overview
+                                .edges
+                                .get(i)
+                                .map(|e| vault::CanvasMatch::Edge(e.id.clone())),
+                        };
+                        if let Some(target) = target {
+                            s.place_saved_object(
+                                path,
+                                target,
+                                overview.revision.clone(),
+                                None,
+                                place,
+                                w,
+                                cx,
+                            );
+                        }
+                    }
+                    dest if place.is_some() => {
+                        if let Err(message) = dest.placed(s, place.unwrap(), w, cx) {
+                            s.status = message;
+                            cx.notify();
+                        }
+                    }
+                    Destination::Web { url, agent } => {
+                        s.open_base_web(
+                            None,
+                            url,
+                            agent,
+                            crate::search_panel::SearchOpen::Current,
+                            w,
+                            cx,
+                        );
+                    }
                     Destination::Resolved(path, fragment) => {
                         s.dispatch_base_target(None, path, fragment, w, cx);
                     }
@@ -116,15 +225,26 @@ impl Navigation {
                     Destination::Target(PreviewTarget::BaseView(path, index, name)) => {
                         s.open_base_selection(path, name.is_none().then_some(index), name, w, cx);
                     }
-                    Destination::Target(PreviewTarget::Visit {path, revision, byte}) => {
+                    Destination::Target(PreviewTarget::Visit {
+                        path,
+                        revision,
+                        byte,
+                    }) => {
                         s.action(Cmd::Open(path.clone()), w, cx);
-                        if !s.special_view() && s.graph.is_none()
-                            && let Some(t) = s.tabs.get(s.active).filter(|t| t.n.path == path
-                                && !t.opening && t.popout.is_none() && t.conflict.is_none())
+                        if !s.special_view()
+                            && s.graph.is_none()
+                            && let Some(t) = s.tabs.get(s.active).filter(|t| {
+                                t.n.path == path
+                                    && !t.opening
+                                    && t.popout.is_none()
+                                    && t.conflict.is_none()
+                            })
                             && let field = t.e.read(cx)
-                            && !field.is_composing() && byte <= field.text().len()
+                            && !field.is_composing()
+                            && byte <= field.text().len()
                             && field.text().is_char_boundary(byte)
-                            && s.v.buffer_revision(&t.n, &field.value()).ok().as_ref() == Some(&revision)
+                            && s.v.buffer_revision(&t.n, &field.value()).ok().as_ref()
+                                == Some(&revision)
                         {
                             let row = field.text().byte_to_line_idx(byte, ropey::LineType::LF);
                             s.jump_in_mode(row as u32, w, cx);
@@ -259,20 +379,28 @@ impl Navigation {
 
     pub(super) fn formula_button(&self, row: usize, index: usize, f: &vault::Figure) -> AnyElement {
         let nav = self.clone();
-        let label = format!("Копировать LaTeX · {}", reading::source::cell_label(index, &f.source));
-        div().id(("preview-formula", index))
+        let label = format!(
+            "Копировать LaTeX · {}",
+            reading::source::cell_label(index, &f.source)
+        );
+        div()
+            .id(("preview-formula", index))
             .role(Role::Button)
             .aria_label(label.clone())
-            .rounded_sm().px_1().cursor_pointer()
+            .rounded_sm()
+            .px_1()
+            .cursor_pointer()
             .hover(|d| d.bg(rgba(0x88888848)))
             .child(format!("LaTeX {}", index + 1))
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label.clone()).build(w, cx))
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 let _ = nav.desk.update(cx, |desk, cx| {
-                    if desk.hover.as_ref().is_some_and(|h| {
-                        nav.generation.ptr_eq(&Arc::downgrade(&h.generation))
-                    }) {
+                    if desk
+                        .hover
+                        .as_ref()
+                        .is_some_and(|h| nav.generation.ptr_eq(&Arc::downgrade(&h.generation)))
+                    {
                         let _ = desk.copy_preview_text(row, CopyPreview::Formula(index), cx);
                     }
                 });
@@ -310,9 +438,7 @@ impl Navigation {
                 .cursor_pointer()
                 .rounded_sm()
                 .hover(|d| d.bg(rgba(0x88888848)))
-                .tooltip(move |w, cx| {
-                    gpui_component::tooltip::Tooltip::new(hint).build(w, cx)
-                })
+                .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint).build(w, cx))
                 .child("⧉")
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -366,7 +492,10 @@ impl Navigation {
         .inset_0();
         let nav = self.clone();
         div()
-            .id(SharedString::from(format!("preview-line-{i}-{}", part.start)))
+            .id(SharedString::from(format!(
+                "preview-line-{i}-{}",
+                part.start
+            )))
             .relative()
             .min_w_0()
             .max_w_full()
@@ -383,5 +512,39 @@ impl Navigation {
                 nav.visit_body(targets[j].1.clone(), e.modifiers(), w, cx);
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use crate::search_panel::SearchPlace;
+
+    #[test]
+    fn preview_open_gestures_keep_peek_separate() {
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(preview_place(alt).is_none());
+        for platform in [true, false] {
+            let mods = Modifiers {
+                control: !platform,
+                platform,
+                ..alt
+            };
+            assert!(matches!(
+                preview_place(mods),
+                Some(SearchPlace::Split { down: false })
+            ));
+            assert!(matches!(
+                preview_place(Modifiers {
+                    shift: true,
+                    ..mods
+                }),
+                Some(SearchPlace::Window)
+            ));
+            assert!(preview_place(Modifiers { alt: false, ..mods }).is_none());
+        }
     }
 }

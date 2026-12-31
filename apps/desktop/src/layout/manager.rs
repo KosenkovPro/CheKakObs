@@ -1,6 +1,38 @@
 use super::*;
+mod inspectors;
+mod keys;
 mod mcp;
+mod navigation_history;
+mod note_states;
+mod pending;
+mod placements;
 mod preview;
+mod searches;
+mod strips;
+mod trees;
+pub(super) use strips::{StripOrder, main_file_ranks, restore_file_focus};
+
+#[derive(Clone)]
+enum LoadDisplay {
+    Saved,
+    Current,
+    Selected(serde_json::Value),
+}
+
+impl LoadDisplay {
+    fn target<'a>(
+        &self,
+        screens: &'a [crate::placement::Screen],
+    ) -> Option<&'a crate::placement::Screen> {
+        match self {
+            Self::Saved => None,
+            Self::Current => placements::current(screens),
+            Self::Selected(key) => screens
+                .iter()
+                .find(|s| s.allowed && s.uuid.is_some() && s.fingerprint() == *key),
+        }
+    }
+}
 
 pub(crate) struct Manager {
     pub name: Entity<InputState>,
@@ -25,25 +57,28 @@ struct Edit {
     source: String,
     before: Layout,
     changes: Vec<preview::Change>,
+    proposed: Option<Vec<preview::Pane<String>>>,
     op: Operation,
     draft: String,
+    return_to_filter: bool,
+    review: ScrollHandle,
 }
 
 impl Operation {
     fn needs_name(self) -> bool {
         matches!(self, Self::Rename | Self::Copy)
     }
-    fn label(self) -> &'static str {
+    fn label(self, lang: vault::UiLanguage) -> &'static str {
         match self {
-            Self::Rename => "Переименовать",
-            Self::Copy => "Создать копию",
-            Self::Replace => "Заменить",
-            Self::Delete => "Удалить",
+            Self::Rename => lang.text("Переименовать", "Rename"),
+            Self::Copy => lang.text("Создать копию", "Make a copy"),
+            Self::Replace => lang.text("Заменить", "Replace"),
+            Self::Delete => lang.text("Удалить", "Delete"),
         }
     }
 }
 
-fn summary(data: &Layout) -> String {
+fn summary(data: &Layout, lang: vault::UiLanguage) -> String {
     let groups = data
         .grid
         .as_ref()
@@ -61,16 +96,33 @@ fn summary(data: &Layout) -> String {
         + data.media_windows.len()
         + data.graph_windows.len();
     let mut line = format!(
-        "Заметок {} · Групп {} · Отдельных окон {windows}",
+        "{} {} · {} {} · {} {windows}",
+        lang.text("Заметок", "Notes"),
         data.tabs.len(),
-        groups
+        lang.text("Групп", "Groups"),
+        groups,
+        lang.text("Отдельных окон", "Separate windows"),
     );
     if !data.pages.is_empty() {
-        line.push_str(&format!(" · Веб и видео {}", data.pages.len()));
+        line.push_str(&format!(
+            " · {} {}",
+            lang.text("Веб и видео", "Web and video"),
+            data.pages.len()
+        ));
+    }
+    let vault_count = searches::count(data);
+    if vault_count > 0 {
+        line.push_str(&format!(
+            " · {} {vault_count}",
+            lang.text("Поиск по хранилищу", "Vault searches")
+        ));
     }
     let searches = data.group_reading_searches.len() + data.window_reading_searches.len();
     if searches > 0 {
-        line.push_str(&format!(" · Панелей поиска в заметках {searches}"));
+        line.push_str(&format!(
+            " · {} {searches}",
+            lang.text("Панелей поиска в заметках", "In-note searches")
+        ));
     }
     let linked = data.window_mirrors.values().map(|m| m.len()).sum::<usize>()
         + data
@@ -82,7 +134,10 @@ fn summary(data: &Layout) -> String {
         + data.secondary_mirrors.len()
         + data.branch_mirrors.values().map(|m| m.len()).sum::<usize>();
     if linked > 0 {
-        line.push_str(&format!(" · Связанных видов {linked}"));
+        line.push_str(&format!(
+            " · {} {linked}",
+            lang.text("Связанных видов", "Linked views")
+        ));
     }
     line
 }
@@ -103,19 +158,30 @@ impl Manager {
 
 impl Desk {
     pub(crate) fn show_manager(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.appearance.language;
         if !self.workspace.workspaces || !self.guard_property_input(cx) || self.manager.is_some() {
             return;
         }
         if self.v.name().is_none() {
-            self.status = "Сначала откройте папку".into();
+            self.status = lang
+                .text("Сначала откройте папку", "Open a folder first")
+                .into();
             return;
         }
-        let name = cx.new(|cx| InputState::new(w, cx).placeholder("Название раскладки"));
+        let name = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(lang.text("Название раскладки", "Workspace name"))
+        });
         let filter = cx.new(|cx| {
             InputState::new(w, cx).placeholder(if cfg!(target_os = "macos") {
-                "Найти по названию или пути · ⌘F"
+                lang.text(
+                    "Название, путь или поисковый запрос · ⌘F",
+                    "Name, path or search query · ⌘F",
+                )
             } else {
-                "Найти по названию или пути · Ctrl+F"
+                lang.text(
+                    "Название, путь или поисковый запрос · Ctrl+F",
+                    "Name, path or search query · Ctrl+F",
+                )
             })
         });
         cx.subscribe(
@@ -155,23 +221,42 @@ impl Desk {
         };
         let draft = m.name.read(cx).value().to_string();
         let before = before.clone();
-        let changes = if op == Operation::Replace {
-            preview::changes(&before, &self.snapshot(w, cx))
+        let (changes, proposed) = if op == Operation::Replace {
+            let current = self.snapshot(w, cx);
+            let changes = preview::changes(&before, &current, self.appearance.language);
+            let proposed = changes
+                .iter()
+                .any(|c| matches!(c, preview::Change::Divider { .. }))
+                .then(|| {
+                    preview::panes_in(&current, self.appearance.language)
+                        .into_iter()
+                        .map(|p| preview::Pane {
+                            group: p.group,
+                            visual_group: p.visual_group,
+                            rect: p.rect,
+                            selected: p.selected.to_owned(),
+                        })
+                        .collect()
+                });
+            (changes, proposed)
         } else {
-            vec![]
+            (vec![], None)
         };
         let Some(m) = &mut self.manager else { return };
         m.editing = Some(Edit {
             source: source.into(),
             before,
             changes,
+            proposed,
             op,
             draft,
+            review: ScrollHandle::new(),
+            return_to_filter: m.filter.read(cx).focus_handle(cx).is_focused(w),
         });
         m.message.clear();
         if op.needs_name() {
             let initial = if op == Operation::Copy {
-                self.layouts.copy_name(source)
+                self.layouts.copy_name_in(source, self.appearance.language)
             } else {
                 source.into()
             };
@@ -192,78 +277,15 @@ impl Desk {
             m.message.clear();
             m.name.update(cx, |q, cx| {
                 q.set_value(edit.draft, w, cx);
-                q.focus(w, cx);
+                if !edit.return_to_filter {
+                    q.focus(w, cx);
+                }
             });
+            if edit.return_to_filter {
+                m.focus_filter(false, w, cx);
+            }
             cx.notify();
         }
-    }
-
-    pub(crate) fn manager_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(m) = &mut self.manager else { return };
-        if m.composing(cx) {
-            return;
-        }
-        let key = e.keystroke.key.as_str();
-        let mods = e.keystroke.modifiers;
-        let finding = m.editing.is_none() && m.filter.read(cx).focus_handle(cx).is_focused(w);
-        let focus =
-            m.editing.is_none() && key == "f" && (mods.control || mods.platform) && !mods.alt;
-        if !focus
-            && !matches!(key, "enter" | "escape")
-            && !(finding && matches!(key, "up" | "down"))
-        {
-            return;
-        }
-        cx.stop_propagation();
-        w.prevent_default();
-        if e.is_held && !matches!(key, "up" | "down") {
-            return;
-        }
-        if focus {
-            m.filter.update(cx, |v, cx| {
-                v.focus(w, cx);
-                v.select_all(w, cx)
-            });
-            m.cursor.get_or_insert(0);
-        } else if key == "escape" {
-            if m.editing.is_some() {
-                self.cancel_named(w, cx)
-            } else if finding && !m.filter.read(cx).value().is_empty() {
-                m.filter
-                    .update(cx, |v, cx| v.set_value(String::new(), w, cx));
-                m.reset_filter();
-            } else {
-                self.manage(Cmd::DismissLayouts, w, cx);
-            }
-        } else if finding {
-            let q = m.query(cx);
-            let names = self
-                .layouts
-                .named
-                .iter()
-                .filter(|(name, data)| preview::matches(name, data, &q))
-                .map(|(name, _)| name)
-                .collect::<Vec<_>>();
-            if names.is_empty() {
-                return;
-            }
-            let last = names.len() - 1;
-            let index = m.cursor.unwrap_or(0).min(last);
-            if key == "enter" {
-                self.manage(Cmd::LoadLayout(names[index].clone()), w, cx);
-            } else {
-                let next = if key == "up" {
-                    index.saturating_sub(1)
-                } else {
-                    (index + 1).min(last)
-                };
-                m.cursor = Some(next);
-                m.list.scroll_to_item(next);
-            }
-        } else if m.editing.as_ref().is_none_or(|e| e.op.needs_name()) {
-            self.manage(Cmd::SaveLayout, w, cx);
-        }
-        cx.notify();
     }
 
     fn prepare_named_layout(
@@ -271,33 +293,78 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
+        let lang = self.appearance.language;
         self.layout_ready()?;
         if self.review.is_some()
             || self.move_progress.is_some()
             || self.deleting.is_some()
             || self.tabs.iter().any(|t| t.opening)
         {
-            return Err("Дождитесь загрузки вкладок и завершите операции с файлами".into());
+            return Err(lang
+                .text(
+                    "Дождитесь загрузки вкладок и завершите операции с файлами",
+                    "Wait for tabs to load and finish file operations",
+                )
+                .into());
         }
-        if !self.guard_window_fields(cx) || !self.sync(w, cx) {
-            return Err("Завершите редактирование и разрешите конфликты сохранения".into());
+        if !self.guard_window_fields(cx) {
+            let message = lang.text(
+                "Завершите правку перед сменой раскладки",
+                "Finish editing before changing workspaces",
+            );
+            return Err(
+                match self
+                    .layout_pending(false, cx)
+                    .iter()
+                    .find(|r| r.blocked && r.kind != "note")
+                {
+                    Some(row) => format!("{message} · {} · {}", row.label, row.path),
+                    None => message.into(),
+                },
+            );
+        }
+        if !self.sync(w, cx) {
+            let message = lang.text("Не удалось сохранить заметки", "Could not save notes");
+            if let Some(t) = self.tabs.iter().find(|t| t.conflict.is_some()) {
+                return Err(format!(
+                    "{message} · {} · {}",
+                    t.n.path,
+                    t.conflict.as_deref().unwrap_or_default()
+                ));
+            }
+            return Err(format!(
+                "{message} · {}",
+                lang.text(
+                    "Проверьте ввод и черновики",
+                    "Check pending input and drafts"
+                )
+            ));
         }
         self.layout_ready()
     }
 
     fn save_named(&mut self, w: &mut Window, cx: &mut Context<Self>) -> vault::Result<String> {
-        let m = self.manager.as_ref().ok_or("Окно закрыто")?;
+        let lang = self.appearance.language;
+        let m = self
+            .manager
+            .as_ref()
+            .ok_or(lang.text("Окно закрыто", "Workspace manager closed"))?;
         let input = m.name.read(cx).value().to_string();
         let mut next = self.layouts.clone();
         let (key, message) = if let Some(edit) = &m.editing {
             let from = edit.source.as_str();
             if next.named.get(from) != Some(&edit.before) {
-                return Err("Раскладка изменилась. Отмените действие и выберите её заново".into());
+                return Err(lang
+                    .text(
+                        "Раскладка изменилась. Отмените действие и выберите её заново",
+                        "Workspace changed. Cancel and select it again",
+                    )
+                    .into());
             }
             match edit.op {
                 Operation::Rename | Operation::Copy => {
                     let rename = edit.op == Operation::Rename;
-                    let to = next.available_name(&input, rename.then_some(from))?;
+                    let to = next.available_name_in(&input, rename.then_some(from), lang)?;
                     let data = if rename {
                         if let Some(keys) = next.shortcuts.remove(from) {
                             next.shortcuts.insert(to.clone(), keys);
@@ -312,16 +379,28 @@ impl Desk {
                     next.named.insert(to.clone(), data);
                     self.commit_layouts(next)?;
                     return Ok(if rename {
-                        format!("Раскладка переименована в «{to}»")
+                        if lang == vault::UiLanguage::En {
+                            format!("Workspace renamed to “{to}”")
+                        } else {
+                            format!("Раскладка переименована в «{to}»")
+                        }
                     } else {
-                        format!("Создана копия «{to}»")
+                        if lang == vault::UiLanguage::En {
+                            format!("Created copy “{to}”")
+                        } else {
+                            format!("Создана копия «{to}»")
+                        }
                     });
                 }
                 Operation::Delete => {
                     next.named.remove(from);
                     next.shortcuts.remove(from);
                     let removed = next.command_ids.remove(from);
-                    let message = format!("Раскладка «{from}» удалена");
+                    let message = if lang == vault::UiLanguage::En {
+                        format!("Deleted workspace “{from}”")
+                    } else {
+                        format!("Раскладка «{from}» удалена")
+                    };
                     self.commit_layouts(next)?;
                     if let Some(id) = removed {
                         let mut p = self.workspace.clone();
@@ -330,7 +409,11 @@ impl Desk {
                         if p != self.workspace {
                             if self.v.save_workspace(&self.workspace, &p).is_err() {
                                 return Ok(format!(
-                                    "{message}. Не удалось обновить настройки палитры"
+                                    "{message}. {}",
+                                    lang.text(
+                                        "Не удалось обновить настройки палитры",
+                                        "Could not update command palette settings"
+                                    )
                                 ));
                             }
                             self.workspace = p;
@@ -338,25 +421,46 @@ impl Desk {
                     }
                     return Ok(message);
                 }
-                Operation::Replace => (from.to_owned(), format!("Раскладка «{from}» обновлена")),
+                Operation::Replace => (
+                    from.to_owned(),
+                    if lang == vault::UiLanguage::En {
+                        format!("Updated workspace “{from}”")
+                    } else {
+                        format!("Раскладка «{from}» обновлена")
+                    },
+                ),
             }
         } else {
-            let key = next.available_name(&input, None)?;
-            let message = format!("Раскладка «{key}» сохранена");
+            let key = next.available_name_in(&input, None, lang)?;
+            let message = if lang == vault::UiLanguage::En {
+                format!("Saved workspace “{key}”")
+            } else {
+                format!("Раскладка «{key}» сохранена")
+            };
             (key, message)
         };
         self.prepare_named_layout(w, cx)?;
         if self.layouts != next {
-            return Err("Список раскладок изменился. Повторите действие".into());
+            return Err(lang
+                .text(
+                    "Список раскладок изменился. Повторите действие",
+                    "Workspace list changed. Try again",
+                )
+                .into());
         }
         let snapshot = self.snapshot(w, cx);
         if let Some(edit) = self.manager.as_ref().and_then(|m| m.editing.as_ref())
             && edit.op == Operation::Replace
-            && edit.changes != preview::changes(&edit.before, &snapshot)
+            && edit.changes != preview::changes(&edit.before, &snapshot, self.appearance.language)
         {
-            return Err(
-                "Документы или графы изменились. Отмените замену и проверьте раскладку заново".into(),
-            );
+            return Err(self
+                .appearance
+                .language
+                .text(
+                    "Раскладка изменилась. Отмените замену и проверьте её заново",
+                    "The workspace changed. Cancel replacement and review it again",
+                )
+                .into());
         }
         next.named.insert(key, snapshot);
         self.commit_layouts(next)?;
@@ -382,50 +486,119 @@ impl Desk {
     fn switch_layout(
         &mut self,
         name: &str,
+        display: LoadDisplay,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> vault::Result<usize> {
+    ) -> vault::Result<(usize, usize)> {
+        let lang = self.appearance.language;
         if !self.can_switch_layout(name) || self.picker.is_some() {
-            return Err(
-                "Раскладка недоступна. Проверьте список и завершите открытые действия".into(),
-            );
+            return Err(lang
+                .text(
+                    "Раскладка недоступна. Проверьте список и завершите открытые действия",
+                    "Workspace unavailable. Check the list and finish pending actions",
+                )
+                .into());
         }
         if !self.can_leave_recording(cx) {
             return Err(self.status.clone());
         }
         if self.jump_busy(cx) {
-            return Err("Завершите ввод перед сменой раскладки".into());
+            return Err(lang
+                .text(
+                    "Завершите ввод перед сменой раскладки",
+                    "Finish typing before switching workspaces",
+                )
+                .into());
         }
-        let data = self.layouts.named[name].clone();
+        let display_error = lang.text(
+            "Параметры экрана изменились. Выберите экран заново",
+            "Display changed. Choose a display again",
+        );
+        let target = if matches!(display, LoadDisplay::Saved) {
+            None
+        } else {
+            Some(
+                display
+                    .target(&placements::screens(w, cx))
+                    .ok_or(display_error)?
+                    .fingerprint(),
+            )
+        };
+        let mut data = self.layouts.named[name].clone();
         self.prepare_named_layout(w, cx)?;
         if self.layouts.named.get(name) != Some(&data) {
-            return Err("Раскладка изменилась. Выберите её заново".into());
+            return Err(lang
+                .text(
+                    "Раскладка изменилась. Выберите её заново",
+                    "Workspace changed. Select it again",
+                )
+                .into());
         }
+        if let Some(key) = target {
+            let screens = placements::screens(w, cx);
+            let screen = display.target(&screens).ok_or(display_error)?;
+            if key != screen.fingerprint() {
+                return Err(display_error.into());
+            }
+            if matches!(display, LoadDisplay::Current) {
+                placements::follow_parent(&mut data);
+            } else {
+                placements::on_display(&mut data, screen);
+            }
+        }
+        let incomplete = trees::rows(&data)
+            .filter(|tree| tree.unavailable(self).next().is_some())
+            .count();
+        let _parked = self.pin_parked_notes(cx)?;
         self.manager = None;
         let missing = self.restore_layout_windows(data, w, cx);
+        if incomplete > 0 {
+            let warning = format!(
+                "{} · {incomplete}",
+                lang.text(
+                    "Окна с недоступными элементами выделения в дереве файлов",
+                    "Windows with unavailable file explorer selections",
+                )
+            );
+            if missing > 0 {
+                self.status.push_str(&format!(" · {warning}"));
+            } else {
+                self.status = warning;
+            }
+        }
         if let Ok(id) = self.layout_command_id(name) {
             self.remember_id(&id);
         }
-        Ok(missing)
+        Ok((missing, incomplete))
+    }
+
+    fn load_named(
+        &mut self,
+        name: &str,
+        display: LoadDisplay,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .manager
+            .as_ref()
+            .is_some_and(|m| m.editing.is_some() || m.composing(cx))
+        {
+            return;
+        }
+        if let Err(message) = self.switch_layout(name, display, w, cx) {
+            if let Some(m) = &mut self.manager {
+                m.message = message;
+            } else {
+                self.status = message;
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn manage(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
         if let Cmd::LoadLayout(name) = &cmd {
-            if self
-                .manager
-                .as_ref()
-                .is_some_and(|m| m.editing.is_some() || m.composing(cx))
-            {
-                return;
-            }
-            if let Err(message) = self.switch_layout(name, w, cx) {
-                if let Some(m) = &mut self.manager {
-                    m.message = message;
-                } else {
-                    self.status = message;
-                }
-            }
-            cx.notify();
+            self.load_named(name, LoadDisplay::Saved, w, cx);
             return;
         }
         let Some(m) = &self.manager else { return };
@@ -475,26 +648,73 @@ impl Desk {
         result
     }
 
-    fn layout_details(&self, data: &Layout) -> Div {
+    fn layout_details(&self, data: &Layout, screens: &[crate::placement::Screen]) -> Div {
+        let lang = self.appearance.language;
         let mut details = div().flex().flex_col().gap_1().text_sm();
         let mut paths = Vec::new();
-        let panes = preview::panes(data);
+        details = details
+            .child(preview::Panels::from_layout(data).caption(self.appearance.language))
+            .child(preview::ribbon_caption(
+                data.ribbon.as_ref(),
+                self.appearance.language,
+            ));
+        for position in placements::rows(data) {
+            details = details.child(position.view(screens, self));
+        }
+        for find in preview::reading_finds(data) {
+            details = details.child(find.caption(self.appearance.language));
+        }
+        let panes = preview::panes_in(data, self.appearance.language);
         if !panes.is_empty() {
-            details = details.child(self.layout_map(&panes));
+            details = details.child(self.layout_map(&panes, false));
+            for divider in grid::saved_dividers(data) {
+                details =
+                    details.child(preview::divider_caption(&divider, self.appearance.language));
+            }
         }
         let docs = self.layout_documents(data);
         if !data.pages.is_empty() {
-            let actions = docs.iter().filter_map(|d| d.page.map(|(_, action)| action));
-            let reuse = actions.clone().filter(|a| matches!(a, web::RestorePage::Reuse(_))).count();
+            let actions = docs
+                .iter()
+                .filter_map(|d| d.page.map(|(_, entry)| entry.action));
+            let reuse = actions
+                .clone()
+                .filter(|a| matches!(a, web::RestorePage::Reuse(_)))
+                .count();
             let suspend = actions.filter(|a| *a == web::RestorePage::Suspend).count();
             let skip = data.pages.len() - reuse - suspend;
             let lang = self.appearance.language;
-            details = details.child(format!("{} {reuse} · {} {suspend} · {} {skip}",
-                lang.text("Открыты", "Open"), lang.text("Без загрузки", "Suspended"),
-                lang.text("Будут пропущены", "Skipped")));
+            details = details.child(format!(
+                "{} {reuse} · {} {suspend} · {} {skip}",
+                lang.text("Открыты", "Open"),
+                lang.text("Без загрузки", "Suspended"),
+                lang.text("Будут пропущены", "Skipped")
+            ));
+        }
+        let disabled = docs
+            .iter()
+            .filter(|doc| doc.indexed && doc.module_disabled(self))
+            .count()
+            + if self.workspace.graph {
+                0
+            } else {
+                preview::graphs(data)
+                    .filter(|g| self.graph_indexed(g))
+                    .count()
+            };
+        if disabled > 0 {
+            details = details.child(div().text_color(self.accent()).child(format!(
+                "{} · {disabled}",
+                lang.text(
+                    "Документы и графы с отключённым модулем",
+                    "Indexed documents and graphs with a disabled module"
+                )
+            )));
         }
         let missing = docs.iter().filter(|doc| !doc.indexed).count()
-            + preview::graphs(data).filter(|g| !self.graph_indexed(g)).count();
+            + preview::graphs(data)
+                .filter(|g| !self.graph_indexed(g))
+                .count();
         if missing > 0 {
             details = details.child(
                 div()
@@ -504,53 +724,114 @@ impl Desk {
                         0xef8991
                     }))
                     .child(format!(
-                        "Нет в индексе · {missing}. Проверьте пути перед открытием."
+                        "{}{missing}. {}",
+                        lang.text("Нет в индексе · ", "Not indexed · "),
+                        lang.text(
+                            "Проверьте пути перед открытием.",
+                            "Check paths before opening."
+                        )
                     )),
             );
         }
+        for tree in trees::rows(data) {
+            let caption = tree.preview(self);
+            if tree.unavailable(self).next().is_some() {
+                details = details.child(div().text_color(self.accent()).child(caption));
+            } else {
+                paths.push(caption);
+            }
+        }
+        let slots = strips::slots(data);
+        let listed = slots
+            .iter()
+            .filter_map(|s| s.note_path())
+            .collect::<std::collections::BTreeSet<_>>();
+        let linked = preview::linked_panels(data, self.appearance.language);
+        for anchor in strips::anchors(data) {
+            paths.push(anchor.caption(self.appearance.language));
+        }
+        for slot in strips::forecast(self, &slots, &docs) {
+            paths.push(slot.caption(self.appearance.language));
+        }
         for doc in docs {
+            if doc.kind == "note"
+                && doc.indexed
+                && listed.contains(doc.path)
+                && !linked.contains_key(doc.path)
+            {
+                continue;
+            }
             let mut label = doc.detail;
             if !doc.indexed {
-                label.insert_str(0, "Нет в индексе · ")
+                label.insert_str(0, lang.text("Нет в индексе · ", "Not indexed · "))
             }
             if doc.detached {
-                label.push_str(" · отдельное окно")
+                label.push_str(lang.text(" · отдельное окно", " · separate window"))
             }
             if data.split.is_some() && !doc.groups.is_empty() {
                 let names = doc
                     .groups
                     .iter()
-                    .map(|&group| panes.iter().find(|p| p.group == group)
-                        .map_or(group, |p| p.visual_group).to_string())
+                    .map(|&group| {
+                        panes
+                            .iter()
+                            .find(|p| p.group == group)
+                            .map_or(group, |p| p.visual_group)
+                            .to_string()
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 label.push_str(&format!(
                     " · {} {names}",
                     if doc.groups.len() == 1 {
-                        "группа"
+                        lang.text("группа", "group")
                     } else {
-                        "группы"
+                        lang.text("группы", "groups")
                     }
                 ));
             }
             paths.push(format!("{label} · {}", doc.path));
         }
+        let choices = self.graph_fallbacks(data);
         for graph in preview::graphs(data) {
-            let mut line = graph.detail();
+            let mut line = graph.detail(self.appearance.language);
             if !self.graph_indexed(&graph) {
-                line.insert_str(0, "Нет в индексе · ");
+                line.insert_str(0, lang.text("Нет в индексе · ", "Not indexed · "));
             }
             if !self.workspace.graph {
-                line.insert_str(0, "Модуль графа отключён · ");
+                line.insert_str(
+                    0,
+                    lang.text("Модуль графа отключён · ", "Graph disabled · "),
+                );
+            }
+            if let Some(tab) = graph.fallback(&choices) {
+                line.push_str(&format!(
+                    " · {} №{tab}",
+                    lang.text("Возможная замена графа", "Likely graph fallback")
+                ));
             }
             paths.push(line);
         }
-        if !data.query.is_empty() {
-            paths.push(format!("Поиск · {}", data.query));
-        }
+        paths.extend(searches::rows(data).map(|search| search.caption(lang)));
         if paths.is_empty() {
-            details = details.child("Нет открытых документов");
+            details = details.child(lang.text("Нет открытых документов", "No open documents"));
         }
+        paths.extend(
+            navigation_history::stacks(data)
+                .iter()
+                .map(|stack| stack.caption(lang)),
+        );
+        paths.extend(
+            note_states::rows(data)
+                .into_iter()
+                .filter(|row| row.has_structure())
+                .map(|row| row.caption(lang)),
+        );
+        paths.extend(
+            inspectors::rows(data, lang)
+                .iter()
+                .map(|row| row.caption(lang)),
+        );
         for (i, line) in paths.into_iter().enumerate() {
             details = details.child(
                 div()
@@ -565,7 +846,13 @@ impl Desk {
         details
     }
 
-    fn named_rows(&self, m: &Manager, cx: &Context<Self>) -> impl IntoElement {
+    fn named_rows(
+        &self,
+        m: &Manager,
+        screens: &[crate::placement::Screen],
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.appearance.language;
         let hover = self.selected();
         let mut rows = div()
             .id("layout-list")
@@ -578,7 +865,7 @@ impl Desk {
                 div()
                     .py_2()
                     .text_sm()
-                    .child("Сохранённых раскладок пока нет"),
+                    .child(lang.text("Сохранённых раскладок пока нет", "No saved workspaces yet")),
             );
         }
         let q = m.query(cx);
@@ -587,14 +874,15 @@ impl Desk {
             if !preview::matches(name, data, &q) {
                 continue;
             }
-            let selected = m.cursor == Some(rank);
+            let position = rank;
+            let selected = m.cursor == Some(position);
             rank += 1;
             let expanded = m.expanded.as_ref() == Some(name);
             let source = name.clone();
             let title = div()
                 .id(("layout-details", i))
                 .when(selected, |d| d.bg(hover))
-                .aria_label(format!("Подробности · {name}"))
+                .aria_label(format!("{} · {name}", lang.text("Подробности", "Details")))
                 .role(Role::Button)
                 .flex_1()
                 .min_w_0()
@@ -609,14 +897,18 @@ impl Desk {
                 )
                 .child(div().text_xs().opacity(0.75).child(
                     match self.layouts.shortcuts.get(name) {
-                        Some(keys) => format!("{} · {}", summary(data), crate::hotkeys::display_keys(keys)),
-                        None => summary(data),
+                        Some(keys) => format!(
+                            "{} · {}",
+                            summary(data, lang),
+                            crate::hotkeys::display_keys(keys)
+                        ),
+                        None => summary(data, lang),
                     },
                 ))
-                .on_click(cx.listener(move |s, _, _, cx| {
+                .on_click(cx.listener(move |s, _, w, cx| {
                     if let Some(m) = &mut s.manager {
-                        m.expanded = (!expanded).then(|| source.clone());
-                        m.cursor = None;
+                        m.choose(position, (!expanded).then(|| source.clone()));
+                        m.focus_filter(false, w, cx);
                         cx.notify();
                     }
                 }));
@@ -635,17 +927,82 @@ impl Desk {
                         .child(title)
                         .child(self.btn(
                             95000 + i * 2,
-                            "Открыть".into(),
+                            lang.text("Открыть", "Open").into(),
                             Cmd::LoadLayout(name.clone()),
                             cx,
                         )),
                 );
             if expanded {
                 let mut actions = div().flex().flex_wrap().gap_2().items_center().text_sm();
+                actions = actions.child(div().text_xs().opacity(0.8).child(lang.text(
+                    "Alt+D Копия · Alt+R Замена · Alt+Del Удаление",
+                    "Alt+D Copy · Alt+R Replace · Alt+Del Delete",
+                )));
+                if let Some(screen) = placements::current(screens) {
+                    let source = name.clone();
+                    let label = format!(
+                        "{} · {} · Alt+Enter",
+                        lang.text("Открыть на этом экране", "Open on this display"),
+                        screen.number
+                    );
+                    actions = actions.child(
+                        div()
+                            .id(("layout-open-here", i))
+                            .role(Role::Button)
+                            .aria_label(label.clone())
+                            .cursor_pointer()
+                            .rounded_sm()
+                            .text_color(self.accent())
+                            .p_1()
+                            .hover(move |d| d.bg(hover))
+                            .child(label)
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.load_named(&source, LoadDisplay::Current, w, cx)
+                            })),
+                    );
+                }
+                for screen in screens
+                    .iter()
+                    .filter(|s| s.allowed && !s.current && s.uuid.is_some())
+                {
+                    let source = name.clone();
+                    let key = screen.fingerprint();
+                    let mut label = format!(
+                        "{} {} · {:.0}×{:.0}",
+                        lang.text("Отдельные окна на экран", "Detached windows on display"),
+                        screen.number,
+                        f32::from(screen.work.size.width),
+                        f32::from(screen.work.size.height)
+                    );
+                    if screen.number <= 9 {
+                        label.push_str(&format!(" · Alt+{}", screen.number));
+                    }
+                    actions = actions.child(
+                        div()
+                            .id(("layout-open-screen", screen.number))
+                            .role(Role::Button)
+                            .aria_label(label.clone())
+                            .cursor_pointer()
+                            .rounded_sm()
+                            .text_color(self.accent())
+                            .p_1()
+                            .hover(move |d| d.bg(hover))
+                            .child(label)
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.load_named(&source, LoadDisplay::Selected(key.clone()), w, cx)
+                            })),
+                    );
+                }
                 for (j, (op, label)) in [
-                    (Operation::Rename, "Переименовать"),
-                    (Operation::Copy, "Создать копию"),
-                    (Operation::Replace, "Заменить текущей раскладкой"),
+                    (Operation::Rename, lang.text("Переименовать", "Rename")),
+                    (Operation::Copy, lang.text("Создать копию", "Make a copy")),
+                    (
+                        Operation::Replace,
+                        lang.text(
+                            "Заменить текущей раскладкой",
+                            "Replace with current workspace",
+                        ),
+                    ),
                 ]
                 .into_iter()
                 .enumerate()
@@ -669,30 +1026,69 @@ impl Desk {
                 }
                 actions = actions.child(self.btn(
                     95001 + i * 2,
-                    "Удалить".into(),
+                    lang.text("Удалить", "Delete").into(),
                     Cmd::RemoveLayout(name.clone()),
                     cx,
                 ));
-                item = item.child(actions).child(self.layout_details(data));
+                item = item
+                    .child(actions)
+                    .child(self.layout_details(data, screens));
             }
             rows = rows.child(item);
         }
         if rank == 0 && !self.layouts.named.is_empty() {
-            rows = rows.child(div().py_2().text_sm().child("Раскладки не найдены"))
+            rows = rows.child(
+                div()
+                    .py_2()
+                    .text_sm()
+                    .child(lang.text("Раскладки не найдены", "No matching workspaces")),
+            )
         }
         rows
     }
 
-    pub(crate) fn manager_view(&self, m: &Manager, cx: &Context<Self>) -> impl IntoElement {
+    pub(crate) fn manager_view(
+        &self,
+        m: &Manager,
+        w: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let screens = placements::screens(w, cx);
+        let lang = self.appearance.language;
         let edit = m.editing.as_ref();
         let naming = edit.is_none_or(|e| e.op.needs_name());
         let prompt = match edit {
-            None => "Сохраните вкладки, окна, панели и поиск для этой папки.".into(),
+            None => lang
+                .text(
+                    "Сохраните вкладки, окна, панели и поиск для этой папки.",
+                    "Save tabs, windows, panels and search for this folder.",
+                )
+                .into(),
             Some(e) => match e.op {
-                Operation::Rename => format!("Новое название для «{}»", e.source),
-                Operation::Copy => format!("Копия сохранённой раскладки «{}»", e.source),
+                Operation::Rename => {
+                    if lang == vault::UiLanguage::En {
+                        format!("New name for “{}”", e.source)
+                    } else {
+                        format!("Новое название для «{}»", e.source)
+                    }
+                }
+                Operation::Copy => {
+                    if lang == vault::UiLanguage::En {
+                        format!("Copy of saved workspace “{}”", e.source)
+                    } else {
+                        format!("Копия сохранённой раскладки «{}»", e.source)
+                    }
+                }
+                Operation::Replace if lang == vault::UiLanguage::En => format!(
+                    "Replace “{}” with the current tabs and windows? This overwrites the saved workspace.",
+                    e.source
+                ),
                 Operation::Replace => format!(
                     "Заменить «{}» текущим расположением вкладок и окон? Старая раскладка будет перезаписана.",
+                    e.source
+                ),
+                Operation::Delete if lang == vault::UiLanguage::En => format!(
+                    "Delete workspace “{}”? All documents will stay in their current locations.",
                     e.source
                 ),
                 Operation::Delete => format!(
@@ -712,17 +1108,22 @@ impl Desk {
                     .role(Role::Button)
                     .cursor_pointer()
                     .p_1()
-                    .child("Отмена")
+                    .child(lang.text("Отмена", "Cancel"))
                     .on_click(cx.listener(|s, _, w, cx| s.cancel_named(w, cx))),
             );
         }
         if naming {
-            form = form.child(self.btn(
-                94001,
-                edit.map_or("Сохранить", |e| e.op.label()).into(),
-                Cmd::SaveLayout,
-                cx,
-            ));
+            form = form.child(
+                self.btn(
+                    94001,
+                    edit.map_or(lang.text("Сохранить", "Save"), |e| {
+                        e.op.label(lang)
+                    })
+                    .into(),
+                    Cmd::SaveLayout,
+                    cx,
+                ),
+            );
         } else if let Some(edit) = edit {
             let key = edit.source.clone();
             let op = edit.op;
@@ -733,7 +1134,15 @@ impl Desk {
                     .cursor_pointer()
                     .p_1()
                     .text_color(self.accent())
-                    .child(op.label())
+                    .child(format!(
+                        "{} · {}",
+                        op.label(lang),
+                        if cfg!(target_os = "macos") {
+                            "⌘↵"
+                        } else {
+                            "Ctrl+Enter"
+                        }
+                    ))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if s.manager
                             .as_ref()
@@ -764,11 +1173,26 @@ impl Desk {
                 div()
                     .flex()
                     .items_center()
-                    .child(div().flex_1().text_lg().child("Рабочие пространства"))
-                    .child(self.btn(94000, "Закрыть".into(), Cmd::DismissLayouts, cx)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_lg()
+                            .child(lang.text("Рабочие пространства", "Manage workspaces")),
+                    )
+                    .child(self.btn(
+                        94000,
+                        lang.text("Закрыть", "Close").into(),
+                        Cmd::DismissLayouts,
+                        cx,
+                    )),
             )
             .child(prompt)
             .child(form);
+        if (edit.is_none() || edit.is_some_and(|e| e.op == Operation::Replace))
+            && let Some(line) = self.layout_pending_line(cx)
+        {
+            panel = panel.child(line);
+        }
         if !m.message.is_empty() {
             panel = panel.child(div().text_color(self.accent()).child(m.message.clone()));
         }
@@ -776,16 +1200,44 @@ impl Desk {
             let mut review = div().flex().flex_col().gap_1();
             if edit.op == Operation::Replace {
                 review = review.child(div().text_sm().child(if edit.changes.is_empty() {
-                    "Документы и графы не изменятся"
+                    self.appearance.language.text(
+                        "В предпросмотре нет различий",
+                        "No differences in the preview",
+                    )
                 } else {
-                    "Изменения в раскладке · файлы останутся на диске"
+                    self.appearance.language.text(
+                        "Изменения в раскладке · файлы останутся на диске",
+                        "Workspace changes · files will stay on disk",
+                    )
                 }));
+                let lang = self.appearance.language;
+                if let Some(panes) = &edit.proposed {
+                    review = review.child(
+                        div()
+                            .text_xs()
+                            .child(lang.text("После замены", "After replacement")),
+                    );
+                    review = if panes.is_empty() {
+                        review.child(lang.text("Одна группа", "One group"))
+                    } else {
+                        review.child(self.layout_map(panes, true))
+                    };
+                }
                 for (i, change) in edit.changes.iter().enumerate() {
-                    let caption = change.caption();
+                    let caption = change.caption(self.appearance.language);
                     review = review.child(
                         div()
                             .id(("layout-diff", i))
-                            .truncate()
+                            .when(
+                                !matches!(
+                                    change,
+                                    preview::Change::Divider { .. }
+                                        | preview::Change::Panels { .. }
+                                        | preview::Change::Ribbon { .. }
+                                        | preview::Change::ReadingFind { .. }
+                                ),
+                                |d| d.truncate(),
+                            )
                             .text_sm()
                             .child(caption.clone())
                             .tooltip(move |w, cx| {
@@ -793,22 +1245,32 @@ impl Desk {
                             }),
                     );
                 }
-                review = review.child(div().text_xs().pt_2().child("Сохранённая раскладка"));
+                review = review.child(
+                    div()
+                        .text_xs()
+                        .pt_2()
+                        .child(lang.text("Сохранённая раскладка", "Saved workspace")),
+                );
             }
             panel = panel
-                .child(div().text_xs().child(summary(&edit.before)))
+                .child(div().text_xs().child(summary(&edit.before, lang)))
                 .child(
                     div()
                         .id("layout-review")
+                        .track_scroll(&edit.review)
                         .min_h_0()
                         .max_h(px(260.))
                         .overflow_y_scroll()
-                        .child(review.child(self.layout_details(&edit.before))),
+                        .child(review.child(self.layout_details(&edit.before, &screens))),
                 );
         } else {
             panel = panel
                 .child(Input::new(&m.filter))
-                .child(self.named_rows(m, cx));
+                .child(div().text_xs().opacity(0.8).child(lang.text(
+                    "↑↓ Выбор · PgUp/PgDn Страница · Alt+←/→ Подробности · F2 Переименовать",
+                    "↑↓ Select · PgUp/PgDn Page · Alt+←/→ Details · F2 Rename",
+                )))
+                .child(self.named_rows(m, &screens, cx));
         }
         div()
             .absolute()

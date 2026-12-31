@@ -2,7 +2,10 @@ use super::*;
 use cssparser::Token;
 
 mod bullet;
+pub(super) mod calculation;
+mod shadow;
 use bullet::{Border, Transform};
+use shadow::Shadows;
 pub const BULLET_BORDER: &str = "--list-bullet-border";
 pub const BULLET_TRANSFORM: &str = "--list-bullet-transform";
 
@@ -29,7 +32,297 @@ const ACTIVE_WEIGHT: &str = "--nav-item-weight-active";
 const HOVER_WEIGHT: &str = "--nav-item-weight-hover";
 const HEADING: &str = "--nav-heading-weight";
 const HEADING_HOVER: &str = "--nav-heading-weight-hover";
-pub const TASK_KEYS: [&str; 25] = [
+const PROFILE_SIZE: &str = "--vault-profile-font-size";
+const PROFILE_WEIGHT: &str = "--vault-profile-font-weight";
+const PROFILE_DISPLAY: &str = "--vault-profile-display";
+const ACTIONS_DISPLAY: &str = "--vault-profile-actions-display";
+const RIBBON_WIDTH: &str = "--ribbon-width";
+const RIBBON_PADDING: &str = "--ribbon-padding";
+const SIDEBAR_TEXT: &str = "--sidebar-tab-text-display";
+const STACK_SHADOW: &str = "--tab-stacked-shadow";
+const STACK_PANE: &str = "--tab-stacked-pane-width";
+const STACK_WIDTH: &str = "--tab-stacked-header-width";
+const STACK_SIZE: &str = "--tab-stacked-font-size";
+const STACK_WEIGHT: &str = "--tab-stacked-font-weight";
+const STACK_CASE: &str = "--tab-stacked-text-transform";
+const STACK_ALIGN: &str = "--tab-stacked-text-align";
+const STACK_WRITING: &str = "--tab-stacked-text-writing-mode";
+pub const STACK_KEYS: [&str; 8] = [
+    STACK_SHADOW,
+    STACK_PANE,
+    STACK_WIDTH,
+    STACK_SIZE,
+    STACK_WEIGHT,
+    STACK_CASE,
+    STACK_ALIGN,
+    STACK_WRITING,
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StackWriting {
+    #[default]
+    VerticalRl,
+    VerticalLr,
+    SidewaysRl,
+    SidewaysLr,
+    HorizontalTb,
+}
+
+impl StackWriting {
+    fn css(self) -> &'static str {
+        match self {
+            Self::VerticalRl => "vertical-rl",
+            Self::VerticalLr => "vertical-lr",
+            Self::SidewaysRl => "sideways-rl",
+            Self::SidewaysLr => "sideways-lr",
+            Self::HorizontalTb => "horizontal-tb",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StackAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+    Left,
+    Right,
+}
+
+impl StackAlign {
+    fn css(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Center => "center",
+            Self::End => "end",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StackCase {
+    #[default]
+    None,
+    Uppercase,
+    Lowercase,
+}
+
+impl StackCase {
+    fn css(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Uppercase => "uppercase",
+            Self::Lowercase => "lowercase",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StackMetrics {
+    pub header_width: u32,
+    #[serde(serialize_with = "pane_css")]
+    pane_width: Length,
+    #[serde(serialize_with = "shadow::serialize_css")]
+    shadow: Shadows,
+    pub font_size: u32,
+    pub font_weight: u32,
+    pub text_transform: &'static str,
+    pub text_align: &'static str,
+    pub writing_mode: &'static str,
+}
+
+fn pane_css<S: serde::Serializer>(width: &Length, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&width.css())
+}
+
+impl Default for StackMetrics {
+    fn default() -> Self {
+        TaskStyle::default().stack_metrics()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct StackWidths {
+    pub group: f32,
+    pub reserved: f32,
+    pub editor: f32,
+    pub capacity: usize,
+}
+
+impl StackMetrics {
+    pub fn shadows(self, ink: u32) -> impl Iterator<Item = (bool, u32, [f32; 4])> {
+        self.shadow.resolve(self.font_size as f32, ink)
+    }
+
+    pub fn stack_widths(self, group_width: f32, count: usize) -> StackWidths {
+        let group = if group_width.is_finite() {
+            group_width.max(0.)
+        } else {
+            0.
+        };
+        let reserved = self.pane_reserve(group);
+        let capacity = (((group - reserved) / self.header_width as f32) as usize)
+            .max(1)
+            .min(count);
+        let editor = (group - self.header_width as f32 * capacity as f32).max(0.);
+        StackWidths {
+            group,
+            reserved,
+            editor,
+            capacity,
+        }
+    }
+
+    /// Reserve room for the editor before fitting whole headers. The editor
+    /// fills any leftover space when there are fewer tabs than will fit.
+    pub fn pane_reserve(self, group_width: f32) -> f32 {
+        let span = group_width.max(0.);
+        self.pane_width
+            .pixels(self.font_size as f32, 16., span)
+            .max(120.)
+            .min((span - self.header_width as f32).max(0.))
+    }
+
+    pub fn display(self, text: &str) -> String {
+        match self.text_transform {
+            "uppercase" => text.to_uppercase(),
+            "lowercase" => text.to_lowercase(),
+            _ => text.to_owned(),
+        }
+    }
+}
+
+const TAB_WIDTH: &str = "--tab-width";
+const TAB_MAX_WIDTH: &str = "--tab-max-width";
+const TAB_FONT_SIZE: &str = "--tab-font-size";
+const TAB_CURVE: &str = "--tab-curve";
+const TAB_RADIUS: &str = "--tab-radius";
+const TAB_RADIUS_ACTIVE: &str = "--tab-radius-active";
+const TAB_OUTLINE_WIDTH: &str = "--tab-outline-width";
+const TAB_FONT_WEIGHT: &str = "--tab-font-weight";
+pub const TAB_KEYS: [&str; 8] = [
+    TAB_CURVE,
+    TAB_WIDTH,
+    TAB_MAX_WIDTH,
+    TAB_FONT_SIZE,
+    TAB_RADIUS,
+    TAB_RADIUS_ACTIVE,
+    TAB_OUTLINE_WIDTH,
+    TAB_FONT_WEIGHT,
+];
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabMetrics {
+    pub min_width: f32,
+    pub width: f32,
+    pub max_width: f32,
+    pub font_size: Option<f32>,
+    pub font_weight: Option<f32>,
+    pub radius: Option<f32>,
+    pub active_radius: Option<f32>,
+    pub curve: f32,
+    pub outline_width: f32,
+}
+
+const GRAPH_WIDTH: &str = "--graph-controls-width";
+const SEARCH_ICON: &str = "--search-icon-size";
+const SEARCH_CLEAR: &str = "--search-clear-button-size";
+pub const LINE_HEIGHT: &str = "--line-height-normal";
+pub const HEADING_SIZES: [&str; 6] = [
+    "--h1-size",
+    "--h2-size",
+    "--h3-size",
+    "--h4-size",
+    "--h5-size",
+    "--h6-size",
+];
+pub const HEADING_WEIGHTS: [&str; 6] = [
+    "--h1-weight",
+    "--h2-weight",
+    "--h3-weight",
+    "--h4-weight",
+    "--h5-weight",
+    "--h6-weight",
+];
+pub const HEADING_STYLES: [&str; 6] = [
+    "--h1-style",
+    "--h2-style",
+    "--h3-style",
+    "--h4-style",
+    "--h5-style",
+    "--h6-style",
+];
+pub const TITLE_SIZE: &str = "--inline-title-size";
+pub const TITLE_WEIGHT: &str = "--inline-title-weight";
+pub const TITLE_STYLE: &str = "--inline-title-style";
+pub const TITLE_HEIGHT: &str = "--inline-title-line-height";
+pub const TITLE_MARGIN: &str = "--inline-title-margin-bottom";
+pub const TITLE_KEYS: [&str; 5] = [
+    TITLE_SIZE,
+    TITLE_WEIGHT,
+    TITLE_STYLE,
+    TITLE_HEIGHT,
+    TITLE_MARGIN,
+];
+pub const TASK_KEYS: [&str; 75] = [
+    STACK_SHADOW,
+    STACK_PANE,
+    STACK_WIDTH,
+    STACK_SIZE,
+    STACK_WEIGHT,
+    STACK_CASE,
+    STACK_ALIGN,
+    STACK_WRITING,
+    TITLE_SIZE,
+    TITLE_WEIGHT,
+    TITLE_STYLE,
+    TITLE_HEIGHT,
+    TITLE_MARGIN,
+    HEADING_SIZES[0],
+    HEADING_SIZES[1],
+    HEADING_SIZES[2],
+    HEADING_SIZES[3],
+    HEADING_SIZES[4],
+    HEADING_SIZES[5],
+    HEADING_WEIGHTS[0],
+    HEADING_WEIGHTS[1],
+    HEADING_WEIGHTS[2],
+    HEADING_WEIGHTS[3],
+    HEADING_WEIGHTS[4],
+    HEADING_WEIGHTS[5],
+    HEADING_STYLES[0],
+    HEADING_STYLES[1],
+    HEADING_STYLES[2],
+    HEADING_STYLES[3],
+    HEADING_STYLES[4],
+    HEADING_STYLES[5],
+    LINE_HEIGHT,
+    TAB_CURVE,
+    TAB_WIDTH,
+    TAB_MAX_WIDTH,
+    TAB_FONT_SIZE,
+    TAB_RADIUS,
+    TAB_RADIUS_ACTIVE,
+    TAB_OUTLINE_WIDTH,
+    TAB_FONT_WEIGHT,
+    GRAPH_WIDTH,
+    SEARCH_ICON,
+    SEARCH_CLEAR,
+    SIDEBAR_TEXT,
+    RIBBON_WIDTH,
+    RIBBON_PADDING,
+    PROFILE_SIZE,
+    PROFILE_WEIGHT,
+    PROFILE_DISPLAY,
+    ACTIONS_DISPLAY,
     HEADING,
     HEADING_HOVER,
     ITEM_PADDING,
@@ -151,33 +444,52 @@ impl Length {
         Some(length)
     }
 
-    fn next(key: &str, p: &mut Parser<'_>) -> Option<Self> {
-        let (amount, unit) = match p.next().ok()? {
-            Token::Dimension { value, unit, .. } => (
-                *value,
-                match unit.to_ascii_lowercase().as_str() {
-                    "px" => Unit::Px,
-                    "em" => Unit::Em,
-                    "rem" => Unit::Rem,
-                    _ => return None,
-                },
-            ),
-            Token::Number { value, .. } if *value == 0. => (0., Unit::Px),
-            Token::Percentage { unit_value, .. }
-                if matches!(key, RADIUS | BULLET_RADIUS | BULLET_TRANSFORM) =>
-            {
-                (*unit_value * 100., Unit::Percent)
-            }
-            _ => return None,
-        };
+    pub(super) fn next(key: &str, p: &mut Parser<'_>) -> Option<Self> {
+        let (amount, unit) = calculation::length(p)?;
+        if unit == Unit::Percent
+            && !matches!(
+                key,
+                STACK_SIZE
+                    | STACK_PANE
+                    | TAB_CURVE
+                    | TAB_RADIUS
+                    | TAB_RADIUS_ACTIVE
+                    | TAB_FONT_SIZE
+                    | RADIUS
+                    | BULLET_RADIUS
+                    | BULLET_TRANSFORM
+                    | LINE_HEIGHT
+                    | TITLE_SIZE
+            )
+            && !HEADING_SIZES.contains(&key)
+        {
+            return None;
+        }
         if !amount.is_finite()
             || amount.abs() > 10000.
-            || (!matches!(key, MARGIN | BULLET_TRANSFORM) && amount < 0.)
+            || (!matches!(key, MARGIN | BULLET_TRANSFORM | STACK_SHADOW) && amount < 0.)
         {
             return None;
         }
         let thousandths = (amount * 1000.).round() as i32;
-        if matches!(key, SIZE | NAV_SIZE) && thousandths == 0 {
+        if matches!(
+            key,
+            STACK_SIZE
+                | STACK_WIDTH
+                | STACK_PANE
+                | TAB_WIDTH
+                | TAB_MAX_WIDTH
+                | TAB_FONT_SIZE
+                | SIZE
+                | NAV_SIZE
+                | PROFILE_SIZE
+                | RIBBON_WIDTH
+                | GRAPH_WIDTH
+                | SEARCH_ICON
+                | SEARCH_CLEAR
+                | LINE_HEIGHT
+        ) && thousandths == 0
+        {
             return None;
         }
         Some(Self { thousandths, unit })
@@ -244,23 +556,159 @@ fn padding_css([top, right, bottom, left]: [Length; 4]) -> String {
 // Fixed point so settings, exports and preview hashes use the same precision.
 fn weight(text: &str) -> Option<u32> {
     let mut p = Parser::new(text);
-    let value = match p.next().ok()? {
+    let value: f32 = match p.next().ok()? {
         Token::Ident(name) if name.eq_ignore_ascii_case("normal") => 400.,
         Token::Ident(name) if name.eq_ignore_ascii_case("bold") => 700.,
-        Token::Number { value, .. } if (1.0..=1000.0).contains(value) => *value,
+        Token::Number { .. } | Token::Function(_) => {
+            let value = calculation::number(text).filter(|v| (1.0..=1000.0).contains(v))?;
+            return Some((value * 1000.).round() as u32);
+        }
         _ => return None,
     };
     p.expect_exhausted().ok()?;
     Some((value * 1000.).round() as u32)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum UiDisplay {
+    None,
+    Flex,
+    InlineFlex,
+    Inline,
+    InlineBlock,
+    Block,
+}
+
+impl UiDisplay {
+    fn css(self) -> String {
+        match self {
+            Self::None => "none",
+            Self::Flex => "flex",
+            Self::InlineFlex => "inline-flex",
+            Self::Inline => "inline",
+            Self::InlineBlock => "inline-block",
+            Self::Block => "block",
+        }
+        .into()
+    }
+}
+
 fn weight_css(value: u32) -> String {
     (f64::from(value) / 1000.).to_string()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum LineHeight {
+    Ratio(u32),
+    Size(Length),
+}
+
+impl LineHeight {
+    fn parse(text: &str) -> Option<Self> {
+        if let Some(ratio) = calculation::number(text) {
+            if !ratio.is_finite() || !(0.001..=10000.).contains(&ratio) {
+                return None;
+            }
+            return Some(Self::Ratio((ratio * 1000.).round() as u32));
+        }
+        Length::parse(LINE_HEIGHT, text).map(Self::Size)
+    }
+
+    fn css(self) -> String {
+        match self {
+            Self::Ratio(n) => (f64::from(n) / 1000.).to_string(),
+            Self::Size(length) => length.css(),
+        }
+    }
+
+    fn resolve(self, em: f32) -> f32 {
+        let em = em.max(1.);
+        let ratio = match self {
+            Self::Ratio(n) => n as f32 / 1000.,
+            Self::Size(length) => length.pixels(em, 16., em) / em,
+        };
+        let bounds = crate::Appearance::LINE_HEIGHT;
+        ratio.clamp(
+            f32::from(*bounds.start()) / 100.,
+            f32::from(*bounds.end()) / 100.,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TaskStyle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title_size: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title_weight: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title_italic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title_height: Option<LineHeight>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title_margin: Option<Length>,
+    #[serde(skip_serializing_if = "no_headings")]
+    heading_sizes: [Option<Length>; 6],
+    #[serde(skip_serializing_if = "no_headings")]
+    heading_weights: [Option<u32>; 6],
+    #[serde(skip_serializing_if = "no_headings")]
+    heading_italics: [Option<bool>; 6],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line_height: Option<LineHeight>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack_shadow: Option<Shadows>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack_pane: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack_width: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack_size: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack_weight: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack_case: Option<StackCase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack_align: Option<StackAlign>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack_writing: Option<StackWriting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tab_width: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tab_max_width: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tab_font_size: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tab_curve: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tab_radius: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tab_radius_active: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tab_outline_width: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tab_font_weight: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    graph_width: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_icon: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    search_clear: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sidebar_text: Option<UiDisplay>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ribbon_width: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ribbon_padding: Option<[Length; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_display: Option<UiDisplay>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actions_display: Option<UiDisplay>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_size: Option<Length>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile_weight: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     item_padding: Option<[Length; 4]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -309,7 +757,60 @@ pub struct TaskStyle {
     bullet_transform: Option<Transform>,
 }
 
+fn no_headings<T>(values: &[Option<T>; 6]) -> bool {
+    values.iter().all(Option::is_none)
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineTitle {
+    pub font_size_px: f32,
+    pub font_weight: f32,
+    pub italic: bool,
+    pub line_height: Option<f32>,
+    pub margin_bottom_px: Option<f32>,
+}
+
+fn italic(value: &str) -> Result<bool, &'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "italic" => Ok(true),
+        "normal" => Ok(false),
+        _ => Err("unsupportedFontStyle"),
+    }
+}
+
 impl TaskStyle {
+    pub fn inline_title(&self, font: u8) -> InlineTitle {
+        let em = f32::from(font);
+        let size = self.title_size.map_or_else(
+            || (em * 1.65).clamp(20., 40.),
+            |v| v.pixels(em, 16., em).clamp(8., 96.),
+        );
+        InlineTitle {
+            font_size_px: size,
+            font_weight: (self.title_weight.unwrap_or(600000) as f32 / 1000.).clamp(1., 1000.),
+            italic: self.title_italic.unwrap_or(false),
+            line_height: self.title_height.map(|v| v.resolve(size)),
+            margin_bottom_px: self
+                .title_margin
+                .map(|v| v.pixels(size, 16., 0.).clamp(0., 128.)),
+        }
+    }
+
+    pub fn heading_size(&self, level: usize, em: f32) -> Option<f32> {
+        let size = (*self.heading_sizes.get(level.checked_sub(1)?)?)?;
+        Some(size.pixels(em, 16., em).clamp(8., 96.))
+    }
+
+    pub fn heading_weight(&self, level: usize) -> Option<f32> {
+        let value = (*self.heading_weights.get(level.checked_sub(1)?)?)?;
+        Some((value as f32 / 1000.).clamp(1., 1000.))
+    }
+
+    pub fn heading_italic(&self, level: usize) -> Option<bool> {
+        *self.heading_italics.get(level.checked_sub(1)?)?
+    }
+
     pub fn navigation_padding(self, folder: bool, em: f32) -> Option<[f32; 4]> {
         let padding = if folder {
             self.parent_padding.or(self.item_padding)
@@ -317,6 +818,107 @@ impl TaskStyle {
             self.item_padding
         };
         padding.map(|sides| sides.map(|side| side.pixels(em, 16., 0.).clamp(0., 64.)))
+    }
+
+    pub fn ribbon_dimensions(self) -> (f32, [f32; 4]) {
+        // Reserve one pixel for the divider and a full 32px button hit target.
+        let width = self
+            .ribbon_width
+            .map_or(43., |v| v.pixels(18., 16., 0.).clamp(33., 160.));
+        let mut sides = self.ribbon_padding.map_or([8., 0., 8., 0.], |sides| {
+            sides.map(|v| v.pixels(18., 16., 0.).clamp(0., 64.))
+        });
+        let horizontal = sides[1] + sides[3];
+        if horizontal > width - 33. {
+            let ratio = (width - 33.) / horizontal;
+            sides[1] *= ratio;
+            sides[3] *= ratio;
+        }
+        (width, sides)
+    }
+
+    pub fn line_height(self, font: u8) -> Option<f32> {
+        self.line_height
+            .map(|height| height.resolve(f32::from(font)))
+    }
+
+    pub fn stack_metrics(self) -> StackMetrics {
+        let font = self
+            .stack_size
+            .map_or(14., |v| v.pixels(14., 16., 14.).round().clamp(9., 24.));
+        let width = self.stack_width.map_or(32., |v| v.pixels(font, 16., 0.));
+        StackMetrics {
+            shadow: self.stack_shadow.unwrap_or_default(),
+            pane_width: self.stack_pane.unwrap_or(Length {
+                thousandths: 220_000,
+                unit: Unit::Px,
+            }),
+            header_width: width.round().clamp((font + 8.).max(28.), 96.) as u32,
+            font_size: font as u32,
+            font_weight: (self.stack_weight.unwrap_or(400_000) as f32 / 1000.).round() as u32,
+            text_transform: self.stack_case.unwrap_or_default().css(),
+            text_align: self.stack_align.unwrap_or_default().css(),
+            writing_mode: self.stack_writing.unwrap_or_default().css(),
+        }
+    }
+
+    pub fn tab_metrics(self) -> TabMetrics {
+        let font_size = self
+            .tab_font_size
+            .map(|v| v.pixels(14., 16., 14.).clamp(9., 22.));
+        let em = font_size.unwrap_or(14.);
+        let width = self
+            .tab_width
+            .map(|v| v.pixels(em, 16., 0.).clamp(88., 640.));
+        let max_width = self.tab_max_width.map_or_else(
+            || width.unwrap_or(208.),
+            |v| v.pixels(em, 16., 0.).clamp(88., 640.),
+        );
+        let width = width.unwrap_or(208.).min(max_width);
+        let radius = |v: Length| v.pixels(em, 16., 36.).clamp(0., 18.);
+        TabMetrics {
+            min_width: width.min(112.),
+            width,
+            max_width,
+            font_size,
+            font_weight: self.tab_font_weight.map(|v| v as f32 / 1000.),
+            curve: self.tab_curve.map_or(6., radius),
+            radius: self.tab_radius.map(radius),
+            active_radius: self.tab_radius_active.or(self.tab_radius).map(radius),
+            outline_width: self
+                .tab_outline_width
+                .map_or(0., |v| v.pixels(em, 16., 0.).clamp(0., 4.)),
+        }
+    }
+
+    pub fn graph_width(self) -> f32 {
+        self.graph_width
+            .map_or(260., |v| v.pixels(14., 16., 0.).clamp(200., 640.))
+    }
+
+    pub fn search_sizes(self) -> [f32; 2] {
+        [self.search_icon, self.search_clear]
+            .map(|size| size.map_or(16., |v| v.pixels(14., 16., 0.).clamp(8., 24.)))
+    }
+
+    pub fn sidebar_labels(self) -> bool {
+        !matches!(self.sidebar_text, None | Some(UiDisplay::None))
+    }
+
+    pub fn profile_visibility(self) -> (bool, bool) {
+        let visible = self.profile_display != Some(UiDisplay::None);
+        (
+            visible,
+            visible && self.actions_display != Some(UiDisplay::None),
+        )
+    }
+
+    pub fn profile_font(self) -> (f32, f32) {
+        let size = self
+            .profile_size
+            .map_or(14., |v| v.pixels(14., 16., 0.).clamp(8., 28.));
+        let weight = self.profile_weight.unwrap_or(500_000) as f32 / 1000.;
+        (size, weight.clamp(1., 1000.))
     }
 
     pub fn heading_weights(self) -> [f32; 2] {
@@ -351,6 +953,38 @@ impl TaskStyle {
 
     pub fn count(&self) -> usize {
         [
+            self.title_size.is_some(),
+            self.title_weight.is_some(),
+            self.title_italic.is_some(),
+            self.title_height.is_some(),
+            self.title_margin.is_some(),
+            self.line_height.is_some(),
+            self.stack_shadow.is_some(),
+            self.stack_pane.is_some(),
+            self.stack_width.is_some(),
+            self.stack_size.is_some(),
+            self.stack_weight.is_some(),
+            self.stack_case.is_some(),
+            self.stack_align.is_some(),
+            self.stack_writing.is_some(),
+            self.tab_width.is_some(),
+            self.tab_max_width.is_some(),
+            self.tab_font_size.is_some(),
+            self.tab_curve.is_some(),
+            self.tab_radius.is_some(),
+            self.tab_radius_active.is_some(),
+            self.tab_outline_width.is_some(),
+            self.tab_font_weight.is_some(),
+            self.graph_width.is_some(),
+            self.search_icon.is_some(),
+            self.search_clear.is_some(),
+            self.sidebar_text.is_some(),
+            self.ribbon_width.is_some(),
+            self.ribbon_padding.is_some(),
+            self.profile_display.is_some(),
+            self.actions_display.is_some(),
+            self.profile_size.is_some(),
+            self.profile_weight.is_some(),
             self.item_padding.is_some(),
             self.parent_padding.is_some(),
             self.heading_weight.is_some(),
@@ -380,9 +1014,22 @@ impl TaskStyle {
         .into_iter()
         .filter(|b| *b)
         .count()
+            + self.heading_sizes.iter().flatten().count()
+            + self.heading_weights.iter().flatten().count()
+            + self.heading_italics.iter().flatten().count()
     }
 
     pub fn merge(&mut self, other: Self) {
+        self.title_size = other.title_size.or(self.title_size);
+        self.title_weight = other.title_weight.or(self.title_weight);
+        self.title_italic = other.title_italic.or(self.title_italic);
+        self.title_height = other.title_height.or(self.title_height);
+        self.title_margin = other.title_margin.or(self.title_margin);
+        for i in 0..6 {
+            self.heading_sizes[i] = other.heading_sizes[i].or(self.heading_sizes[i]);
+            self.heading_weights[i] = other.heading_weights[i].or(self.heading_weights[i]);
+            self.heading_italics[i] = other.heading_italics[i].or(self.heading_italics[i]);
+        }
         self.item_padding = other.item_padding.or(self.item_padding);
         self.parent_padding = other.parent_padding.or(self.parent_padding);
         self.heading_weight = other.heading_weight.or(self.heading_weight);
@@ -390,6 +1037,33 @@ impl TaskStyle {
         self.item_weight = other.item_weight.or(self.item_weight);
         self.active_weight = other.active_weight.or(self.active_weight);
         self.hover_weight = other.hover_weight.or(self.hover_weight);
+        self.line_height = other.line_height.or(self.line_height);
+        self.stack_shadow = other.stack_shadow.or(self.stack_shadow);
+        self.stack_pane = other.stack_pane.or(self.stack_pane);
+        self.stack_width = other.stack_width.or(self.stack_width);
+        self.stack_size = other.stack_size.or(self.stack_size);
+        self.stack_weight = other.stack_weight.or(self.stack_weight);
+        self.stack_case = other.stack_case.or(self.stack_case);
+        self.stack_align = other.stack_align.or(self.stack_align);
+        self.stack_writing = other.stack_writing.or(self.stack_writing);
+        self.tab_width = other.tab_width.or(self.tab_width);
+        self.tab_max_width = other.tab_max_width.or(self.tab_max_width);
+        self.tab_font_size = other.tab_font_size.or(self.tab_font_size);
+        self.tab_curve = other.tab_curve.or(self.tab_curve);
+        self.tab_radius = other.tab_radius.or(self.tab_radius);
+        self.tab_radius_active = other.tab_radius_active.or(self.tab_radius_active);
+        self.tab_outline_width = other.tab_outline_width.or(self.tab_outline_width);
+        self.tab_font_weight = other.tab_font_weight.or(self.tab_font_weight);
+        self.graph_width = other.graph_width.or(self.graph_width);
+        self.search_icon = other.search_icon.or(self.search_icon);
+        self.search_clear = other.search_clear.or(self.search_clear);
+        self.sidebar_text = other.sidebar_text.or(self.sidebar_text);
+        self.ribbon_width = other.ribbon_width.or(self.ribbon_width);
+        self.ribbon_padding = other.ribbon_padding.or(self.ribbon_padding);
+        self.profile_display = other.profile_display.or(self.profile_display);
+        self.actions_display = other.actions_display.or(self.actions_display);
+        self.profile_size = other.profile_size.or(self.profile_size);
+        self.profile_weight = other.profile_weight.or(self.profile_weight);
         self.nav_size = other.nav_size.or(self.nav_size);
         self.nav_guide = other.nav_guide.or(self.nav_guide);
         self.nav_padding = other.nav_padding.or(self.nav_padding);
@@ -411,6 +1085,16 @@ impl TaskStyle {
     }
 
     pub fn css(self, key: &str) -> Option<String> {
+        if let Some(i) = HEADING_SIZES.iter().position(|k| *k == key) {
+            return self.heading_sizes[i].map(Length::css);
+        }
+        if let Some(i) = HEADING_WEIGHTS.iter().position(|k| *k == key) {
+            return self.heading_weights[i].map(weight_css);
+        }
+        if let Some(i) = HEADING_STYLES.iter().position(|k| *k == key) {
+            return self.heading_italics[i]
+                .map(|italic| if italic { "italic" } else { "normal" }.into());
+        }
         match key {
             BULLET_BORDER => self.bullet_border.map(Border::css),
             BULLET_TRANSFORM => self.bullet_transform.map(Transform::css),
@@ -424,6 +1108,40 @@ impl TaskStyle {
             ITEM_WEIGHT => self.item_weight.map(weight_css),
             ACTIVE_WEIGHT => self.active_weight.map(weight_css),
             HOVER_WEIGHT => self.hover_weight.map(weight_css),
+            TITLE_SIZE => self.title_size.map(Length::css),
+            TITLE_WEIGHT => self.title_weight.map(weight_css),
+            TITLE_STYLE => self
+                .title_italic
+                .map(|v| if v { "italic" } else { "normal" }.into()),
+            TITLE_HEIGHT => self.title_height.map(LineHeight::css),
+            TITLE_MARGIN => self.title_margin.map(Length::css),
+            LINE_HEIGHT => self.line_height.map(LineHeight::css),
+            STACK_SHADOW => self.stack_shadow.map(Shadows::css),
+            STACK_PANE => self.stack_pane.map(Length::css),
+            STACK_WIDTH => self.stack_width.map(Length::css),
+            STACK_SIZE => self.stack_size.map(Length::css),
+            STACK_WEIGHT => self.stack_weight.map(weight_css),
+            STACK_CASE => self.stack_case.map(|v| v.css().to_owned()),
+            STACK_ALIGN => self.stack_align.map(|v| v.css().to_owned()),
+            STACK_WRITING => self.stack_writing.map(|v| v.css().to_owned()),
+            TAB_WIDTH => self.tab_width.map(Length::css),
+            TAB_MAX_WIDTH => self.tab_max_width.map(Length::css),
+            TAB_FONT_SIZE => self.tab_font_size.map(Length::css),
+            TAB_CURVE => self.tab_curve.map(Length::css),
+            TAB_RADIUS => self.tab_radius.map(Length::css),
+            TAB_RADIUS_ACTIVE => self.tab_radius_active.map(Length::css),
+            TAB_OUTLINE_WIDTH => self.tab_outline_width.map(Length::css),
+            TAB_FONT_WEIGHT => self.tab_font_weight.map(weight_css),
+            GRAPH_WIDTH => self.graph_width.map(Length::css),
+            SEARCH_ICON => self.search_icon.map(Length::css),
+            SEARCH_CLEAR => self.search_clear.map(Length::css),
+            SIDEBAR_TEXT => self.sidebar_text.map(UiDisplay::css),
+            RIBBON_WIDTH => self.ribbon_width.map(Length::css),
+            RIBBON_PADDING => self.ribbon_padding.map(padding_css),
+            PROFILE_DISPLAY => self.profile_display.map(UiDisplay::css),
+            ACTIONS_DISPLAY => self.actions_display.map(UiDisplay::css),
+            PROFILE_SIZE => self.profile_size.map(Length::css),
+            PROFILE_WEIGHT => self.profile_weight.map(weight_css),
             NAV_SIZE => self.nav_size.map(Length::css),
             NAV_GUIDE => self.nav_guide.map(Length::css),
             NAV_PADDING => self.nav_padding.map(Length::css),
@@ -443,20 +1161,103 @@ impl TaskStyle {
         }
     }
 
-    pub(super) fn set(&mut self, key: &str, value: &str) -> Result<(), &'static str> {
-        if matches!(key, ITEM_PADDING | PARENT_PADDING) {
+    pub(super) fn set(&mut self, key: &str, value: &str, dark: bool) -> Result<(), &'static str> {
+        if let Some(i) = HEADING_SIZES.iter().position(|k| *k == key) {
+            let size = Length::parse(key, value.trim())
+                .filter(|v| v.thousandths > 0)
+                .ok_or("unsupportedLength")?;
+            self.heading_sizes[i] = Some(size);
+        } else if let Some(i) = HEADING_WEIGHTS.iter().position(|k| *k == key) {
+            self.heading_weights[i] = Some(weight(value).ok_or("unsupportedWeight")?);
+        } else if let Some(i) = HEADING_STYLES.iter().position(|k| *k == key) {
+            self.heading_italics[i] = Some(italic(value)?);
+        } else if key == TITLE_SIZE {
+            self.title_size = Some(
+                Length::parse(key, value.trim())
+                    .filter(|v| v.thousandths > 0)
+                    .ok_or("unsupportedLength")?,
+            );
+        } else if key == STACK_SHADOW {
+            self.stack_shadow = Some(Shadows::parse(value, dark).ok_or("unsupportedStackShadow")?);
+        } else if key == STACK_WRITING {
+            self.stack_writing = Some(match value.trim().to_ascii_lowercase().as_str() {
+                "vertical-rl" => StackWriting::VerticalRl,
+                "vertical-lr" => StackWriting::VerticalLr,
+                "sideways-rl" => StackWriting::SidewaysRl,
+                "sideways-lr" => StackWriting::SidewaysLr,
+                "horizontal-tb" => StackWriting::HorizontalTb,
+                _ => return Err("unsupportedStackWritingMode"),
+            });
+        } else if key == STACK_ALIGN {
+            self.stack_align = Some(match value.trim().to_ascii_lowercase().as_str() {
+                "start" => StackAlign::Start,
+                "left" => StackAlign::Left,
+                "center" => StackAlign::Center,
+                "end" => StackAlign::End,
+                "right" => StackAlign::Right,
+                _ => return Err("unsupportedStackAlign"),
+            });
+        } else if key == STACK_CASE {
+            self.stack_case = Some(match value.trim().to_ascii_lowercase().as_str() {
+                "none" => StackCase::None,
+                "uppercase" => StackCase::Uppercase,
+                "lowercase" => StackCase::Lowercase,
+                _ => return Err("unsupportedTextTransform"),
+            });
+        } else if key == TITLE_WEIGHT {
+            self.title_weight = Some(weight(value).ok_or("unsupportedWeight")?);
+        } else if key == TITLE_STYLE {
+            self.title_italic = Some(italic(value)?);
+        } else if key == TITLE_HEIGHT {
+            self.title_height =
+                Some(LineHeight::parse(value.trim()).ok_or("unsupportedLineHeight")?);
+        } else if key == TITLE_MARGIN {
+            self.title_margin = Some(Length::parse(key, value.trim()).ok_or("unsupportedLength")?);
+        } else if key == LINE_HEIGHT {
+            self.line_height =
+                Some(LineHeight::parse(value.trim()).ok_or("unsupportedLineHeight")?);
+        } else if matches!(key, ITEM_PADDING | PARENT_PADDING | RIBBON_PADDING) {
             let parsed = item_padding(key, value).ok_or("unsupportedPadding")?;
-            if key == ITEM_PADDING {
+            if key == RIBBON_PADDING {
+                self.ribbon_padding = Some(parsed);
+            } else if key == ITEM_PADDING {
                 self.item_padding = Some(parsed);
             } else {
                 self.parent_padding = Some(parsed);
             }
+        } else if matches!(key, PROFILE_DISPLAY | ACTIONS_DISPLAY | SIDEBAR_TEXT) {
+            let display = match value.trim().to_ascii_lowercase().as_str() {
+                "none" => UiDisplay::None,
+                "flex" => UiDisplay::Flex,
+                "inline-flex" => UiDisplay::InlineFlex,
+                "inline" => UiDisplay::Inline,
+                "inline-block" => UiDisplay::InlineBlock,
+                "block" => UiDisplay::Block,
+                _ => return Err("unsupportedDisplay"),
+            };
+            if key == SIDEBAR_TEXT {
+                self.sidebar_text = Some(display);
+            } else if key == PROFILE_DISPLAY {
+                self.profile_display = Some(display);
+            } else {
+                self.actions_display = Some(display);
+            }
         } else if matches!(
             key,
-            ITEM_WEIGHT | ACTIVE_WEIGHT | HOVER_WEIGHT | HEADING | HEADING_HOVER
+            STACK_WEIGHT
+                | TAB_FONT_WEIGHT
+                | PROFILE_WEIGHT
+                | ITEM_WEIGHT
+                | ACTIVE_WEIGHT
+                | HOVER_WEIGHT
+                | HEADING
+                | HEADING_HOVER
         ) {
             let parsed = weight(value).ok_or("unsupportedWeight")?;
             match key {
+                STACK_WEIGHT => self.stack_weight = Some(parsed),
+                TAB_FONT_WEIGHT => self.tab_font_weight = Some(parsed),
+                PROFILE_WEIGHT => self.profile_weight = Some(parsed),
                 HEADING => self.heading_weight = Some(parsed),
                 HEADING_HOVER => self.heading_hover = Some(parsed),
                 ACTIVE_WEIGHT => self.active_weight = Some(parsed),
@@ -464,7 +1265,7 @@ impl TaskStyle {
                 _ => self.item_weight = Some(parsed),
             }
         } else if key == BULLET_BORDER {
-            self.bullet_border = Some(Border::parse(value).ok_or("unsupportedBulletBorder")?);
+            self.bullet_border = Some(Border::parse(value, dark).ok_or("unsupportedBulletBorder")?);
         } else if key == BULLET_TRANSFORM {
             self.bullet_transform =
                 Some(Transform::parse(value).ok_or("unsupportedBulletTransform")?);
@@ -491,6 +1292,21 @@ impl TaskStyle {
                 BULLET_SIZE => self.bullet_size = Some(length),
                 BULLET_RADIUS => self.bullet_radius = Some(length),
                 BULLET_PAD => self.bullet_pad = Some(length),
+                STACK_PANE => self.stack_pane = Some(length),
+                STACK_WIDTH => self.stack_width = Some(length),
+                STACK_SIZE => self.stack_size = Some(length),
+                TAB_WIDTH => self.tab_width = Some(length),
+                TAB_MAX_WIDTH => self.tab_max_width = Some(length),
+                TAB_FONT_SIZE => self.tab_font_size = Some(length),
+                TAB_CURVE => self.tab_curve = Some(length),
+                TAB_RADIUS => self.tab_radius = Some(length),
+                TAB_RADIUS_ACTIVE => self.tab_radius_active = Some(length),
+                TAB_OUTLINE_WIDTH => self.tab_outline_width = Some(length),
+                GRAPH_WIDTH => self.graph_width = Some(length),
+                SEARCH_ICON => self.search_icon = Some(length),
+                SEARCH_CLEAR => self.search_clear = Some(length),
+                RIBBON_WIDTH => self.ribbon_width = Some(length),
+                PROFILE_SIZE => self.profile_size = Some(length),
                 NAV_SIZE => self.nav_size = Some(length),
                 NAV_GUIDE => self.nav_guide = Some(length),
                 NAV_PADDING => self.nav_padding = Some(length),

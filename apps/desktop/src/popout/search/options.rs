@@ -4,6 +4,14 @@ impl Popout {
     pub(super) fn option(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         let s = &mut self.search;
         let old = s.menu.take();
+        if matches!(
+            action,
+            Action::Copy(_) | Action::CopyQuery | Action::CopyUri(_)
+        ) {
+            let _ = self
+                .desk
+                .update(cx, |d, _| d.search_panel.match_copy = None);
+        }
         s.message = None;
         cx.notify();
         match action {
@@ -47,7 +55,9 @@ impl Popout {
                     && !s.input.read(cx).is_composing()
                     && s.input.read(cx).value().trim() == s.last_query;
                 if let Ok((lang, output)) = self.desk.read_with(cx, |d, _| {
-                    let output = s.results.as_ref()
+                    let output = s
+                        .results
+                        .as_ref()
                         .filter(|_| ready && s.scope.as_ref().is_some_and(|scope| scope.current(d)))
                         .and_then(|r| r.copy_in(&d.v, format));
                     (d.appearance.language, output)
@@ -90,7 +100,7 @@ impl Popout {
                     s.message = Some("Не удалось изменить историю поиска".into());
                 }
             }
-            Action::Bookmark => self.bookmark_query(cx),
+            Action::Bookmark => self.bookmark_query(w, cx),
             Action::Recent(_) => {}
         }
     }
@@ -107,7 +117,10 @@ impl Popout {
             &term,
             panel.case,
             panel.menu,
-            complete,
+            panel
+                .results
+                .as_ref()
+                .filter(|_| complete && panel.scope.as_ref().is_some_and(|scope| scope.current(d))),
             &panel.menu_cursor,
             |button, tool| {
                 button.on_click(cx.listener(move |p, _, w, cx| {
@@ -126,14 +139,6 @@ impl Popout {
                             p.search.case = !p.search.case;
                             p.start_search(0, true, cx);
                             p.search.input.update(cx, |q, cx| q.focus(w, cx));
-                        }
-                        Tool::Clear => {
-                            p.search.menu = None;
-                            p.search.input.update(cx, |q, cx| {
-                                q.set_value("", w, cx);
-                                q.focus(w, cx);
-                            });
-                            p.start_search(0, true, cx);
                         }
                         Tool::Refresh => {
                             p.search.menu = None;

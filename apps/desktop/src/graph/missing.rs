@@ -42,7 +42,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         let Some(g) = &self.graph else { return };
-        if g.loading || g.error.is_some() || g.frame < g.layout.frames.len() || g.busy(cx) {
+        if g.loading || g.error.is_some() || g.playing() || g.busy(cx) {
             return;
         }
         let Some(index) = &g.index else { return };

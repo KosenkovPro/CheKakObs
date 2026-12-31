@@ -75,27 +75,70 @@ impl HtmlPaste {
         if self.table_tsv.is_none() {
             return crate::paste_note_text(src, selections, &self.markdown, false);
         }
-        if (self.markdown.len() + 4).saturating_mul(selections.len()) > 16 * 1024 * 1024 {
-            return Err("Суммарный размер вставки превышает 16 МиБ".into());
-        }
-        let mut edits = Vec::with_capacity(selections.len());
-        for (i, (r, _)) in selections.iter().enumerate() {
+        let mut budget = 16usize * 1024 * 1024;
+        let mut edits = Vec::new();
+        // Keep the original boundaries and use the current line's terminator
+        // inside the new table. At EOF inherit the last complete line break.
+        let last_break = src.rfind('\n');
+        let mut line_end = src.find('\n');
+        let mut positions = selections.iter().enumerate().collect::<Vec<_>>();
+        positions.sort_by_key(|(_, (r, _))| r.start);
+        let mut crlf_table = None;
+        for (i, (r, _)) in positions {
             src.get(r.clone()).ok_or("Недопустимое выделение")?;
+            if [r.start, r.end]
+                .into_iter()
+                .any(|at| src[..at].ends_with('\r') && src[at..].starts_with('\n'))
+            {
+                return Err("Проверьте границы выделения для вставки таблицы".into());
+            }
+            if line_end.is_some_and(|at| at < r.start) {
+                line_end = src[r.start..].find('\n').map(|at| at + r.start);
+            }
+            let crlf = line_end
+                .or(last_break)
+                .is_some_and(|at| src[..at].ends_with('\r'));
+            let eol = if crlf { "\r\n" } else { "\n" };
+            let table = if crlf {
+                crlf_table
+                    .get_or_insert_with(|| {
+                        self.markdown.replace("\r\n", "\n").replace('\n', "\r\n")
+                    })
+                    .as_str()
+            } else {
+                &self.markdown
+            };
             let before = &src[..r.start];
             let after = &src[r.end..];
             let mut value = String::new();
-            if !before.is_empty() && !before.ends_with("\n\n") {
-                value.push_str(if before.ends_with('\n') { "\n" } else { "\n\n" });
-            }
-            value.push_str(&self.markdown);
-            let caret = value.len();
-            if !after.is_empty() && !after.starts_with("\n\n") {
-                value.push_str(if after.starts_with('\n') {
-                    "\n"
+            if !before.is_empty() {
+                if let Some(prefix) = before.strip_suffix('\n') {
+                    if !prefix.trim_end_matches('\r').ends_with('\n') {
+                        value.push_str(eol);
+                    }
                 } else {
-                    "\n\n"
-                });
+                    value.push_str(eol);
+                    value.push_str(eol);
+                }
             }
+            value.push_str(table);
+            let caret = value.len();
+            if !after.is_empty() {
+                if let Some(suffix) = after
+                    .strip_prefix("\r\n")
+                    .or_else(|| after.strip_prefix('\n'))
+                {
+                    if !suffix.starts_with("\r\n") && !suffix.starts_with('\n') {
+                        value.push_str(eol);
+                    }
+                } else {
+                    value.push_str(eol);
+                    value.push_str(eol);
+                }
+            }
+            budget = budget
+                .checked_sub(value.len())
+                .ok_or("Суммарный размер вставки превышает 16 МиБ")?;
             edits.push((r.clone(), value, caret..caret, i));
         }
         let edit = crate::formatting::combine(src, selections, edits)?;
@@ -488,4 +531,23 @@ pub fn html_to_markdown(html: &str) -> Result<HtmlPaste> {
         formatted: sink.formatted,
         table_tsv,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_html_table_uses_local_line_breaks_and_keeps_caret() {
+    let table = html_to_markdown("<table><tr><th>A</th></tr><tr><td>Б</td></tr></table>").unwrap();
+    let src = "first\nДо\r\n\r\nместо\r\n\r\nПосле";
+    let at = src.find("место").unwrap();
+    let edit = table
+        .note_edit(src, &[(at..at + "место".len(), false)])
+        .unwrap();
+    let mut out = src.to_owned();
+    out.replace_range(edit.range, &edit.text);
+    let expected = table.markdown.replace('\n', "\r\n");
+    assert_eq!(out, src.replace("место", &expected));
+    let end = at + expected.len();
+    assert_eq!(edit.selections, vec![(end..end, false)]);
+    let inside = src.find("\r\n").unwrap() + 1;
+    assert!(table.note_edit(src, &[(inside..inside, false)]).is_err());
 }

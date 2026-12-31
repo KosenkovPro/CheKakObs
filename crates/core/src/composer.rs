@@ -23,6 +23,8 @@ pub enum Replacement {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ComposeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<(usize, String)>,
     pub from: String,
     pub rev: String,
     pub to: String,
@@ -48,6 +50,49 @@ pub struct Composition {
     #[serde(default)]
     warnings: Vec<String>,
 }
+impl Vault {
+    /// A title is always a single filename component, never a path supplied by Markdown.
+    pub fn composition_destination(&self, title: &str, rule: &str, source: &str) -> Option<String> {
+        let cleaned: String = title
+            .chars()
+            .take(256)
+            .map(|c| {
+                if c.is_control() || r#"/\:*?"<>|[]#^"#.contains(c) {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let name = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut stem = name.trim_matches([' ', '.']);
+        if stem.to_ascii_lowercase().ends_with(".md") {
+            stem = stem[..stem.len() - 3].trim_end_matches([' ', '.']);
+        }
+        let limit = stem.floor_char_boundary(160);
+        let stem = stem[..limit].trim_end_matches([' ', '.']);
+        if stem.is_empty() {
+            return None;
+        }
+        for number in 1..=1000 {
+            let name = if number == 1 {
+                format!("{stem}.md")
+            } else {
+                format!("{stem} {number}.md")
+            };
+            let path = Self::note_destination(&name, rule, Some(source)).ok()?;
+            if self.document_kind_at(&path).is_some() || self.folders.contains(&format!("{path}/"))
+            {
+                continue;
+            }
+            // One disk check after resolving indexed collisions. A later plan
+            // and the actual write independently check for a new occupant.
+            return self.available_note_path(&name, rule, Some(source)).ok();
+        }
+        None
+    }
+}
+
 impl Composition {
     pub fn request(&self) -> &ComposeRequest {
         &self.request
@@ -70,7 +115,11 @@ impl Composition {
         &self.warnings
     }
     pub fn preview(&self) -> &str {
-        self.changes[0].after.as_deref().unwrap_or_default()
+        self.changes
+            .iter()
+            .find(|delta| delta.path == self.request.to)
+            .and_then(|delta| delta.after.as_deref())
+            .unwrap_or_default()
     }
 }
 
@@ -177,7 +226,7 @@ fn destination_text(
     Ok(out)
 }
 
-fn address_for(
+pub(crate) fn address_for(
     v: &Vault,
     parent: &str,
     target: &str,
@@ -314,12 +363,17 @@ impl Rewriter<'_> {
         let visible = references::mask_code(&n.text);
         // The rewrite iterator separates an image from its enclosing
         // destination. Validate the complete object before moving either.
-        if (span.start != 0 || span.end != n.text.len()) && n.text.contains("![")
-            && defined.merge(&n.text, &visible, false).iter().any(|(r, ..)| {
-                r.start < span.end && span.start < r.end
-                    && (r.start < span.start || r.end > span.end)
-                    && !crate::graph::linked_images(&n.text[r.clone()]).is_empty()
-            })
+        if (span.start != 0 || span.end != n.text.len())
+            && n.text.contains("![")
+            && defined
+                .merge(&n.text, &visible, false)
+                .iter()
+                .any(|(r, ..)| {
+                    r.start < span.end
+                        && span.start < r.end
+                        && (r.start < span.start || r.end > span.end)
+                        && !crate::graph::linked_images(&n.text[r.clone()]).is_empty()
+                })
         {
             return Err("Выделите ссылку с изображением целиком".into());
         }
@@ -402,6 +456,85 @@ impl Vault {
         let source = self.read(&req.from)?;
         if source.rev != req.rev {
             return Err("Исходная заметка изменилась".into());
+        }
+        if let Some((row, name)) = &req.heading {
+            if req.from != req.to
+                || req.selection.is_some()
+                || req.mode != PlacementMode::Append
+                || !req.template.is_empty()
+            {
+                return Err("Неверное назначение переименования".into());
+            }
+            let before = references::outline(&source.text);
+            let index = before
+                .binary_search_by_key(row, |h| h.row)
+                .map_err(|_| "Заголовок изменился")?;
+            let at = source
+                .text
+                .split_inclusive('\n')
+                .take(*row)
+                .map(str::len)
+                .sum::<usize>();
+            let mut details = Vec::new();
+            let edit = self.edit_heading(
+                &req.from,
+                &source.text,
+                &[(at..at, false)],
+                name,
+                Some(&mut details),
+            )?;
+            let mut output = source.text.clone();
+            output.replace_range(edit.range, &edit.text);
+            if output == source.text {
+                return Err("Укажите другое название заголовка".into());
+            }
+            let after = references::outline(&output);
+            let mut changes = Vec::new();
+            let mut size =
+                output.len() + source.text.len() + details.iter().map(String::len).sum::<usize>();
+            if size > 32 << 20 {
+                return Err("План переименования превышает 32 МиБ".into());
+            }
+            for path in &self.paths {
+                check()?;
+                if path == &req.from {
+                    continue;
+                }
+                let note = self.read(path).map_err(|e| format!("{path} · {e}"))?;
+                if let Some((text, edits)) = self
+                    .rewrite_heading_references(&note, &req.from, &before, &after, index)
+                    .map_err(|e| format!("{path} · {e}"))?
+                {
+                    size +=
+                        text.len() + note.text.len() + edits.iter().map(String::len).sum::<usize>();
+                    if size > 32 << 20 {
+                        return Err("План переименования превышает 32 МиБ".into());
+                    }
+                    details.extend(edits);
+                    changes.push(Delta {
+                        path: path.clone(),
+                        before: Some(note.encoded(&note.text)?),
+                        after: Some(note.encoded(&text)?),
+                    });
+                }
+            }
+            changes.push(Delta {
+                path: req.from.clone(),
+                before: Some(source.encoded(&source.text)?),
+                after: Some(source.encoded(&output)?),
+            });
+            let warnings = canvas::heading_warnings(self, &req, &before, &after, index, check)?;
+            if size + warnings.iter().map(String::len).sum::<usize>() > 32 << 20 {
+                return Err("План переименования превышает 32 МиБ".into());
+            }
+            return Ok(Composition {
+                format,
+                request: req,
+                stamp,
+                changes,
+                details,
+                warnings,
+            });
         }
         let path = self.destination(&req.to)?;
         if req.from == req.to || req.to.contains(['#', '[', ']', '^', '%', '|']) {
@@ -695,7 +828,7 @@ impl Vault {
         )?;
         let src = self.checked(&plan.request.from)?;
         // Undo recreates a merged source using the destination as its permission model.
-        if plan.request.mode != PlacementMode::New {
+        if plan.request.heading.is_none() && plan.request.mode != PlacementMode::New {
             let from = access::writable(&src)?;
             let to = access::writable(&self.checked(&plan.request.to)?)?;
             access::compatible(&from, &to)?;

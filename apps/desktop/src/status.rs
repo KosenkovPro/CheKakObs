@@ -7,7 +7,54 @@ pub(crate) enum Mode {
     Live,
     Source,
 }
+#[derive(Clone, Copy)]
+pub(crate) struct Incoming {
+    pub(crate) occurrences: usize,
+    pub(crate) files: usize,
+    pub(crate) skipped: usize,
+}
+
+impl Incoming {
+    pub(crate) fn snapshot(self) -> serde_json::Value {
+        serde_json::json!({"occurrences":self.occurrences,"files":self.files,"skipped":self.skipped})
+    }
+
+    pub(crate) fn badge(self) -> String {
+        if self.skipped == 0 {
+            self.occurrences.to_string()
+        } else {
+            format!("≥{}", self.occurrences)
+        }
+    }
+
+    pub(crate) fn tooltip(self, lang: vault::UiLanguage) -> String {
+        let mut text = format!(
+            "{} · {}   {} · {}",
+            lang.text("Обратные ссылки", "Backlinks"),
+            self.occurrences,
+            lang.text("Файлы", "Files"),
+            self.files
+        );
+        if self.skipped > 0 {
+            text.push_str(&format!(
+                "   {} · {}",
+                lang.text("Пропущено", "Skipped"),
+                self.skipped
+            ));
+        }
+        text
+    }
+}
+
 impl Mode {
+    pub(crate) fn icon(self) -> Icon {
+        match self {
+            Self::Reading => Icon::Read,
+            Self::Live => Icon::New,
+            Self::Source => Icon::CodeBlock,
+        }
+    }
+
     pub(crate) fn label(self, lang: vault::UiLanguage) -> &'static str {
         match self {
             Self::Reading => lang.text("Чтение", "Reading view"),
@@ -21,7 +68,7 @@ impl Desk {
     fn status_mode(&self) -> Mode {
         if self.preview() {
             Mode::Reading
-        } else if self.workspace.live {
+        } else if self.active_live() {
             Mode::Live
         } else {
             Mode::Source
@@ -55,12 +102,21 @@ impl Desk {
                 .tabs
                 .get(self.active)
                 .is_some_and(|t| t.e.entity_id() == id)
-            && self.workspace.live != (mode == Mode::Live)
-            && let Err(error) = self.change_setting(settings::Setting::Live, w, cx)
+            && self.live_for(id) != (mode == Mode::Live)
+            && let Err(error) = self.change_note_mode(id, mode == Mode::Live, cx)
         {
             self.status = error;
             cx.notify();
         }
+    }
+
+    pub(super) fn table_copy_label(&self, rows: usize, columns: usize) -> String {
+        let lang = self.appearance.language;
+        format!(
+            "{} {rows} × {columns}  ·  {}",
+            lang.text("Ячейки", "Cells"),
+            lang.text("Копировать", "Copy")
+        )
     }
 
     pub(super) fn note_status(&self, t: &Tab, w: &Window, cx: &Context<Self>) -> Div {
@@ -91,11 +147,16 @@ impl Desk {
                     }))
                     .child(lang.text("Конфликт", "Conflict")),
             );
-        } else if linked.is_none() && let Some(label) = self.save_label(t, cx) {
+        } else if linked.is_none()
+            && let Some(label) = self.save_label(t, cx)
+        {
             row = row.child(label);
         }
         let editing =
             !editor.is_composing() && (mirror.is_some() || (linked.is_none() && !self.preview()));
+        if editing && linked.is_none() && self.workspace.vim_mode {
+            row = row.child(div().text_color(self.accent()).px_1().child(t.vim.label()));
+        }
         if editing && width >= px(610.) {
             let (total, _, primary) = editor.selection_summary();
             if total > 1 {
@@ -135,6 +196,7 @@ impl Desk {
             }
         }
         if width >= px(900.) && editing {
+            let visit = linked.map(|l| l.visit_id);
             let (line, column) = cursor_position(editor);
             row = row.child(
                 div()
@@ -149,7 +211,10 @@ impl Desk {
                     .rounded_sm()
                     .hover(move |d| d.bg(hover))
                     .on_click(cx.listener(move |s, _, w, cx| {
-                        if s.visible_note().is_some_and(|t| t.e.entity_id() == id) {
+                        if s.selected_link(false).map(|l| l.visit_id) == visit
+                            && s.visible_note().is_some_and(|t| t.e.entity_id() == id)
+                            && s.enabled(&Cmd::GoToLine)
+                        {
                             s.start_line_jump(w, cx);
                         }
                     }))
@@ -169,6 +234,8 @@ impl Desk {
             );
         }
         if width >= px(760.) {
+            let visit = linked.map(|l| l.visit_id);
+            let incoming = self.status_backlinks(t);
             for (key, icon, title, command) in [
                 (
                     "status-backlinks",
@@ -199,19 +266,24 @@ impl Desk {
                             .hover(move |d| d.bg(hover))
                             .child(self.glyph(icon, 15.))
                             .when(outgoing, |d| d.child(t.n.links.len().to_string()))
+                            .when_some(incoming.filter(|_| !outgoing), |d, c| d.child(c.badge()))
                             .tooltip(move |w, cx| {
-                                gpui_component::tooltip::Tooltip::new(if outgoing {
+                                let tip = if outgoing {
                                     lang.text(
                                         "Исходящие ссылки в сохранённой заметке",
                                         "Outgoing links in saved note",
                                     )
+                                    .to_owned()
                                 } else {
-                                    title
-                                })
-                                .build(w, cx)
+                                    incoming.map_or_else(|| title.to_owned(), |c| c.tooltip(lang))
+                                };
+                                gpui_component::tooltip::Tooltip::new(tip).build(w, cx)
                             })
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                if s.visible_note().is_some_and(|t| t.e.entity_id() == id) {
+                                if s.selected_link(false).map(|l| l.visit_id) == visit
+                                    && s.visible_note().is_some_and(|t| t.e.entity_id() == id)
+                                    && s.enabled(&command)
+                                {
                                     s.action(command.clone(), w, cx);
                                 }
                             })),
@@ -219,11 +291,14 @@ impl Desk {
                 }
             }
         }
-        if width >= px(610.) && self.workspace.words {
+        if words::counts_visible(width) && self.workspace.words && !editor.is_composing() {
+            let compact = words::counts_compact(width);
             row = if linked.is_some() {
-                row.child(self.linked_counts())
+                row.child(self.linked_counts(compact))
+            } else if self.preview() && self.reading_count.selected() {
+                row.child(self.reading_count.label(lang, compact))
             } else {
-                row.child(t.status_counts(lang))
+                row.child(t.status_counts(lang, compact))
             };
         }
         if let Some(link) = linked {
@@ -231,11 +306,19 @@ impl Desk {
             return row.child(
                 div()
                     .id("status-linked")
+                    .role(Role::Button)
+                    .aria_label(lang.text("Редактировать здесь", "Edit here"))
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .px_2()
                     .rounded_sm()
                     .cursor_pointer()
                     .hover(move |d| d.bg(hover))
-                    .child(lang.text("Связанный вид", "Linked view"))
+                    .child(self.glyph(Icon::SwitchEditor, 14.))
+                    .when(width >= px(520.), |d| {
+                        d.child(lang.text("Связанный вид", "Linked view"))
+                    })
                     .tooltip(move |w, cx| {
                         gpui_component::tooltip::Tooltip::new(
                             lang.text("Редактировать здесь", "Edit here"),
@@ -254,7 +337,7 @@ impl Desk {
         let current = self.status_mode();
         let next = if current != Mode::Reading {
             Mode::Reading
-        } else if self.workspace.live {
+        } else if self.active_live() {
             Mode::Live
         } else {
             Mode::Source
@@ -272,15 +355,8 @@ impl Desk {
                 .rounded_sm()
                 .cursor_pointer()
                 .hover(move |d| d.bg(hover))
-                .child(self.glyph(
-                    if current == Mode::Reading {
-                        Icon::Read
-                    } else {
-                        Icon::New
-                    },
-                    14.,
-                ))
-                .child(current.label(lang))
+                .child(self.glyph(current.icon(), 14.))
+                .when(width >= px(520.), |d| d.child(current.label(lang)))
                 .tooltip(move |w, cx| {
                     gpui_component::tooltip::Tooltip::new(lang.text(
                         "Чтение или правка · Правая кнопка — выбор режима",
@@ -309,6 +385,7 @@ impl Desk {
 pub(super) fn cycle_position(
     editor: &Entity<EditorState>,
     forward: bool,
+    focus: bool,
     w: &mut Window,
     cx: &mut App,
 ) -> vault::Result<String> {
@@ -324,7 +401,7 @@ pub(super) fn cycle_position(
     } else {
         primary + total - 1
     } % total;
-    activate_position(editor, index, true, w, cx)?;
+    activate_position(editor, index, focus, w, cx)?;
     Ok(format!("Основной курсор · {} из {total}", index + 1))
 }
 
@@ -340,28 +417,77 @@ pub(super) fn activate_position(
             return Err("Позиция недоступна или идёт ввод текста");
         }
         groups::reveal_selection(field, &field.selected_range(), cx);
-        if focus { field.focus(w, cx); }
+        if focus {
+            field.focus(w, cx);
+        }
         Ok(())
     })?;
     w.refresh();
     Ok(())
 }
 
+// Content positions are relative to the owning Markdown buffer. Rows of a
+// transclusion report the parent's embed, never a byte in the embedded file.
+pub(crate) fn viewport_snapshot(
+    editor: &EditorState,
+    reading: Option<&reading::Viewport>,
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+    if editor.is_composing() {
+        return None;
+    }
+    let text = editor.committed_text();
+    let (scroll, (byte, part), unit) = if let Some(viewport) = reading {
+        let source = viewport.painted_source()?;
+        if !ropey::extra::esoterica::ropes_are_instances(&source, text) && &source != text {
+            return None;
+        }
+        (
+            -f64::from(f32::from(viewport.offset().y)),
+            viewport.sync_anchor()?,
+            "block",
+        )
+    } else {
+        editor.visible_row_range()?;
+        let (position, block) = editor.saved_viewport_anchor();
+        let scroll = -editor.scroll_y_f64();
+        let position = position.or_else(|| (scroll <= 0.).then_some((0, 0)))?;
+        (scroll, position, if block { "block" } else { "text" })
+    };
+    if byte > text.len() || !text.is_char_boundary(byte) {
+        return None;
+    }
+    let (line, column_utf16, column) = cursor_coordinates(text, byte);
+    Some(
+        json!({"scrollY":scroll.max(0.),"byte":byte,"line":line,"columnUtf16":column_utf16,
+        "column":column,"fraction":part,"unit":unit}),
+    )
+}
+
 pub(super) fn cursor_snapshot(editor: &EditorState) -> serde_json::Value {
-    let (line, column) = cursor_position(editor);
+    let (line, column_utf16, column) = cursor_coordinates(editor.text(), editor.cursor());
     let (total, fragments, primary) = editor.selection_summary();
-    serde_json::json!({"line":line,"columnUtf16":column,"selections":total,
+    serde_json::json!({"line":line,"columnUtf16":column_utf16,"column":column,"selections":total,
         "primaryIndex":primary,"carets":total-fragments,"selectedFragments":fragments})
 }
 
 pub(super) fn cursor_position(editor: &EditorState) -> (usize, usize) {
-    let text = editor.text();
-    let at = editor.cursor();
+    let (line, column, _) = cursor_coordinates(editor.text(), editor.cursor());
+    (line, column)
+}
+
+// The status bar and go-to-line use UTF-16. Keep the scalar column for
+// consumers which index text by Unicode scalar instead of UTF-16 unit.
+pub(crate) fn cursor_coordinates(
+    text: &gpui_component::input::Rope,
+    at: usize,
+) -> (usize, usize, usize) {
     let line = text.byte_to_line_idx(at, LineType::LF);
     let start = text.line_to_byte_idx(line, LineType::LF);
     (
         line + 1,
         text.byte_to_utf16_idx(at) - text.byte_to_utf16_idx(start) + 1,
+        text.byte_to_char_idx(at) - text.byte_to_char_idx(start) + 1,
     )
 }
 impl Mode {
@@ -383,9 +509,30 @@ impl Mode {
 }
 
 impl Desk {
+    pub(super) fn main_status_message(&self, cx: &App) -> String {
+        if !self.preview()
+            && !self.special_view()
+            && self.graph.is_none()
+            && let Some(t) = self.visible_note().filter(|t| t.conflict.is_none())
+            && let Some(error) = t.e.read(cx).search_session().matcher.replacement_error()
+        {
+            return self.replacement_message(error);
+        }
+        self.status.clone()
+    }
+
+    pub(crate) fn replacement_message(&self, error: &str) -> String {
+        match self.appearance.language {
+            vault::UiLanguage::Ru => format!("Замена отменена · {error}"),
+            vault::UiLanguage::En => {
+                "Replacement rejected · Check frontmatter, size and replacement text".into()
+            }
+        }
+    }
+
     fn status_snapshot(&self, w: &Window, cx: &App) -> serde_json::Value {
         use serde_json::json;
-        let mut out = json!({"shown":self.appearance.status,"message":self.status.chars().take(512).collect::<String>(),"note":null});
+        let mut out = json!({"windowTitle":self.main_window_title(),"shown":self.appearance.status,"message":self.main_status_message(cx).chars().take(512).collect::<String>(),"note":null});
         let Some(t) = self.visible_note().filter(|_| self.graph.is_none()) else {
             return out;
         };
@@ -421,6 +568,10 @@ impl Desk {
             None
         } else if let Some(editor) = &mirror {
             self.sidebar.linked_status.snapshot(editor, &t.n.rev, cx)
+        } else if mode == "reading"
+            && let Some(sample) = self.reading_sample(t, cx)
+        {
+            self.reading_count.snapshot(&sample)
         } else if linked.is_none() {
             t.counts
                 .as_ref()
@@ -429,7 +580,9 @@ impl Desk {
             None
         };
         let saving = self.pending_save.as_ref().is_some_and(|p| p.contains(id));
+        let base_edit = self.embeds.bases.unfinished_input() || self.pending_live_base(id);
         let can_change = linked.is_none()
+            && !base_edit
             && !self.reader_find.as_ref().is_some_and(|f| f.composing(cx))
             && !detached
             && !composing
@@ -446,18 +599,24 @@ impl Desk {
                     t.n.rev,
                     mode,
                     self.workspace.live,
+                    t.live_override,
                     mcp_session::digest_hex(&editor.value())
                 ])
                 .to_string(),
             )
         });
-        out["note"] = json!({"path":t.n.path,"save":self.save_snapshot(t,cx),"mode":mode,"editorDefault":if self.workspace.live{"live"}else{"source"},
+        out["note"] = json!({"path":t.n.path,"save":self.save_snapshot(t,cx),"mode":mode,"livePreview":self.note_live(t),"liveOverride":t.live_override,"editorDefault":if self.workspace.live{"live"}else{"source"},
             "composing":composing,"conflict":t.conflict.is_some(),"saving":saving,"draft":t.draft.is_some(),
+            "viewport":if editing {viewport_snapshot(editor,None)} else if mode == "reading" {
+                viewport_snapshot(editor,Some(&t.reading_scroll))
+            } else {None},
             "cursor":cursor,"tableSelection":cells,"counts":counts,"outgoingSaved":t.n.links.len(),
+            "backlinksReport":self.status_backlinks(t).map(|c| c.snapshot()),"modeVisible":self.appearance.status && !detached && cells.is_none(),
             "primaryVisible":details && width>=px(610.) && editing && !composing && editor.selection_summary().0>1,
-            "cursorVisible":details && width>=px(900.) && editing && !composing,"countsVisible":details && self.workspace.words && width>=px(610.) && counts.is_some(),
+            "cursorVisible":details && width>=px(900.) && editing && !composing,"countsVisible":details && words::counts_visible(width) && counts.is_some(),
+            "countsCompact":details && words::counts_visible(width) && words::counts_compact(width) && counts.is_some(),
             "linksVisible":details && width>=px(760.) && (self.enabled(&Cmd::Backlinks)||self.enabled(&Cmd::Outgoing)),
-            "modeToken":token});
+            "embeddedBasePending":base_edit,"modeToken":token});
         out
     }
 
@@ -475,9 +634,11 @@ impl Desk {
             .find(|t| t.n.path == pane.state.selected)
             .ok_or("Note unavailable")?;
         let editor = pane.mirror.read(cx);
+        let live_override = pane.live_override();
+        let live = live_override.unwrap_or(self.workspace.live);
         let mode = if pane.state.reading {
             Mode::Reading
-        } else if self.workspace.live {
+        } else if live {
             Mode::Live
         } else {
             Mode::Source
@@ -489,7 +650,9 @@ impl Desk {
             .pending_save
             .as_ref()
             .is_some_and(|p| p.contains(t.e.entity_id()));
+        let base_edit = pane.embeds.bases.unfinished_input();
         let ready = !composing
+            && !base_edit
             && !saving
             && !t.opening
             && t.conflict.is_none()
@@ -510,6 +673,7 @@ impl Desk {
                     t.n.rev,
                     mode.id(),
                     self.workspace.live,
+                    live_override,
                     mcp_session::digest_hex(&t.e.read(cx).value()),
                     mcp_session::digest_hex(&editor.value())
                 ])
@@ -525,10 +689,12 @@ impl Desk {
             None
         };
         Ok(json!({"shown":false,"split":true,"message":"","note":{
-            "path":t.n.path,"save":self.save_snapshot(t,cx),"mode":mode.id(),"editorDefault":if self.workspace.live {"live"} else {"source"},
+            "path":t.n.path,"save":self.save_snapshot(t,cx),"mode":mode.id(),"livePreview":live,"liveOverride":live_override,"editorDefault":if self.workspace.live {"live"} else {"source"},
             "composing":composing,"conflict":t.conflict.is_some(),"saving":saving,"draft":t.draft.is_some(),
+            "viewport":viewport_snapshot(editor,pane.state.reading.then_some(&pane.scroll)),
             "cursor":cursor,"tableSelection":cells,"counts":null,"outgoingSaved":t.n.links.len(),
-            "primaryVisible":false,"cursorVisible":false,"countsVisible":false,"linksVisible":false,"modeToken":token
+            "backlinksReport":self.status_backlinks(t).map(|c| c.snapshot()),"modeVisible":false,
+            "primaryVisible":false,"cursorVisible":false,"countsVisible":false,"countsCompact":false,"linksVisible":false,"embeddedBasePending":base_edit,"modeToken":token
         }}))
     }
 
@@ -565,13 +731,12 @@ impl Desk {
                 self.toggle_reader(target, w, cx);
             }
             if mode != Mode::Reading
-                && self.workspace.live != (mode == Mode::Live)
+                && self.live_in_pane(target) != (mode == Mode::Live)
                 && target.pane(self).is_some_and(|p| {
                     p.mirror.entity_id() == owner && !p.state.reading && p.state.selected == path
                 })
             {
-                self.change_setting(settings::Setting::Live, w, cx)
-                    .map_err(|_| "Could not persist editor preference. Refresh desktop_status.")?;
+                self.change_split_mode(target, &path, mode == Mode::Live, cx)?;
             }
         }
         if !target

@@ -1,14 +1,20 @@
 use super::*;
 mod cells;
+mod return_cells;
+pub(crate) use return_cells::{ReadingReturn, ReadingReturns};
+mod chunk;
 mod keyboard;
 mod paging;
 use paging::ScrollStep;
 mod refresh;
+mod transfer;
+pub(crate) use transfer::MovedSelection;
 mod source;
 mod visual;
-pub(crate) use visual::Layouts;
 use keyboard::Direction;
+pub(crate) use visual::Layouts;
 mod motion;
+mod multiple;
 use std::ops::Range;
 use std::sync::Weak;
 
@@ -22,6 +28,7 @@ pub(crate) struct Selection {
     generation: u64,
     anchor: PointInText,
     head: PointInText,
+    multiple: Vec<multiple::Span>,
     dragging: bool,
     pub(crate) layouts: Layouts,
     preferred_x: Option<Pixels>,
@@ -63,25 +70,6 @@ impl Selection {
         self.rectangle(page).is_some() || self.bounds(page).is_some()
     }
 
-    pub(crate) fn highlight(
-        &self,
-        page: &Arc<Page>,
-        row: usize,
-        run: Range<usize>,
-    ) -> Option<Range<usize>> {
-        let ((a, start), (b, end)) = self.bounds(page)?;
-        if row < a || row > b {
-            return None;
-        }
-        let left = if a == row {
-            start.max(run.start)
-        } else {
-            run.start
-        };
-        let right = if b == row { end.min(run.end) } else { run.end };
-        (left < right).then(|| left - run.start..right - run.start)
-    }
-
     pub(crate) fn find_text(
         &self,
         page: &Arc<Page>,
@@ -99,14 +87,55 @@ impl Selection {
         hidden: &[bool],
         limit: usize,
     ) -> Option<String> {
-        if let Some(rect) = self.rectangle(page) {
-            return rect.text(rows, hidden, limit);
-        }
-        let ((a, start), (b, end)) = self.bounds(page)?;
         let mut text = String::new();
+        self.visit_text(page, rows, hidden, |part| {
+            if text.len().checked_add(part.len())? > limit {
+                return None;
+            }
+            text.push_str(part);
+            Some(())
+        })?;
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// The clipboard and the word counter must see exactly the same bytes,
+    /// including the synthetic separators between rendered rows and cells.
+    pub(crate) fn visit_text(
+        &self,
+        page: &Arc<Page>,
+        rows: &[vault::ReadingLine],
+        hidden: &[bool],
+        mut emit: impl FnMut(&str) -> Option<()>,
+    ) -> Option<()> {
+        if let Some(rect) = self.rectangle(page) {
+            return rect.visit_text(rows, hidden, &mut emit);
+        }
+        let primary = self.bounds(page)?;
+        if self.multiple.is_empty() {
+            return Self::visit_span(primary, rows, hidden, &mut emit);
+        }
+        for (index, &span) in self.multiple.iter().enumerate() {
+            let ((first, _), (last, _)) = span;
+            if hidden.get(first..=last)?.contains(&true) {
+                return None;
+            }
+            if index != 0 {
+                emit("\n")?;
+            }
+            Self::visit_span(span, rows, hidden, &mut emit)?;
+        }
+        Some(())
+    }
+
+    fn visit_span(
+        ((a, start), (b, end)): multiple::Span,
+        rows: &[vault::ReadingLine],
+        hidden: &[bool],
+        mut emit: impl FnMut(&str) -> Option<()>,
+    ) -> Option<()> {
         for (index, line) in rows.get(a..=b)?.iter().enumerate() {
             let i = a + index;
-            if hidden[i] || !selectable(line) {
+            if *hidden.get(i)? || !selectable(line) {
                 if i == a || i == b {
                     return None;
                 }
@@ -114,24 +143,22 @@ impl Selection {
             }
             let left = if i == a { start } else { prefix(line) };
             let right = if i == b { end } else { line.text.len() };
-            let fragment;
-            let part = if line.table.is_some() {
-                fragment = cells::fragment(line, left, right)?;
-                fragment.as_str()
-            } else {
-                line.text.get(left..right)?
-            };
             if i != a {
-                text.push('\n');
+                emit("\n")?;
             }
-            if text.len() + part.len() > limit {
-                return None;
+            if line.table.is_some() {
+                cells::fragment(line, left, right, &mut emit)?;
+            } else {
+                emit(line.text.get(left..right)?)?;
             }
-            text.push_str(part);
         }
-        (!text.is_empty()).then_some(text)
+        Some(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn bind<T: 'static>(
         &self,
         div: Stateful<Div>,
@@ -178,6 +205,7 @@ impl Selection {
                         s.anchor = point;
                     }
                     s.cells = None;
+                    s.multiple.clear();
                     s.page = initial.clone();
                     s.head = point;
                     s.begin_drag(e.position);
@@ -248,11 +276,13 @@ pub(crate) enum TablePart {
 pub(crate) enum Command {
     Table(usize, TablePart),
     All,
+    MoveCell(Direction),
     Extend(Direction),
     ExtendPage(bool),
     Scroll(ScrollStep),
     Reveal(bool),
     Copy,
+    CopyHtml,
     Clear,
 }
 
@@ -266,15 +296,22 @@ impl Command {
     }
 
     pub(crate) fn repeats(self) -> bool {
-        matches!(self, Self::Extend(_) | Self::ExtendPage(_) | Self::Scroll(_))
+        matches!(
+            self,
+            Self::MoveCell(_) | Self::Extend(_) | Self::ExtendPage(_) | Self::Scroll(_)
+        )
     }
 
     pub(crate) fn failure(self, d: &Desk) -> &'static str {
         let lang = d.appearance.language;
         match self {
-            Self::Table(..) => lang.text(
+            Self::Table(..) | Self::MoveCell(_) => lang.text(
                 "Выберите видимые ячейки одной таблицы",
                 "Choose visible cells in one table",
+            ),
+            Self::CopyHtml => lang.text(
+                "Не удалось скопировать ячейки в HTML. Проверьте выделение, лимит 4 МиБ и доступ к буферу",
+                "Cannot copy HTML. Check the cell selection, 4 MiB limit and clipboard access",
             ),
             Self::Copy => lang.text(
                 "Выберите видимый текст объёмом до 4 МиБ",
@@ -291,9 +328,17 @@ impl Selection {
             return Some(Command::Clear);
         }
         if !self.dragging
+            && !e.keystroke.modifiers.shift
+            && self.rectangle(page).is_some()
+            && let Some(direction) = Direction::shortcut(e)
+        {
+            return Some(Command::MoveCell(direction));
+        }
+        if !self.dragging
             && let Some(step) = ScrollStep::key(e)
         {
-            if e.keystroke.modifiers.shift && self.page.ptr_eq(&Arc::downgrade(page))
+            if e.keystroke.modifiers.shift
+                && self.page.ptr_eq(&Arc::downgrade(page))
                 && matches!(e.keystroke.key.as_str(), "pageup" | "pagedown")
             {
                 return Some(Command::ExtendPage(step == ScrollStep::PageDown));
@@ -301,6 +346,7 @@ impl Selection {
             return Some(Command::Scroll(step));
         }
         if !self.dragging
+            && e.keystroke.modifiers.shift
             && self.page.ptr_eq(&Arc::downgrade(page))
             && let Some(direction) = Direction::shortcut(e)
         {
@@ -334,6 +380,10 @@ impl Selection {
                 step.apply(scroll)?;
             }
             Command::ExtendPage(down) => self.extend_page(down, page, rows, hidden, scroll)?,
+            Command::MoveCell(dir) => {
+                self.step_cell(dir, false, page, rows, hidden)?;
+                self.reveal_head(scroll);
+            }
             Command::Extend(dir) => {
                 self.extend(dir, page, rows, hidden)?;
                 self.reveal_head(scroll);
@@ -366,6 +416,13 @@ impl Selection {
                     layouts: self.layouts.clone(),
                     ..Default::default()
                 }
+            }
+            Command::CopyHtml => {
+                let data = self
+                    .html_cells(page, rows, hidden)
+                    .ok_or("Select visible cells in one table up to 4 MiB per format")?;
+                crate::live_table::write_html_cells(data, cx)
+                    .map_err(|_| "Cannot write HTML to clipboard")?;
             }
             Command::Copy => {
                 let text = self
@@ -412,6 +469,10 @@ impl Selection {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The request needs both source identity and the current view snapshot"
+    )]
     pub(crate) fn request(
         &mut self,
         id: EntityId,
@@ -440,6 +501,10 @@ impl Selection {
             self.generation,
             self.bounds(page)
         ));
+        let fragments = self.fragment_count(page);
+        if fragments > 1 {
+            hash.update(format!("{:?}", self.multiple));
+        }
         let cell_selection = self.rectangle(page).map(|r| r.corners());
         let endpoints = self.page.ptr_eq(&Arc::downgrade(page)).then(|| {
             self.rectangle(page)
@@ -456,6 +521,11 @@ impl Selection {
             "{cell_selection:?}:{endpoints:?}:{}:{:?}",
             self.dragging, self.preferred_column
         ));
+        let read = name == "desktop_reading_selection";
+        let selected_text = read && a["selectedText"].as_bool() == Some(true);
+        if !selected_text && a.get("chunkBytes").is_some() {
+            return Err("Use chunkBytes only with selectedText=true");
+        }
         let mut indices = Vec::new();
         for (i, line) in rows.iter().enumerate() {
             if hidden[i] || !selectable(line) {
@@ -478,34 +548,25 @@ impl Selection {
             }
             hash.update(text.len().to_le_bytes());
             hash.update(text.as_bytes());
-            indices.push(i);
+            if !selected_text {
+                indices.push(i);
+            }
         }
         let token: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        let read = name == "desktop_reading_selection";
-        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+        let offset = match a.get("offset") {
+            None => 0,
+            Some(n) => n
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or("Invalid offset")?,
+        };
         if (!read || offset > 0 || a.get("token").is_some() || a.get("itemOffset").is_some())
             && a["token"] != token
         {
             return Err("Reading selection changed. Refresh desktop_reading_selection");
         }
-        if read && a["selectedText"].as_bool() == Some(true) {
-            if a.get("itemOffset").is_some() || a.get("limit").is_some() {
-                return Err("Use only a byte offset for selectedText");
-            }
-            let text = self
-                .text(page, rows, hidden, 4 * 1024 * 1024)
-                .ok_or("Select visible text up to 4 MiB")?;
-            if !text.is_char_boundary(offset) {
-                return Err("Expected a UTF-8 byte boundary within the selection");
-            }
-            // Even six-byte JSON escapes fit within the desktop reply budget.
-            let mut end = (offset + 8192).min(text.len());
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            return Ok(json!({"token":token,"text":&text[offset..end],
-                "format":if cell_selection.is_some() {"tsv"} else {"text"},
-                "offset":offset,"totalBytes":text.len(),"nextOffset":(end<text.len()).then_some(end)}));
+        if selected_text {
+            return self.text_chunk(page, rows, hidden, a, offset, token);
         }
         if read {
             let limit = a["limit"].as_u64().unwrap_or(25) as usize;
@@ -523,13 +584,15 @@ impl Selection {
                     json!({"path":origin.path,"embedded":line.depth != 0,"literalRuns":runs})
                 });
                 json!({"row":row,"start":start,"end":line.text.len(),"text":&line.text[start..],"source":source,
+                    "selectedRuns":self.highlights(page, row, 0..line.text.len()),
                     "codeLanguage":line.code.as_ref().map(|c|c.info.language.as_ref()),
                     "cells":line.table.as_ref().map(|t|&t.cells)})
             });
             let (items, next) = mcp_session::record_page(a, offset, indices.len(), records)?;
             let literal = self.origin_selection(page, rows, hidden);
-            let source = literal.filter(|(first,_)| rows[*first].depth == 0)
-                .map(|(_,s)| json!({"anchor":s.anchor,"head":s.head}));
+            let source = literal
+                .filter(|(first, _)| rows[*first].depth == 0)
+                .map(|(_, s)| json!({"anchor":s.anchor,"head":s.head}));
             let origin = literal.and_then(|(first,s)| {
                 let owner = rows[first].origin.as_ref()?;
                 Some(json!({"path":owner.path,"revision":owner.revision,"anchor":s.anchor,"head":s.head,
@@ -543,7 +606,7 @@ impl Selection {
             let query = self.query(page, rows, hidden);
             return Ok(
                 json!({"token":token,"items":items,"nextOffset":next,"total":indices.len(),
-                "sourceSelection":source,"originSelection":origin,"originCells":cell_origin,"selection":self.bounds(page),"cellSelection":cell_selection,"endpoints":endpoints,"visualHead":visual_head,"viewport":ScrollStep::describe(scroll, &self.layouts),"dragging":self.dragging,"query":query}),
+                "sourceSelection":source,"originSelection":origin,"originCells":cell_origin,"selection":self.bounds(page),"selectedFragments":fragments,"cellSelection":cell_selection,"endpoints":endpoints,"visualHead":visual_head,"viewport":ScrollStep::describe(scroll, &self.layouts),"dragging":self.dragging,"query":query}),
             );
         }
         let positions = ["anchorRow", "anchor", "headRow", "head"];
@@ -551,8 +614,13 @@ impl Selection {
             .iter()
             .filter(|key| a.get(**key).is_some())
             .count();
-        if a.get("direction").is_some() && !matches!(a["operation"].as_str(), Some("extend" | "scroll")) {
-            return Err("Use direction only with extend or scroll");
+        if a.get("direction").is_some()
+            && !matches!(
+                a["operation"].as_str(),
+                Some("moveCell" | "extend" | "scroll")
+            )
+        {
+            return Err("Use direction only with moveCell, extend or scroll");
         }
         if (a.get("position").is_some() || a.get("y").is_some()) && a["operation"] != "scrollTo" {
             return Err("Use position or y only with scrollTo");
@@ -599,7 +667,29 @@ impl Selection {
             // The window host opens the panel only after validating this selection token.
             Some("find") if count == 0 => {}
             Some("openSelection") if count == 0 => {
-                self.editor_target(page, rows, hidden).ok_or("Select literal text or cells in one complete table")?;
+                self.editor_target(page, rows, hidden)
+                    .ok_or("Select literal text or cells in one complete table")?;
+            }
+            Some("selectMarkdown")
+                if count == 2 && a.get("anchorRow").is_none() && a.get("headRow").is_none() =>
+            {
+                // All hosts verify displays() against the current page before dispatch.
+                let text = scroll
+                    .painted_source()
+                    .ok_or("Wait for the reading page to paint")?;
+                let source = source::Source {
+                    anchor: number("anchor")?,
+                    head: number("head")?,
+                };
+                let (anchor, head) = Self::markdown_bounds(source, &text, rows, hidden)
+                    .ok_or("Select visible Markdown with complete inline formatting, up to 128 lines and 64 KiB")?;
+                *self = Self {
+                    page: Arc::downgrade(page),
+                    anchor,
+                    head,
+                    layouts: self.layouts.clone(),
+                    ..Default::default()
+                };
             }
             Some("selectSource")
                 if count == 2 && a.get("anchorRow").is_none() && a.get("headRow").is_none() =>
@@ -626,22 +716,41 @@ impl Selection {
                     return Err("Wait for layout and finish dragging before scrolling");
                 }
                 match (a.get("position"), a.get("y")) {
-                    (Some(position), None) => scroll.scroll_position(position, &self.layouts, rows)?,
+                    (Some(position), None) => {
+                        scroll.scroll_position(position, &self.layouts, rows)?
+                    }
                     (None, Some(value)) => {
-                        let y = value.as_f64().filter(|v| v.is_finite() && *v >= 0.)
+                        let y = value
+                            .as_f64()
+                            .filter(|v| v.is_finite() && *v >= 0.)
                             .ok_or("Expected nonnegative y")?;
                         let y = y.min(f32::from(scroll.max_offset().y) as f64);
                         scroll.set_offset(gpui::point(scroll.offset().x, -px(y as f32)));
                     }
                     _ => return Err("Supply exactly one of position or y"),
                 }
-                return Ok(json!({"done":true,"viewport":ScrollStep::describe(scroll, &self.layouts)}));
+                return Ok(
+                    json!({"done":true,"viewport":ScrollStep::describe(scroll, &self.layouts)}),
+                );
             }
             Some("scroll") if count == 0 => {
-                let step = a["direction"].as_str().and_then(ScrollStep::parse)
+                let step = a["direction"]
+                    .as_str()
+                    .and_then(ScrollStep::parse)
                     .ok_or("Choose up, down, pageUp, pageDown, home or end")?;
                 self.apply(Command::Scroll(step), page, rows, hidden, scroll, cx)?;
-                return Ok(json!({"done":true,"viewport":ScrollStep::describe(scroll, &self.layouts)}));
+                return Ok(
+                    json!({"done":true,"viewport":ScrollStep::describe(scroll, &self.layouts)}),
+                );
+            }
+            Some("moveCell") if count == 0 => {
+                let dir = a["direction"]
+                    .as_str()
+                    .and_then(Direction::parse)
+                    .ok_or("Choose a cell direction, row edge or table corner")?;
+                self.apply(Command::MoveCell(dir), page, rows, hidden, scroll, cx)?;
+                let (row, column) = self.rectangle(page).ok_or("Table changed")?.head;
+                return Ok(json!({"done":true,"row":row,"column":column}));
             }
             Some("extend") if count == 0 => {
                 let dir = a["direction"].as_str().ok_or("Choose a direction")?;
@@ -655,26 +764,39 @@ impl Selection {
                 let row = self.reveal_endpoint(scroll, page, hidden, op == "revealEnd")?;
                 return Ok(json!({"done":true,"row":row}));
             }
-            Some(op @ ("selectAll" | "clear" | "copy")) if count == 0 => {
+            Some(op @ ("selectAll" | "clear" | "copy" | "copyHtml")) if count == 0 => {
                 let command = match op {
                     "selectAll" => Command::All,
                     "clear" => Command::Clear,
+                    "copyHtml" => Command::CopyHtml,
                     _ => Command::Copy,
                 };
                 self.apply(command, page, rows, hidden, scroll, cx)?;
             }
             Some(op @ ("selectCell" | "selectRow" | "selectColumn" | "selectTable")) => {
-                let row = a["anchorRow"].as_u64().and_then(|n| usize::try_from(n).ok())
+                let row = a["anchorRow"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
                     .ok_or("Specify anchorRow in the rendered table")?;
                 let part = match op {
                     "selectRow" if count == 1 => TablePart::Row,
                     "selectTable" if count == 1 => TablePart::Table,
                     "selectCell" | "selectColumn" if count == 2 => {
-                        let x = a["anchor"].as_u64().and_then(|n| usize::try_from(n).ok())
+                        let x = a["anchor"]
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
                             .ok_or("Specify anchor as a zero-based column")?;
-                        if op == "selectCell" { TablePart::Cell(x) } else { TablePart::Column(x) }
+                        if op == "selectCell" {
+                            TablePart::Cell(x)
+                        } else {
+                            TablePart::Column(x)
+                        }
                     }
-                    _ => return Err("Use anchorRow only for row/table, plus anchor for cell/column"),
+                    _ => {
+                        return Err(
+                            "Use anchorRow only for row/table, plus anchor for cell/column",
+                        );
+                    }
                 };
                 self.apply(Command::Table(row, part), page, rows, hidden, scroll, cx)?;
             }
@@ -706,7 +828,7 @@ impl Selection {
             }
             _ => {
                 return Err(
-                    "Use selectSource with absolute byte offsets, revealPosition with headRow and head, select or selectCells with two positions, selectCell/Column with anchorRow and anchor, selectRow/Table with anchorRow, selectAll, find, openSelection, extend, scroll, scrollTo, revealStart, revealEnd, clear or copy without positions",
+                    "Use selectSource or selectMarkdown with absolute byte offsets, revealPosition with headRow and head, select or selectCells with two positions, selectCell/Column with anchorRow and anchor, selectRow/Table with anchorRow, selectAll, find, openSelection, moveCell, extend, scroll, scrollTo, revealStart, revealEnd, clear, copy or copyHtml without positions",
                 );
             }
         }

@@ -1,6 +1,7 @@
 use super::*;
 mod changes;
 mod mcp;
+mod views;
 pub(super) use changes::Changes;
 pub(super) use mcp::versions;
 const LIMIT: usize = 32;
@@ -22,10 +23,126 @@ impl Desk {
         }
     }
 
+    pub(super) fn compose_outline(
+        &mut self,
+        editor: EntityId,
+        window: Option<AnyWindowHandle>,
+        title: String,
+        rename: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let lang = self.appearance.language;
+        let stale = lang.text(
+            "Раздел изменился. Повторите выбор",
+            "Section changed. Select it again",
+        );
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.e.entity_id() == editor)
+            .ok_or(stale)?;
+        let field = tab.e.read(cx);
+        let range = field.selected_range();
+        if rename.is_none()
+            && (field.selection_summary().0 != 1
+                || range.is_empty()
+                || field
+                    .committed_text()
+                    .slice(range.clone())
+                    .to_string()
+                    .trim()
+                    .is_empty())
+        {
+            return Err(lang
+                .text(
+                    "В разделе нет текста для извлечения",
+                    "No text to extract in this section",
+                )
+                .into());
+        }
+        if let Some(handle) = window {
+            // The picker lives in the main window. Recheck the exact selected
+            // buffer after the detached window has finished its event.
+            let expected = field.committed_text().clone();
+            let path = tab.n.path.clone();
+            let revision = tab.n.rev.clone();
+            let parent = self.settings_owner;
+            let desk = cx.weak_entity();
+            w.defer(cx, move |_, cx| {
+                let _ = parent.update(cx, |_, main, cx| {
+                    let _ = desk.update(cx, |d, cx| {
+                        if !d.window_tab(handle).is_some_and(|t| {
+                            let e = t.e.read(cx);
+                            t.e.entity_id() == editor
+                                && t.n.path == path
+                                && t.n.rev == revision
+                                && !t.opening
+                                && t.conflict.is_none()
+                                && !e.is_composing()
+                                && e.is_editable()
+                                && e.selection_summary().0 == 1
+                                && e.selected_range() == range
+                                && e.committed_text() == &expected
+                        }) || d.mcp_dialog_open()
+                            || d.jump_busy(cx)
+                            || cx.has_active_drag()
+                        {
+                            d.status = stale.into();
+                        } else {
+                            d.compose_with_title(
+                                editor,
+                                rename.is_none(),
+                                Some(&title),
+                                rename,
+                                main,
+                                cx,
+                            );
+                            if d.picker
+                                .as_ref()
+                                .is_some_and(|p| p.composition_editor == Some(editor))
+                            {
+                                main.activate_window();
+                            }
+                        }
+                        cx.notify();
+                    });
+                });
+            });
+        } else {
+            self.compose_with_title(editor, rename.is_none(), Some(&title), rename, w, cx);
+            if !self
+                .picker
+                .as_ref()
+                .is_some_and(|p| p.composition_editor == Some(editor))
+            {
+                return Err(lang
+                    .text(
+                        "Не удалось открыть компоновщик. Проверьте состояние заметки",
+                        "Could not open Note Composer. Check the note state",
+                    )
+                    .into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn compose_editor(
         &mut self,
         editor: EntityId,
         extract: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compose_with_title(editor, extract, None, None, w, cx);
+    }
+
+    fn compose_with_title(
+        &mut self,
+        editor: EntityId,
+        extract: bool,
+        title: Option<&str>,
+        rename: Option<usize>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -44,34 +161,135 @@ impl Desk {
             return;
         };
         if t.conflict.is_some() || t.opening {
-            self.status = "Дождитесь открытия окна и разрешите конфликт".into();
+            self.status = self
+                .appearance
+                .language
+                .text(
+                    "Дождитесь открытия окна и разрешите конфликт",
+                    "Wait for the window to open and resolve the conflict",
+                )
+                .into();
+            return;
+        }
+        if let Some(row) = rename
+            && (!t.e.read(cx).is_editable()
+                || t.e.read(cx).is_composing()
+                || t.e.read(cx).value().as_ref() != t.n.text
+                || !vault::outline(&t.n.text)
+                    .iter()
+                    .any(|h| h.row == row && Some(h.title.as_str()) == title))
+        {
             return;
         }
         let selection = if extract {
             let e = t.e.read(cx);
             let range = e.selected_range();
             if e.selections().len() != 1 || range.is_empty() {
-                self.status = "Выделите один фрагмент заметки".into();
+                self.status = self
+                    .appearance
+                    .language
+                    .text(
+                        "Выделите один фрагмент заметки",
+                        "Select one passage in the note",
+                    )
+                    .into();
                 return;
             }
             Some(range)
         } else {
             None
         };
+        let suggestion = selection.as_ref().and_then(|range| {
+            let first = t.n.text.get(range.clone())?.trim_start().lines().next()?;
+            self.v.composition_destination(
+                title.unwrap_or(first),
+                &self.workspace.new_note_folder,
+                &t.n.path,
+            )
+        });
         let req = ComposeRequest {
+            heading: rename.map(|row| (row, title.unwrap_or_default().to_owned())),
             from: t.n.path.clone(),
             rev: t.n.rev.clone(),
-            to: String::new(),
+            to: if rename.is_some() {
+                t.n.path.clone()
+            } else {
+                String::new()
+            },
             selection,
             mode: PlacementMode::Append,
-            replacement: self.workspace.extract_replacement,
-            template: self.workspace.journal.composer_template.clone(),
+            replacement: if rename.is_some() {
+                vault::Replacement::Empty
+            } else {
+                self.workspace.extract_replacement
+            },
+            template: if rename.is_some() {
+                String::new()
+            } else {
+                self.workspace.journal.composer_template.clone()
+            },
         };
         self.start_picker(picker::Mode::Compose(req), w, cx);
         if let Some(p) = &mut self.picker {
             p.composition_editor = Some(editor);
+            p.composition_suggestion = suggestion;
+            if rename.is_some() {
+                p.input.update(cx, |field, cx| {
+                    let len = field.value().len();
+                    field.set_selected_range(0..len, cx);
+                });
+            }
         }
     }
+
+    pub(super) fn use_composition_suggestion(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let p = self
+            .picker
+            .as_ref()
+            .filter(|p| {
+                matches!(p.mode, picker::Mode::Compose(_)) && p.review.is_none() && !p.pending
+            })
+            .ok_or("Wait for destination input")?;
+        let path = p
+            .composition_suggestion
+            .clone()
+            .ok_or("No suggested destination")?;
+        if p.input.read(cx).is_composing() || !p.input.read(cx).value().is_empty() {
+            return Err("Clear the destination first");
+        }
+        let stem = path.rfind('/').map_or(0, |i| i + 1)..path.len() - 3;
+        p.input.update(cx, |field, cx| {
+            field.set_value(path.clone(), w, cx);
+            field.focus(w, cx);
+            field.set_selected_range(stem, cx);
+        });
+        self.filter_picker(path, 0, cx);
+        Ok(())
+    }
+
+    pub(super) fn plan_heading_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = &self.picker else { return };
+        let picker::Mode::Compose(req) = &p.mode else {
+            return;
+        };
+        let Some((row, _)) = &req.heading else { return };
+        let input = p.input.read(cx);
+        if p.pending
+            || p.review.is_some()
+            || input.is_composing()
+            || !p.destination_query_matches(input.value().as_ref())
+        {
+            return;
+        }
+        let mut next = req.clone();
+        next.heading = Some((*row, input.value().trim().to_owned()));
+        self.plan_candidate(next, cx);
+    }
+
     pub(super) fn prepare_composition(
         &mut self,
         mut path: String,
@@ -84,11 +302,23 @@ impl Desk {
         let picker::Mode::Compose(request) = &p.mode else {
             return;
         };
-        if p.input.read(cx).is_composing() {
+        let input = p.input.read(cx);
+        if p.pending
+            || p.review.is_some()
+            || input.is_composing()
+            || !p.destination_query_matches(input.value().as_ref())
+        {
+            return;
+        }
+        if request.heading.is_some() {
             return;
         }
         if path.is_empty() || path.ends_with('/') {
-            p.error = "Введите имя заметки".into();
+            p.error = self
+                .appearance
+                .language
+                .text("Введите имя заметки", "Enter a note name")
+                .into();
             cx.notify();
             return;
         }
@@ -98,6 +328,7 @@ impl Desk {
         let mut req = request.clone();
         req.mode = mode;
         req.to = path.strip_prefix("./").unwrap_or(&path).into();
+        p.remember_destination(&req.to);
         self.plan_candidate(req, cx);
     }
     fn plan_candidate(&mut self, req: ComposeRequest, cx: &mut Context<Self>) {
@@ -133,7 +364,7 @@ impl Desk {
                     p.pending = false;
                     match result {
                         Ok(plan) => p.review = Some(plan),
-                        Err(e) => p.error = e,
+                        Err(e) => s.composition_error(e, cx),
                     }
                     cx.notify()
                 }
@@ -141,26 +372,54 @@ impl Desk {
         })
         .detach()
     }
+    fn composition_error(&mut self, message: String, cx: &mut Context<Self>) {
+        // Planning clears the list. Requery the same page before restoring the error.
+        self.back_to_destinations(cx);
+        if let Some(p) = &mut self.picker {
+            p.error = message;
+        }
+        cx.notify();
+    }
+
     pub(super) fn composition_review(
         &self,
         plan: &Composition,
         p: &picker::Picker,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let lang = self.appearance.language;
         let version = p.cancel.clone();
         let req = plan.request();
         let target = match req.mode {
-            PlacementMode::New => "Новая заметка",
-            PlacementMode::Append => "В конец",
-            PlacementMode::Prepend => "В начало",
+            _ if req.heading.is_some() => lang.text("Заголовок", "Heading"),
+            PlacementMode::New => lang.text("Новая заметка", "New note"),
+            PlacementMode::Append => lang.text("В конец", "Append"),
+            PlacementMode::Prepend => lang.text("В начало", "Prepend"),
         };
-        let effect = if req.selection.is_none() {
-            "Исходная заметка переместится в корзину"
+        let effect = if req.heading.is_some() {
+            lang.text(
+                "Обновятся ссылки в Markdown. Canvas и Bases останутся без изменений",
+                "Update Markdown links. Canvas and Bases stay unchanged",
+            )
+        } else if req.selection.is_none() {
+            lang.text(
+                "Исходная заметка переместится в корзину",
+                "The source note will move to trash",
+            )
         } else {
             match req.replacement {
-                vault::Replacement::Link => "На месте выделения останется ссылка",
-                vault::Replacement::Embed => "На месте выделения останется встраивание",
-                vault::Replacement::Empty => "Выделенный фрагмент будет удалён из источника",
+                vault::Replacement::Link => lang.text(
+                    "На месте выделения останется ссылка",
+                    "A link will replace the selection",
+                ),
+                vault::Replacement::Embed => lang.text(
+                    "На месте выделения останется встраивание",
+                    "An embed will replace the selection",
+                ),
+                vault::Replacement::Empty => lang.text(
+                    "Выделенный фрагмент будет удалён из источника",
+                    "The selection will be removed from the source",
+                ),
             }
         };
         let warnings = plan.warnings().len();
@@ -181,10 +440,16 @@ impl Desk {
             .child(effect)
             .when(warnings > 0, |view| {
                 view.child(div().text_sm().text_color(self.accent()).child(format!(
-                    "Canvas и Bases не изменятся. Предупреждения в начале списка ({warnings})"
+                    "{} ({warnings})",
+                    lang.text(
+                        "Canvas и Bases не изменятся. Предупреждения в начале списка",
+                        "Canvas and Bases will stay unchanged. See warnings at the top"
+                    )
                 )))
             })
-            .child(self.compose_options(req, p, cx))
+            .when(req.heading.is_none(), |view| {
+                view.child(self.compose_options(req, p, cx))
+            })
             .child(body)
             .child(
                 div()
@@ -199,10 +464,12 @@ impl Desk {
                             .rounded_md()
                             .py_2()
                             .px_3()
-                            .child(if req.selection.is_none() {
-                                "Объединить"
+                            .child(if req.heading.is_some() {
+                                lang.text("Переименовать", "Rename")
+                            } else if req.selection.is_none() {
+                                lang.text("Объединить", "Merge")
                             } else {
-                                "Извлечь"
+                                lang.text("Извлечь", "Extract")
                             })
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 if s.picker
@@ -213,20 +480,27 @@ impl Desk {
                                 }
                             })),
                     )
-                    .child(self.compose_action(
-                        "compose-back",
-                        "К списку".into(),
-                        p,
-                        ReviewAction::Back,
-                        cx,
-                    ))
+                    .child(
+                        self.compose_action(
+                            "compose-back",
+                            (if req.heading.is_some() {
+                                lang.text("К названию", "Edit title")
+                            } else {
+                                lang.text("К списку", "Back to list")
+                            })
+                            .into(),
+                            p,
+                            ReviewAction::Back,
+                            cx,
+                        ),
+                    )
                     .child(
                         div()
                             .id("compose-cancel")
                             .cursor_pointer()
                             .py_2()
                             .px_3()
-                            .child("Отмена")
+                            .child(lang.text("Отмена", "Cancel"))
                             .on_click(cx.listener(|s, _, w, cx| s.dismiss_picker(w, cx))),
                     ),
             )
@@ -241,7 +515,14 @@ impl Desk {
             return false;
         }
         if self.tabs.iter().any(|t| t.opening || t.conflict.is_some()) {
-            self.status = "Дождитесь открытия окон и разрешите конфликты".into();
+            self.status = self
+                .appearance
+                .language
+                .text(
+                    "Дождитесь открытия окон и разрешите конфликты",
+                    "Wait for windows to open and resolve conflicts",
+                )
+                .into();
             cx.notify();
             return false;
         }
@@ -260,8 +541,16 @@ impl Desk {
         let Some(plan) = p.review.take() else { return };
         let req = plan.request().clone();
         if plan.link_format() != self.workspace.links {
-            p.error = "Изменился формат ссылок. Повторите выбор".into();
-            cx.notify();
+            self.composition_error(
+                self.appearance
+                    .language
+                    .text(
+                        "Изменился формат ссылок. Повторите выбор",
+                        "Link format changed. Select again",
+                    )
+                    .into(),
+                cx,
+            );
             return;
         }
         if !self.tabs.iter().any(|t| {
@@ -272,14 +561,28 @@ impl Desk {
                     t.e.read(cx).selections().len() == 1 && t.e.read(cx).selected_range() == *r
                 })
         }) {
-            p.error = "Источник или выделение изменились. Повторите команду".into();
-            cx.notify();
+            self.composition_error(
+                self.appearance
+                    .language
+                    .text(
+                        "Источник или выделение изменились. Повторите команду",
+                        "Source or selection changed. Repeat the command",
+                    )
+                    .into(),
+                cx,
+            );
             return;
         }
-        let query = p.input.read(cx).value().to_string();
         let dialog = self.picker.take();
+        let previous = self.v.clone();
         self.write_vault(
-            "Повторная проверка ссылок и сохранение заметок…".into(),
+            self.appearance
+                .language
+                .text(
+                    "Повторная проверка ссылок и сохранение заметок…",
+                    "Rechecking links and saving notes…",
+                )
+                .into(),
             move |v| {
                 // Journal probes can read the entire previous transaction.
                 // Keep those reads off the window thread as well.
@@ -292,19 +595,23 @@ impl Desk {
                 }
             },
             move |s, result, w, cx| {
-                if let Some(receipt) = &mut s.composition_write
-                    && receipt.pending()
-                {
-                    receipt.finish(result.as_ref().map(|_| None).map_err(|(e, _)| e.clone()));
+                let result = result.map(|req| s.composed(req, false, &previous, w, cx));
+                if let Some(receipt) = &mut s.composition_write {
+                    receipt.finish(result.clone().map_err(|(e, _)| e.clone()));
                 }
                 match result {
-                    Ok(req) => s.composed(req, false, w, cx),
+                    Ok(_) => {}
                     Err((e, true)) => {
                         s.picker = dialog;
-                        s.filter_picker(query, 0, cx);
+                        s.back_to_destinations(cx);
                         if let Some(p) = &mut s.picker {
-                            p.error =
-                                format!("{e}. Выберите назначение ещё раз для новой проверки.");
+                            p.error = format!(
+                                "{e}. {}",
+                                s.appearance.language.text(
+                                    "Выберите назначение ещё раз для новой проверки.",
+                                    "Choose the destination again to review changes."
+                                )
+                            );
                             p.input.update(cx, |q, cx| q.focus(w, cx));
                         }
                         s.status = e;
@@ -329,17 +636,23 @@ impl Desk {
         if !self.ready_to_compose(w, cx) {
             return;
         }
+        let previous = self.v.clone();
         self.write_vault(
-            "Восстановление заметок и ссылок…".into(),
+            self.appearance
+                .language
+                .text(
+                    "Восстановление заметок и ссылок…",
+                    "Restoring notes and links…",
+                )
+                .into(),
             move |v| v.undo_composition_checked(expected.as_deref()),
-            |s, result, w, cx| {
-                if let Some(receipt) = &mut s.undo_write
-                    && receipt.pending()
-                {
-                    receipt.finish(result.as_ref().map(|_| None).map_err(Clone::clone));
+            move |s, result, w, cx| {
+                let result = result.map(|req| s.composed(req, true, &previous, w, cx));
+                if let Some(receipt) = &mut s.undo_write {
+                    receipt.finish(result.clone());
                 }
                 match result {
-                    Ok(req) => s.composed(req, true, w, cx),
+                    Ok(_) => {}
                     Err(e) => {
                         s.status = e;
                         s.refresh(cx);
@@ -355,29 +668,50 @@ impl Desk {
         &mut self,
         req: ComposeRequest,
         undo: bool,
+        previous: &Vault,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<String> {
         let (old, new) = if undo {
             (&req.to, &req.from)
         } else {
             (&req.from, &req.to)
         };
         let warning = if !self.v.contains_note(old) {
-            self.moved(old, new, w, cx)
+            if self.merge_editor_views(old, new, cx) {
+                self.moved(old, new, w, cx)
+            } else {
+                // A late edit still belongs to the removed path. Keep that
+                // editor and its links separate from the published result.
+                Arc::make_mut(&mut self.v).retain_missing_editor(previous, old);
+                let moves = [(old.clone(), new.clone())];
+                let mut warning = self.remap_open_paths(&moves, false, cx);
+                self.reload_after_move(&[], w, cx);
+                warning.push_str(&self.editor_refresh_warning());
+                warning
+            }
         } else {
             self.reload_after_move(&[], w, cx);
-            String::new()
+            self.editor_refresh_warning()
         };
         self.open(new.clone(), w, cx);
         self.sync_mirror(w, cx);
         self.close_tags();
         self.status = if undo {
-            "Компоновка отменена".into()
+            self.appearance
+                .language
+                .text("Компоновка отменена", "Composition undone")
+                .into()
         } else {
-            format!("{new} · Отмена через палитру команд")
+            format!(
+                "{new} · {}",
+                self.appearance
+                    .language
+                    .text("Отмена через палитру команд", "Undo via command palette")
+            )
         };
         self.status.push_str(&warning);
+        (!warning.is_empty()).then(|| warning.trim_start_matches(" · ").to_owned())
     }
 }
 
@@ -393,12 +727,12 @@ pub(crate) enum ReviewAction {
     Template(bool),
 }
 pub(crate) const PART: usize = 2048;
-fn excerpt(text: Option<&str>, page: usize) -> String {
+fn excerpt(lang: vault::UiLanguage, text: Option<&str>, page: usize) -> String {
     let Some(text) = text else {
-        return "Файла нет".into();
+        return lang.text("Файла нет", "File does not exist").into();
     };
     if text.is_empty() {
-        return "Пустая заметка".into();
+        return lang.text("Пустая заметка", "Empty note").into();
     }
     let boundary = |pos: usize| {
         let mut i = pos.min(text.len());
@@ -409,7 +743,7 @@ fn excerpt(text: Option<&str>, page: usize) -> String {
     };
     let start = boundary(page * PART);
     if start == text.len() {
-        return "Конец текста".into();
+        return lang.text("Конец текста", "End of text").into();
     }
     text[start..boundary((page + 1) * PART)].to_owned()
 }
@@ -478,13 +812,20 @@ impl Desk {
             }))
     }
     fn compose_options(&self, req: &ComposeRequest, p: &picker::Picker, cx: &Context<Self>) -> Div {
+        let lang = self.appearance.language;
         use vault::Replacement::*;
         let mut bar = div().flex().flex_wrap().gap_3().items_center().text_sm();
         if req.mode != PlacementMode::New {
             let (label, next) = if req.mode == PlacementMode::Append {
-                ("Вставить в начало", PlacementMode::Prepend)
+                (
+                    lang.text("Вставить в начало", "Prepend"),
+                    PlacementMode::Prepend,
+                )
             } else {
-                ("Вставить в конец", PlacementMode::Append)
+                (
+                    lang.text("Вставить в конец", "Append"),
+                    PlacementMode::Append,
+                )
             };
             bar = bar.child(self.compose_action(
                 "place",
@@ -498,9 +839,17 @@ impl Desk {
         {
             let on = req.template.is_empty();
             let label = if on {
-                format!("Применить шаблон · {}", original.template)
+                format!(
+                    "{} · {}",
+                    lang.text("Применить шаблон", "Apply template"),
+                    original.template
+                )
             } else {
-                format!("Отключить шаблон · {}", req.template)
+                format!(
+                    "{} · {}",
+                    lang.text("Отключить шаблон", "Disable template"),
+                    req.template
+                )
             };
             bar = bar.child(self.compose_action(
                 "template",
@@ -511,11 +860,11 @@ impl Desk {
             ));
         }
         if req.selection.is_some() {
-            bar = bar.child("Оставить");
+            bar = bar.child(lang.text("Оставить", "Replace selection with"));
             for (id, label, value) in [
-                ("link", "Ссылку", Link),
-                ("embed", "Встраивание", Embed),
-                ("empty", "Ничего", Empty),
+                ("link", lang.text("Ссылку", "Link"), Link),
+                ("embed", lang.text("Встраивание", "Embed"), Embed),
+                ("empty", lang.text("Ничего", "Nothing"), Empty),
             ] {
                 bar = if value == req.replacement {
                     bar.child(div().rounded_md().bg(self.selected()).p_1().child(label))
@@ -533,6 +882,7 @@ impl Desk {
         bar
     }
     fn compose_summary(&self, plan: &Composition, p: &picker::Picker, cx: &Context<Self>) -> Div {
+        let lang = self.appearance.language;
         let req = plan.request();
         let page = p.composition_page;
         let files = plan.files().len();
@@ -542,16 +892,22 @@ impl Desk {
         let page = page.min(pages - 1);
         let start = page * LIMIT;
         let mut pager = div().flex().items_center().gap_2().text_sm().child(format!(
-            "Файлов · {files}    Правок ссылок · {}",
+            "{} · {files}    {} · {}",
+            lang.text("Файлов", "Files"),
+            lang.text("Правок ссылок", "Link edits"),
             plan.details().len()
         ));
         if pages > 1 {
             pager = pager.child(format!("{} / {pages}", page + 1));
             for (id, label, next) in [
-                ("compose-prev", "Назад", page.checked_sub(1)),
+                (
+                    "compose-prev",
+                    lang.text("Назад", "Previous"),
+                    page.checked_sub(1),
+                ),
                 (
                     "compose-next",
-                    "Далее",
+                    lang.text("Далее", "Next"),
                     (page + 1 < pages).then_some(page + 1),
                 ),
             ] {
@@ -599,16 +955,16 @@ impl Desk {
             .take(available);
         let rest = available - paths.len();
         for (index, path) in paths {
-            let role = if path == req.to {
-                "Назначение"
+            let role = if path == req.to && req.heading.is_none() {
+                lang.text("Назначение", "Destination")
             } else if path == req.from {
-                "Источник"
+                lang.text("Источник", "Source")
             } else {
-                "Ссылки"
+                lang.text("Ссылки", "Links")
             };
             rows = rows.child(self.compose_action(
                 ("compose-file", index),
-                format!("Сравнить · {role} · {path}"),
+                format!("{} · {role} · {path}", lang.text("Сравнить", "Compare")),
                 p,
                 ReviewAction::Open(index),
                 cx,
@@ -622,6 +978,22 @@ impl Desk {
         {
             rows = rows.child(div().text_sm().child(detail.clone()))
         }
+        if let Some((row, title)) = &req.heading {
+            let previous = match &p.mode {
+                picker::Mode::Compose(original) => {
+                    original.heading.as_ref().map(|(_, old)| old.as_str())
+                }
+                _ => None,
+            };
+            rows = rows.child(div().mt_2().text_color(self.accent()).child(format!(
+                "{} {} · {} → {}",
+                lang.text("Строка", "Line"),
+                row + 1,
+                previous.unwrap_or_default(),
+                title
+            )));
+            return div().flex().flex_col().min_h_0().child(pager).child(rows);
+        }
         let tail = req.mode == PlacementMode::Append;
         let result = plan.preview();
         let preview = if tail {
@@ -634,9 +1006,9 @@ impl Desk {
         };
         rows = rows
             .child(div().mt_2().text_color(self.accent()).child(if tail {
-                "Конец результата"
+                lang.text("Конец результата", "End of result")
             } else {
-                "Начало результата"
+                lang.text("Начало результата", "Start of result")
             }))
             .child(preview.to_owned());
         div().flex().flex_col().min_h_0().child(pager).child(rows)
@@ -665,9 +1037,10 @@ impl Desk {
         page: usize,
         button: impl Fn(&'static str, String, ReviewAction) -> Stateful<Div>,
     ) -> Div {
+        let lang = self.appearance.language;
         let mut bar = div().flex().gap_2().items_center().text_sm().child(button(
             "summary",
-            "Все изменения".into(),
+            lang.text("Все изменения", "All changes").into(),
             ReviewAction::Summary,
         ));
         let pages = before
@@ -681,22 +1054,33 @@ impl Desk {
             .flex_wrap()
             .child(button(
                 "compose-changes",
-                "По правкам".into(),
+                lang.text("По правкам", "By change").into(),
                 ReviewAction::Open(index),
             ))
             .child(format!("{} / {pages}", page + 1));
         for (id, label, next) in [
-            ("head", "Первая", 0),
-            ("prev", "Назад", page.saturating_sub(1)),
-            ("next", "Далее", (page + 1).min(pages - 1)),
-            ("tail", "Последняя", pages - 1),
+            ("head", lang.text("Первая", "First"), 0),
+            (
+                "prev",
+                lang.text("Назад", "Previous"),
+                page.saturating_sub(1),
+            ),
+            (
+                "next",
+                lang.text("Далее", "Next"),
+                (page + 1).min(pages - 1),
+            ),
+            ("tail", lang.text("Последняя", "Last"), pages - 1),
         ] {
             if next != page {
                 bar = bar.child(button(id, label.into(), ReviewAction::Part(index, next)));
             }
         }
         let mut columns = div().flex().gap_2().min_h_0();
-        for (id, label, text) in [("before", "До", before), ("after", "После", after)] {
+        for (id, label, text) in [
+            ("before", lang.text("До", "Before"), before),
+            ("after", lang.text("После", "After"), after),
+        ] {
             columns = columns.child(
                 div()
                     .id((id, page))
@@ -708,7 +1092,7 @@ impl Desk {
                     .p_2()
                     .text_sm()
                     .child(div().text_color(self.accent()).child(label))
-                    .child(excerpt(text, page)),
+                    .child(excerpt(lang, text, page)),
             );
         }
         div()

@@ -75,10 +75,14 @@ pub(super) fn append_lists(
     let mut previous_row = None;
     for item in items {
         let marker = item.marker.start;
-        if item.end <= marker { continue; }
+        if item.end <= marker {
+            continue;
+        }
         let row = input.byte_to_line_idx(marker, LineType::LF);
         let end = input.byte_to_line_idx(item.end, LineType::LF) + 1;
-        if previous_row == Some(row) { continue; }
+        if previous_row == Some(row) {
+            continue;
+        }
         previous_row = Some(row);
         list_rows.push(row);
         if end <= row + 1 {
@@ -86,7 +90,11 @@ pub(super) fn append_lists(
             continue;
         }
         let start = input.line_to_byte_idx(row, LineType::LF);
-        let title = src[start..].split('\n').next().unwrap().trim_end_matches('\r');
+        let title = src[start..]
+            .split('\n')
+            .next()
+            .unwrap()
+            .trim_end_matches('\r');
         let occurrence = names.entry(title).or_insert(0);
         folds.push(Fold {
             range: FoldRange::new(row, end),
@@ -116,8 +124,12 @@ pub(super) fn append_sections(
     for h in &mut sections {
         // Source keeps the underline. Preview already hides it independently
         // of manual folds, so the control belongs on the last title line.
-        if !live { h.header_row = h.body_row - 1; }
-        if h.end <= h.body_row { continue; }
+        if !live {
+            h.header_row = h.body_row - 1;
+        }
+        if h.end <= h.body_row {
+            continue;
+        }
         let start = input.line_to_byte_idx(h.row, LineType::LF);
         let body = input.line_to_byte_idx(h.body_row, LineType::LF);
         let title = src[start..body].trim_end();
@@ -158,7 +170,11 @@ pub(super) fn append_plain(
             continue;
         }
         let marker = input.line_to_byte_idx(item.row, LineType::LF);
-        let title = src[marker..].split('\n').next().unwrap().trim_end_matches('\r');
+        let title = src[marker..]
+            .split('\n')
+            .next()
+            .unwrap()
+            .trim_end_matches('\r');
         let occurrence = names.entry(title).or_insert(0);
         folds.push(Fold {
             range: FoldRange::new(item.row, item.end),
@@ -182,14 +198,21 @@ pub(super) fn apply_preferences(
     settings: vault::Folding,
     mut suppressed: Vec<usize>,
 ) -> Vec<usize> {
-    suppressed.retain(|row| folds.binary_search_by_key(row, |f| f.range.start_line).is_err());
+    suppressed.retain(|row| {
+        folds
+            .binary_search_by_key(row, |f| f.range.start_line)
+            .is_err()
+    });
     folds.retain(|fold| {
-        let keep = fold.arrow.is_some() || if fold.list.is_some() || fold.columns.is_some() {
-            settings.indents
-        } else {
-            settings.headings
-        };
-        if !keep { suppressed.push(fold.range.start_line); }
+        let keep = fold.arrow.is_some()
+            || if fold.list.is_some() || fold.columns.is_some() {
+                settings.indents
+            } else {
+                settings.headings
+            };
+        if !keep {
+            suppressed.push(fold.range.start_line);
+        }
         keep
     });
     suppressed.sort_unstable();
@@ -217,7 +240,10 @@ impl DeferredFolds {
 
     pub(super) fn current(&self, editor: &EditorState) -> &[(usize, usize)] {
         if self.reset == editor.display_map().fold_reset()
-            && self.source.as_ref().is_some_and(|s| ropes_are_instances(s, editor.text()))
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|s| ropes_are_instances(s, editor.text()))
         {
             &self.ranges
         } else {
@@ -226,7 +252,9 @@ impl DeferredFolds {
     }
 
     pub(super) fn needs_sync(&mut self, editor: &EditorState) -> bool {
-        if self.ranges.is_empty() { return false; }
+        if self.ranges.is_empty() {
+            return false;
+        }
         if self.current(editor).is_empty() {
             *self = Self::default();
             return false;
@@ -235,14 +263,22 @@ impl DeferredFolds {
     }
 
     pub(super) fn apply(&mut self, editor: &mut EditorState, cx: &mut Context<EditorState>) {
-        if !self.needs_sync(editor) { return; }
+        if !self.needs_sync(editor) {
+            return;
+        }
         self.checked = Some(editor.display_map().candidate_revision());
         let source = editor.text();
         let candidates = editor.fold_candidates();
-        let mut selections: Vec<_> = editor.selections().into_iter().map(|(r, _)| (
-            source.byte_to_line_idx(r.start, LineType::LF),
-            source.byte_to_line_idx(r.end, LineType::LF),
-        )).collect();
+        let mut selections: Vec<_> = editor
+            .selections()
+            .into_iter()
+            .map(|(r, _)| {
+                (
+                    source.byte_to_line_idx(r.start, LineType::LF),
+                    source.byte_to_line_idx(r.end, LineType::LF),
+                )
+            })
+            .collect();
         selections.sort_unstable();
         let mut rows = Vec::new();
         self.ranges.retain(|&(row, end)| {
@@ -252,28 +288,53 @@ impl DeferredFolds {
             // Consume a resolved entry once, including a changed boundary
             // or a block now occupied by the cursor. Never retry after a jump.
             let first = selections.partition_point(|&(_, last)| last <= row);
-            if candidates[i].end_line == end && selections.get(first).is_none_or(|&(start, _)| start >= end) {
+            if candidates[i].end_line == end
+                && selections.get(first).is_none_or(|&(start, _)| start >= end)
+            {
                 rows.push(row);
             }
             false
         });
-        if self.ranges.is_empty() { *self = Self::default(); }
-        if !rows.is_empty() { editor.set_initial_folded_lines(rows, cx); }
+        if self.ranges.is_empty() {
+            *self = Self::default();
+        }
+        if !rows.is_empty() {
+            editor.set_initial_folded_lines(rows, cx);
+        }
     }
 
-    pub(super) fn restore_mirror(&mut self, model: &Snapshot, saved: &vault::EditorFolds,
-        editor: &mut EditorState, cx: &mut Context<EditorState>) {
-        let lines = model.source.byte_to_line_idx(model.source.len(), LineType::LF) + 1;
-        let ranges = saved.ranges.iter().filter_map(|&(row, end, closed)| {
-            let (row, end) = (row as usize, end as usize);
-            if !closed || end > lines { return None; }
-            if let Ok(i) = model.folds.binary_search_by_key(&row, |f| f.range.start_line) {
-                if model.folds[i].range.end_line != end { return None; }
-            } else if model.title_row(row) || model.suppressed.binary_search(&row).is_ok() {
-                return None;
-            }
-            Some((row, end))
-        }).collect();
+    pub(super) fn restore_mirror(
+        &mut self,
+        model: &Snapshot,
+        saved: &vault::EditorFolds,
+        editor: &mut EditorState,
+        cx: &mut Context<EditorState>,
+    ) {
+        let lines = model
+            .source
+            .byte_to_line_idx(model.source.len(), LineType::LF)
+            + 1;
+        let ranges = saved
+            .ranges
+            .iter()
+            .filter_map(|&(row, end, closed)| {
+                let (row, end) = (row as usize, end as usize);
+                if !closed || end > lines {
+                    return None;
+                }
+                if let Ok(i) = model
+                    .folds
+                    .binary_search_by_key(&row, |f| f.range.start_line)
+                {
+                    if model.folds[i].range.end_line != end {
+                        return None;
+                    }
+                } else if model.title_row(row) || model.suppressed.binary_search(&row).is_ok() {
+                    return None;
+                }
+                Some((row, end))
+            })
+            .collect();
         editor.unfold_all(cx);
         self.start(editor, ranges);
         self.apply(editor, cx);
@@ -282,23 +343,36 @@ impl DeferredFolds {
 
 impl Index {
     pub(crate) fn saved_folds(&self, editor: &EditorState) -> Option<vault::EditorFolds> {
-        if editor.is_composing() { return None; }
+        if editor.is_composing() {
+            return None;
+        }
         if let Some((reset, saved)) = self.4.borrow().as_ref()
-            && *reset == editor.display_map().fold_reset() {
+            && *reset == editor.display_map().fold_reset()
+        {
             return Some(saved.clone());
         }
         let current = self.0.borrow();
-        let s = current.as_ref().filter(|s| ropes_are_instances(&s.source, editor.text()))?;
+        let s = current
+            .as_ref()
+            .filter(|s| ropes_are_instances(&s.source, editor.text()))?;
         Self::capture_ranges(s, editor, s.waiting_folds.current(editor))
     }
 
-    pub(super) fn mirror_folds(&self, editor: &EditorState, waiting: &DeferredFolds) -> Option<vault::EditorFolds> {
+    pub(super) fn mirror_folds(
+        &self,
+        editor: &EditorState,
+        waiting: &DeferredFolds,
+    ) -> Option<vault::EditorFolds> {
         let data = self.0.borrow();
         let s = data.as_ref().filter(|s| &s.source == editor.text())?;
         Self::capture_ranges(s, editor, waiting.current(editor))
     }
 
-    fn capture_ranges(s:&Snapshot, editor:&EditorState, waiting:&[(usize, usize)]) -> Option<vault::EditorFolds> {
+    fn capture_ranges(
+        s: &Snapshot,
+        editor: &EditorState,
+        waiting: &[(usize, usize)],
+    ) -> Option<vault::EditorFolds> {
         let map = editor.display_map();
         if s.folds.is_empty() && map.folded_ranges().is_empty() && waiting.is_empty() {
             return None;
@@ -318,18 +392,27 @@ impl Index {
         for r in map.folded_ranges() {
             ranges.insert(r.start_line, (r.end_line, true));
         }
-        if ranges.len() > vault::EditorFolds::MAX { return None; }
+        if ranges.len() > vault::EditorFolds::MAX {
+            return None;
+        }
         let saved = vault::EditorFolds {
             digest: s.digest,
-            ranges: ranges.into_iter().map(|(row, (end, closed))| {
-                Some((u32::try_from(row).ok()?, u32::try_from(end).ok()?, closed))
-            }).collect::<Option<_>>()?,
+            ranges: ranges
+                .into_iter()
+                .map(|(row, (end, closed))| {
+                    Some((u32::try_from(row).ok()?, u32::try_from(end).ok()?, closed))
+                })
+                .collect::<Option<_>>()?,
         };
         saved.valid().then_some(saved)
     }
 
     pub(crate) fn queue_folds(&self, view: &vault::View, editor: &EditorState) {
-        *self.4.borrow_mut() = view.editor_folds.as_ref().filter(|s| s.valid())
+        self.1.table_anchor.queue(view, editor);
+        *self.4.borrow_mut() = view
+            .editor_folds
+            .as_ref()
+            .filter(|s| s.valid())
             .map(|s| (editor.display_map().fold_reset(), s.clone()));
     }
 }
@@ -343,21 +426,32 @@ impl Snapshot {
         cx: &mut Context<EditorState>,
     ) {
         let mut waiting = Vec::new();
-        let lines = self.source.byte_to_line_idx(self.source.len(), LineType::LF) + 1;
+        let lines = self
+            .source
+            .byte_to_line_idx(self.source.len(), LineType::LF)
+            + 1;
         let mut desired = BTreeMap::new();
         for &(row, end, closed) in &saved.ranges {
             let (row, end) = (row as usize, end as usize);
-            if end > lines { continue; }
-            if let Ok(i) = self.folds.binary_search_by_key(&row, |f| f.range.start_line) {
+            if end > lines {
+                continue;
+            }
+            if let Ok(i) = self
+                .folds
+                .binary_search_by_key(&row, |f| f.range.start_line)
+            {
                 if self.folds[i].range.end_line == end {
                     desired.insert(row, closed);
                 }
-            } else if closed && !self.title_row(row) && self.suppressed.binary_search(&row).is_err() {
+            } else if closed && !self.title_row(row) && self.suppressed.binary_search(&row).is_err()
+            {
                 waiting.push((row, end));
             }
         }
         for f in &self.folds {
-            let closed = desired.get(&f.range.start_line).copied()
+            let closed = desired
+                .get(&f.range.start_line)
+                .copied()
                 .unwrap_or(f.arrow.is_some() && f.closed);
             choices.insert(f.key.clone(), closed);
         }
@@ -368,7 +462,10 @@ impl Snapshot {
     }
 
     pub(super) fn yaml_end(&self) -> Option<usize> {
-        self.folds.first().filter(|h| h.key.0 == "---").map(|h| h.range.end_line)
+        self.folds
+            .first()
+            .filter(|h| h.key.0 == "---")
+            .map(|h| h.range.end_line)
     }
 
     fn title_row(&self, row: usize) -> bool {
@@ -386,7 +483,9 @@ impl Snapshot {
         if !self.projected {
             // Callouts and YAML belong to Live Preview only.
             previous.retain(|key, value| {
-                if key.0.starts_with('\0') { return true; }
+                if key.0.starts_with('\0') {
+                    return true;
+                }
                 choices.insert(key.clone(), *value);
                 false
             });
@@ -424,8 +523,9 @@ impl Snapshot {
                 editor.set_folded(r.start_line, false, cx);
             }
         }
-        candidates.extend(editor.fold_candidates().iter().copied()
-            .filter(|r| !self.title_row(r.start_line) && self.suppressed.binary_search(&r.start_line).is_err()));
+        candidates.extend(editor.fold_candidates().iter().copied().filter(|r| {
+            !self.title_row(r.start_line) && self.suppressed.binary_search(&r.start_line).is_err()
+        }));
         editor.apply_highlighter_fold_candidates(candidates, cx);
         editor.set_initial_folded_lines(closed, cx);
         // Revealing the first body byte before the async fold can scroll a long
@@ -467,7 +567,9 @@ impl Snapshot {
     pub(super) fn missing_ranges(&self, editor: &EditorState) -> bool {
         let candidates = editor.fold_candidates();
         if !self.suppressed.is_empty()
-            && candidates.iter().any(|r| self.suppressed.binary_search(&r.start_line).is_ok())
+            && candidates
+                .iter()
+                .any(|r| self.suppressed.binary_search(&r.start_line).is_ok())
         {
             return true;
         }
@@ -475,9 +577,16 @@ impl Snapshot {
         // multi-line title. A background highlighter can reintroduce either.
         if self.sections.iter().any(|h| {
             let at = candidates.partition_point(|r| r.start_line < h.row);
-            candidates[at..].iter().take_while(|r| r.start_line < h.body_row)
-                .any(|r| (r.start_line != h.header_row || h.end <= h.body_row)
-                    && self.folds.binary_search_by_key(&r.start_line, |f| f.range.start_line).is_err())
+            candidates[at..]
+                .iter()
+                .take_while(|r| r.start_line < h.body_row)
+                .any(|r| {
+                    (r.start_line != h.header_row || h.end <= h.body_row)
+                        && self
+                            .folds
+                            .binary_search_by_key(&r.start_line, |f| f.range.start_line)
+                            .is_err()
+                })
         }) {
             return true;
         }
@@ -530,30 +639,70 @@ impl Snapshot {
     }
 
     fn list_at(&self, editor: &EditorState, point: Point<Pixels>) -> Option<usize> {
-        if !self.projected || editor.is_composing() || !ropes_are_instances(editor.text(), &self.source) {
+        if !ropes_are_instances(editor.text(), &self.source) {
+            return None;
+        }
+        self.list_at_view(editor, point, &self.active)
+    }
+
+    pub(super) fn list_at_view(
+        &self,
+        editor: &EditorState,
+        point: Point<Pixels>,
+        active: &[Range<usize>],
+    ) -> Option<usize> {
+        if !self.projected || editor.is_composing() {
             return None;
         }
         let hit = editor.hit_test(point)?;
-        let InputHitArea::Text { offset, .. } = hit.area else { return None };
-        if hit.spacer { return None; }
+        let InputHitArea::Text { offset, .. } = hit.area else {
+            return None;
+        };
+        if hit.spacer {
+            return None;
+        }
         // Hit testing snaps to the nearer caret, which may be after the glyph.
-        let first = self.spans.partition_point(|(r, _)| r.start < offset.saturating_sub(10));
-        self.spans[first..].iter().take_while(|(r, _)| r.start <= offset)
+        let first = self
+            .spans
+            .partition_point(|(r, _)| r.start < offset.saturating_sub(10));
+        self.spans[first..]
+            .iter()
+            .take_while(|(r, _)| r.start <= offset)
             .find_map(|(r, k)| {
-                if r.end < offset || !matches!(k, LiveStyle::Bullet(_) | LiveStyle::OrderedMarker)
-                    || self.active.iter().any(|a| a.contains(&r.start)) {
+                if r.end < offset
+                    || !matches!(k, LiveStyle::Bullet(_) | LiveStyle::OrderedMarker)
+                    || active.iter().any(|a| a.contains(&r.start))
+                {
                     return None;
                 }
-                editor.range_to_bounds(r)?.contains(&point).then_some(r.start)
+                editor
+                    .range_to_bounds(r)?
+                    .contains(&point)
+                    .then_some(r.start)
             })
     }
 
-    pub(super) fn style_mirror_lists(&self, styles: &mut [TextDecoration], editor: &EditorState, light: bool) {
+    pub(super) fn style_mirror_lists(
+        &self,
+        styles: &mut [TextDecoration],
+        editor: &EditorState,
+        light: bool,
+        hovered: Option<usize>,
+    ) {
         let collapsed = colors::list_marker(light, true);
+        let hover = colors::get(light, "--list-marker-color-hover");
         for style in styles {
-            if let Ok(i) = self.folds.binary_search_by_key(&style.range.start, |f| f.marker)
+            if hovered == Some(style.range.start)
+                && let Some(color) = hover
+            {
+                style.style.color = Some(color.into());
+            } else if let Ok(i) = self
+                .folds
+                .binary_search_by_key(&style.range.start, |f| f.marker)
                 && self.folds[i].list.is_some()
-                && editor.display_map().is_folded_at(self.folds[i].range.start_line)
+                && editor
+                    .display_map()
+                    .is_folded_at(self.folds[i].range.start_line)
                 && style.style.fade_out.is_none()
             {
                 style.style.color = Some(collapsed.into());
@@ -566,10 +715,13 @@ impl Snapshot {
         let hover = colors::get(light, "--list-marker-color-hover");
         for style in styles {
             let at = style.range.start;
-            if self.hovered_list == Some(at) && let Some(color) = hover {
+            if self.hovered_list == Some(at)
+                && let Some(color) = hover
+            {
                 style.style.color = Some(color.into());
             } else if let Ok(i) = self.folds.binary_search_by_key(&at, |f| f.marker)
-                && self.folds[i].list.is_some() && self.folds[i].closed
+                && self.folds[i].list.is_some()
+                && self.folds[i].closed
                 && style.style.fade_out.is_none()
             {
                 style.style.color = Some(collapsed.into());
@@ -577,11 +729,38 @@ impl Snapshot {
         }
     }
 
-    fn arrow_at(&self, editor: &EditorState, point: Point<Pixels>, media: &live_media::Media) -> Option<usize> {
-        if self.folds.is_empty()
-            || editor.is_composing()
-            || !ropes_are_instances(editor.text(), &self.source)
-        {
+    fn arrow_at(
+        &self,
+        editor: &EditorState,
+        point: Point<Pixels>,
+        media: &live_media::Media,
+    ) -> Option<usize> {
+        if !ropes_are_instances(editor.text(), &self.source) {
+            return None;
+        }
+        self.arrow_in_view(editor, point, media, &self.active)
+    }
+
+    pub(super) fn mirror_arrow(
+        &self,
+        editor: &EditorState,
+        point: Point<Pixels>,
+        media: &live_media::Media,
+        active: &[Range<usize>],
+    ) -> Option<(usize, bool)> {
+        let i = self.arrow_in_view(editor, point, media, active)?;
+        let fold = &self.folds[i];
+        Some((fold.range.start_line, fold.key.0 == "---"))
+    }
+
+    fn arrow_in_view(
+        &self,
+        editor: &EditorState,
+        point: Point<Pixels>,
+        media: &live_media::Media,
+        active: &[Range<usize>],
+    ) -> Option<usize> {
+        if self.folds.is_empty() || editor.is_composing() || !self.projected {
             return None;
         }
         let hit = editor.hit_test(point)?;
@@ -593,30 +772,49 @@ impl Snapshot {
             .binary_search_by_key(&hit.row?, |f| f.range.start_line)
             .ok()?;
         let f = &self.folds[i];
-        if f.arrow.is_none() && f.list.is_none() { return None; }
-        if f.closed && f.range.start_line == 0 && self.properties_label.as_deref() == Some("") {
+        if f.arrow.is_none() && f.list.is_none() {
             return None;
         }
-        if self.active.iter().any(|r| r.contains(&f.marker)) {
+        if f.range.start_line == 0
+            && editor.display_map().is_folded_at(0)
+            && self.properties_label.as_deref() == Some("")
+        {
+            return None;
+        }
+        if active.iter().any(|r| r.contains(&f.marker)) {
             return None;
         }
         let end = if let Some((_, width)) = f.list {
             // A task owns its checkbox. Never use a hidden dash as a toggle.
             let index = self.spans.partition_point(|(r, _)| r.start < f.marker);
-            if !self.spans[index..].iter().take_while(|(r, _)| r.start == f.marker)
-                .any(|(_, k)| matches!(k, LiveStyle::Bullet(_) | LiveStyle::OrderedMarker)) {
+            if !self.spans[index..]
+                .iter()
+                .take_while(|(r, _)| r.start == f.marker)
+                .any(|(_, k)| matches!(k, LiveStyle::Bullet(_) | LiveStyle::OrderedMarker))
+            {
                 return None;
             }
             f.marker + width
-        } else if f.key.0 == "---" { 3 } else { f.marker + 1 };
+        } else if f.key.0 == "---" {
+            3
+        } else {
+            f.marker + 1
+        };
         let slot = editor.range_to_bounds(&(f.marker..end))?;
-        if slot.contains(&point) { return Some(i); }
+        if slot.contains(&point) {
+            return Some(i);
+        }
         // A transformed bullet can extend past its slot. Only accept hits
         // on the same logical row, never steal a click from another line.
         let markers = media.markers.borrow();
-        let marker = &markers[markers.binary_search_by_key(&f.marker, |m| m.range.start).ok()?];
+        let marker = &markers[markers
+            .binary_search_by_key(&f.marker, |m| m.range.start)
+            .ok()?];
         let dot = marker.dot.as_ref()?;
-        let origin = gpui::point(slot.left(), slot.top() + (slot.size.height - dot.side) * 0.5);
+        let origin = gpui::point(
+            slot.left(),
+            slot.top() + (slot.size.height - dot.side) * 0.5,
+        );
         let bounds = Bounds::new(origin, size(dot.side, dot.side));
         (marker.projected.get() && dot.ink_bounds(bounds).contains(&point)).then_some(i)
     }
@@ -624,11 +822,19 @@ impl Snapshot {
 
 impl Desk {
     pub(crate) fn hover_list(&self, id: EntityId, point: Option<Point<Pixels>>, cx: &mut App) {
-        if !self.workspace.live { return; }
-        let Some((_, view)) = self.media_views().find(|(_, v)| !v.reading && v.e.entity_id() == id) else { return };
+        if !self.live_for(id) {
+            return;
+        }
+        let Some((_, view)) = self
+            .media_views()
+            .find(|(_, v)| !v.reading && v.e.entity_id() == id)
+        else {
+            return;
+        };
         let mut data = view.live.0.borrow_mut();
         let Some(s) = data.as_mut() else { return };
-        let next = point.filter(|_| colors::get(self.appearance.light, "--list-marker-color-hover").is_some())
+        let next = point
+            .filter(|_| colors::get(self.appearance.light, "--list-marker-color-hover").is_some())
             .and_then(|p| s.list_at(view.e.read(cx), p));
         if s.hovered_list != next {
             s.hovered_list = next;
@@ -637,59 +843,98 @@ impl Desk {
         }
     }
 
-    pub(crate) fn mirror_for(&self, field: &Entity<EditorState>) -> Option<&crate::popout::linked::Linked> {
-        self.window_rows.values().chain(self.main_links.iter())
+    pub(crate) fn mirror_for(
+        &self,
+        field: &Entity<EditorState>,
+    ) -> Option<&crate::popout::linked::Linked> {
+        self.window_rows
+            .values()
+            .chain(self.main_links.iter())
             .chain(self.grid.branches.iter().map(|(_, p)| &p.branch_links))
-            .flat_map(|row|row.links.values())
-            .find(|link| link.editor().as_ref()==Some(field)).map(Rc::as_ref)
+            .flat_map(|row| row.links.values())
+            .find(|link| link.editor().as_ref() == Some(field))
+            .map(Rc::as_ref)
     }
 
-    pub(crate) fn deferred_editor_folds(&self, field:&Entity<EditorState>, cx:&App) -> usize {
+    pub(crate) fn deferred_editor_folds(&self, field: &Entity<EditorState>, cx: &App) -> usize {
         if let Some(link) = self.mirror_for(field) {
             return link.deferred_count(cx);
         }
-        self.media_views().find(|(_,v)|v.e==field).map_or(0,|(_,v)| {
-            v.live.0.borrow().as_ref().map_or(0,|s|s.waiting_folds.current(field.read(cx)).len())
-        })
+        self.media_views()
+            .find(|(_, v)| v.e == field)
+            .map_or(0, |(_, v)| {
+                v.live
+                    .0
+                    .borrow()
+                    .as_ref()
+                    .map_or(0, |s| s.waiting_folds.current(field.read(cx)).len())
+            })
     }
 
     pub(crate) fn restoring_editor_folds(&self, field: &Entity<EditorState>) -> bool {
-        self.media_views().any(|(_, v)| v.e == field && v.live.4.borrow().is_some())
-            || self.mirror_for(field).is_some_and(|link|link.restoring())
+        self.media_views()
+            .any(|(_, v)| v.e == field && v.live.4.borrow().is_some())
+            || self.mirror_for(field).is_some_and(|link| link.restoring())
     }
 
-    fn fold_model(&self, field:&Entity<EditorState>, cx:&App) -> Option<std::cell::Ref<'_, Snapshot>> {
-        let editor=field.read(cx);
-        let (model,source)=if let Some((_,view))=self.media_views().find(|(_,v)| !v.reading && v.e==field) {
-            (view.live,editor)
-        } else {
-            let t=self.link_source(self.mirror_for(field)?.source)?;
-            let source=t.e.read(cx);
-            if source.is_composing() || source.text()!=editor.text() {return None;}
-            (&t.live,source)
-        };
-        let s=std::cell::Ref::filter_map(model.0.borrow(),Option::as_ref).ok()?;
-        (s.projected==self.workspace.live && s.folding==self.workspace.folding()
-            && ropes_are_instances(source.text(),&s.source) && !s.missing_ranges(editor)).then_some(s)
+    fn fold_model(
+        &self,
+        field: &Entity<EditorState>,
+        cx: &App,
+    ) -> Option<std::cell::Ref<'_, Snapshot>> {
+        let editor = field.read(cx);
+        let (model, source) =
+            if let Some((_, view)) = self.media_views().find(|(_, v)| !v.reading && v.e == field) {
+                (view.live, editor)
+            } else {
+                let t = self.link_source(self.mirror_for(field)?.source)?;
+                let source = t.e.read(cx);
+                if source.is_composing() || source.text() != editor.text() {
+                    return None;
+                }
+                (&t.live, source)
+            };
+        let s = std::cell::Ref::filter_map(model.0.borrow(), Option::as_ref).ok()?;
+        (s.projected == self.live_for(field.entity_id())
+            && s.folding == self.workspace.folding()
+            && ropes_are_instances(source.text(), &s.source)
+            && !s.missing_ranges(editor))
+        .then_some(s)
     }
 
-    pub(crate) fn editor_sections(&self, field: &Entity<EditorState>, cx: &App) -> Option<Arc<Vec<vault::SectionFold>>> {
-        Some(self.fold_model(field,cx)?.sections.clone())
+    pub(crate) fn editor_sections(
+        &self,
+        field: &Entity<EditorState>,
+        cx: &App,
+    ) -> Option<Arc<Vec<vault::SectionFold>>> {
+        Some(self.fold_model(field, cx)?.sections.clone())
     }
 
-    pub(crate) fn editor_indent_folds(&self, field: &Entity<EditorState>, cx: &App) -> Option<BTreeMap<usize, IndentInfo>> {
-        let s=self.fold_model(field,cx)?;
-        Some(s.folds.iter().filter_map(|f| {
-            (f.list.is_some() || f.columns.is_some()).then_some((f.range.start_line, IndentInfo {
-                end: f.range.end_line,
-                list_depth: f.list.map(|(depth, _)| depth),
-                columns: f.columns,
-            }))
-        }).collect())
+    pub(crate) fn editor_indent_folds(
+        &self,
+        field: &Entity<EditorState>,
+        cx: &App,
+    ) -> Option<BTreeMap<usize, IndentInfo>> {
+        let s = self.fold_model(field, cx)?;
+        Some(
+            s.folds
+                .iter()
+                .filter_map(|f| {
+                    (f.list.is_some() || f.columns.is_some()).then_some((
+                        f.range.start_line,
+                        IndentInfo {
+                            end: f.range.end_line,
+                            list_depth: f.list.map(|(depth, _)| depth),
+                            columns: f.columns,
+                        },
+                    ))
+                })
+                .collect(),
+        )
     }
 
     pub(crate) fn yaml_fold_end(&self, field: &Entity<EditorState>, cx: &App) -> Option<usize> {
-        if !self.workspace.live {
+        if !self.live_for(field.entity_id()) {
             return None;
         }
         if self.mirror_for(field).is_some() {
@@ -752,7 +997,9 @@ impl Surface<'_> {
         {
             let mut current = self.live.0.borrow_mut();
             let s = current.as_mut().unwrap();
-            let Some(arrow) = s.folds[0].arrow else { return false };
+            let Some(arrow) = s.folds[0].arrow else {
+                return false;
+            };
             s.parts[arrow].1 = Some(if open { '▾' } else { '▸' });
         }
         self.e.update(cx, |editor, cx| editor.refresh_spacers(cx));
@@ -769,14 +1016,20 @@ impl Surface<'_> {
         s.fold_press = None;
         if ev.button != MouseButton::Left
             || ev.click_count != 1
-            || ev.modifiers != (Modifiers { shift: ev.modifiers.shift, ..Default::default() })
+            || ev.modifiers
+                != (Modifiers {
+                    shift: ev.modifiers.shift,
+                    ..Default::default()
+                })
         {
             return false;
         }
         let Some(i) = s.arrow_at(self.e.read(cx), ev.position, &self.live.1) else {
             return false;
         };
-        if ev.modifiers.shift && s.folds[i].key.0 == "---" { return false; }
+        if ev.modifiers.shift && s.folds[i].key.0 == "---" {
+            return false;
+        }
         s.fold_press = Some((i, ev.position, ev.modifiers.shift));
         true
     }
@@ -794,7 +1047,11 @@ impl Surface<'_> {
             return false;
         };
         if ev.button != MouseButton::Left
-            || ev.modifiers != (Modifiers { shift: nested, ..Default::default() })
+            || ev.modifiers
+                != (Modifiers {
+                    shift: nested,
+                    ..Default::default()
+                })
             || (p.x - ev.position.x).abs() > px(3.)
             || (p.y - ev.position.y).abs() > px(3.)
             || s.arrow_at(self.e.read(cx), ev.position, &self.live.1) != Some(i)

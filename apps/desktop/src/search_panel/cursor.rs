@@ -42,7 +42,7 @@ impl Anchor {
                 let (i, _) = same.next()?;
                 return same.next().is_none().then_some(start + i);
             }
-            start += if collapsed { 1 } else { g.lines.len().max(1) };
+            start += super::navigation::group_rows(g, collapsed);
         }
         None
     }
@@ -59,14 +59,22 @@ pub(super) struct Cursor {
     corrected: bool,
     exceptions: std::collections::BTreeSet<String>,
     index: Option<usize>,
+    // Folded headers and open groups with a single excerpt both occupy one
+    // keyboard stop, but they contribute different numbers of rendered rows.
+    child: Option<usize>,
     scroll: ScrollHandle,
+    pub(super) viewport: super::ViewportRestore,
     enter: Option<sidebar::Enter<(sidebar::Origin, SearchOpen)>>,
     stamp: Arc<()>,
     pub(super) turning: Option<usize>,
 }
 impl Cursor {
-    pub(super) fn cancel(&mut self) {
+    pub(super) fn cancel_enter(&mut self) {
         self.enter = None;
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.cancel_enter();
         self.turning = None;
         if Arc::weak_count(&self.stamp) > 0 {
             self.stamp = Arc::new(());
@@ -103,7 +111,7 @@ impl Desk {
     pub(crate) fn search_closed(&self, path: &str) -> bool {
         self.workspace.search.collapsed ^ self.search_panel.cursor.exceptions.contains(path)
     }
-    pub(super) fn fold_all_results(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn fold_all_results(&mut self, cx: &mut Context<Self>) {
         let c = &mut self.search_panel.cursor;
         c.exceptions.clear();
         c.cancel();
@@ -138,6 +146,15 @@ impl Desk {
     pub(crate) fn search_scroll(&self) -> &ScrollHandle {
         &self.search_panel.cursor.scroll
     }
+    pub(super) fn selected_search_path(&self) -> Option<String> {
+        let (anchor, _) = item(
+            self.results.as_ref()?,
+            |path| self.search_closed(path),
+            self.search_choice()?,
+        )?;
+        Some(anchor.path)
+    }
+
     pub(crate) fn search_choice(&self) -> Option<usize> {
         self.search_panel.cursor.index
     }
@@ -167,12 +184,14 @@ impl Desk {
             .restore
             .clone()
             .or_else(|| c.anchor.as_ref().map(Anchor::position));
-        if position.is_none() && c.offset == 0 && c.exceptions.is_empty() {
+        let viewport = self.search_viewport();
+        if viewport.is_none() && position.is_none() && c.offset == 0 && c.exceptions.is_empty() {
             return None;
         }
         let state = vault::MainSearch {
             offset: c.offset,
             position,
+            viewport,
             collapsed: self.workspace.search.collapsed,
             exceptions: c.exceptions.clone(),
         };
@@ -188,6 +207,7 @@ impl Desk {
         c.offset = saved.offset;
         c.parked = true;
         c.restore = saved.position;
+        c.viewport = super::ViewportRestore::new(saved.viewport);
         if saved.collapsed == self.workspace.search.collapsed {
             c.exceptions = saved.exceptions;
         }
@@ -213,7 +233,8 @@ impl Desk {
                 .map(|i| i / page * page)
         } else {
             None
-        };
+        }
+        .or_else(|| c.viewport.saved()?.position.page(rows));
         let last = rows.files.saturating_sub(1) / page * page;
         let offset = destination.unwrap_or(self.offset.min(last));
         if offset == self.offset {
@@ -238,10 +259,25 @@ impl Desk {
             .clone()
             .or_else(|| c.anchor.as_ref().map(Anchor::position))
     }
+    pub(crate) fn search_viewport(&self) -> Option<vault::SearchViewport> {
+        let c = &self.search_panel.cursor;
+        c.viewport.saved().or_else(|| {
+            super::ResultsScroll::Main(&c.scroll)
+                .snapshot(self.results.as_ref()?, &|p| self.search_closed(p))
+        })
+    }
+
+    pub(crate) fn search_list(&self) -> Div {
+        let c = &self.search_panel.cursor;
+        c.viewport.main(div(), &c.scroll)
+    }
+
     pub(crate) fn begin_search_selection(&mut self) {
+        let viewport = self.search_viewport();
         let c = &mut self.search_panel.cursor;
         c.cancel();
         c.corrected = false;
+        c.viewport = super::ViewportRestore::new(viewport);
         if self.term.is_empty() && self.parked_query.as_ref() == Some(&c.query) {
             c.parked = true;
             c.index = None;
@@ -274,6 +310,8 @@ impl Desk {
         let c = &mut self.search_panel.cursor;
         let complete = self.results.is_some();
         if complete {
+            c.viewport
+                .resolve(rows, |path| collapsed ^ c.exceptions.contains(path));
             c.exceptions
                 .retain(|path| rows.groups.iter().any(|g| g.path == *path));
         }
@@ -322,11 +360,12 @@ impl Desk {
             if !(collapsed ^ c.exceptions.contains(&key.path)) {
                 c.anchor = Some(key);
             }
-            if c.index != Some(index) {
+            if c.index != Some(index) || c.child != Some(child) {
                 c.scroll.scroll_to_item(child);
             }
         }
         c.index = Some(index);
+        c.child = Some(child);
         if complete && let Some(enter) = c.enter.take() {
             let stamp = Arc::downgrade(&c.stamp);
             enter.dispatch(cx, move |d, input, (origin, duplicate), w, cx| {
@@ -358,6 +397,8 @@ impl Desk {
         let c = &mut self.search_panel.cursor;
         c.cancel();
         c.index = Some(index);
+        c.child = Some(child);
+        c.viewport = Default::default();
         c.restore = None;
         c.anchor = Some(key.clone());
         if scroll {
@@ -381,6 +422,10 @@ impl Desk {
         };
         self.open_search_anchor(key, opening, w, cx);
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn click_search_row(
         &mut self,
         id: u64,
@@ -414,7 +459,22 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         let Anchor { path, hit } = key;
-        if let SearchOpen::Split { down } = opening && self.v.contains_note(&path) {
+        if self.place_file_result(
+            &path,
+            hit.as_ref(),
+            opening,
+            crate::search_navigation::ResultOrigin::Search(
+                None,
+                Arc::downgrade(&self.search_panel.cursor.stamp),
+            ),
+            w,
+            cx,
+        ) {
+            return;
+        }
+        if let SearchOpen::Place(place) = opening
+            && self.v.contains_note(&path)
+        {
             if let Some(hit) = hit {
                 let task = crate::search_navigation::WindowHit::start(self, path.clone(), hit, cx);
                 let group = Arc::downgrade(&self.main_links[0].group);
@@ -426,12 +486,13 @@ impl Desk {
                     {
                         return;
                     }
-                    if let Err(message) = d.split_search_result(&path, down, Some(checked), w, cx) {
+                    if let Err(message) = d.place_search_result(&path, place, Some(checked), w, cx)
+                    {
                         d.status = message;
                     }
                     cx.notify();
                 });
-            } else if let Err(message) = self.note_in_split(&path, down, w, cx) {
+            } else if let Err(message) = self.place_search_result(&path, place, None, w, cx) {
                 self.status = message;
             }
             cx.notify();
@@ -475,16 +536,32 @@ impl Desk {
         if self.q.read(cx).is_composing() {
             return true;
         }
+        if crate::field_history::field_history_key(&self.q, e, w, cx) {
+            self.after_query_edit(cx);
+            return true;
+        }
         if self.search_panel.menu.is_some() || k.modifiers.alt {
             let term = self.q.read(cx).value();
-            let complete = term.as_ref() == self.term && self.results.as_ref()
-                .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
-            if let Some(key) = self.search_menu_key(e, &term, self.case_sensitive, self.search_panel.menu, complete, &self.search_panel.menu_cursor) {
+            let complete = term.as_ref() == self.term
+                && self
+                    .results
+                    .as_ref()
+                    .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
+            if let Some(key) = self.search_menu_key(
+                e,
+                &term,
+                self.case_sensitive,
+                self.search_panel.menu,
+                complete,
+                &self.search_panel.menu_cursor,
+            ) {
                 w.prevent_default();
                 cx.stop_propagation();
                 match key {
                     MenuKey::Close => self.search_panel.menu = None,
-                    MenuKey::Select(index, action) => self.search_panel.menu_cursor.select(index, action),
+                    MenuKey::Select(index, action) => {
+                        self.search_panel.menu_cursor.select(index, action)
+                    }
                     MenuKey::Run(action) => self.panel_action(action, w, cx),
                     MenuKey::Ignore => {}
                 }
@@ -499,7 +576,7 @@ impl Desk {
                 if let Some(pick) = self.search_panel.suggestions.key(e, &rows) {
                     w.prevent_default();
                     cx.stop_propagation();
-                    self.pick_search(pick,w,cx);
+                    self.pick_search(pick, w, cx);
                     return true;
                 }
             }
@@ -550,7 +627,10 @@ impl Desk {
             } else if self.results.is_none() {
                 self.search_panel.cursor.enter = Some(sidebar::Enter::new(
                     &self.q,
-                    (sidebar::Origin::capture(self), SearchOpen::from_modifiers(k.modifiers)),
+                    (
+                        sidebar::Origin::capture(self),
+                        SearchOpen::from_modifiers(k.modifiers),
+                    ),
                     w,
                     cx,
                 ));
@@ -574,26 +654,9 @@ impl Desk {
         let Some(rows) = self.results.as_ref().or(self.partial_results.as_ref()) else {
             return true;
         };
-        let n = rows
-            .groups
-            .iter()
-            .map(|g| {
-                if self.search_closed(&g.path) {
-                    1
-                } else {
-                    g.lines.len().max(1)
-                }
-            })
-            .sum::<usize>();
-        if n > 0 {
-            let by = if page { 8 } else { 1 };
-            let index = self.search_choice().map_or(0, |i| {
-                if next {
-                    (i + by).min(n - 1)
-                } else {
-                    i.saturating_sub(by)
-                }
-            });
+        let nav =
+            super::Navigation::new(rows, self.search_choice(), |path| self.search_closed(path));
+        if let Some(index) = nav.keyboard(&k.key, ctrl, k.modifiers.shift) {
             self.select_search_row(index, true);
             cx.notify();
         }

@@ -26,6 +26,7 @@ pub(super) enum Icon {
     Graph,
     Bookmark,
     PinView,
+    SaveConflict,
     ExpandPreview,
     ShrinkPreview,
     SwitchEditor,
@@ -52,7 +53,9 @@ pub(super) enum Icon {
     FollowFile,
     FoldFolders,
     UnfoldFolders,
+    ChevronLeft,
     ChevronRight,
+    ChevronUp,
     ChevronDown,
     Folder,
     Read,
@@ -83,11 +86,7 @@ impl Desk {
     }
 
     pub(super) fn themed_glyph(icon: Icon, size: f32, light: bool) -> impl IntoElement {
-        let color = rgb(if light {
-            0x56545f
-        } else {
-            0xbcbac5
-        });
+        let color = rgb(if light { 0x56545f } else { 0xbcbac5 });
         Self::colored_glyph(icon, size, color)
     }
 
@@ -112,16 +111,35 @@ impl Desk {
                 let rays: &[&[(i8, i8)]] = match icon {
                     Search => &[&[(15, 15), (21, 21)]],
                     SearchContext => &[
-                        &[(5, 4), (19, 4)], &[(5, 20), (19, 20)],
-                        &[(3, 8), (21, 8), (21, 16), (3, 16), (3, 8)], &[(7, 12), (17, 12)],
+                        &[(5, 4), (19, 4)],
+                        &[(5, 20), (19, 20)],
+                        &[(3, 8), (21, 8), (21, 16), (3, 16), (3, 8)],
+                        &[(7, 12), (17, 12)],
                     ],
                     ClearQuery => &[
                         &[(2, 12), (8, 5), (22, 5), (22, 19), (8, 19), (2, 12)],
-                        &[(12, 9), (18, 15)], &[(12, 15), (18, 9)],
+                        &[(12, 9), (18, 15)],
+                        &[(12, 15), (18, 9)],
                     ],
                     CopyViewLink => &[
-                        &[(10, 7), (13, 4), (16, 3), (19, 4), (21, 7), (20, 10), (16, 14)],
-                        &[(14, 17), (11, 20), (8, 21), (5, 20), (3, 17), (4, 14), (8, 10)],
+                        &[
+                            (10, 7),
+                            (13, 4),
+                            (16, 3),
+                            (19, 4),
+                            (21, 7),
+                            (20, 10),
+                            (16, 14),
+                        ],
+                        &[
+                            (14, 17),
+                            (11, 20),
+                            (8, 21),
+                            (5, 20),
+                            (3, 17),
+                            (4, 14),
+                            (8, 10),
+                        ],
                         &[(8, 16), (16, 8)],
                     ],
                     CopyBlock => &[
@@ -129,33 +147,61 @@ impl Desk {
                         &[(5, 16), (3, 16), (3, 3), (16, 3), (16, 5)],
                     ],
                     CodeBlock => &[
-                        &[(7, 6), (2, 12), (7, 18)], &[(17, 6), (22, 12), (17, 18)],
+                        &[(7, 6), (2, 12), (7, 18)],
+                        &[(17, 6), (22, 12), (17, 18)],
                         &[(14, 3), (10, 21)],
                     ],
-                    Filter => &[&[(2, 4), (22, 4), (14, 13), (14, 19), (10, 21), (10, 13), (2, 4)]],
+                    Filter => &[&[
+                        (2, 4),
+                        (22, 4),
+                        (14, 13),
+                        (14, 19),
+                        (10, 21),
+                        (10, 13),
+                        (2, 4),
+                    ]],
                     GroupRows => &[
                         &[(3, 3), (21, 3), (21, 10), (3, 10), (3, 3)],
                         &[(3, 14), (21, 14), (21, 21), (3, 21), (3, 14)],
                     ],
                     ColumnWidth => &[
-                        &[(3, 3), (3, 21)], &[(21, 3), (21, 21)], &[(6, 12), (18, 12)],
-                        &[(10, 8), (6, 12), (10, 16)], &[(14, 8), (18, 12), (14, 16)],
+                        &[(3, 3), (3, 21)],
+                        &[(21, 3), (21, 21)],
+                        &[(6, 12), (18, 12)],
+                        &[(10, 8), (6, 12), (10, 16)],
+                        &[(14, 8), (18, 12), (14, 16)],
                     ],
-                    Sum => &[&[(19, 7), (19, 4), (5, 4), (13, 12), (5, 20), (19, 20), (19, 17)]],
+                    Sum => &[&[
+                        (19, 7),
+                        (19, 4),
+                        (5, 4),
+                        (13, 12),
+                        (5, 20),
+                        (19, 20),
+                        (19, 17),
+                    ]],
                     Formula => &[
                         &[(13, 4), (11, 3), (9, 4), (6, 20), (4, 21), (2, 20)],
-                        &[(4, 10), (12, 10)], &[(13, 12), (21, 20)], &[(21, 12), (13, 20)],
+                        &[(4, 10), (12, 10)],
+                        &[(13, 12), (21, 20)],
+                        &[(21, 12), (13, 20)],
                     ],
                     DeleteView => &[
-                        &[(2, 6), (22, 6)], &[(9, 5), (9, 3), (15, 3), (15, 5)],
-                        &[(5, 6), (6, 21), (18, 21), (19, 6)], &[(10, 9), (10, 18)], &[(14, 9), (14, 18)],
+                        &[(2, 6), (22, 6)],
+                        &[(9, 5), (9, 3), (15, 3), (15, 5)],
+                        &[(5, 6), (6, 21), (18, 21), (19, 6)],
+                        &[(10, 9), (10, 18)],
+                        &[(14, 9), (14, 18)],
                     ],
                     MoveView => &[
-                        &[(7, 7), (2, 12), (7, 17)], &[(17, 7), (22, 12), (17, 17)], &[(2, 12), (22, 12)],
+                        &[(7, 7), (2, 12), (7, 17)],
+                        &[(17, 7), (22, 12), (17, 17)],
+                        &[(2, 12), (22, 12)],
                     ],
                     RenameView => &[
                         &[(4, 15), (16, 3), (21, 8), (9, 20), (3, 21), (4, 15)],
-                        &[(13, 6), (18, 11)], &[(13, 21), (22, 21)],
+                        &[(13, 6), (18, 11)],
+                        &[(13, 21), (22, 21)],
                     ],
                     PropertyText => &[
                         &[(4, 8), (4, 5), (20, 5), (20, 8)],
@@ -163,15 +209,19 @@ impl Desk {
                         &[(8, 20), (16, 20)],
                     ],
                     PropertyNumber => &[
-                        &[(10, 3), (6, 21)], &[(18, 3), (14, 21)],
-                        &[(4, 9), (22, 9)], &[(2, 15), (20, 15)],
+                        &[(10, 3), (6, 21)],
+                        &[(18, 3), (14, 21)],
+                        &[(4, 9), (22, 9)],
+                        &[(2, 15), (20, 15)],
                     ],
                     PropertyBoolean => &[
                         &[(21, 11), (21, 20), (3, 20), (3, 4), (15, 4)],
                         &[(7, 11), (11, 15), (21, 4)],
                     ],
                     PropertyList => &[
-                        &[(8, 5), (22, 5)], &[(8, 12), (22, 12)], &[(8, 19), (22, 19)],
+                        &[(8, 5), (22, 5)],
+                        &[(8, 12), (22, 12)],
+                        &[(8, 19), (22, 19)],
                     ],
                     SortFiles => &[
                         &[(6, 3), (6, 21)],
@@ -193,7 +243,9 @@ impl Desk {
                     ],
                     FoldFolders => &[&[(5, 4), (12, 10), (19, 4)], &[(5, 20), (12, 14), (19, 20)]],
                     UnfoldFolders => &[&[(5, 9), (12, 3), (19, 9)], &[(5, 15), (12, 21), (19, 15)]],
+                    ChevronLeft => &[&[(16, 5), (9, 12), (16, 19)]],
                     ChevronRight => &[&[(8, 5), (15, 12), (8, 19)]],
+                    ChevronUp => &[&[(5, 16), (12, 9), (19, 16)]],
                     ChevronDown => &[&[(5, 8), (12, 15), (19, 8)]],
                     Confirm => &[&[(4, 12), (9, 17), (20, 6)]],
                     Globe => &[
@@ -220,12 +272,21 @@ impl Desk {
                         &[(18, 11), (14, 16)],
                     ],
                     ExpandPreview => &[
-                        &[(3, 10), (3, 3), (10, 3)], &[(14, 3), (21, 3), (21, 10)],
-                        &[(3, 14), (3, 21), (10, 21)], &[(14, 21), (21, 21), (21, 14)],
+                        &[(3, 10), (3, 3), (10, 3)],
+                        &[(14, 3), (21, 3), (21, 10)],
+                        &[(3, 14), (3, 21), (10, 21)],
+                        &[(14, 21), (21, 21), (21, 14)],
                     ],
                     ShrinkPreview => &[
-                        &[(3, 9), (9, 9), (9, 3)], &[(15, 3), (15, 9), (21, 9)],
-                        &[(3, 15), (9, 15), (9, 21)], &[(15, 21), (15, 15), (21, 15)],
+                        &[(3, 9), (9, 9), (9, 3)],
+                        &[(15, 3), (15, 9), (21, 9)],
+                        &[(3, 15), (9, 15), (9, 21)],
+                        &[(15, 21), (15, 15), (21, 15)],
+                    ],
+                    SaveConflict => &[
+                        &[(12, 3), (22, 21), (2, 21), (12, 3)],
+                        &[(12, 9), (12, 14)],
+                        &[(12, 16), (12, 18)],
                     ],
                     PinView => &[
                         &[
@@ -344,11 +405,13 @@ impl Desk {
                     ],
                     Dock => &[
                         &[(19, 14), (19, 20), (3, 20), (3, 4), (13, 4)],
-                        &[(22, 3), (10, 15)], &[(10, 8), (10, 15), (17, 15)],
+                        &[(22, 3), (10, 15)],
+                        &[(10, 8), (10, 15), (17, 15)],
                     ],
                     Present => &[
                         &[(2, 4), (22, 4), (22, 17), (2, 17), (2, 4)],
-                        &[(12, 17), (12, 21)], &[(8, 21), (16, 21)],
+                        &[(12, 17), (12, 21)],
+                        &[(8, 21), (16, 21)],
                         &[(10, 8), (15, 11), (10, 14), (10, 8)],
                     ],
                     Sync => &[&[(3, 8), (19, 8), (14, 3)], &[(21, 16), (5, 16), (10, 21)]],
@@ -526,29 +589,88 @@ impl Desk {
         action: Cmd,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        self.pane_button(target, id, icon, action, None, cx)
+    }
+
+    pub(super) fn pane_button(
+        &self,
+        target: PaneTarget,
+        id: usize,
+        icon: Icon,
+        action: Cmd,
+        focus: Option<&FocusHandle>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let hover = self.chrome_hover();
         let lang = self.appearance.language;
         let label = hotkeys::Command::lookup(&action)
-            .map(|c| c.view_label(&self.workspace, lang,
-                hotkeys::CommandView::default().sidebars(self.left, self.right).graph(self.graph.is_some())))
-            .or_else(|| matches!(action, Cmd::Menu).then(|| lang.text("Меню вкладки", "Tab menu").into()));
+            .map(|c| {
+                c.view_label(
+                    &self.workspace,
+                    lang,
+                    hotkeys::CommandView::default()
+                        .sidebars(self.left, self.right_panel_open())
+                        .graph(self.graph.is_some()),
+                )
+            })
+            .or_else(|| {
+                matches!(action, Cmd::Menu).then(|| lang.text("Меню вкладки", "Tab menu").into())
+            });
         let label = match action {
             Cmd::Popout
                 if self
                     .active_file_path()
                     .is_some_and(|p| self.files_out.contains_key(&p)) =>
             {
-                Some(lang.text("Перейти в отдельное окно", "Focus separate window").into())
+                Some(
+                    lang.text("Перейти в отдельное окно", "Focus separate window")
+                        .into(),
+                )
             }
-            Cmd::Popout if self.web.active.is_some() => Some(lang.text("Открыть в отдельном окне", "Open in new window").into()),
-            Cmd::Popout if self.special_view() => Some(lang.text("Вынести файл в отдельное окно", "Move file to new window").into()),
-            Cmd::NewOtherTab => Some(lang.text("Новая вкладка в соседней группе", "New tab in adjacent group").into()),
-            Cmd::FindTabs if target!=PaneTarget::Active => Some(lang.text(
-                "Вкладки группы · Shift+щелчок для всех окон","Group tabs · Shift+click for all windows").into()),
-            Cmd::FindTabs if self.split.is_some()=>Some(lang.text(
-                "Все вкладки · Shift+щелчок для текущей группы","All tabs · Shift+click for current group").into()),
-            Cmd::PlanMove => Some(lang.text("Продолжить переименование", "Continue renaming").into()),
-            Cmd::Cancel if id == 4131 => Some(lang.text("Отменить переименование", "Cancel rename").into()),
+            Cmd::ToggleGroupZoom => Some(
+                if self.group_zoomed() {
+                    lang.text("Показать все группы", "Show all groups")
+                } else {
+                    lang.text("Развернуть активную группу", "Maximize active group")
+                }
+                .into(),
+            ),
+            Cmd::Popout if self.web.active.is_some() => Some(
+                lang.text("Открыть в отдельном окне", "Open in new window")
+                    .into(),
+            ),
+            Cmd::Popout if self.special_view() => Some(
+                lang.text("Вынести файл в отдельное окно", "Move file to new window")
+                    .into(),
+            ),
+            Cmd::NewOtherTab => Some(
+                lang.text(
+                    "Новая вкладка в соседней группе",
+                    "New tab in adjacent group",
+                )
+                .into(),
+            ),
+            Cmd::FindTabs if target != PaneTarget::Active => Some(
+                lang.text(
+                    "Вкладки группы · Shift+щелчок для всех окон",
+                    "Group tabs · Shift+click for all windows",
+                )
+                .into(),
+            ),
+            Cmd::FindTabs if self.split.is_some() => Some(
+                lang.text(
+                    "Все вкладки · Shift+щелчок для текущей группы",
+                    "All tabs · Shift+click for current group",
+                )
+                .into(),
+            ),
+            Cmd::PlanMove => Some(
+                lang.text("Продолжить переименование", "Continue renaming")
+                    .into(),
+            ),
+            Cmd::Cancel if id == 4131 => {
+                Some(lang.text("Отменить переименование", "Cancel rename").into())
+            }
             Cmd::FilesPane => Some(lang.text("Файлы", "Files").into()),
             Cmd::SearchPane => Some(lang.text("Поиск по хранилищу", "Search vault").into()),
             Cmd::OtherRead => Some(
@@ -559,20 +681,63 @@ impl Desk {
                 }
                 .into(),
             ),
-            Cmd::Read if self.selected_link(false).is_some() => Some(lang.text("Редактировать здесь", "Edit here").into()),
+            Cmd::Read if self.selected_link(false).is_some() => {
+                Some(lang.text("Редактировать здесь", "Edit here").into())
+            }
             Cmd::Read
                 if self
                     .tabs
                     .get(self.active)
                     .is_some_and(|t| t.popout.is_some()) =>
             {
-                Some(lang.text("Вернуть вкладку в окно", "Return tab to this window").into())
+                Some(
+                    lang.text("Вернуть вкладку в окно", "Return tab to this window")
+                        .into(),
+                )
             }
-            Cmd::Read if self.preview() => Some(lang.text("Редактировать заметку", "Edit note").into()),
+            Cmd::Read if self.preview() => {
+                Some(lang.text("Редактировать заметку", "Edit note").into())
+            }
             Cmd::Read => Some(lang.text("Режим чтения", "Reading view").into()),
             _ => label,
         };
-        let button = div().id(id);
+        let group_tools = if matches!(action, Cmd::FindTabs) && self.split.is_some() {
+            match target {
+                PaneTarget::Active => Some(&self.main_links[0].group),
+                PaneTarget::Secondary => Some(&self.main_links[1].group),
+                PaneTarget::Branch(_) => target.pane(self).map(|p| &p.branch_links.group),
+            }
+            .map(Arc::downgrade)
+        } else {
+            None
+        };
+        let zoom_target = group_tools.clone();
+        let label = label.map(|mut text| {
+            if group_tools.is_some() {
+                text.push_str(if self.group_zoomed() {
+                    lang.text(
+                        "\nCtrl+щелчок · показать все группы",
+                        "\nCtrl+click · show all groups",
+                    )
+                } else {
+                    lang.text(
+                        "\nCtrl+щелчок · развернуть группу",
+                        "\nCtrl+click · maximize group",
+                    )
+                });
+                text.push_str(lang.text(
+                    "\nПравая кнопка · меню группы",
+                    "\nRight-click · group menu",
+                ));
+            }
+            text
+        });
+        let button = div().id(id).when_some(focus, |button, handle| {
+            let accent = self.accent();
+            button
+                .track_focus(handle)
+                .focus_visible(move |b| b.border_1().border_color(accent))
+        });
         #[cfg(all(test, windows))]
         let button = button.when(
             matches!(id, 6 | 12 | 13 | 187000 | 80062..=80064 | 90997),
@@ -594,11 +759,29 @@ impl Desk {
         let history = history.filter(|_| target != PaneTarget::Active || self.web.active.is_none());
         let label = if let Some(back) = history {
             let Some(path) = navigation::next_visit(self, target, back) else {
-                return button.size(px(32.)).flex_none().flex().items_center().justify_center()
-                    .role(Role::Button).aria_label(label.unwrap_or_default())
-                    .opacity(0.35).child(self.glyph(icon, 18.)).into_any_element();
+                return button
+                    .size(px(32.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .role(Role::Button)
+                    .aria_label(label.unwrap_or_default())
+                    .opacity(0.35)
+                    .child(self.glyph(icon, 18.))
+                    .into_any_element();
             };
-            label.map(|label| format!("{label} · {path}"))
+            label.map(|label| {
+                if target == PaneTarget::Active {
+                    format!("{label} · {path}")
+                } else {
+                    let hint = lang.text(
+                        "Shift+щелчок · в этой заметке без смены группы",
+                        "Shift+click · in this note without switching groups",
+                    );
+                    format!("{label} · {path}\n{hint}")
+                }
+            })
         } else {
             label
         };
@@ -619,26 +802,133 @@ impl Desk {
                         gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
                     })
             })
-            .on_click(cx.listener(move |s, event:&ClickEvent, w, cx| {
+            .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
                 cx.stop_propagation();
-                if matches!(action, Cmd::FindTabs) && s.split.is_some() {
-                    if (target!=PaneTarget::Active) ^ event.modifiers().shift {
-                        s.group_tab_picker(target,w,cx);
-                    } else {s.action(Cmd::FindTabs,w,cx);}
+                if let Some(back) = history
+                    && target != PaneTarget::Active
+                    && event.modifiers().shift
+                {
+                    navigation::step_in_place(s, target, back, cx);
+                } else if matches!(action, Cmd::FindTabs) && s.split.is_some() {
+                    if event.modifiers().control {
+                        if let Some(group) = zoom_target.as_ref().and_then(|g| g.upgrade()) {
+                            if s.group_zoomed() && Arc::ptr_eq(&group, &s.main_links[0].group) {
+                                if tab_search::Views::guard_tabs(s, cx).is_ok() {
+                                    s.set_group_zoom(false, cx);
+                                }
+                            } else {
+                                let _ = s.select_group_for_zoom(&group, true, w, cx);
+                            }
+                        }
+                    } else if (target != PaneTarget::Active) ^ event.modifiers().shift {
+                        s.group_tab_picker(target, w, cx);
+                    } else {
+                        s.action(Cmd::FindTabs, w, cx);
+                    }
                 } else if matches!(action, Cmd::RefreshReading) {
                     s.refresh_reading(target, cx);
-                } else if matches!(action, Cmd::OtherRead) && matches!(target, PaneTarget::Branch(_)) {
+                } else if matches!(action, Cmd::OtherRead)
+                    && matches!(target, PaneTarget::Branch(_))
+                {
                     s.toggle_reader(target, w, cx);
                     cx.notify();
                 } else if matches!(action, Cmd::OtherRead) || target.focus(s, w, cx) {
                     s.action(action.clone(), w, cx);
                 }
             }));
+        if let Some(group) = group_tools {
+            let owner = cx.weak_entity();
+            return button
+                .context_menu(move |mut menu, _, cx| {
+                    let Some(group) = group.upgrade() else {
+                        return menu;
+                    };
+                    let Some(entity) = owner.upgrade() else {
+                        return menu;
+                    };
+                    let desk = entity.read(cx);
+                    let current = Arc::ptr_eq(&group, &desk.main_links[0].group);
+                    let zoomed = desk.group_zoomed();
+                    if desk.split.is_none()
+                        || !desk.graph_groups().iter().any(|g| Arc::ptr_eq(g, &group))
+                    {
+                        return menu;
+                    }
+                    let mut actions = vec![
+                        (
+                            lang.text("Вкладки этой группы", "Tabs in this group"),
+                            "tabs",
+                        ),
+                        (lang.text("Вкладки всех окон", "Tabs in all windows"), "all"),
+                    ];
+                    if !current {
+                        actions.push((lang.text("Перейти к группе", "Focus group"), "focus"));
+                    }
+                    if zoomed {
+                        actions.push((
+                            lang.text("Показать все группы", "Show all groups"),
+                            "restore",
+                        ));
+                    } else {
+                        actions.push((
+                            lang.text("Развернуть эту группу", "Maximize this group"),
+                            "maximize",
+                        ));
+                        actions.push((
+                            lang.text("Выровнять все группы", "Balance all groups"),
+                            "balance",
+                        ));
+                    }
+                    for (title, op) in actions {
+                        let owner = owner.clone();
+                        let group = group.clone();
+                        menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
+                            let _ = owner.update(cx, |desk, cx| {
+                                if desk.split.is_none()
+                                    || tab_search::Views::guard_tabs(desk, cx).is_err()
+                                {
+                                    return;
+                                }
+                                let Some(pos) = desk
+                                    .graph_groups()
+                                    .iter()
+                                    .position(|g| Arc::ptr_eq(g, &group))
+                                else {
+                                    return;
+                                };
+                                match op {
+                                    "tabs" => {
+                                        desk.scoped_tabs(format!("group:{} ", pos + 1), w, cx);
+                                    }
+                                    "all" => desk.action(Cmd::FindTabs, w, cx),
+                                    "restore" if Arc::ptr_eq(&group, &desk.main_links[0].group) => {
+                                        desk.set_group_zoom(false, cx);
+                                    }
+                                    "balance" if !desk.group_zoomed() => {
+                                        desk.action(Cmd::BalanceGroups, w, cx)
+                                    }
+                                    "maximize" | "focus" => {
+                                        let _ = desk.select_group_for_zoom(
+                                            &group,
+                                            op == "maximize",
+                                            w,
+                                            cx,
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            });
+                        }));
+                    }
+                    menu
+                })
+                .into_any_element();
+        }
         if let Some(back) = history {
             let desk = cx.weak_entity();
             button
-                .context_menu(move |menu, _, cx| {
-                    navigation::visit_menu(menu, &desk, target, back, cx)
+                .context_menu(move |menu, w, cx| {
+                    navigation::visit_menu(menu, &desk, target, back, w, cx)
                 })
                 .into_any_element()
         } else {

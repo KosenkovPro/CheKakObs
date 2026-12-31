@@ -1,6 +1,6 @@
 //! Read-only line comparison. Saving is always a separate user action.
-mod three_way;
 mod regions;
+mod three_way;
 pub use regions::{ChangeRegion, change_regions};
 use similar::{ChangeTag, TextDiff};
 use std::{sync::Arc, time::Duration};
@@ -26,8 +26,16 @@ struct Block {
     disk: Arc<String>,
     chosen: bool,
     pending: bool,
+    initial: (bool, bool),
 }
 impl Comparison {
+    /// Original block contents before display markers and pagination.
+    /// Pass the same right-hand text used to build the comparison.
+    pub fn block_text<'a>(&'a self, index: usize, right: &'a str) -> Option<(&'a str, &'a str)> {
+        let block = self.blocks.get(index)?;
+        Some((block.disk.as_str(), right.get(block.local.clone())?))
+    }
+
     /// Capture before the first manual choice. The same inputs may produce
     /// different block boundaries if the diff algorithm hits its time limit.
     pub fn selection_identity(&self, base: &str, disk: &str, local: &str) -> [u8; 32] {
@@ -55,6 +63,13 @@ impl Comparison {
             b.pending = false;
         }
     }
+    /// Restore the automatic side, including an unresolved three-way conflict.
+    pub fn reset_block(&mut self, index: usize) {
+        if let Some(b) = Arc::make_mut(&mut self.blocks).get_mut(index) {
+            (b.chosen, b.pending) = b.initial;
+        }
+    }
+
     pub fn remaining(&self) -> usize {
         self.blocks.iter().filter(|b| b.pending).count()
     }
@@ -164,6 +179,7 @@ pub fn compare(left: &str, right: &str) -> Comparison {
                             disk: Arc::default(),
                             chosen: false,
                             pending: false,
+                            initial: (false, false),
                         });
                         result.blocks.len() - 1
                     });

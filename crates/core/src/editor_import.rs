@@ -18,6 +18,7 @@ pub enum Change {
     PairMarkdown(bool),
     ConvertHtml(bool),
     SmartLists(bool),
+    Vim(bool),
     Spellcheck(bool),
     SpellingLanguages(crate::SpellingLanguages),
     FoldHeading(bool),
@@ -30,6 +31,7 @@ pub enum Change {
     LinkPath(LinkPath),
     Notes(String),
     Attachments(String),
+    Exclusions(String),
 }
 
 #[derive(Clone, Debug)]
@@ -50,7 +52,7 @@ pub struct Preview {
 impl Change {
     pub fn value(&self) -> String {
         match self {
-            Self::Notes(path) | Self::Attachments(path) => path.clone(),
+            Self::Notes(path) | Self::Attachments(path) | Self::Exclusions(path) => path.clone(),
             Self::Indent(v) => v.to_string(),
             Self::SpellingLanguages(v) => v.key().into(),
             Self::Properties(v) => v.key().into(),
@@ -65,6 +67,7 @@ impl Change {
             | Self::Spellcheck(v)
             | Self::FoldHeading(v)
             | Self::FoldIndent(v)
+            | Self::Vim(v)
             | Self::SmartLists(v)
             | Self::ConvertHtml(v)
             | Self::PairMarkdown(v)
@@ -79,6 +82,7 @@ impl Change {
     fn set(&self, w: &mut Workspace) {
         match *self {
             Self::Notes(ref path) => w.new_note_folder.clone_from(path),
+            Self::Exclusions(ref rules) => w.search.excluded.clone_from(rules),
             Self::Attachments(ref path) => w.attachment_folder.clone_from(path),
             Self::Module(module, v) => module.set(w, v),
             Self::DefaultView(v) => w.default_view = v,
@@ -92,6 +96,7 @@ impl Change {
             Self::SpellingLanguages(v) => w.spelling_languages = v,
             Self::FoldHeading(v) => w.fold_heading = (!v).then_some(false),
             Self::FoldIndent(v) => w.fold_indent = (!v).then_some(false),
+            Self::Vim(v) => w.vim_mode = v,
             Self::SmartLists(v) => w.smart_lists = (!v).then_some(false),
             Self::ConvertHtml(v) => w.auto_convert_html = (!v).then_some(false),
             Self::PairMarkdown(v) => w.auto_pair_markdown = (!v).then_some(false),
@@ -106,15 +111,27 @@ impl Change {
     }
 }
 
-fn fields(w: &Workspace) -> [(&'static str, &'static str, Change); 23] {
+fn fields(w: &Workspace) -> [(&'static str, &'static str, Change); 25] {
     use Change::*;
     [
-        ("defaultViewMode", "defaultView", DefaultView(w.default_view)),
+        (
+            "defaultViewMode",
+            "defaultView",
+            DefaultView(w.default_view),
+        ),
         ("showViewHeader", "header", Header(w.header)),
         ("livePreview", "livePreview", Live(w.live)),
-        ("spellcheckLanguages", "spellcheckLanguages", SpellingLanguages(w.spelling_languages)),
+        (
+            "spellcheckLanguages",
+            "spellcheckLanguages",
+            SpellingLanguages(w.spelling_languages),
+        ),
         ("spellcheck", "spellcheck", Spellcheck(w.spellcheck)),
-        ("foldHeading", "foldHeading", FoldHeading(w.folding().headings)),
+        (
+            "foldHeading",
+            "foldHeading",
+            FoldHeading(w.folding().headings),
+        ),
         ("foldIndent", "foldIndent", FoldIndent(w.folding().indents)),
         ("showLineNumber", "lineNumbers", Numbers(w.numbers)),
         (
@@ -125,9 +142,22 @@ fn fields(w: &Workspace) -> [(&'static str, &'static str, Change); 23] {
         ("useTab", "hardTabs", HardTabs(w.hard_tabs)),
         ("tabSize", "indent", Indent(w.indent)),
         ("autoPairBrackets", "autoClose", CloseBrackets(w.auto_close)),
-        ("autoPairMarkdown", "autoPairMarkdown", PairMarkdown(w.pair_markdown())),
-        ("autoConvertHtml", "autoConvertHtml", ConvertHtml(w.convert_html())),
-        ("smartIndentList", "smartLists", SmartLists(w.smart_lists_enabled())),
+        (
+            "autoPairMarkdown",
+            "autoPairMarkdown",
+            PairMarkdown(w.pair_markdown()),
+        ),
+        (
+            "autoConvertHtml",
+            "autoConvertHtml",
+            ConvertHtml(w.convert_html()),
+        ),
+        ("vimMode", "vimMode", Vim(w.vim_mode)),
+        (
+            "smartIndentList",
+            "smartLists",
+            SmartLists(w.smart_lists_enabled()),
+        ),
         ("readableLineLength", "readable", Readable(w.readable)),
         ("showInlineTitle", "inlineTitle", Title(w.show_title())),
         (
@@ -156,7 +186,33 @@ fn fields(w: &Workspace) -> [(&'static str, &'static str, Change); 23] {
             "attachmentFolder",
             Attachments(w.attachment_folder.clone()),
         ),
+        (
+            "userIgnoreFilters",
+            "excluded",
+            Exclusions(w.search.excluded.clone()),
+        ),
     ]
+}
+
+// Each array item must remain one complete rule in the settings field.
+// Never silently split a literal semicolon or drop a malformed exclusion.
+fn exclusions(value: &Value) -> Option<String> {
+    let mut result = String::new();
+    for entry in value.as_array()? {
+        let rule = folder(entry)?;
+        if !rule.starts_with('/') && rule.ends_with("//") {
+            return None;
+        }
+        if !result.is_empty() {
+            result.push_str("; ");
+        }
+        result.push_str(&rule.replace(';', "\\;"));
+        if result.len() > 8192 {
+            return None;
+        }
+    }
+    crate::Exclusions::parse(&result).ok()?;
+    Some(result)
 }
 
 fn folder(value: &Value) -> Option<&str> {
@@ -202,6 +258,7 @@ fn parse_value(
             vault.check_attachment_folder(path).ok()?;
             Change::Attachments(path.to_owned())
         }
+        Change::Exclusions(_) => Change::Exclusions(exclusions(v)?),
         Change::Module(..) => return None,
         Change::DefaultView(_) => Change::DefaultView(match v.as_str()? {
             "preview" => crate::DefaultView::Read,
@@ -214,10 +271,13 @@ fn parse_value(
         Change::Guides(_) => Change::Guides(v.as_bool()?),
         Change::HardTabs(_) => Change::HardTabs(v.as_bool()?),
         Change::Indent(_) => Change::Indent(v.as_u64().filter(|n| (1..=8).contains(n))? as u8),
-        Change::SpellingLanguages(_) => Change::SpellingLanguages(crate::SpellingLanguages::from_locales(v.as_array()?)?),
+        Change::SpellingLanguages(_) => {
+            Change::SpellingLanguages(crate::SpellingLanguages::from_locales(v.as_array()?)?)
+        }
         Change::Spellcheck(_) => Change::Spellcheck(v.as_bool()?),
         Change::FoldHeading(_) => Change::FoldHeading(v.as_bool()?),
         Change::FoldIndent(_) => Change::FoldIndent(v.as_bool()?),
+        Change::Vim(_) => Change::Vim(v.as_bool()?),
         Change::SmartLists(_) => Change::SmartLists(v.as_bool()?),
         Change::ConvertHtml(_) => Change::ConvertHtml(v.as_bool()?),
         Change::PairMarkdown(_) => Change::PairMarkdown(v.as_bool()?),
@@ -262,7 +322,9 @@ impl Preview {
         for (key, setting, before) in fields(w) {
             if let Some(value) = input.remove(key) {
                 let after = parse_value(vault, &before, &value, note_folder.as_ref());
-                let selected = after.as_ref().is_some_and(|v| *v != before);
+                // Replacing existing filters may reveal previously hidden files.
+                let selected = !matches!(&before, Change::Exclusions(s) if !s.is_empty())
+                    && after.as_ref().is_some_and(|v| *v != before);
                 items.push(Item {
                     source: key,
                     setting,
@@ -285,12 +347,17 @@ impl Preview {
         if self.items.iter().any(|i| {
             !current.iter().any(|(key, setting, value)| {
                 *key == i.source && *setting == i.setting && *value == i.before
-            }) || (i.selected && match (&i.before, &i.after) {
-                (_, None) => true,
-                (Change::Module(a, _), Some(Change::Module(b, _))) => a != b,
-                (Change::Module(..), _) | (_, Some(Change::Module(..))) => true,
-                _ => false,
-            })
+            }) || (i.selected
+                && match (&i.before, &i.after) {
+                    (_, None) => true,
+                    (Change::Exclusions(_), Some(Change::Exclusions(raw))) => {
+                        crate::Exclusions::parse(raw).is_err()
+                    }
+                    (Change::Exclusions(_), _) | (_, Some(Change::Exclusions(_))) => true,
+                    (Change::Module(a, _), Some(Change::Module(b, _))) => a != b,
+                    (Change::Module(..), _) | (_, Some(Change::Module(..))) => true,
+                    _ => false,
+                })
         }) {
             return Err("Settings changed. Preview again");
         }
@@ -305,5 +372,76 @@ impl Preview {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_exclusions_preserves_existing_filters_until_selected() {
+        let root = tempfile::tempdir().unwrap();
+        let v = Vault::open(root.path()).unwrap();
+        let mut w = v.workspace().unwrap();
+        w.search.excluded = "Old".into();
+        let mut plan = Preview::parse(
+            &v,
+            &w,
+            r#"{"userIgnoreFilters":["Archive/","Личное/План.md","/draft[0-9]+/"]}"#,
+        )
+        .unwrap();
+        assert_eq!(plan.count(), 0);
+        assert_eq!(plan.ignored, 0);
+        plan.items[0].selected = true;
+        w.search.excluded = "Changed".into();
+        assert!(plan.apply(&mut w).is_err());
+        assert_eq!(w.search.excluded, "Changed");
+        w.search.excluded = "Old".into();
+        plan.apply(&mut w).unwrap();
+        let rules = crate::Exclusions::parse(&w.search.excluded).unwrap();
+        assert!(rules.matches("Archive/Note.md"));
+        assert!(rules.matches("Личное/План.md"));
+        assert!(rules.matches("Other/draft42.md"));
+        assert!(!rules.matches("Archive2/Note.md"));
+        let mut clear = Preview::parse(&v, &w, r#"{"userIgnoreFilters":[]}"#).unwrap();
+        assert_eq!(clear.count(), 0);
+        clear.items[0].selected = true;
+        clear.apply(&mut w).unwrap();
+        assert!(w.search.excluded.is_empty());
+    }
+
+    #[test]
+    fn import_exclusions_preserves_literal_separators_and_context() {
+        let raw = exclusions(&serde_json::json!([
+            "A;B/",
+            r"/(?<=A;B/)draft(?=\.md$)/",
+            "/[;]x/",
+            "Keep"
+        ]))
+        .unwrap();
+        let rules = crate::Exclusions::parse(&raw).unwrap();
+        assert_eq!(
+            rules.matching_rules("A;B/draft.md"),
+            ["A;B", r"/(?<=A;B/)draft(?=\.md$)/"]
+        );
+        assert!(rules.matches("Other/;x.md"));
+        assert!(rules.matches("Keep"));
+        assert!(!rules.matches("A/draft.md"));
+        assert!(!rules.matches("B/draft.md"));
+        let only = crate::Exclusions::parse(r"/draft(?=\.md$)/").unwrap();
+        assert!(!only.is_empty());
+        assert!(only.matches("draft.md"));
+        assert!(!only.matches("draft.md.bak"));
+        assert!(!only.same_rules(&crate::Exclusions::parse(r"/draft(?=\.txt$)/").unwrap()));
+    }
+
+    #[test]
+    fn import_exclusions_rejects_the_whole_unrepresentable_list() {
+        for unsupported in ["", "../X", "Bad\npath", "/[/", "/absolute", " X", "X//"] {
+            assert!(exclusions(&serde_json::json!(["Keep", unsupported])).is_none());
+        }
+        assert!(exclusions(&serde_json::json!(["Keep", false])).is_none());
+        assert!(exclusions(&serde_json::json!(["a".repeat(4096), "b".repeat(4096)])).is_none());
     }
 }

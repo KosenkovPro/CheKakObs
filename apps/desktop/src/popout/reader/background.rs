@@ -55,7 +55,8 @@ impl Popout {
         let strict = d.workspace.strict_line_breaks;
         let folding = d.workspace.folding();
         let full = force
-            || strict != r.sources.strict_line_breaks || folding != r.sources.folding
+            || strict != r.sources.strict_line_breaks
+            || folding != r.sources.folding
             || r.queued
             || r.revision.is_empty()
             || r.error.is_some()
@@ -149,7 +150,8 @@ impl Popout {
                 let current = d.window_tab(h).is_some_and(|t| t.e.entity_id() == id)
                     && s.blank.active.is_none();
                 let stale = r.queued
-                    || strict != d.workspace.strict_line_breaks || folding != d.workspace.folding()
+                    || strict != d.workspace.strict_line_breaks
+                    || folding != d.workspace.folding()
                     || !Arc::ptr_eq(&vault, &d.v)
                     || t.n.path != path
                     || t.n.rev != revision
@@ -184,7 +186,15 @@ impl Popout {
                     Ok(mut prepared) => {
                         let first = r.revision.is_empty();
                         let cursor = e.selected_range().start;
-                        reading::retain_folds(&r.rows, &mut prepared.page.lines);
+                        let previous = if r.path == path
+                            && r.selection_session
+                                .ptr_eq(&Arc::downgrade(&d.vault_session))
+                        {
+                            r.rows.as_slice()
+                        } else {
+                            &[]
+                        };
+                        reading::retain_folds(previous, &mut prepared.page.lines);
                         if r.path != path {
                             r.history = Default::default();
                             r.after_task = None;
@@ -196,8 +206,10 @@ impl Popout {
                         r.history.retain_visible(&prepared.page.lines);
                         r.images = prepared.images;
                         r.figures = prepared.figures;
-                        let same_note = current && r.path == path
-                            && r.tree.ptr_eq(&Arc::downgrade(&vault))
+                        let same_note = current
+                            && r.path == path
+                            && r.selection_session
+                                .ptr_eq(&Arc::downgrade(&d.vault_session))
                             && r.revision == prepared.page.root_revision;
                         r.path = path;
                         r.revision = prepared.page.root_revision;
@@ -208,35 +220,77 @@ impl Popout {
                             r.section = None;
                         }
                         let sources = Arc::new(prepared.page.sources);
-                        if same_note && let Some(selection) = d.refreshed_selection(
-                            &s.reader_selection, &r.sources, &r.rows, &sources, &prepared.page.lines,
-                        ) {
+                        r.scroll
+                            .install_folds(&sources, &r.revision, &mut prepared.page.lines);
+                        let moved = r.moving_selection.take();
+                        if same_note
+                            && let Some(selection) = d.refreshed_selection(
+                                &s.reader_selection,
+                                &r.sources,
+                                &r.rows,
+                                &sources,
+                                &prepared.page.lines,
+                            )
+                        {
                             s.reader_selection = selection;
                         }
                         r.sources = sources;
                         r.tree = Arc::downgrade(&vault);
+                        r.selection_session = Arc::downgrade(&d.vault_session);
                         r.source = source;
                         r.retain_pdf_pages(&prepared.page.lines, prepared.pdf_indices);
                         r.tables = Default::default();
                         r.code = Default::default();
-                        r.scroll.install_folds(&r.sources, &r.revision, &mut prepared.page.lines);
                         r.rows = prepared.page.lines;
                         r.map = Some(std::rc::Rc::new(prepared.map));
                         r.error = None;
+                        let entry_top = r.entry_top.take();
                         if let Some(view) = r.restore.take().filter(|v| {
                             v.revision == r.revision && v.path == r.path && r.cursor == cursor
                         }) {
                             r.restore_visit(&view, cursor);
+                            // The restored folds determine which endpoints are visible.
+                            if current
+                                && r.revision == t.n.rev
+                                && let Some(selection) =
+                                    moved.and_then(|m| m.restore(d, &r.sources, &r.rows))
+                            {
+                                s.reader_selection = selection;
+                            }
                         } else if first || cursor != r.cursor {
-                            r.reveal(cursor);
-                            if first && current && !e.selected_range().is_empty() {
-                                s.reader_selection.show_editor_selection(
-                                    e, &r.sources, &r.rows, &d.selection_hidden(&r.rows), &r.scroll,
+                            let selected = first
+                                && current
+                                && s.reader_selection.show_editor_selection(
+                                    d.reading_returns.take(&t.e),
+                                    e,
+                                    &r.sources,
+                                    &r.rows,
+                                    &d.selection_hidden(&r.rows),
+                                    &r.scroll,
                                 );
+                            let positioned = selected
+                                || (first
+                                    && r.cursor == cursor
+                                    && !(current && s.reader_find.is_some())
+                                    && entry_top.is_some_and(|top| {
+                                        top.enter(
+                                            e,
+                                            &r.rows,
+                                            &d.selection_hidden(&r.rows),
+                                            &r.scroll,
+                                        )
+                                    }));
+                            if positioned {
+                                r.cursor = cursor.min(r.source.len());
+                            } else {
+                                r.reveal(cursor);
                             }
                         }
                     }
-                    Err(error) => r.error = Some(error),
+                    Err(error) => {
+                        r.moving_selection = None;
+                        r.error = Some(error);
+                    }
                 }
                 cx.notify();
             });

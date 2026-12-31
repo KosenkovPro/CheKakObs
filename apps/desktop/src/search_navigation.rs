@@ -5,6 +5,29 @@ use std::ops::Range;
 
 const STALE: &str = "Заметка изменилась · повторите поиск";
 
+pub(crate) enum ResultOrigin {
+    Search(Option<PaneTarget>, std::sync::Weak<()>),
+    Backlink(Option<EntityId>, Arc<()>),
+    Direct(Option<PaneTarget>, bool),
+}
+
+impl ResultOrigin {
+    pub(crate) fn pane(&self) -> Option<PaneTarget> {
+        match self {
+            Self::Search(pane, _) | Self::Direct(pane, _) => *pane,
+            Self::Backlink(..) => None,
+        }
+    }
+
+    pub(crate) fn current(&self, desk: &mut Desk, cx: &App) -> bool {
+        match self {
+            Self::Search(_, version) => desk.workspace.search_enabled && version.strong_count() > 0,
+            Self::Backlink(owner, stamp) => desk.backlink_current(*owner, stamp, cx),
+            Self::Direct(_, search) => !*search || desk.workspace.search_enabled,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Buffer {
     editor: EntityId,
@@ -286,6 +309,47 @@ impl Desk {
     ) {
         self.open_checked_hit(path, hit, false, w, cx)
     }
+    /// Handle explicit file placements from searches, query blocks and backlinks.
+    pub(crate) fn place_file_result(
+        &mut self,
+        path: &str,
+        hit: Option<&vault::SearchHit>,
+        opening: crate::search_panel::SearchOpen,
+        origin: ResultOrigin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::search_panel::{SearchOpen, SearchPlace};
+        let SearchOpen::Place(place) = opening else {
+            return false;
+        };
+        if self.v.contains_note(path) {
+            return false;
+        }
+        let pane = origin.pane();
+        if !origin.current(self, cx) || self.mcp_dialog_open() || self.jump_busy(cx) {
+            return true;
+        }
+        if let Some(hit) = hit.filter(|h| h.canvas.is_some()) {
+            self.resolve_canvas_hit(path.to_owned(), hit, origin, opening, w, cx);
+            return true;
+        }
+        if let Some(pane) = pane
+            && !self.focus_base_host(pane, w, cx)
+        {
+            return true;
+        }
+        let result = match place {
+            SearchPlace::Split { down } => self.quick_file_split(path, down, w, cx),
+            SearchPlace::Window => self.open_quick_file(path, true, w, cx),
+        };
+        if let Err(message) = result {
+            self.status = message;
+        }
+        cx.notify();
+        true
+    }
+
     // Ctrl+click and Ctrl+Enter open an independent viewer. A normal click
     // returns to an existing viewer without toggling audio or duplicating it.
     pub(crate) fn search_viewer(
@@ -429,3 +493,6 @@ impl Desk {
         }
     }
 }
+
+mod full;
+pub(crate) use full::{MatchCopy, MatchRead};

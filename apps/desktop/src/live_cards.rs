@@ -1,8 +1,8 @@
 #[path = "live_card_table.rs"]
 mod table;
 use super::*;
-use crate::reading::source::Action as SourceAction;
 use crate::reading::colors;
+use crate::reading::source::Action as SourceAction;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
@@ -21,7 +21,13 @@ enum Item {
     Link(usize),
     Marker(usize),
     Source,
-    Text { block: usize, line: usize, start: usize, end: usize, clipped: Pixels },
+    Text {
+        block: usize,
+        line: usize,
+        start: usize,
+        end: usize,
+        clipped: Pixels,
+    },
     Edit,
     MediaContext,
     Cell(usize),
@@ -67,7 +73,12 @@ impl Target {
                 .as_ref()
                 .map(|t| (t.original.source.clone(), t.raw.clone())),
             code: match action {
-                SourceAction::CopyFormula(i) => Some(crate::reading::source::card_formulas(line).nth(i)?.source.clone()),
+                SourceAction::CopyFormula(i) => Some(
+                    crate::reading::source::card_formulas(line)
+                        .nth(i)?
+                        .source
+                        .clone(),
+                ),
                 _ => line.code.as_ref().map(|c| c.contents.clone()),
             },
             kind: Destination::Source(*row, action),
@@ -124,18 +135,36 @@ fn runs(row: &vault::LiveRow, base: TextStyle, light: bool) -> Vec<TextRun> {
         }),
         ..Default::default()
     };
-    let links = row
-        .links
-        .iter()
-        .map(|link| (link.range.clone(), HighlightStyle {
-            color: Some(colors::link(light,&link.target,rgb(if light {0x6034a0}else{0xc4a7ff})).into()),
-            ..link_style
-        }));
+    let links = row.links.iter().map(|link| {
+        (
+            link.range.clone(),
+            HighlightStyle {
+                color: Some(
+                    colors::link(
+                        light,
+                        &link.target,
+                        rgb(if light { 0x6034a0 } else { 0xc4a7ff }),
+                    )
+                    .into(),
+                ),
+                ..link_style
+            },
+        )
+    });
     let markers = row.markers.iter().map(|m| {
         let style = if matches!(m.kind, vault::LiveMarkerKind::Tag(_)) {
             HighlightStyle {
-                color: colors::get(light,"--tag-color").map(Into::into).or(link_style.color),
-                background_color: Some(colors::color(light,"--tag-background",rgba(if light { 0x8866dd22 } else { 0xb899ff33 })).into()),
+                color: colors::get(light, "--tag-color")
+                    .map(Into::into)
+                    .or(link_style.color),
+                background_color: Some(
+                    colors::color(
+                        light,
+                        "--tag-background",
+                        rgba(if light { 0x8866dd22 } else { 0xb899ff33 }),
+                    )
+                    .into(),
+                ),
                 underline: None,
                 ..link_style
             }
@@ -244,9 +273,12 @@ fn place_inline(
     if inline.is_empty() {
         return;
     }
-    let mut shaped = w
-        .text_system()
-        .shape_line(line.text.clone(), lh * 0.6, runs, None);
+    let mut shaped = w.text_system().shape_line(
+        line.text.clone(),
+        line.unwrapped_layout.font_size,
+        runs,
+        None,
+    );
     projection::project(&[], &inline, None, 0, &mut shaped, w);
     if !inline.iter().all(|i| i.projected.get()) {
         return;
@@ -363,8 +395,9 @@ impl Cards {
             && images
                 .iter()
                 .all(|(f, t)| current.get(f).is_some_and(|c| t.image.ptr_eq(&c.image)))
-            && self.light.get() == light && self.guides.get() == guides
-            && self.palette_version.get()==colors::version()
+            && self.light.get() == light
+            && self.guides.get() == guides
+            && self.palette_version.get() == colors::version()
             && old.len() == source.len()
             && old
                 .iter()
@@ -398,6 +431,9 @@ impl Cards {
         blocks.clear();
         self.has_tasks.set(false);
         let style = w.text_style();
+        // Keep the original card scale (90% of the editor font) independent
+        // of the user-selected vertical distance between baselines.
+        let unit = style.font_size.to_pixels(w.rem_size()) * 1.5;
         let light = self.light.get();
         for (page, index, sheet) in self.source.borrow().iter() {
             let card = &page.cards[*index];
@@ -406,8 +442,8 @@ impl Cards {
             let mut icons = vec![];
             let mut panels = vec![];
             let mut tasks = Vec::new();
-            let mut table_bands=vec![];
-            let mut table_rules=vec![];
+            let mut table_bands = vec![];
+            let mut table_rules = vec![];
             let mut code_bands = vec![];
             let mut rules = vec![];
             let mut bullets = vec![];
@@ -452,7 +488,7 @@ impl Cards {
                     })
                     .into();
                     let run = label.to_run(text.len());
-                    let font = (lh * 0.55)
+                    let font = (unit * 0.55)
                         .min(space / (text.chars().count() as f32 * 0.63))
                         .max(px(1.));
                     if let Ok(shaped) =
@@ -481,24 +517,33 @@ impl Cards {
             let mut columns = table::Columns::default();
             for (relative, row) in rows.iter().enumerate() {
                 let row_index = card.page_start(*sheet) + relative;
-                let lh = if row.heading {
+                let scale = if row.heading {
                     if !row.continuation {
                         y += px(5.);
                     }
-                    lh * reading::lists::heading_scale(row.heading_level)
+                    let em = f32::from(unit) * 0.6;
+                    colors::tasks(light)
+                        .heading_size(row.heading_level, em)
+                        .map_or_else(
+                            || reading::lists::heading_scale(row.heading_level),
+                            |size| size / em,
+                        )
                 } else {
-                    lh
+                    1.
                 };
+                let lh = lh * scale;
+                let unit = unit * scale;
                 let layout = row.layout;
                 let list_style = colors::tasks(light);
-                let em = f32::from(lh) * 0.58;
+                let em = f32::from(unit) * 0.58;
                 if layout.marker.is_some() && !row.continuation {
                     y += px(reading::lists::spacing(list_style, em));
                 }
                 let stride = reading::lists::step(list_style, em, 18.);
                 let list_indent = layout.list_depth.saturating_sub(1).min(12) as f32 * stride;
                 let plain_indent = lh * (layout.indent_columns.unwrap_or(0).min(48) as f32 * 0.29);
-                let mut x = (px(12. + row.depth as f32 * 10. + list_indent) + plain_indent).min(width * 0.4);
+                let mut x = (px(12. + row.depth as f32 * 10. + list_indent) + plain_indent)
+                    .min(width * 0.4);
                 let top = y;
                 let quote_start = rules.len();
                 if self.guides.get() {
@@ -536,11 +581,18 @@ impl Cards {
                 if let Some(panel) = &row.callout {
                     x = (x + px(14.) * panel.level.min(8) as f32).min(width * 0.4);
                     let color = reading::callout_color(panel.kind, &panel.identifier, light);
-                    let same = |index:usize| rows.get(index)
-                        .and_then(|r| r.callout.as_ref())
-                        .is_some_and(|other| other.same_block(panel));
-                    let border = colors::callout_border(light, &panel.identifier, color, f32::from(lh)*0.6)
-                        .row(relative==0 || !same(relative-1), !same(relative+1));
+                    let same = |index: usize| {
+                        rows.get(index)
+                            .and_then(|r| r.callout.as_ref())
+                            .is_some_and(|other| other.same_block(panel))
+                    };
+                    let border = colors::callout_border(
+                        light,
+                        &panel.identifier,
+                        color,
+                        f32::from(lh) * 0.6,
+                    )
+                    .row(relative == 0 || !same(relative - 1), !same(relative + 1));
                     panels.push((
                         Bounds::new(
                             point(x, top),
@@ -552,7 +604,7 @@ impl Cards {
                     y += px(border.widths[0]);
                     inset_right = px(border.widths[1]);
                     inset_bottom = px(border.widths[2]);
-                    x += px(9.).max(px(border.widths[3]+3.));
+                    x += px(9.).max(px(border.widths[3] + 3.));
                     if panel.header {
                         title = Some(color);
                         if !row.continuation {
@@ -564,23 +616,32 @@ impl Cards {
                             let icon_start = x;
                             let side = lh * 0.66;
                             let asset = colors::callout_icon(light, &panel.identifier, panel.kind);
-                            icons.push((Bounds::new(point(x, y+(lh-side)*0.5),size(side,side)),asset,color));
+                            icons.push((
+                                Bounds::new(point(x, y + (lh - side) * 0.5), size(side, side)),
+                                asset,
+                                color,
+                            ));
                             x += side + px(5.);
                             let label = arrow.to_owned();
                             let mut icon = style.clone();
                             icon.color = color.into();
                             let run = icon.to_run(label.len());
-                            if !arrow.is_empty() && let Ok(shaped) = w.text_system().shape_text(
-                                label.into(),
-                                lh * 0.61,
-                                &[run],
-                                None,
-                                None,
-                            ) {
+                            if !arrow.is_empty()
+                                && let Ok(shaped) = w.text_system().shape_text(
+                                    label.into(),
+                                    unit * 0.61,
+                                    &[run],
+                                    None,
+                                    None,
+                                )
+                            {
                                 for l in shaped {
                                     let span = l.size(lh).width + px(6.);
                                     regions.push(Region {
-                                        area: Bounds::new(point(icon_start, y), size(x-icon_start+span, lh)),
+                                        area: Bounds::new(
+                                            point(icon_start, y),
+                                            size(x - icon_start + span, lh),
+                                        ),
                                         page: Arc::downgrade(page),
                                         card: *index,
                                         row: row_index,
@@ -596,14 +657,15 @@ impl Cards {
                 if layout.list_depth > 0 || layout.indent_columns.is_some() || row.heading {
                     let mut style = style.clone();
                     style.color = if layout.list_depth > 0 {
-                        colors::list_marker(light, card.collapsed(row_index).unwrap_or(false)).into()
+                        colors::list_marker(light, card.collapsed(row_index).unwrap_or(false))
+                            .into()
                     } else {
                         rgb(if light { 0x656571 } else { 0xaaaab4 }).into()
                     };
                     let shape = |text: String| {
                         let run = style.to_run(text.len());
                         w.text_system()
-                            .shape_text(text.into(), lh * 0.58, &[run], None, None)
+                            .shape_text(text.into(), unit * 0.58, &[run], None, None)
                             .ok()?
                             .into_iter()
                             .next()
@@ -611,18 +673,16 @@ impl Cards {
                     let fold_width = lh * 0.72;
                     if layout.fold_end.is_some()
                         && let Some(closed) = card.collapsed(row_index)
+                        && let Some(arrow) = shape(if closed { "▸".into() } else { "▾".into() })
                     {
-                        if let Some(arrow) = shape(if closed { "▸".into() } else { "▾".into() })
-                        {
-                            lines.push((point(x, y), arrow, lh));
-                            regions.push(Region {
-                                area: Bounds::new(point(x, y), size(fold_width, lh)),
-                                page: Arc::downgrade(page),
-                                card: *index,
-                                row: row_index,
-                                item: Item::Fold,
-                            });
-                        }
+                        lines.push((point(x, y), arrow, lh));
+                        regions.push(Region {
+                            area: Bounds::new(point(x, y), size(fold_width, lh)),
+                            page: Arc::downgrade(page),
+                            card: *index,
+                            row: row_index,
+                            item: Item::Fold,
+                        });
                     }
                     x += fold_width;
                     if layout.list_depth > 0 && !row.heading && row.task.is_none() {
@@ -632,10 +692,18 @@ impl Cards {
                             && let Some(dot) = reading::lists::bullet(list_style, em)
                         {
                             span = span.max(dot.side + dot.pad);
-                            let origin = point(x + span - dot.pad - dot.side, y + (lh - dot.side) * 0.5);
-                            let color = colors::list_marker(light, card.collapsed(row_index).unwrap_or(false));
+                            let origin =
+                                point(x + span - dot.pad - dot.side, y + (lh - dot.side) * 0.5);
+                            let color = colors::list_marker(
+                                light,
+                                card.collapsed(row_index).unwrap_or(false),
+                            );
                             self.has_tasks.set(true);
-                            bullets.push((Bounds::new(origin, size(dot.side, dot.side)), dot, color));
+                            bullets.push((
+                                Bounds::new(origin, size(dot.side, dot.side)),
+                                dot,
+                                color,
+                            ));
                         } else if !marker.is_empty()
                             && let Some(label) = shape(marker)
                         {
@@ -646,20 +714,25 @@ impl Cards {
                     }
                 }
                 let width = (width - inset_right).max(px(0.));
-                let finish_panel = |panels: &mut Vec<(Bounds<Pixels>, Rgba, colors::CalloutBorder)>,
-                                    rules: &mut Vec<Bounds<Pixels>>,
-                                    bottom: Pixels| {
-                    for bar in &mut rules[quote_start..quote_end] {
-                        bar.size.height = bottom - top;
-                    }
-                    if row.callout.is_some()
-                        && let Some((area, _, _)) = panels.last_mut()
-                    {
-                        area.size.height = bottom - top;
-                    }
-                };
-                let top = top + row.callout.as_ref().and_then(|_| panels.last())
-                    .map_or(px(0.), |(_, _, border)| px(border.widths[0]));
+                let finish_panel =
+                    |panels: &mut Vec<(Bounds<Pixels>, Rgba, colors::CalloutBorder)>,
+                     rules: &mut Vec<Bounds<Pixels>>,
+                     bottom: Pixels| {
+                        for bar in &mut rules[quote_start..quote_end] {
+                            bar.size.height = bottom - top;
+                        }
+                        if row.callout.is_some()
+                            && let Some((area, _, _)) = panels.last_mut()
+                        {
+                            area.size.height = bottom - top;
+                        }
+                    };
+                let top = top
+                    + row
+                        .callout
+                        .as_ref()
+                        .and_then(|_| panels.last())
+                        .map_or(px(0.), |(_, _, border)| px(border.widths[0]));
                 // A standalone image consumes the whole row. Keep its source
                 // control beside the image even in narrow split panes.
                 let media_only = matches!(row.assets.as_slice(), [(span, asset)]
@@ -685,7 +758,7 @@ impl Cards {
                     let mut label = style.clone();
                     label.color = rgb(if light { 0x653893 } else { 0xc9adff }).into();
                     label.font_weight = FontWeight::MEDIUM;
-                    let font = lh * 0.52;
+                    let font = unit * 0.52;
                     let shape = |text: String| {
                         let run = label.to_run(text.len());
                         w.text_system()
@@ -811,12 +884,13 @@ impl Cards {
                     };
                     if relative >= columns.end {
                         columns =
-                            table::Columns::measure(rows, relative, table, lh, &style, light, w);
+                            table::Columns::measure(rows, relative, table, unit, &style, light, w);
                     }
                     y = table::layout(
                         row,
                         table,
                         &columns,
+                        unit,
                         anchor,
                         light,
                         &style,
@@ -833,14 +907,26 @@ impl Cards {
                     source_hits(&mut regions, y, true);
                     continue;
                 }
-                if media_only
-                    && let Some(tile) = images.get(&row.assets[0].1)
-                {
+                if media_only && let Some(tile) = images.get(&row.assets[0].1) {
                     let scale = (f32::from(available) / tile.width)
                         .min(1.)
                         .min(480. / tile.height);
                     let sz = size(px(tile.width * scale), px(tile.height * scale));
                     let dest = Bounds::new(point(x + (available - sz.width) / 2., y + px(3.)), sz);
+                    if tile.link.is_some()
+                        && let Some(i) = row
+                            .links
+                            .iter()
+                            .position(|link| link.range == row.assets[0].0)
+                    {
+                        regions.push(Region {
+                            area: dest,
+                            page: Arc::downgrade(page),
+                            card: *index,
+                            row: row_index,
+                            item: Item::Link(i),
+                        });
+                    }
                     placed.push((dest, tile.clone()));
                     y += (sz.height + px(6.)).max(gutter);
                     finish_code(&mut code_bands, &mut y);
@@ -858,21 +944,34 @@ impl Cards {
                 })
                 .into();
                 if row.heading {
-                    run.color=colors::heading(light,row.heading_level,run.color.into()).into();
-                } else if let Some(color)=colors::get(light,"--text-normal") {
-                    run.color=color.into();
+                    run.color = colors::heading(light, row.heading_level, run.color.into()).into();
+                } else if let Some(color) = colors::get(light, "--text-normal") {
+                    run.color = color.into();
                 }
-                if row.code.is_some() && let Some(color)=colors::get(light,"--code-normal") {
-                    run.color=color.into();
+                if row.code.is_some()
+                    && let Some(color) = colors::get(light, "--code-normal")
+                {
+                    run.color = color.into();
                 }
                 if row.task.as_ref().is_some_and(|task| task.done) {
                     run.color = colors::completed_task(light).into();
-                    if let Some(strike) = colors::task_strike(light) { run.strikethrough = Some(strike); }
+                    if let Some(strike) = colors::task_strike(light) {
+                        run.strikethrough = Some(strike);
+                    }
                 }
                 if let Some(color) = title {
                     run.color = color.into();
                 }
-                if row.heading || title.is_some() {
+                if row.heading {
+                    let style = colors::tasks(light);
+                    run.font_weight = style
+                        .heading_weight(row.heading_level)
+                        .map(FontWeight)
+                        .unwrap_or(FontWeight::BOLD);
+                    if style.heading_italic(row.heading_level) == Some(true) {
+                        run.font_style = FontStyle::Italic;
+                    }
+                } else if title.is_some() {
                     run.font_weight = FontWeight::BOLD;
                 }
                 if row.code.is_some() {
@@ -887,14 +986,17 @@ impl Cards {
                 }
                 let runs = runs(row, run, light);
                 let mut display = row.text.clone();
-                let vector = row.task.as_ref().filter(|_| display.starts_with(['☐', '☑']));
+                let vector = row
+                    .task
+                    .as_ref()
+                    .filter(|_| display.starts_with(['☐', '☑']));
                 if vector.is_some() {
                     // Both symbols and the em space occupy exactly three UTF-8 bytes.
                     display.replace_range(0.."☐".len(), "\u{2003}");
                 }
                 if let Ok(shaped) = w.text_system().shape_text(
                     display.into(),
-                    lh * 0.6,
+                    unit * 0.6,
                     &runs,
                     Some(available),
                     None,
@@ -935,22 +1037,35 @@ impl Cards {
                         }
                         // Register wrapped text after links and markers but before
                         // the row fallback. Keep the shaped line for glyph hit testing.
-                        if row.source.is_some() && !row.source_map.is_empty() && l.len() == row.text.len() {
+                        if row.source.is_some()
+                            && !row.source_map.is_empty()
+                            && l.len() == row.text.len()
+                        {
                             let mut start = 0;
                             let mut top = y;
-                            for end in l.wrap_boundaries().iter()
+                            for end in l
+                                .wrap_boundaries()
+                                .iter()
                                 .map(|b| l.runs()[b.run_ix].glyphs[b.glyph_ix].index)
                                 .chain([l.len()])
                             {
-                                let span = l.unwrapped_layout.x_for_index(end) - l.unwrapped_layout.x_for_index(start);
+                                let span = l.unwrapped_layout.x_for_index(end)
+                                    - l.unwrapped_layout.x_for_index(start);
                                 if span > px(0.) && start < end {
                                     regions.push(Region {
-                                        area: Bounds::new(point(x, top), size(span.min(available), lh)),
+                                        area: Bounds::new(
+                                            point(x, top),
+                                            size(span.min(available), lh),
+                                        ),
                                         page: Arc::downgrade(page),
-                                        card: *index, row: row_index,
+                                        card: *index,
+                                        row: row_index,
                                         item: Item::Text {
                                             block: blocks.get(&card.line).map_or(0, Vec::len),
-                                            line: lines.len(), start, end, clipped: px(0.),
+                                            line: lines.len(),
+                                            start,
+                                            end,
+                                            clipped: px(0.),
                                         },
                                     });
                                 }
@@ -1154,7 +1269,7 @@ impl Cards {
                 card: down.card,
                 row: down.row,
                 collapsed: !page.cards[down.card].collapsed(down.row)?,
-                nested: modifiers.shift && row.layout.fold_end.is_some(),
+                nested: modifiers.shift,
             },
             Item::Page(to) => Action::Page {
                 card: down.card,
@@ -1165,17 +1280,30 @@ impl Cards {
                 let link = &row.links[i];
                 Action::Link(link.from.clone(), link.target.clone(), modifiers)
             }
-            Item::Text { block, line, start, end, clipped } => {
+            Item::Text {
+                block,
+                line,
+                start,
+                end,
+                clipped,
+            } => {
                 let blocks = self.blocks.borrow();
-                let shaped = &blocks.get(&page.cards[down.card].line)?.get(block)?.lines.get(line)?.1;
+                let shaped = &blocks
+                    .get(&page.cards[down.card].line)?
+                    .get(block)?
+                    .lines
+                    .get(line)?
+                    .1;
                 let layout = &shaped.unwrapped_layout;
                 let x = point.x - down.area.left() + clipped + layout.x_for_index(start);
                 let mut byte = layout.closest_index_for_x(x).clamp(start, end);
                 if byte == end {
                     byte = row.text.get(start..end)?.char_indices().next_back()?.0 + start;
                 }
-                let action = row.literal_cursor(byte)
-                    .map(|(at,ch)|SourceAction::Literal(at,ch)).unwrap_or(SourceAction::Jump);
+                let action = row
+                    .literal_cursor(byte)
+                    .map(|(at, ch)| SourceAction::Literal(at, ch))
+                    .unwrap_or(SourceAction::Jump);
                 Action::Marker(Target::source(row, action)?, false)
             }
             Item::Edit | Item::Source => {
@@ -1238,7 +1366,11 @@ impl Cards {
                     w.paint_quad(fill(
                         Bounds::new(at + rule.origin, rule.size),
                         if rule.size.width == px(1.) {
-                            colors::color(light, "--indentation-guide-color", rgba(if light { 0x00000022 } else { 0xffffff24 }))
+                            colors::color(
+                                light,
+                                "--indentation-guide-color",
+                                rgba(if light { 0x00000022 } else { 0xffffff24 }),
+                            )
                         } else {
                             rgb(if light { 0xb4a8cc } else { 0x685b80 })
                         },
@@ -1253,11 +1385,18 @@ impl Cards {
                 }
                 let hovered = rows.watch(self.hover_surface.get(), w);
                 for band in &block.table_bands {
-                    let color = if hovered == Some(band.row) { band.hover.or(band.base) } else { band.base };
+                    let color = if hovered == Some(band.row) {
+                        band.hover.or(band.base)
+                    } else {
+                        band.base
+                    };
                     if let Some(color) = color {
                         let rect = band.area;
                         let origin = at + rect.origin + point(px(1.), px(1.));
-                        let inner = size((rect.size.width - px(1.)).max(px(0.)), (rect.size.height - px(2.)).max(px(0.)));
+                        let inner = size(
+                            (rect.size.width - px(1.)).max(px(0.)),
+                            (rect.size.height - px(2.)).max(px(0.)),
+                        );
                         w.paint_quad(fill(Bounds::new(origin, inner), color));
                     }
                 }
@@ -1265,21 +1404,27 @@ impl Cards {
                     w.paint_quad(fill(Bounds::new(at + rect.origin, rect.size), *color));
                 }
                 let mut dots = crate::live::hover_regions::Rows::default();
-                for (i,(rect, dot, _)) in block.bullets.iter().enumerate() {
+                for (i, (rect, dot, _)) in block.bullets.iter().enumerate() {
                     let area = dot.ink_bounds(Bounds::new(at + rect.origin, rect.size));
                     dots.add(i, area.intersect(&w.content_mask().bounds));
                 }
                 let hovered = dots.watch(self.hover_surface.get(), w);
-                for (i,(rect, dot, color)) in block.bullets.iter().enumerate() {
+                for (i, (rect, dot, color)) in block.bullets.iter().enumerate() {
                     let ink = if hovered == Some(i) {
                         colors::color(light, "--list-marker-color-hover", *color)
-                    } else { *color };
+                    } else {
+                        *color
+                    };
                     dot.paint(Bounds::new(at + rect.origin, rect.size), ink, w);
                 }
                 for band in &block.code_bands {
                     w.paint_quad(fill(
                         Bounds::new(at + band.origin, band.size),
-                        colors::color(light,"--code-background",rgb(if light { 0xebeaf1 } else { 0x1e1e23 })),
+                        colors::color(
+                            light,
+                            "--code-background",
+                            rgb(if light { 0xebeaf1 } else { 0x1e1e23 }),
+                        ),
                     ));
                 }
                 for (offset, shaped, height) in &block.lines {
@@ -1300,12 +1445,19 @@ impl Cards {
                 let hovered = checks.watch(self.hover_surface.get(), w);
                 for (i, (area, done)) in block.tasks.iter().enumerate() {
                     let rect = Bounds::new(at + area.origin, area.size);
-                    reading::task_box::paint(rect, light, *done, hovered == Some(i), f32::from(lh) * 0.6, w);
+                    reading::task_box::paint(
+                        rect,
+                        light,
+                        *done,
+                        hovered == Some(i),
+                        f32::from(lh) * 0.6,
+                        w,
+                    );
                 }
                 for (relative, icon, color) in &block.icons {
-                    let dest=Bounds::new(at+relative.origin,relative.size);
-                    if let Some(image)=reading::callout_icons::image_for(icon,*color) {
-                        let _=w.paint_image(bounds,dest,Default::default(),image,0,false);
+                    let dest = Bounds::new(at + relative.origin, relative.size);
+                    if let Some(image) = reading::callout_icons::image_for(icon, *color) {
+                        let _ = w.paint_image(bounds, dest, Default::default(), image, 0, false);
                     }
                 }
                 for (relative, tile) in &block.images {
@@ -1330,7 +1482,11 @@ impl Cards {
                     if visible.area.size.width > px(0.) && visible.area.size.height > px(0.) {
                         if !matches!(
                             visible.item,
-                            Item::Source | Item::Text { .. } | Item::MediaContext | Item::Cell(_) | Item::Task
+                            Item::Source
+                                | Item::Text { .. }
+                                | Item::MediaContext
+                                | Item::Cell(_)
+                                | Item::Task
                         ) && visible.area.contains(&w.mouse_position())
                         {
                             w.paint_quad(fill(visible.area, rgba(0x9e81ef44)).corner_radii(px(3.)));

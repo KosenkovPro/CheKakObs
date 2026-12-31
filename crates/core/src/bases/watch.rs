@@ -2,6 +2,39 @@ use super::{File, Result, Vault};
 use crate::index::{Scan, Stamp};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Changes received while a table is busy, hidden or holding an editor.
+/// After a large batch use the existing complete content comparison.
+#[derive(Clone, Default)]
+pub struct RowWrites {
+    paths: std::collections::BTreeSet<String>,
+    all: bool,
+}
+impl RowWrites {
+    pub fn record(&mut self, paths: &std::collections::BTreeSet<String>) {
+        if self.all {
+            return;
+        }
+        for path in paths {
+            self.paths.insert(path.clone());
+            if self.paths.len() > 4096 {
+                self.invalidate_all();
+                break;
+            }
+        }
+    }
+
+    /// The watcher lost a batch. Keep the full comparison queued even if
+    /// further individual hints arrive before the view is ready.
+    pub fn invalidate_all(&mut self) {
+        self.paths.clear();
+        self.all = true;
+    }
+
+    pub fn pending(&self) -> bool {
+        self.all || !self.paths.is_empty()
+    }
+}
+
 struct Dependency {
     path: String,
     stamp: Option<Stamp>,
@@ -31,12 +64,38 @@ pub struct RowWatch {
     cursor: AtomicUsize,
 }
 impl RowWatch {
+    pub(super) fn merge_rows(&mut self, other: Self) {
+        self.stamps.extend(other.stamps);
+        self.inputs.extend(other.inputs);
+    }
     pub(super) fn matches_row(&self, v: &Vault, path: &str) -> bool {
         self.inputs
             .iter()
             .find(|dep| dep.path == path)
             .is_some_and(|dep| dep.hash.is_some() && !dep.changed(v))
     }
+    /// Navigation follows a displayed file identity, not its position in a
+    /// freshly sorted query. Check just that file and the host on the UI thread.
+    pub fn navigation_changed(&self, v: &Vault, path: &str) -> bool {
+        if !(v.contains_note(path)
+            || v.is_board(path)
+            || v.is_base(path)
+            || v.local_media(path).is_some())
+            || v.canonical_file(path).is_err()
+            || self.host.as_ref().is_some_and(|host| host.changed(v))
+            || self.clock_changed()
+        {
+            return true;
+        }
+        let mut scan = Scan::default();
+        self.stamps
+            .iter()
+            .any(|(p, stamp)| p == path && scan.stamp(&v.root, p) != *stamp)
+            || self.inputs.iter().any(|dep| {
+                dep.path == path && (scan.stamp(&v.root, path) != dep.stamp || dep.changed(v))
+            })
+    }
+
     pub(super) fn start_clock(&mut self, now: &jiff::Zoned, minute: bool) {
         self.clock = Some((now.clone(), minute));
     }
@@ -89,12 +148,46 @@ impl RowWatch {
         }
     }
     pub fn changed(&self, v: &Vault, cancel: impl Fn() -> bool) -> bool {
+        self.check_changes(v, cancel, false, None)
+    }
+
+    /// Check every written dependency even if a directory scan reports the
+    /// same timestamps. This includes filtered-out rows and linked formulas.
+    pub fn changed_after_writes(
+        &self,
+        v: &Vault,
+        writes: &RowWrites,
+        cancel: impl Fn() -> bool,
+    ) -> bool {
+        self.check_changes(v, cancel, writes.all, Some(writes))
+    }
+
+    /// An explicit export must not rely on the background poller's rolling
+    /// sample when an input changed without changing its size or timestamps.
+    pub fn changed_for_export(&self, v: &Vault, cancel: impl Fn() -> bool) -> bool {
+        self.check_changes(v, cancel, true, None)
+    }
+
+    fn check_changes(
+        &self,
+        v: &Vault,
+        cancel: impl Fn() -> bool,
+        complete: bool,
+        writes: Option<&RowWrites>,
+    ) -> bool {
         if cancel() {
             return false;
         }
         if self.host.as_ref().is_some_and(|host| host.changed(v)) {
             return true;
         }
+        if self.clock_changed() {
+            return true;
+        }
+        self.check_files(v, cancel, complete, writes)
+    }
+
+    fn clock_changed(&self) -> bool {
         if let Some((then, minute)) = &self.clock {
             let now = super::temporal::clock();
             if now.date() != then.date()
@@ -105,6 +198,16 @@ impl RowWatch {
                 return true;
             }
         }
+        false
+    }
+
+    fn check_files(
+        &self,
+        v: &Vault,
+        cancel: impl Fn() -> bool,
+        complete: bool,
+        writes: Option<&RowWrites>,
+    ) -> bool {
         let mut scan = Scan::default();
         for (path, stamp) in &self.stamps {
             if cancel() {
@@ -121,9 +224,16 @@ impl RowWatch {
             if cancel() {
                 return false;
             }
-            if scan.stamp(&v.root, &dep.path) != dep.stamp {
+            if scan.stamp(&v.root, &dep.path) != dep.stamp
+                || (!complete
+                    && writes.is_some_and(|w| w.paths.contains(&dep.path))
+                    && dep.changed(v))
+            {
                 return true;
             }
+        }
+        if complete {
+            return self.inputs.iter().any(|dep| cancel() || dep.changed(v));
         }
         // Check a rolling sample of the actual bytes even on filesystems
         // where a rewrite can preserve file size and all reported timestamps.

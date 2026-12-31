@@ -8,7 +8,11 @@ pub enum PreviewTarget {
     BaseView(String, usize, Option<String>),
     /// A navigation position in the normalized editor buffer. Resolve only
     /// after choosing the current draft or reading the file from disk.
-    Visit { path: String, revision: String, byte: usize },
+    Visit {
+        path: String,
+        revision: String,
+        byte: usize,
+    },
     Link(String, String),
 }
 #[derive(Debug)]
@@ -33,7 +37,9 @@ impl Vault {
             PreviewTarget::File(path, _) => (self.local_media(path)
                 == Some(crate::LocalMedia::Picture))
             .then(|| Ok(path.clone())),
-            PreviewTarget::Visit { .. } | PreviewTarget::PdfPage(..) | PreviewTarget::BaseView(..) => None,
+            PreviewTarget::Visit { .. }
+            | PreviewTarget::PdfPage(..)
+            | PreviewTarget::BaseView(..) => None,
             PreviewTarget::Link(from, link) => self.picture_target(from, link),
         }
     }
@@ -50,7 +56,7 @@ impl Vault {
                     let mut target = crate::PdfTarget::new(path.clone());
                     target.page = *page;
                     Ok(target)
-                }
+                },
             ),
             PreviewTarget::Visit { .. } | PreviewTarget::BaseView(..) => None,
             PreviewTarget::Link(from, link) => self.pdf_target(from, link),
@@ -85,7 +91,13 @@ impl Vault {
         let (mut note, range) = self.preview_source(target, buffers)?;
         let mut body = String::new();
         let mut truncated = false;
-        for (i, line) in note.text.lines().skip(range.start).take(range.len()).enumerate() {
+        for (i, line) in note
+            .text
+            .lines()
+            .skip(range.start)
+            .take(range.len())
+            .enumerate()
+        {
             let Some(remaining) = MAX_BYTES.checked_sub(body.len() + usize::from(i != 0)) else {
                 truncated = true;
                 break;
@@ -165,7 +177,8 @@ impl Vault {
         if let Some(l) = link
             && l.split('|').next().is_some_and(|s| s.contains('#'))
         {
-            let range = crate::resolve_fragment(text, l).into_range(crate::UiLanguage::Ru)
+            let range = crate::resolve_fragment(text, l)
+                .into_range(crate::UiLanguage::Ru)
                 .map_err(|reason| format!("{reason} · {l}"))?;
             start = range.start;
             end = range.end;
@@ -356,23 +369,37 @@ mod tests {
         let v = Vault::open(d.path()).unwrap();
         let note = v.read(path).unwrap();
         let visit = |revision: String, byte| PreviewTarget::Visit {
-            path: path.into(), revision, byte,
+            path: path.into(),
+            revision,
+            byte,
         };
         let mut buffers = crate::ReadingBuffers::default();
         let target = visit(note.rev.clone(), "Ж\nвт".len());
         let (excerpt, _, _) = v.preview_document(&target, &buffers).unwrap();
         assert_eq!(excerpt.row, 1);
         assert_eq!(excerpt.text, "вторая\nконец");
-        assert!(v.preview_document(&visit(note.rev.clone(), 1), &buffers).is_err());
-        assert!(v.preview_document(&visit(note.rev.clone(), usize::MAX), &buffers).is_err());
+        assert!(
+            v.preview_document(&visit(note.rev.clone(), 1), &buffers)
+                .is_err()
+        );
+        assert!(
+            v.preview_document(&visit(note.rev.clone(), usize::MAX), &buffers)
+                .is_err()
+        );
         let draft = "📝\nчерновик";
         buffers.insert(&note, move || draft.into());
         assert!(v.preview_document(&target, &buffers).is_err());
         let current = visit(v.buffer_revision(&note, draft).unwrap(), "📝\n".len());
-        assert_eq!(v.preview_document(&current, &buffers).unwrap().0.text, "черновик");
+        assert_eq!(
+            v.preview_document(&current, &buffers).unwrap().0.text,
+            "черновик"
+        );
         assert_eq!(std::fs::read_to_string(d.path().join(path)).unwrap(), raw);
         std::fs::write(d.path().join(path), "new").unwrap();
-        assert!(v.preview_document(&target, &crate::ReadingBuffers::default()).is_err());
+        assert!(
+            v.preview_document(&target, &crate::ReadingBuffers::default())
+                .is_err()
+        );
     }
 
     #[test]

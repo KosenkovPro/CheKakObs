@@ -63,7 +63,12 @@ impl Desk {
                     if !s.workspace.backlinks || s.move_progress.is_some() {
                         return;
                     }
-                    if matches!(op, backlinks::Op::Link(..)) {
+                    if matches!(
+                        op,
+                        backlinks::Op::Link(..)
+                            | backlinks::Op::SaveReview(..)
+                            | backlinks::Op::Card(..)
+                    ) {
                         s.linked_route(host, cx, move |s, w, cx| {
                             if s.rename.is_none()
                                 && s.picker.is_none()
@@ -103,7 +108,11 @@ impl Desk {
             .flex_wrap()
             .items_center()
             .text_xs()
-            .child(div().text_color(self.accent()).child(lang.text("Обратные ссылки", "Backlinks")))
+            .child(
+                div()
+                    .text_color(self.accent())
+                    .child(lang.text("Обратные ссылки", "Backlinks")),
+            )
             .child(self.linked_button(
                 Some(host),
                 199000,

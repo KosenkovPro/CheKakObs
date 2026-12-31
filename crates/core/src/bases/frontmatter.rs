@@ -7,6 +7,11 @@ fn safe(value: &Value) -> bool {
         // Only the evaluator can create its tagged date and duration values.
         Value::Object(map) => {
             !map.contains_key("$link")
+                && !map.contains_key("$url")
+                && !map.contains_key("$file")
+                && !map.contains_key("$image")
+                && !map.contains_key("$icon")
+                && !map.contains_key("$html")
                 && !map.contains_key("$date")
                 && !map.contains_key("$duration")
                 && map.values().all(safe)

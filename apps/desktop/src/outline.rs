@@ -4,13 +4,14 @@ use vault::OutlineState;
 pub(crate) mod actions;
 mod follow;
 mod keyboard;
-pub(crate) use keyboard::direction;
+mod labels;
+pub(crate) use keyboard::{direction, outline_direction};
 mod history;
 pub(crate) use history::Transition;
 mod live;
 pub(crate) mod mcp;
-pub(crate) use follow::reveal_row;
 pub(crate) use self::live::Live;
+pub(crate) use follow::reveal_row;
 
 #[derive(Clone)]
 pub(super) struct DragHeading {
@@ -438,6 +439,40 @@ impl Tree {
             .next()
             .map(|(_, h)| h)
     }
+    fn subtree_end(&self, index: usize) -> usize {
+        let end = self.headings[index].end;
+        self.headings.partition_point(|h| h.row < end)
+    }
+
+    fn set_subtree(&mut self, index: usize, folded: bool) {
+        if !self.parent(index) {
+            return;
+        }
+        let end = self.subtree_end(index);
+        self.reset_navigation();
+        // Clear latent folds on expansion too, so undoing a section move
+        // cannot silently restore a collapsed branch inside the chosen tree.
+        if !folded {
+            self.history.dormant.retain(|i| *i < index || *i >= end);
+        }
+        for i in index..end {
+            if !folded {
+                self.folded.remove(&i);
+            } else if self.parent(i) {
+                self.folded.insert(i);
+            }
+        }
+        self.clamp_page();
+    }
+
+    pub(crate) fn toggle_branch(&mut self, index: usize, recursive: bool) {
+        if recursive {
+            self.set_subtree(index, !self.folded.contains(&index));
+        } else {
+            self.toggle(Some(index));
+        }
+    }
+
     pub(super) fn toggle(&mut self, index: Option<usize>) {
         self.reset_navigation();
         if index.is_none() {
@@ -664,7 +699,10 @@ impl Desk {
         }
         self.preview_draft(&editor, cx);
         if self.checkpoint(cx) {
-            self.status = "Раздел перемещён в редакторе · Ctrl+Z для отмены".into();
+            self.status = crate::hotkeys::display_chord(self.appearance.language.text(
+                "Раздел перемещён в редакторе · Ctrl+Z для отмены",
+                "Section moved in editor · Ctrl+Z to undo",
+            ));
         }
         cx.notify();
         Ok(order)
@@ -691,7 +729,10 @@ impl Desk {
                 if t.reading || t.popout.is_some() {
                     t.outline.restore = Some(step);
                 }
-                self.status = "Раздел перемещён · Ctrl+Z для отмены".into();
+                self.status = crate::hotkeys::display_chord(self.appearance.language.text(
+                    "Раздел перемещён · Ctrl+Z для отмены",
+                    "Section moved · Ctrl+Z to undo",
+                ));
                 self.jump_outline(row as u32, w, cx);
                 true
             }
@@ -793,15 +834,14 @@ impl Desk {
         let t = &mut self.tabs[index];
         self.task_trail.invalidate_note(t.e.entity_id(), &t.n.path);
         t.counts = None;
-        if let Some(draft) = t.draft.take() {
-            let _ = draft.clear();
+        if let Some(message) = t.retire_after_edit(&self.v) {
+            self.status = format!("{} · {message}", t.n.path);
         }
         if let Some(tags) = &mut self.tags {
             tags.update_note(&t.n);
         }
         let path = t.n.path.clone();
-        self.after_notes_changed(cx);
-        self.invalidate_live_source(&path);
+        self.after_notes_changed([path].into(), cx);
         self.poll_live_notes(false, cx);
         self.poll_window_readers(cx);
         cx.notify();
@@ -903,7 +943,9 @@ impl Desk {
             })
         {
             Self::reveal_reading_row(&mut self.page, i);
-            self.tabs[self.active].reading_scroll.remember_folds(&self.page);
+            self.tabs[self.active]
+                .reading_scroll
+                .remember_folds(&self.page);
             t.reading_scroll.scroll_to_top_of_item(i);
             self.view_focus.focus(w, cx);
             cx.notify()
@@ -1055,7 +1097,6 @@ impl Desk {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let lang = self.appearance.language;
-        let hover = self.chrome_hover();
         let owner = t.e.entity_id();
         let tree = &t.outline;
         let query = input.read(cx).value();
@@ -1077,23 +1118,17 @@ impl Desk {
                             .text_color(self.accent())
                             .child(lang.text("СТРУКТУРА", "OUTLINE")),
                     )
+                    .when_some(
+                        stamp.clone().filter(|_| !tree.headings.is_empty()),
+                        |d, token| d.child(self.outline_copy_menu(owner, token, None, input, cx)),
+                    )
                     .when(
                         stamp.is_some()
                             && query.trim().is_empty()
                             && tree.headings.iter().any(|h| h.depth > 0),
                         |d| {
                             d.child(
-                                div()
-                                    .id("fold-all")
-                                    .p_1()
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .hover(move |d| d.bg(hover))
-                                    .child(if tree.folded.is_empty() {
-                                        lang.text("Свернуть", "Collapse")
-                                    } else {
-                                        lang.text("Раскрыть", "Expand")
-                                    })
+                                self.outline_fold_all("fold-all", tree.folded.is_empty())
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         if !stamp
                                             .as_ref()
@@ -1222,20 +1257,13 @@ impl Desk {
                 .text_color(self.muted_text());
             let fold = live.token.clone();
             let arrow = if tree.parent(i) && query.is_empty() {
-                arrow
-                    .id(("branch", i))
+                self.outline_arrow(("branch", i), &h.title, tree.folded.contains(&i))
                     .when(i == 0, |d| {
                         #[cfg(all(test, windows))]
                         let d = smoke::toolbar_point(d, 188800);
                         d
                     })
-                    .cursor_pointer()
-                    .child(if tree.folded.contains(&i) {
-                        "▸"
-                    } else {
-                        "▾"
-                    })
-                    .on_click(cx.listener(move |s, _, _, cx| {
+                    .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
                         if !s.outline_valid(owner, &fold, cx) {
                             return;
                         }
@@ -1243,7 +1271,7 @@ impl Desk {
                             .panel_note_mut(RightTab::Outline)
                             .filter(|t| t.e.entity_id() == owner)
                         {
-                            t.outline.toggle(Some(i));
+                            t.outline.toggle_branch(i, e.modifiers().shift);
                         }
                         cx.notify()
                     }))
@@ -1260,7 +1288,10 @@ impl Desk {
                     title,
                     lang.text("строка", "line"),
                     row + 1,
-                    lang.text("перетащите на заголовок того же уровня", "drag onto a heading of the same level")
+                    lang.text(
+                        "перетащите на заголовок того же уровня",
+                        "drag onto a heading of the same level"
+                    )
                 )
             };
             let desk = cx.weak_entity();
@@ -1313,7 +1344,7 @@ impl Desk {
                             })
                             .cursor_pointer()
                             .hover(move |d| d.bg(hover))
-                            .child(div().truncate().child(title))
+                            .child(div().truncate().child(self.outline_title(&title, &query)))
                             .tooltip(move |w, cx| {
                                 gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                             })

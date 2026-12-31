@@ -118,6 +118,14 @@ impl Desk {
             window: window.map(|(h, _)| h),
         };
         let editable = target.editable(self, w, cx);
+        let origin = || match window {
+            Some((h, _)) => mark_edit::Heading::Window {
+                window: h,
+                token: source.clone(),
+                revision: t.n.rev.clone(),
+            },
+            None => mark_edit::Heading::Main(owner, source.clone()),
+        };
         let token = digest_hex(
             &json!([
                 format!("{owner:?}"),
@@ -137,6 +145,9 @@ impl Desk {
                 following,
                 active,
                 editable,
+                self.workspace.composer,
+                self.workspace.bookmarks_enabled,
+                self.appearance.language.text("ru", "en"),
                 self.workspace.links.markdown,
                 saved
             ])
@@ -157,11 +168,81 @@ impl Desk {
                     return Err(STALE);
                 }
                 check_parameters(a, &["view", "format", "line", "itemOffset"])?;
+                let format = a["format"].as_str().ok_or("Specify an outline format")?;
+                if format == "menu" {
+                    let row = a["line"]
+                        .as_u64()
+                        .and_then(|n| n.checked_sub(1))
+                        .ok_or("Specify a one-based heading line")?
+                        as usize;
+                    let (_, h) = tree
+                        .visible(&query)
+                        .find(|(_, h)| h.row == row)
+                        .ok_or("Heading hidden or unavailable")?;
+                    let lang = self.appearance.language;
+                    let mut items: Vec<_> = actions::available(editable, self.workspace.composer)
+                        .map(|(op, ru, en)| json!({
+                            "label":lang.text(ru, en),"control":{"operation":op,"line":row+1},
+                            "requiresTitle":op=="renameHeadingLocal","writesClipboard":op.starts_with("copy")
+                        })).collect();
+                    if editable {
+                        let levels = (1..=6)
+                            .map(|level: usize| {
+                                json!({
+                                    "label":format!("{} {level}",lang.text("Заголовок","Heading")),
+                                    "checked":level==h.level,
+                                    "control":{"operation":"setLevel","line":row+1,"level":level}
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        items.push(json!({"label":lang.text("Уровень заголовка","Heading level"),"items":levels}));
+                    }
+                    if let Some((_, label)) = origin().bookmark_item(self, row, cx) {
+                        items.push(json!({"label":label,"control":{"operation":"bookmarkHeading","line":row+1}}));
+                    }
+                    if a.get("itemOffset").is_some() {
+                        return Err("The heading menu does not accept itemOffset");
+                    }
+                    return Ok(
+                        json!({"path":t.n.path,"token":token,"line":row+1,"format":format,"items":items}),
+                    );
+                }
+                if matches!(
+                    format,
+                    "allOutline" | "allToc" | "matchedOutline" | "matchedToc"
+                ) {
+                    let filtered = format.starts_with("matched");
+                    if a.get("line").is_some()
+                        || (filtered && query.is_empty())
+                        || input.read(cx).is_composing()
+                    {
+                        return Err(
+                            "Omit line and finish typing a nonempty filter for matched formats",
+                        );
+                    }
+                    let terms = if filtered { query.as_str() } else { "" };
+                    let value = match target.document(self, terms, format.ends_with("Toc"), w, cx) {
+                        Ok(value) => value,
+                        Err(message) => return Ok(json!({"state":"refused","message":message})),
+                    };
+                    let (items, _) = record_page(a, 0, 1, std::iter::once(json!({"text":value})))?;
+                    return Ok(
+                        json!({"path":t.n.path,"token":token,"format":format,"items":items}),
+                    );
+                }
                 let op = match a["format"].as_str() {
                     Some("section") => "copySection",
+                    Some("body") => "copyBody",
+                    Some("outline") => "copyOutline",
+                    Some("toc") => "copyToc",
                     Some("link") => "copyLink",
                     Some("embed") => "copyEmbed",
-                    _ => return Err("Specify format section, link or embed"),
+                    Some("uri") => "copyUri",
+                    _ => {
+                        return Err(
+                            "Specify format section, body, outline, toc, link, embed or uri",
+                        );
+                    }
                 };
                 let row = a["line"]
                     .as_u64()
@@ -182,7 +263,10 @@ impl Desk {
             let total = tree.visible(&query).count();
             let limit = a["limit"].as_u64().unwrap_or(25) as usize;
             let (items,next)=record_page(a,offset,total,tree.visible_from(&query,offset).take(limit).map(|(i,h)|{
+                let end = tree.subtree_end(i);
                 json!({"line":h.row+1,"level":h.level,"depth":h.depth,"title":h.title,"parent":tree.parent(i),
+                    "descendants":end-i-1,"foldedDescendants":tree.folded.range(i+1..end).count(),
+                    "titleRanges":super::labels::ranges(&h.title, &query).iter().map(|r| [r.start,r.end]).collect::<Vec<_>>(),
                     "syntax":if h.underline.is_some() {"setext"} else {"atx"},
                     "underlineLine":h.underline.map(|row|row+1),
                     "folded":tree.folded.contains(&i),"current":current==Some(i),"selected":tree.choice()==Some(i)})
@@ -190,7 +274,7 @@ impl Desk {
 
             return Ok(
                 json!({"path":t.n.path,"revision":t.n.rev,"saved":saved,"active":active,"pinned":pinned,
-                "editable":editable,"following":following,"filter":filter,"token":token,"items":items,"total":total,"nextOffset":next,
+                "editable":editable,"canExtract":editable && self.workspace.composer,"following":following,"filter":filter,"headingCount":tree.headings.len(),"token":token,"items":items,"total":total,"nextOffset":next,
                 "selectedLine":tree.choice().and_then(|i|tree.headings.get(i)).map(|h|h.row+1),"displayStart":tree.display_start(&query),"displayLimit":display_limit,
                 "scrollY":-f32::from(scroll.offset().y),"maxScrollY":f32::from(scroll.max_offset().y)}),
             );
@@ -256,11 +340,13 @@ impl Desk {
         check_parameters(
             a,
             match op {
+                "renameHeadingLocal" => &["view", "line", "title"],
                 _ if actions::ACTIONS.iter().any(|&(id, _, _)| id == op) => &["view", "line"],
                 "setLevel" => &["view", "line", "level"],
                 "filter" => &["view", "query"],
                 "navigate" => &["view", "direction"],
-                "go" | "duplicate" | "fold" | "unfold" => &["view", "line"],
+                "bookmarkHeading" | "go" | "duplicate" | "fold" | "unfold" | "foldBranch"
+                | "unfoldBranch" => &["view", "line"],
                 "follow" | "pin" => &["view", "enabled"],
                 "scroll" => &["view", "pixels"],
                 _ => &["view"],
@@ -268,10 +354,45 @@ impl Desk {
         )?;
         let enabled = || a["enabled"].as_bool().ok_or("Specify enabled");
         match op {
+            "bookmarkHeading" => {
+                let row = heading("line")?.1.row;
+                let origin = origin();
+                let (mark, _) = origin.bookmark_item(self, row, cx).ok_or(STALE)?;
+                if !origin.open_bookmark(self, row, &mark, w, cx) {
+                    return Err(STALE);
+                }
+                return Ok(json!({"dispatched":true,"editor":"desktop_bookmarks"}));
+            }
+            "copyAllOutline" | "copyAllToc" | "copyMatchedOutline" | "copyMatchedToc" => {
+                let filtered = op.starts_with("copyMatched");
+                if input.read(cx).is_composing() || (filtered && query.is_empty()) {
+                    return Err("Finish typing a nonempty filter for matched formats");
+                }
+                let terms = if filtered { query.as_str() } else { "" };
+                if let Err(message) = target.copy_document(self, terms, op.ends_with("Toc"), w, cx)
+                {
+                    return Ok(json!({"dispatched":false,"message":message}));
+                }
+            }
+            "renameHeadingLocal" => {
+                if !editable {
+                    return Err("Focus the editable note first");
+                }
+                let row = heading("line")?.1.row;
+                let title = a["title"].as_str().ok_or("Supply a new heading title")?;
+                if let Err(message) =
+                    self.rename_outline_heading(owner, row, Some(title.to_owned()), w, cx)
+                {
+                    return Ok(json!({"dispatched":false,"message":message}));
+                }
+            }
             "setLevel" => {
                 let row = heading("line")?.1.row;
-                let level = a["level"].as_u64().filter(|n| (1..=6).contains(n))
-                    .ok_or("Specify a heading level from 1 to 6")? as usize;
+                let level = a["level"]
+                    .as_u64()
+                    .filter(|n| (1..=6).contains(n))
+                    .ok_or("Specify a heading level from 1 to 6")?
+                    as usize;
                 return Ok(match target.set_level(self, row, level, w, cx) {
                     Ok(changed) => json!({"dispatched":true,"changed":changed,"level":level}),
                     Err(message) => json!({"dispatched":false,"message":message}),
@@ -355,12 +476,16 @@ impl Desk {
             }
             "previous" if !query.is_empty() => tree.earlier_matches(display_limit, &scroll),
             _ if !query.is_empty() => return Err("Clear the heading filter first"),
-            "fold" | "unfold" => {
+            "fold" | "unfold" | "foldBranch" | "unfoldBranch" => {
                 let (i, _) = heading("line")?;
                 if !tree.parent(i) {
                     return Err("Heading has no children");
                 }
-                if tree.folded.contains(&i) != (op == "fold") {
+                if matches!(op, "foldBranch" | "unfoldBranch") {
+                    self.outline_parts(window)?
+                        .0
+                        .set_subtree(i, op == "foldBranch");
+                } else if tree.folded.contains(&i) != (op == "fold") {
                     self.outline_parts(window)?.0.toggle(Some(i));
                 }
             }

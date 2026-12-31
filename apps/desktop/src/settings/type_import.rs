@@ -4,13 +4,14 @@ use crate::properties::type_label;
 use gpui_component::checkbox::Checkbox;
 use vault::properties::type_import::Preview;
 
+#[derive(Clone)]
 pub(crate) struct Plan {
     pub(crate) preview: Preview,
     session: Arc<()>,
     source: String,
-    offset: usize,
+    pub(super) offset: usize,
 }
-const PAGE: usize = 20;
+pub(super) const PAGE: usize = 20;
 impl Plan {
     pub(crate) fn build(d: &Desk, source: &str) -> Result<Self, &'static str> {
         Ok(Self {
@@ -163,8 +164,7 @@ impl Preferences {
         let mut footer = div().flex().gap_2().child(
             button("cancel-types", l.text("Отмена", "Cancel").into()).on_click(cx.listener(
                 |s, _, _, cx| {
-                    s.type_import = None;
-                    s.error.clear();
+                    s.cancel_review("propertyTypes");
                     cx.notify();
                 },
             )),

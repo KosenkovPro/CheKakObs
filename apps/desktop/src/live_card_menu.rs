@@ -74,7 +74,7 @@ impl Address {
                 },
                 self.command(Choice::Fold(!state, false)),
             );
-            if line.layout.fold_end.is_some() {
+            if line.layout.fold_end.is_some() || line.callout.as_ref().is_some_and(|c| c.header) {
                 menu = menu.menu(
                     if state {
                         lang.text(
@@ -105,7 +105,7 @@ impl Address {
             if let Some(table) = &line.table {
                 use reading::source::table as parts;
                 if table.original.complete() && !table.cells.is_empty() {
-                    for copy in [false, true] {
+                    for copy in parts::OUTPUTS {
                         let mut group = NativeMenu::new();
                         for (key, scope, _) in parts::PARTS.into_iter().filter(|p| p.2 == copy) {
                             let label = parts::label(lang, scope);
@@ -163,7 +163,9 @@ impl Address {
         }
         let mut pictures = NativeMenu::new();
         for (i, (_, asset)) in line.assets.iter().enumerate() {
-            if let vault::LiveAsset::Picture(image) = asset {
+            if let vault::LiveAsset::Picture(image) = asset
+                && desk.v.local_media(&image.path) == Some(vault::LocalMedia::Picture)
+            {
                 pictures = pictures.menu(caption(&image.path), self.command(Choice::Picture(i)));
             }
         }
@@ -216,6 +218,7 @@ impl Desk {
         row: &vault::LiveRow,
     ) -> impl Iterator<Item = (&'static str, &'static str, reading::source::Action)> + use<> {
         reading::source::commands(
+            self.appearance.language,
             row.code.as_ref().map(|c| c.editable_language),
             row.callout.is_some(),
             self.workspace.bookmarks_enabled,
@@ -249,7 +252,8 @@ impl Surface<'_> {
             .cards
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| s.card_visible(c).then(|| (i, s.media.card_page(c))))
+            .filter(|&(_, c)| s.card_visible(c))
+            .map(|(i, c)| (i, s.media.card_page(c)))
             .collect();
         Some(MenuView {
             e: self.e,
@@ -336,7 +340,7 @@ impl MenuView<'_> {
         cx: &mut App,
     ) -> bool {
         let field = self.e.read(cx);
-        if !desk.workspace.live
+        if !desk.live_for(self.e.entity_id())
             || desk.mcp_dialog_open()
             || field.is_composing()
             || !field.focus_handle(cx).is_focused(w)
@@ -435,7 +439,7 @@ impl MenuView<'_> {
         cx: &mut App,
     ) -> bool {
         if ev.button != MouseButton::Right
-            || !desk.workspace.live
+            || !desk.live_for(self.e.entity_id())
             || desk.mcp_dialog_open()
             || self.e.read(cx).is_composing()
         {
@@ -492,7 +496,7 @@ impl MenuView<'_> {
             choice,
         ) = command.0?;
         let e = self.e.read(cx);
-        if !desk.workspace.live
+        if !desk.live_for(self.e.entity_id())
             || desk.mcp_dialog_open()
             || self.e.entity_id() != id
             || e.is_composing()

@@ -33,6 +33,7 @@ pub(super) struct Audio {
     owner: Option<AnyWindowHandle>,
     pub(super) notice: String,
     capture: Option<device::Capture>,
+    capture_epoch: Arc<()>,
     peak: u32,
     pending: Option<vault::Recording>,
     player: Option<device::Player>,
@@ -53,35 +54,86 @@ impl Audio {
             .as_ref()
             .is_none_or(|(id, path)| *id == t.e.entity_id() && *path == t.n.path)
     }
-    pub(super) fn recording_label(&self, tab: Option<&Tab>) -> (String, &'static str) {
-        let live = self.capture.is_some();
-        let seconds = self
-            .capture
+    pub(super) fn capture_stamp(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.capture_epoch)
+    }
+    fn recording_seconds(&self) -> Option<u32> {
+        self.capture
             .as_ref()
             .map(|c| c.seconds())
-            .or_else(|| self.pending.as_ref().map(|p| p.seconds()))
-            .unwrap_or(0);
+            .or_else(|| self.pending.as_ref().map(|clip| clip.seconds()))
+    }
+    pub(super) fn recording_info(&self, enabled: bool) -> serde_json::Value {
+        let phase = if self.saving {
+            "saving"
+        } else if let Some(input) = &self.capture {
+            if input.paused() {
+                "paused"
+            } else {
+                "recording"
+            }
+        } else if self.pending.is_some() {
+            "pending"
+        } else {
+            "idle"
+        };
+        serde_json::json!({
+            "enabled": enabled,
+            "phase": phase,
+            "seconds": self.recording_seconds(),
+            "origin": self.origin.as_ref().filter(|_| self.busy()).map(|(_, path)| path),
+            "canPause": enabled && self.can_pause_recording(true),
+            "canResume": enabled && self.can_pause_recording(false),
+            "canStop": enabled && self.busy() && !self.saving,
+            "canCancel": enabled && self.busy() && !self.saving,
+            "hasNotice": !self.notice.is_empty() && self.busy()
+        })
+    }
+    pub(super) fn can_pause_recording(&self, pause: bool) -> bool {
+        !self.saving && self.capture.as_ref().is_some_and(|c| c.paused() != pause)
+    }
+    pub(super) fn pause_button(&self, lang: vault::UiLanguage) -> Option<(&'static str, Cmd)> {
+        let paused = self.capture.as_ref()?.paused();
+        let label = if paused {
+            lang.text("Продолжить", "Resume")
+        } else {
+            lang.text("Пауза", "Pause")
+        };
+        Some((label, Cmd::PauseRecording(!paused)))
+    }
+    pub(super) fn recording_label(
+        &self,
+        tab: Option<&Tab>,
+        lang: vault::UiLanguage,
+    ) -> (String, &'static str) {
+        let live = self.capture.is_some();
+        let seconds = self.recording_seconds().unwrap_or(0);
         let same = tab.is_some_and(|t| self.matches(t));
         let action = match (live, same, tab.is_some()) {
-            (true, true, _) => "Остановить и вставить",
-            (true, false, _) => "Остановить",
-            (false, false, true) => "Вставить сюда",
-            _ => "Сохранить и вставить",
+            (true, true, _) => lang.text("Остановить и вставить", "Stop and insert"),
+            (true, false, _) => lang.text("Остановить", "Stop"),
+            (false, false, true) => lang.text("Вставить сюда", "Insert here"),
+            _ => lang.text("Сохранить и вставить", "Save and insert"),
         };
-        let state = if live {
-            "● Запись"
+        let state = if self.capture.as_ref().is_some_and(|c| c.paused()) {
+            lang.text("Ⅱ Пауза", "Ⅱ Paused")
+        } else if live {
+            lang.text("● Запись", "● Recording")
         } else {
-            "Остановлено"
+            lang.text("Остановлено", "Stopped")
         };
         let origin = self
             .origin
             .as_ref()
             .map(|(_, p)| p.as_str())
-            .unwrap_or("Восстановлено");
+            .unwrap_or(lang.text("Восстановлено", "Recovered"));
         let target = if (!same || self.origin.is_none()) && !live {
             format!(
                 " → {}",
-                tab.map_or("Выберите заметку", |t| t.n.path.as_str())
+                tab.map_or(
+                    lang.text("Выберите заметку", "Select a note"),
+                    |t| t.n.path.as_str()
+                )
             )
         } else {
             String::new()
@@ -99,7 +151,7 @@ impl Audio {
         (format!("{state} {duration} · {origin}{target}"), action)
     }
     pub(super) fn level_meter(&self) -> Option<Div> {
-        self.capture.as_ref()?;
+        self.capture.as_ref().filter(|c| !c.paused())?;
         let db = 20. * ((self.peak.max(1) as f32) / 32768.).log10();
         let level = ((db + 60.) / 60.).clamp(0., 1.);
         let color = if db >= -1. {
@@ -189,11 +241,17 @@ impl Audio {
     fn stop(&mut self) -> vault::Result<()> {
         self.owner = None;
         if let Some(input) = self.capture.take() {
-            let wav = input.finish()?;
+            self.capture_epoch = Arc::new(());
+            let (wav, interruption) = input.finish()?;
             if wav.is_empty() {
-                return Err("Нет аудиоданных".into());
+                return Err(interruption.unwrap_or_else(|| "Нет аудиоданных".into()));
             }
-            self.pending = Some(wav)
+            self.pending = Some(wav);
+            if let Some(reason) = interruption {
+                let message = format!("Запись прервана · {reason} · можно сохранить фрагмент");
+                self.notice.clone_from(&message);
+                return Err(message);
+            }
         }
         Ok(())
     }
@@ -213,6 +271,7 @@ impl Desk {
             if let Ok(reason) = rec.errors.try_recv() {
                 self.status = match self.audio.stop() {
                     Ok(()) => format!("Запись прервана · {reason} · можно сохранить фрагмент"),
+                    Err(message) if self.audio.pending.is_some() => message,
                     Err(_) => format!("Запись прервана · {reason}"),
                 };
                 self.audio.notice = self.status.clone();
@@ -264,6 +323,10 @@ impl Desk {
         }
         Ok(())
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     fn load_audio(
         &mut self,
         path: String,
@@ -426,7 +489,11 @@ impl Desk {
     ) -> vault::Result<()> {
         if matches!(
             c,
-            Cmd::StartRecording | Cmd::StopRecording | Cmd::CancelRecording | Cmd::RecoverRecording
+            Cmd::StartRecording
+                | Cmd::StopRecording
+                | Cmd::CancelRecording
+                | Cmd::RecoverRecording
+                | Cmd::PauseRecording(_)
         ) && (!self.workspace.recorder || self.audio.saving)
         {
             return Err("Диктофон недоступен".into());
@@ -445,6 +512,7 @@ impl Desk {
                 let clip = self.v.recover_recording()?;
                 self.audio.clear_player();
                 self.audio.origin = None;
+                self.audio.capture_epoch = Arc::new(());
                 self.audio.pending = Some(clip);
                 self.status = "Восстановлен фрагмент · выберите заметку и сохраните запись".into();
             }
@@ -474,12 +542,32 @@ impl Desk {
                 #[cfg(not(test))]
                 let source = None;
                 self.audio.capture = Some(device::Capture::start(&self.v, source)?);
+                self.audio.capture_epoch = Arc::new(());
                 self.audio.origin = Some(origin);
                 self.audio.owner = host;
                 self.audio.peak = 0;
                 self.status = "Идёт запись звука".into();
             }
+            Cmd::PauseRecording(pause) => {
+                let input = self.audio.capture.as_ref().ok_or("Запись не запущена")?;
+                input.set_paused(pause)?;
+                self.audio.capture_epoch = Arc::new(());
+                self.audio.peak = 0;
+                self.audio.notice.clear();
+                self.status = if pause {
+                    self.appearance
+                        .language
+                        .text("Запись приостановлена", "Recording paused")
+                } else {
+                    self.appearance
+                        .language
+                        .text("Запись продолжена", "Recording resumed")
+                }
+                .into();
+                cx.notify();
+            }
             Cmd::CancelRecording => {
+                self.audio.capture_epoch = Arc::new(());
                 if let Some(capture) = self.audio.capture.take() {
                     drop(capture.finish()?);
                 }
@@ -526,6 +614,7 @@ impl Desk {
                 let mut audio = self.audio.pending.take().ok_or("Нет записи")?;
                 let v = self.v.clone();
                 let window = w.window_handle();
+                self.audio.capture_epoch = Arc::new(());
                 self.audio.saving = true;
                 let job = cx.background_executor().spawn(async move {
                     let copy = v.prepare_recording(&mut audio);
@@ -535,6 +624,7 @@ impl Desk {
                     let (audio, copy) = job.await;
                     let _ = window.update(cx, |_, w, cx| {
                         let _ = this.update(cx, |s, cx| {
+                            s.audio.capture_epoch = Arc::new(());
                             s.audio.saving = false;
                             s.audio.pending = Some(audio);
                             if let Err(e) = copy
@@ -651,7 +741,7 @@ impl Desk {
         let saved = self.sync_one_note(expected.editor, w, cx);
         self.refresh(cx);
         self.status = if saved {
-            format!("{file} · Ctrl+Z отменяет вставку ссылки")
+            crate::hotkeys::link_inserted(self.appearance.language, &file)
         } else {
             format!("{file} сохранён · проверьте ссылку и конфликт заметки")
         };
@@ -692,7 +782,7 @@ impl Desk {
                             })
                             .on_click(cx.listener(|s, _, w, cx| {
                                 if let Some(path) = s.audio.current_path().map(str::to_owned) {
-                                    s.open_media_window(path, vault::LocalMedia::Audio, None, w, cx)
+                                    let _ = s.launch_audio_at(path, None, w, cx);
                                 }
                             })),
                     )
@@ -705,10 +795,14 @@ impl Desk {
                 }
             }));
         }
+        let lang = self.appearance.language;
         if self.audio.saving {
-            return bar.py_2().child("Сохранение и проверка аудиозаписи…");
+            return bar.py_2().child(lang.text(
+                "Сохранение и проверка аудиозаписи…",
+                "Saving and verifying recording…",
+            ));
         }
-        let (label, action) = self.audio.recording_label(self.recording_tab(None));
+        let (label, action) = self.audio.recording_label(self.recording_tab(None), lang);
         bar.child(
             div()
                 .flex_1()
@@ -722,7 +816,15 @@ impl Desk {
                 .child(label),
         )
         .when(!compact, |bar| bar.children(self.audio.level_meter()))
+        .when_some(self.audio.pause_button(lang), |bar, (label, cmd)| {
+            bar.child(self.btn(151003, label.into(), cmd, cx))
+        })
         .child(self.btn(151001, action.into(), Cmd::StopRecording, cx))
-        .child(self.btn(151002, "Отменить запись".into(), Cmd::CancelRecording, cx))
+        .child(self.btn(
+            151002,
+            lang.text("Отменить запись", "Discard recording").into(),
+            Cmd::CancelRecording,
+            cx,
+        ))
     }
 }

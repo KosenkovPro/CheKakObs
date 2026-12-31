@@ -43,6 +43,7 @@ const SETTINGS: [Setting; 7] = [
 
 pub(super) struct Sliders {
     fields: [Entity<SliderState>; 7],
+    depth: Entity<SliderState>,
     _events: Vec<Subscription>,
     due: Option<Instant>,
 }
@@ -95,8 +96,45 @@ impl Sliders {
             );
             field
         });
+        let depth = cx.new(|_| {
+            SliderState::new()
+                .min(Options::MIN_DEPTH as f32)
+                .max(Options::MAX_DEPTH as f32)
+                .step(1.)
+                .default_value(o.depth as f32)
+        });
+        events.push(
+            cx.subscribe(&depth, |desk, source, event: &SliderEvent, cx| {
+                let Some(g) = desk.graph.as_mut() else { return };
+                if g.sliders.depth != source || g.options.local.is_none() {
+                    return;
+                }
+                let (value, release) = match event {
+                    SliderEvent::Change(value) => (value.start(), false),
+                    SliderEvent::Release(value) => (value.start(), true),
+                };
+                if !value.is_finite() {
+                    return;
+                }
+                let next = (value.round() as usize).clamp(Options::MIN_DEPTH, Options::MAX_DEPTH);
+                if next != g.options.depth {
+                    // A previous depth must not replace the visible graph during
+                    // the debounce interval. Release or the poll timer restarts it.
+                    if g.loading {
+                        g.cancel.store(true, Ordering::Relaxed);
+                    }
+                    g.options.depth = next;
+                    g.sliders.due = Some(Instant::now() + Duration::from_millis(300));
+                }
+                if release && g.sliders.due.is_some() {
+                    desk.build_graph(false, cx);
+                }
+                cx.notify();
+            }),
+        );
         Self {
             fields,
+            depth,
             _events: events,
             due: None,
         }
@@ -110,6 +148,66 @@ impl Sliders {
 }
 
 impl Graph {
+    pub(super) fn adjust_depth(
+        &mut self,
+        delta: i32,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> bool {
+        if self.options.local.is_none() {
+            return false;
+        }
+        let next = self
+            .options
+            .depth
+            .saturating_add_signed(delta as isize)
+            .clamp(Options::MIN_DEPTH, Options::MAX_DEPTH);
+        if next == self.options.depth {
+            return self.sliders.due.is_some();
+        }
+        self.options.depth = next;
+        self.sliders
+            .depth
+            .update(cx, |field, cx| field.set_value(next as f32, w, cx));
+        true
+    }
+
+    pub(super) fn depth_slider(&self, lang: vault::UiLanguage) -> impl IntoElement {
+        let name = lang.text("Глубина", "Depth");
+        div()
+            .flex()
+            .flex_col()
+            .px_3()
+            .pb_2()
+            .gap_1()
+            .child(
+                Slider::new(&self.sliders.depth)
+                    .horizontal()
+                    .tab_stop(true)
+                    .accessibility_label(name),
+            )
+            .when(
+                !self.loading
+                    && self.error.is_none()
+                    && self
+                        .applied
+                        .as_ref()
+                        .is_some_and(|p| p.options.depth == self.options.depth),
+                |row| {
+                    let count = self
+                        .layout
+                        .levels
+                        .get(self.options.depth)
+                        .copied()
+                        .unwrap_or(0);
+                    row.child(div().text_xs().child(format!(
+                        "{} · {count}",
+                        lang.text("Узлов на этом уровне", "Nodes at this depth")
+                    )))
+                },
+            )
+    }
+
     pub(super) fn parameter_limits(i: usize) -> (f32, f32) {
         (SETTINGS[i].min, SETTINGS[i].max)
     }
@@ -175,6 +273,7 @@ impl Graph {
         let defaults = [1., 1., 0., o.center, o.repel, o.strength, o.distance];
         if !forces {
             self.arrows = false;
+            self.highlight = Default::default();
         }
         let mut changed = false;
         for i in if forces { 3..7 } else { 0..3 } {

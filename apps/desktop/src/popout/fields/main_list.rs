@@ -41,7 +41,13 @@ impl Desk {
         }
     }
 
-    fn from_list(&mut self, src: Rc<Snapshot>, pick: Pick, w: &mut Window, cx: &mut Context<Self>) {
+    fn apply_list_choice(
+        &mut self,
+        src: Rc<Snapshot>,
+        pick: Pick,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(message) = self.choose_list_field(src, pick, w, cx) {
             if let Some(p) = self.picker.as_mut() {
                 p.error = message;
@@ -68,7 +74,7 @@ impl Desk {
         let t = self
             .tabs
             .get(self.active)
-            .filter(|t| src.reading==t.reading && src.current(t, cx))
+            .filter(|t| src.reading == t.reading && src.current(t, cx))
             .ok_or("Заметка изменилась. Откройте список заново")?;
         let revision = t.n.rev.clone();
         let editor = t.e.clone();
@@ -95,14 +101,26 @@ impl Desk {
                 self.action(Cmd::SearchTag(name, toggle), w, cx);
             }
             Pick::Web(url) => {
-                if !self.workspace.web || t.opening || t.conflict.is_some() || t.e.read(cx).is_composing() {
-                    return Err(self.appearance.language.text("Веб-страница недоступна","Web page unavailable").into());
+                if !self.workspace.web
+                    || t.opening
+                    || t.conflict.is_some()
+                    || t.e.read(cx).is_composing()
+                {
+                    return Err(self
+                        .appearance
+                        .language
+                        .text("Веб-страница недоступна", "Web page unavailable")
+                        .into());
                 }
-                self.dismiss_picker(w,cx);
-                self.action(Cmd::Link(src.path.clone(),url),w,cx);
+                self.dismiss_picker(w, cx);
+                self.action(Cmd::Link(src.path.clone(), url), w, cx);
             }
             Pick::Follow(link, modifiers) => {
-                if t.conflict.is_some() || !self.v.journal_link_current(&self.workspace.journal, &src.path, &link) {
+                if t.conflict.is_some()
+                    || !self
+                        .v
+                        .journal_link_current(&self.workspace.journal, &src.path, &link)
+                {
                     return Err("Цель ссылки изменилась".into());
                 }
                 self.dismiss_picker(w, cx);
@@ -111,7 +129,7 @@ impl Desk {
             Pick::Source => {
                 self.dismiss_picker(w, cx);
                 if src.reading {
-                    self.tabs[self.active].reading=false;
+                    self.tabs[self.active].reading = false;
                     self.tabs[self.active].outline.clear_restore();
                     self.reload_page(cx);
                 }
@@ -156,18 +174,19 @@ impl Desk {
             return false;
         };
         let key = e.keystroke.key.as_str();
-        if let Some(pick)=sheet.reorder_key(e){
-            let src=sheet.source.clone();
-            self.from_list(src,pick,w,cx);
+        if let Some(pick) = sheet.reorder_key(e) {
+            let src = sheet.source.clone();
+            self.apply_list_choice(src, pick, w, cx);
         } else if key == "escape" {
             self.dismiss_picker(w, cx);
         } else if key == "enter"
             && !e.is_held
             && (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
         {
-            if let Some(pick) = sheet.selected_link(&self.v, &self.workspace, e.keystroke.modifiers) {
+            if let Some(pick) = sheet.selected_link(&self.v, &self.workspace, e.keystroke.modifiers)
+            {
                 let src = sheet.source.clone();
-                self.from_list(src, pick, w, cx);
+                self.apply_list_choice(src, pick, w, cx);
             }
         } else if !e.keystroke.modifiers.modified() {
             match key {
@@ -178,7 +197,7 @@ impl Desk {
                 "enter" if !e.is_held => {
                     if let Some(pick) = sheet.selected_pick(&self.workspace) {
                         let src = sheet.source.clone();
-                        self.from_list(src, pick, w, cx);
+                        self.apply_list_choice(src, pick, w, cx);
                     }
                 }
                 _ => (),
@@ -193,7 +212,7 @@ impl Desk {
         let lang = self.appearance.language;
         let close = lang.text("Закрыть", "Close");
         let body = Popout::render_fields(
-            Self::from_list,
+            Self::apply_list_choice,
             sheet.source.clone(),
             self,
             sheet.cursor,

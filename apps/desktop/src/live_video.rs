@@ -35,7 +35,7 @@ impl Attachment {
         };
         let field = editor.read(cx);
         let writer = tab.e.read(cx);
-        d.workspace.live
+        d.note_live(tab)
             && !tab.opening
             && tab.conflict.is_none()
             && tab.e.entity_id() == self.owner
@@ -60,7 +60,7 @@ impl Attachment {
     }
 
     pub(crate) fn valid(&self, s: &Desk, pane: PaneTarget, cx: &App) -> bool {
-        if !s.workspace.live {
+        if !s.live_in_pane(pane) {
             return false;
         }
         if self.mirror.is_some() {
@@ -78,7 +78,7 @@ impl Attachment {
                 .visible_link_editor(id, Some(h))
                 .is_some_and(|link| self.matches_mirror(d, link, cx));
         }
-        d.workspace.live
+        d.window_tab(h).is_some_and(|t| d.note_live(t))
             && !d.pdf.windows.contains_key(&h.window_id())
             && d.window_tab(h)
                 .is_some_and(|t| !t.opening && self.matches(&t.surface(), cx))
@@ -374,7 +374,7 @@ impl crate::popout::linked::Linked {
         if ev.button != MouseButton::Left
             || ev.click_count != 1
             || ev.modifiers != Modifiers::default()
-            || !d.workspace.live
+            || !d.live_for(self.source)
         {
             return false;
         }

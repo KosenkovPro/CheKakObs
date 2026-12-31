@@ -1,16 +1,55 @@
 use super::*;
 mod blanks;
+mod title;
+pub(crate) type QuickSubmission = Box<
+    dyn FnOnce(&mut Desk, &mut Window, &mut Context<Desk>) -> Result<Option<String>, &'static str>,
+>;
 
-pub(crate) fn tab_viewport(w:&Window,cx:&App)->Option<((ScrollHandle,Option<usize>),stack::TabPalette)>{
-    let view=Root::read(w,cx).view().clone().downcast::<Popout>().ok()?;
+pub(crate) fn capture_strip(h: AnyWindowHandle, cx: &mut App) -> Option<vault::StripPosition> {
+    h.update(cx, |_, w, cx| {
+        tabs::position::capture(tab_viewport(w, cx)?.0)
+    })
+    .ok()
+    .flatten()
+}
+
+pub(crate) fn tab_viewport(
+    w: &Window,
+    cx: &App,
+) -> Option<(tabs::StripViewport, stack::TabPalette)> {
+    let view = Root::read(w, cx).view().clone().downcast::<Popout>().ok()?;
     let popout = view.read(cx);
     Some((popout.strip.viewport(), popout.stack_labels.palette))
 }
 mod block_choice;
 mod files;
-pub(super) use files::{files_dragging, transfer_menu};
+pub(super) use files::{TreeDelivery, files_dragging, transfer_menu};
 mod marks;
+pub(super) fn restore_bookmark_focus(w: &mut Window, cx: &mut App) {
+    w.defer(cx, |w, cx| {
+        if let Ok(view) = Root::read(w, cx).view().clone().downcast::<Popout>() {
+            view.update(cx, |p, cx| {
+                if p.desk
+                    .read_with(cx, |d, _| d.mark_edit.is_some())
+                    .unwrap_or(true)
+                {
+                    return;
+                }
+                if p.marks {
+                    p.mark_cursor.focus.focus(w, cx);
+                } else if p.files.visible {
+                    p.file_focus.focus(w, cx);
+                } else if p.search.visible {
+                    p.search.input.update(cx, |q, cx| q.focus(w, cx));
+                } else {
+                    p.close_palette(w, cx);
+                }
+            });
+        }
+    });
+}
 mod search;
+pub(crate) use search::WindowSearchDrag;
 pub(crate) use search::open_result;
 pub(super) use search::snapshot_search;
 mod closed;
@@ -22,20 +61,26 @@ mod links;
 pub(super) mod mentions;
 mod navigation;
 pub(super) use self::navigation::editor_jump;
+pub(super) use self::navigation::snapshot_navigation;
 mod palette;
-pub(super) mod transfer;
+pub(crate) use palette::{DailyOrigin, ShortcutOpen};
+mod history;
 mod presentation;
 mod proposals;
 mod reader;
 mod reader_actions;
 mod recording;
 mod references;
-mod history;
 mod status_bar;
+pub(super) mod transfer;
 pub(crate) use references::PAGE as OUTLINE_PAGE;
 
 #[derive(Default)]
 pub(super) struct WindowLayout {
+    // A drag also supplies a placement, but should focus its new window.
+    pub restoring: bool,
+    pub strip_position: Option<vault::StripPosition>,
+    pub sidebar_positions: vault::SidebarPositions,
     pub stacked: bool,
     pub graph_editor_id: Option<usize>,
     // A duplicate-view command has no useful fallback if the source disappears.
@@ -44,6 +89,7 @@ pub(super) struct WindowLayout {
     pub quick_tabs: std::collections::BTreeMap<usize, vault::QuickTab>,
     pub panel: Option<vault::WindowPanel>,
     pub search: Option<vault::WindowSearch>,
+    pub navigation: vault::WindowNavigation,
     pub readers: Vec<(Entity<EditorState>, vault::View)>,
     pub reading_search: Option<crate::layout::reading_search::Saved>,
     pub blanks: Vec<bool>,
@@ -74,6 +120,7 @@ pub(super) struct Popout {
     marks: bool,
     last_left: Option<&'static str>,
     mark_scroll: UniformListScrollHandle,
+    mark_cursor: bookmarks::Cursor,
     link_focus: Option<EntityId>,
     linked_status: words::LinkedStatus,
     palette: Option<palette::Palette>,
@@ -88,6 +135,7 @@ pub(super) struct Popout {
     pending_property: Option<crate::properties::mirror::Jump>,
     media_request: std::rc::Rc<()>,
     reader_find: Option<reading::find::Find>,
+    reading_count: words::ReadingCount,
     reader_selection: reading::selection::Selection,
     readers: std::collections::HashMap<EntityId, reader::Reader>,
     slide_focus: FocusHandle,
@@ -181,20 +229,42 @@ pub(crate) fn selected_note(d: &Desk, w: &Window, cx: &App, id: EntityId, readin
         && !p.search.input.read(cx).is_composing()
 }
 
-pub(super) fn snapshot_reader(h: AnyWindowHandle, t: &Tab, cx: &mut App) -> Option<vault::DetachedReading> {
+pub(super) fn snapshot_reader(
+    h: AnyWindowHandle,
+    t: &Tab,
+    cx: &mut App,
+) -> Option<vault::DetachedReading> {
     h.update(cx, |_, w, cx| {
         let view = Root::read(w, cx).view().clone().downcast::<Popout>().ok()?;
         view.read(cx).readers.get(&t.e.entity_id())?.snapshot(t, cx)
-    }).ok().flatten()
+    })
+    .ok()
+    .flatten()
 }
 
-pub(super) fn snapshot_reading_search(h:AnyWindowHandle,id:EntityId,cx:&mut App)->Option<vault::ReadingSearch>{
-    h.update(cx,|_,w,cx|{
-        let view=Root::read(w,cx).view().clone().downcast::<Popout>().ok()?;
-        let p=view.read(cx);
-        if p.id!=Some(id) || p.blank.active.is_some() || !p.readers.contains_key(&id) {return None}
-        p.reader_find.as_ref().filter(|f|f.owner==id)?.snapshot(cx)
-    }).ok().flatten()
+pub(super) fn snapshot_reading_search(
+    h: AnyWindowHandle,
+    tab: &Tab,
+    cx: &mut App,
+) -> Option<vault::ReadingSearch> {
+    let id = tab.e.entity_id();
+    h.update(cx, |_, w, cx| {
+        let view = Root::read(w, cx).view().clone().downcast::<Popout>().ok()?;
+        let p = view.read(cx);
+        let reader = p.readers.get(&id)?;
+        if let Some(saved) = &reader.moving_search {
+            return saved.matches(tab).then(|| saved.search.clone());
+        }
+        if p.id != Some(id) || p.blank.active.is_some() {
+            return None;
+        }
+        p.reader_find
+            .as_ref()
+            .filter(|f| f.owner == id)?
+            .snapshot(cx)
+    })
+    .ok()
+    .flatten()
 }
 
 pub(super) fn reading_folds(
@@ -217,59 +287,96 @@ pub(super) fn reading_folds(
         let r = p
             .readers
             .get_mut(&id)
-            .filter(|r| d.window_tab(w.window_handle()).is_some_and(|t| r.current_for(t, cx)))
+            .filter(|r| {
+                d.window_tab(w.window_handle())
+                    .is_some_and(|t| r.current_for(t, cx))
+            })
             .ok_or("Wait for the reading view")?;
         if name.starts_with("desktop_reading_code") {
-            let result=r.code.request(id,&r.sources,&r.rows,&d.selection_hidden(&r.rows),name,a,w)?;
-            if name=="desktop_reading_code_control" {cx.notify();}
+            let result = r.code.request(
+                id,
+                &r.sources,
+                &r.rows,
+                &d.selection_hidden(&r.rows),
+                name,
+                a,
+                w,
+            )?;
+            if name == "desktop_reading_code_control" {
+                cx.notify();
+            }
             return Ok(result);
         }
         if name.starts_with("desktop_reading_selection") {
-            let hidden=d.selection_hidden(&r.rows);
+            let hidden = d.selection_hidden(&r.rows);
             if !r.scroll.displays(&r.map, &d.appearance) {
                 return Err("Wait for the reading window to paint");
             }
-            let result=p.reader_selection.request(id,&r.scroll,&r.sources,&r.rows,&hidden,name,a,cx)?;
-            if name=="desktop_reading_selection_control" && a["operation"]=="openSelection" {
-                if p.reader_find.as_ref().is_some_and(|f|f.composing(cx)) {
+            let result = p
+                .reader_selection
+                .request(id, &r.scroll, &r.sources, &r.rows, &hidden, name, a, cx)?;
+            if name == "desktop_reading_selection_control" && a["operation"] == "openSelection" {
+                if p.reader_find.as_ref().is_some_and(|f| f.composing(cx)) {
                     return Err("Finish IME composition first");
                 }
-                let (target, action) = p.reader_selection.editor_target(&r.sources,&r.rows,&hidden)
+                let (target, action) = p
+                    .reader_selection
+                    .editor_target(&r.sources, &r.rows, &hidden)
                     .ok_or("Select literal text or cells in one complete table")?;
-                let run = p.reader_source_runner(id,Some(target),cx);
-                run(action,w,cx);
+                let run = p.reader_source_runner(id, Some(target), cx);
+                run(action, w, cx);
                 return Ok(serde_json::json!({"dispatched":true}));
             }
-            if name=="desktop_reading_selection_control" && a["operation"]=="find" {
+            if name == "desktop_reading_selection_control" && a["operation"] == "find" {
                 use reading::find::Host;
-                if p.reader_find.as_ref().is_some_and(|f|f.composing(cx)) {return Err("Finish IME composition first");}
-                let seed=p.reader_selection.find_text(&r.sources,&r.rows,&hidden);
-                let scroll=r.scroll.clone();
-                let focus=r.focus.clone();
-                p.start_find(id,scroll,focus,d.appearance.language,seed,w,cx);
+                if p.reader_find.as_ref().is_some_and(|f| f.composing(cx)) {
+                    return Err("Finish IME composition first");
+                }
+                let seed = p.reader_selection.find_text(&r.sources, &r.rows, &hidden);
+                let scroll = r.scroll.clone();
+                let focus = r.focus.clone();
+                p.start_find(id, scroll, focus, d.appearance.language, seed, w, cx);
             }
-            if name.ends_with("_control") {cx.notify();}
+            if name.ends_with("_control") {
+                cx.notify();
+            }
             return Ok(result);
         }
         let panel = reading::metadata::panel(&d.workspace, &r.scroll, r.map.as_deref());
-        if name.starts_with("desktop_reading_propert"){
-            if d.window_tab(w.window_handle()).is_none_or(|t| t.conflict.is_some()){
+        if name.starts_with("desktop_reading_propert") {
+            if d.window_tab(w.window_handle())
+                .is_none_or(|t| t.conflict.is_some())
+            {
                 return Err("Resolve the note conflict first");
             }
-            let writable=d.window_tab(w.window_handle()).is_some_and(|t|!t.opening && t.e.read(cx).is_editable());
-            let (reply,action)=panel.ok_or("No visible properties header")?.actions(d,&r.path,id,writable,name,a)?;
-            if let Some((click,m))=action{
-                let window=w.window_handle();
-                let owner=cx.weak_entity();
-                cx.defer(move|cx|{
-                    let _=window.update(cx,|_,w,cx|{
-                        let _=owner.update(cx,|p,cx|p.activate_reader_property(id,click,m,w,cx));
+            let writable = d
+                .window_tab(w.window_handle())
+                .is_some_and(|t| !t.opening && t.e.read(cx).is_editable());
+            let (reply, action) = panel
+                .ok_or("No visible properties header")?
+                .actions(d, &r.path, id, writable, name, a)?;
+            if let Some((click, m)) = action {
+                let window = w.window_handle();
+                let owner = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, w, cx| {
+                        let _ = owner
+                            .update(cx, |p, cx| p.activate_reader_property(id, click, m, w, cx));
                     });
                 });
             }
             return Ok(reply);
         }
-        let result = reading::fold_control::request(id, &r.sources, &mut r.rows, panel, d.workspace.folding(), d.appearance.light, name, a)?;
+        let result = reading::fold_control::request(
+            id,
+            &r.sources,
+            &mut r.rows,
+            panel,
+            d.workspace.folding(),
+            d.appearance.light,
+            name,
+            a,
+        )?;
         if name == "desktop_reading_fold_control" {
             r.scroll.remember_folds(&r.rows);
             if let Some(find) = p.reader_find.as_ref().filter(|f| f.owner == id) {
@@ -294,6 +401,7 @@ pub(super) fn window_input(w: &Window, cx: &App) -> Option<Entity<InputState>> {
 impl Desk {
     pub(crate) fn guard_window_fields(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.guard_property_input(cx)
+            || !self.guard_base_blocks(None, cx)
             || !self.guard_file_edit(cx)
             || !self.guard_file_windows(|_, _| true, cx)
         {
@@ -337,24 +445,42 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
         let lang = self.appearance.language;
-        if !self.v.contains_note(path) || self.jump_busy(cx) || self.recovery_in_progress()
+        if !self.v.contains_note(path)
+            || self.jump_busy(cx)
+            || self.recovery_in_progress()
             || !self.guard_file_edit(cx)
         {
-            return Err(lang.text("Заметка недоступна или занята", "Note unavailable or busy").into());
+            return Err(lang
+                .text("Заметка недоступна или занята", "Note unavailable or busy")
+                .into());
         }
-        let source = self.tabs.iter().chain(self.linked_sources.values())
-            .find(|t| t.n.path == path).map(|t| t.e.entity_id());
+        let source = self
+            .tabs
+            .iter()
+            .chain(self.linked_sources.values())
+            .find(|t| t.n.path == path)
+            .map(|t| t.e.entity_id());
         if let Some(id) = source {
             let from = self.selected_link(false).filter(|link| link.source == id);
-            let view = self.duplicate_view(id, from.map(|link| link.as_ref()), cx)
-                .ok_or_else(|| lang.text("Дождитесь открытия заметки", "Wait for the note to open"))?;
+            let view = self
+                .duplicate_view(id, from.map(|link| link.as_ref()), cx)
+                .ok_or_else(|| {
+                    lang.text("Дождитесь открытия заметки", "Wait for the note to open")
+                })?;
             self.dismiss_picker(w, cx);
-            self.detach_to(vec![], None, WindowLayout {
-                require_link: true,
-                blanks: vec![true],
-                mirrors: [(0, vault::Visit::At(Box::new(view)))].into(),
-                ..Default::default()
-            }, fragment, w, cx);
+            self.detach_to(
+                vec![],
+                None,
+                WindowLayout {
+                    require_link: true,
+                    blanks: vec![true],
+                    mirrors: [(0, vault::Visit::At(Box::new(view)))].into(),
+                    ..Default::default()
+                },
+                fragment,
+                w,
+                cx,
+            );
         } else {
             let note = self.v.read(path)?;
             let tab = self.new_window_tab(note, w, cx);
@@ -426,17 +552,29 @@ impl Desk {
         let linked = matches!(palette::Target::current(self,h), Some(palette::Target::Blank(i))
             if self.linked_tab(h,i).is_some_and(|l| l.source == id));
         let Some(t) = self.link_source(id).filter(|t| linked || t.in_window(h)) else {
-            return Err(self.appearance.language.text("Окно заметки закрыто", "Note window closed").into());
+            return Err(self
+                .appearance
+                .language
+                .text("Окно заметки закрыто", "Note window closed")
+                .into());
         };
         let e = t.e.read(cx);
-        let row = match crate::navigation::fragment_destination(&e.value(), link, self.appearance.language) {
+        let row = match crate::navigation::fragment_destination(
+            &e.value(),
+            link,
+            self.appearance.language,
+        ) {
             Ok(crate::navigation::FragmentJump::Line(row)) => row,
             Ok(crate::navigation::FragmentJump::Choose(query)) => {
-                if !linked { self.select_window(h, id, cx); }
+                if !linked {
+                    self.select_window(h, id, cx);
+                }
                 return self.queue_block_choice(h, id, query, cx);
             }
             Err(error) => {
-                if !linked { self.select_window(h, id, cx); }
+                if !linked {
+                    self.select_window(h, id, cx);
+                }
                 self.status = error.clone();
                 return Err(error);
             }
@@ -465,7 +603,22 @@ impl Desk {
             self.select_window(h, id, cx);
             return;
         }
-        self.detach_group(vec![id], saved, Default::default(), w, cx)
+        if !self.guard_move_note(id, cx) {
+            return;
+        }
+        let mut layout = WindowLayout::default();
+        if let Some(tab) = self
+            .tabs
+            .iter()
+            .find(|t| t.e.entity_id() == id && t.reading)
+        {
+            let view = tab.capture(&tab.e, cx);
+            layout.reading_search = self
+                .moving_reader_search(tab, &view, cx)
+                .map(|(_, saved)| saved);
+            layout.readers.push((tab.e.clone(), view));
+        }
+        self.detach_group(vec![id], saved, layout, w, cx)
     }
 
     pub(super) fn window_tabs(&self, h: AnyWindowHandle) -> Vec<&Tab> {
@@ -484,7 +637,9 @@ impl Desk {
         let notes = self.window_tabs(h);
         let blanks = self.window_blanks.get(&h.window_id()).map_or(0, Vec::len);
         let pos = visual.min((notes.len() + blanks).checked_sub(1)?);
-        let logical = self.window_rows.get(&h.window_id())
+        let logical = self
+            .window_rows
+            .get(&h.window_id())
             .map_or(pos, |row| row.slots.logical(pos, notes.len(), 0));
         let target = if let Some(t) = notes.get(logical) {
             palette::Target::Editor(t.e.entity_id())
@@ -552,39 +707,57 @@ impl Desk {
         main: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        if !self.has_window(h) || self.window_slides.contains_key(&h.window_id())
-            || self.selected_window_note(h).is_some_and(|(t, _)| t.opening || t.conflict.is_some())
-            || self.window_mentions.get(&h.window_id()).is_some_and(|r| {
-                r.visible && (r.report_composing(cx) || r.index.composing(cx))
+        if !self.has_window(h)
+            || self.window_slides.contains_key(&h.window_id())
+            || self
+                .selected_window_note(h)
+                .is_some_and(|(t, _)| t.opening || t.conflict.is_some())
+            || self
+                .window_mentions
+                .get(&h.window_id())
+                .is_some_and(|r| r.visible && (r.report_composing(cx) || r.index.composing(cx)))
+            || self.window_rows.get(&h.window_id()).is_some_and(|row| {
+                row.links
+                    .values()
+                    .any(|l| l.editor().is_some_and(|e| e.read(cx).is_composing()))
             })
-            || self.window_rows.get(&h.window_id()).is_some_and(|row| row.links.values()
-                .any(|l| l.editor().is_some_and(|e| e.read(cx).is_composing())))
         {
             return Err("Завершите действие в привязанном редакторе");
         }
-        let ready = h.update(cx, |_, win, cx| {
-            let Ok(view) = Root::read(win, cx).view().clone().downcast::<Popout>() else {
-                return false;
-            };
-            let p = view.read(cx);
-            p.palette.is_none() && p.field_sheet.is_none() && p.link_choice.is_none()
-                && p.picture.is_none() && p.blank.quick.is_none()
-                && !p.search.input.read(cx).is_composing() && !p.blank.input.read(cx).is_composing()
-        }).unwrap_or(false);
+        let ready = h
+            .update(cx, |_, win, cx| {
+                let Ok(view) = Root::read(win, cx).view().clone().downcast::<Popout>() else {
+                    return false;
+                };
+                let p = view.read(cx);
+                p.palette.is_none()
+                    && p.field_sheet.is_none()
+                    && p.link_choice.is_none()
+                    && p.picture.is_none()
+                    && p.blank.quick.is_none()
+                    && !p.search.input.read(cx).is_composing()
+                    && !p.blank.input.read(cx).is_composing()
+            })
+            .unwrap_or(false);
         if !ready {
             return Err("Закройте диалог или завершите ввод в привязанном редакторе");
         }
         // Reuse a selected mirror or an existing editor. Never move a writer from
         // another window just because its note was clicked in a graph.
-        if let Err(message) = open_result(self,h,path.clone(),None,None,false,false,main,cx) {
+        if let Err(message) = open_result(self, h, path.clone(), None, None, false, false, main, cx)
+        {
             self.status = message;
             cx.notify();
             return Err("Не удалось открыть заметку в привязанном редакторе");
         }
-        if !self.selected_window_note(h).is_some_and(|(t,_)|t.n.path == path) {
+        if !self
+            .selected_window_note(h)
+            .is_some_and(|(t, _)| t.n.path == path)
+        {
             return Err("Вкладка привязанного редактора изменилась");
         }
-        h.update(cx, |_, win, _| win.activate_window()).map_err(|_|"Окно редактора закрыто")?;
+        h.update(cx, |_, win, _| win.activate_window())
+            .map_err(|_| "Окно редактора закрыто")?;
         self.graph_editor.set(Some(h));
         cx.notify();
         Ok(())
@@ -673,9 +846,7 @@ impl Desk {
                         || p.field_sheet.is_some()
                         || p.palette.is_some()
                         || self.window_mentions.get(&h.window_id()).is_some_and(|r| {
-                            r.visible
-                                && (r.report_composing(cx)
-                                    || r.index.composing(cx))
+                            r.visible && (r.report_composing(cx) || r.index.composing(cx))
                         })
                     {
                         return false;
@@ -760,11 +931,10 @@ impl Desk {
                 return false;
             };
             if input.read(cx).is_composing()
-                || self.window_mentions.get(&h.window_id()).is_some_and(|r| {
-                    r.visible
-                        && (r.report_composing(cx)
-                            || r.index.composing(cx))
-                })
+                || self
+                    .window_mentions
+                    .get(&h.window_id())
+                    .is_some_and(|r| r.visible && (r.report_composing(cx) || r.index.composing(cx)))
             {
                 return false;
             }
@@ -831,7 +1001,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_window(h) && self.deliver_tree_notes(paths, source, h, None, w, cx) {
+        if self.has_window(h)
+            && self.deliver_tree_notes(paths, source, h, tree_selection::NoteOrder::Direct, w, cx)
+        {
             self.selection = Default::default();
         }
     }
@@ -843,7 +1015,7 @@ impl Desk {
         paths: &std::collections::BTreeSet<String>,
         source: &str,
         h: AnyWindowHandle,
-        local_rows: Option<&[String]>,
+        order: tree_selection::NoteOrder<'_>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -855,17 +1027,30 @@ impl Desk {
         {
             return false;
         }
-        let ordered: Vec<_> = if let Some(rows) = local_rows {
-            let entries: Vec<_> = rows.iter().filter(|p| paths.contains(*p)).collect();
-            if entries.len() != paths.len() || !self.can_open_tree_selection(paths, h, w.window_handle()) {
-                return false;
+        use tree_selection::NoteOrder;
+        if matches!(order, NoteOrder::Local(_))
+            && !self.can_open_tree_selection(paths, h, w.window_handle())
+        {
+            return false;
+        }
+        let ordered: Vec<_> = match order {
+            NoteOrder::Direct => paths.iter().collect(),
+            NoteOrder::Local(rows) | NoteOrder::Transfer(rows) => {
+                let Some(entries) = tree_selection::ordered_paths(rows, paths) else {
+                    return false;
+                };
+                entries
             }
-            entries
-        } else {
-            paths.iter().collect()
         };
         if paths.iter().any(|p| !self.v.contains_note(p)) {
-            self.status = "В окно редактора можно перенести только заметки Markdown".into();
+            self.status = self
+                .appearance
+                .language
+                .text(
+                    "В окно редактора можно перенести только заметки Markdown",
+                    "Only Markdown notes can be moved to an editor window",
+                )
+                .into();
             return false;
         }
         if self
@@ -895,11 +1080,59 @@ impl Desk {
                 }
             }
         }
-        if !main && h.update(cx, |_, _, _| ()).is_err() {
-            return false;
+        // Resolve all open source views before changing any strip or opening
+        // new files. A busy source must leave the entire selection in place.
+        let mut moving = std::collections::BTreeMap::new();
+        for path in &ordered {
+            let i = indices[*path];
+            let Some(tab) = self.tabs.get(i) else {
+                continue;
+            };
+            if (main && tab.popout.is_none()) || tab.in_window(h) {
+                continue;
+            }
+            if !self.guard_move_note(tab.e.entity_id(), cx) {
+                return false;
+            }
+            let Some(view) = self.tabs[i].moving_view(cx) else {
+                return false;
+            };
+            moving.insert(i, view);
+        }
+        let mut moved_selection = moving
+            .get(&indices[source])
+            .and_then(|_| self.moving_selection(&self.tabs[indices[source]], cx));
+        let mut moved_search = moving
+            .get(&indices[source])
+            .and_then(|view| self.moving_reader_search(&self.tabs[indices[source]], view, cx));
+        if !main {
+            let views = std::mem::take(&mut moving)
+                .into_iter()
+                .map(|(i, view)| (&self.tabs[i], view))
+                .collect();
+            if self
+                .window_tab(h)
+                .is_some_and(|t| t.e.read(cx).is_composing())
+                || !Tab::install_moving_views(
+                    h,
+                    views,
+                    moved_search.take(),
+                    moved_selection.take(),
+                    cx,
+                )
+            {
+                return false;
+            }
         }
         for note in pending {
-            self.append_window_note(note, !main, w, cx);
+            if main {
+                // Add all missing group entries together below. Otherwise new
+                // notes would jump ahead of tabs reused from adjacent groups.
+                let tab = self.resume_note_tab(note, w, cx);
+                self.tabs.push(tab);
+            } else {
+                self.append_window_note(note, true, w, cx);
+            }
         }
         if main {
             // Existing tabs may belong only to a neighbouring group. Include
@@ -909,7 +1142,9 @@ impl Desk {
                 for path in &p.state.current {
                     missing.remove(path);
                 }
-                p.state.current.extend(ordered.iter().filter_map(|path| missing.take(*path)));
+                p.state
+                    .current
+                    .extend(ordered.iter().filter_map(|path| missing.take(*path)));
             }
             for path in paths {
                 let i = indices[path];
@@ -919,12 +1154,23 @@ impl Desk {
                         let _ = old.update(cx, |_, other, cx| other.blur(cx));
                     }
                     self.tabs[i].clear_popout();
+                    if let Some(view) = moving.get(&i) {
+                        self.tabs[i].restore_view(view, cx);
+                    }
                 }
             }
             self.navigate(source.to_owned(), w, cx);
+            self.accept_moved_selection(moved_selection);
+            self.accept_reader_search(moved_search, w, cx);
             w.activate_window();
         } else {
-            self.assign_editors(ordered.into_iter().map(|p| indices[p]), indices[source], h, w, cx);
+            self.assign_editors(
+                ordered.into_iter().map(|p| indices[p]),
+                indices[source],
+                h,
+                w,
+                cx,
+            );
             self.visit_document(source);
         }
         cx.notify();
@@ -934,11 +1180,18 @@ impl Desk {
     fn new_window_tab(&mut self, note: Note, w: &mut Window, cx: &mut Context<Self>) -> Tab {
         let fresh = !self.linked_sources.values().any(|t| t.n.path == note.path);
         let tab = self.resume_note_tab(note, w, cx);
-        tab.open_window_reader.set(fresh && self.workspace.default_view == vault::DefaultView::Read);
+        tab.open_window_reader
+            .set(fresh && self.workspace.default_view == vault::DefaultView::Read);
         tab
     }
 
-    fn append_window_note(&mut self, note: Note, detached_default: bool, w: &mut Window, cx: &mut Context<Self>) {
+    fn append_window_note(
+        &mut self,
+        note: Note,
+        detached_default: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(p) = &mut self.split {
             p.state.current.push(note.path.clone());
         }
@@ -1000,6 +1253,22 @@ impl Desk {
         {
             return;
         }
+        if !self.guard_move_note(self.tabs[index].e.entity_id(), cx) {
+            return;
+        }
+        let tab = &self.tabs[index];
+        let Some(view) = tab.moving_view(cx) else {
+            return;
+        };
+        let search = self.moving_reader_search(tab, &view, cx);
+        let selection = self.moving_selection(tab, cx);
+        if self
+            .window_tab(h)
+            .is_some_and(|t| t.e.read(cx).is_composing())
+            || !Tab::install_moving_views(h, vec![(tab, view)], search, selection, cx)
+        {
+            return;
+        }
         self.assign_editors([index], index, h, w, cx);
     }
     fn assign_editors(
@@ -1058,11 +1327,15 @@ impl Desk {
         ids: Vec<EntityId>,
         saved: Option<&vault::Placement>,
         WindowLayout {
+            restoring,
+            sidebar_positions,
+            strip_position,
             blanks,
             stacked,
             mut slots,
             mirrors,
             panel,
+            navigation,
             search,
             reading_search,
             readers,
@@ -1077,6 +1350,13 @@ impl Desk {
         let id = ids.first().copied();
         // The layout moves the selected ID to the front for focus. Save a
         // separate strip order now, before editors can disappear or move.
+        let mut moving_selection = id.filter(|_| !restoring).and_then(|id| {
+            let tab = self
+                .tabs
+                .iter()
+                .find(|t| t.e.entity_id() == id && t.popout.is_none())?;
+            self.moving_selection(tab, cx)
+        });
         let requested: std::collections::HashSet<_> = ids.iter().copied().collect();
         let mut members = self
             .tabs
@@ -1097,9 +1377,12 @@ impl Desk {
             .unwrap_or(0);
         let note = members.get(selected);
         let order = members.iter().map(|t| t.e.entity_id()).collect::<Vec<_>>();
-        let Some((display_id, bounds)) =
-            placement::restore(saved, w.display(cx).map(|d| d.id()), [700., 590.], cx)
-        else {
+        let Some((display_id, bounds)) = placement::restore(
+            saved,
+            crate::placement::parent_display(w, cx),
+            [700., 590.],
+            cx,
+        ) else {
             for t in self
                 .tabs
                 .iter_mut()
@@ -1112,7 +1395,10 @@ impl Desk {
         };
         let title = format!(
             "{} — CheKakObs",
-            note.map_or(self.appearance.language.text(stack::EMPTY_TITLE, "New tab"), |t| t.n.path.as_str())
+            note.map_or(
+                self.appearance.language.text(stack::EMPTY_TITLE, "New tab"),
+                |t| t.n.path.as_str()
+            )
         );
         // Window creation is asynchronous. Keep the actual tab in its strip
         // until activation succeeds, including the original query and rank.
@@ -1132,6 +1418,7 @@ impl Desk {
             blanks
         };
         let mut links = self.restore_mirrors(mirrors, blanks.len());
+        let trail = navigation::Trail::restore(navigation, self, &requested, &links);
         let epoch = self.window_epoch.clone();
         let ready = std::rc::Rc::new(std::cell::Cell::new(false));
         let opening = ready.clone();
@@ -1146,6 +1433,7 @@ impl Desk {
         }
         let options = WindowOptions {
             app_id: Some(crate::APP_ID.into()),
+            focus: !restoring,
             display_id,
             window_bounds: Some(bounds),
             titlebar: Some(TitlebarOptions {
@@ -1156,13 +1444,22 @@ impl Desk {
         };
         let scroll = ScrollHandle::new();
         let strip = tabs::Strip::with_scroll(scroll.clone());
+        strip.restore_anchor(strip_position);
         let lease = std::rc::Rc::downgrade(&self.window_openings);
         let graph_editor = self.graph_editor.clone();
+        let (mark_selected, mark_scroll) = bookmarks::Cursor::restored(
+            search
+                .as_ref()
+                .and_then(|state| state.bookmark_position.as_ref()),
+            self,
+        );
         let pending = cx.open_window(options, move |win, app| {
             let view = app.new(|cx| {
-                cx.on_release(|p: &mut Popout,cx|{
-                    p.stack_labels.prepare(Default::default(),Default::default(),cx);
-                }).detach();
+                cx.on_release(|p: &mut Popout, cx| {
+                    p.stack_labels
+                        .prepare(Default::default(), Default::default(), cx);
+                })
+                .detach();
                 if let Some(parent) = desk.upgrade() {
                     cx.observe(&parent, |_, _, cx| cx.notify()).detach();
                 }
@@ -1175,6 +1472,9 @@ impl Desk {
                     }
                     cx.notify();
                     if !w.is_window_active() {
+                        let _ = p
+                            .desk
+                            .update(cx, |d, cx| d.interrupt_vim(Some(w.window_handle()), cx));
                         #[cfg(all(test, windows))]
                         let _ = p.desk.read_with(cx, |d, _| {
                             if d.hover
@@ -1196,7 +1496,11 @@ impl Desk {
                     last_left: None,
                     marks: search.as_ref().is_some_and(|s| s.bookmarks_visible),
                     search: search::Panel::new(win, cx, search),
-                    mark_scroll: Default::default(),
+                    mark_scroll,
+                    mark_cursor: bookmarks::Cursor {
+                        focus: cx.focus_handle(),
+                        selected: mark_selected,
+                    },
                     link_focus: None,
                     linked_status: Default::default(),
                     picture: None,
@@ -1208,13 +1512,28 @@ impl Desk {
                     pending_property: None,
                     media_request: Default::default(),
                     reader_find: None,
-            reader_selection: Default::default(),
-                    readers: readers.into_iter().map(|(editor, view)| {
-                        let mut reader = reader::Reader::new(view.path.clone(), editor.read(cx), cx.focus_handle());
-                        reader.defer_restore(view);
-                        (editor.entity_id(), reader)
-                    }).collect(),
-                    trail: Default::default(),
+                    reading_count: Default::default(),
+                    reader_selection: Default::default(),
+                    readers: readers
+                        .into_iter()
+                        .map(|(editor, view)| {
+                            let mut reader = reader::Reader::new(
+                                view.path.clone(),
+                                editor.read(cx),
+                                cx.focus_handle(),
+                            );
+                            if moving_selection
+                                .as_ref()
+                                .is_some_and(|(owner, _)| *owner == editor.entity_id())
+                            {
+                                reader.moving_selection =
+                                    moving_selection.take().map(|(_, selected)| selected);
+                            }
+                            reader.defer_restore(view);
+                            (editor.entity_id(), reader)
+                        })
+                        .collect(),
+                    trail,
                     closed: Default::default(),
                     pending_reopen: None,
                     palette: None,
@@ -1298,7 +1617,9 @@ impl Desk {
                                         {
                                             editor.update(cx, |e, cx| e.focus(win, cx));
                                         }
-                                        win.activate_window();
+                                        if !restoring {
+                                            win.activate_window();
+                                        }
                                     }
                                 })
                                 .is_err()
@@ -1314,12 +1635,15 @@ impl Desk {
                                     t.popout_selected = focus == Some(rank);
                                 }
                                 if indices.contains(&s.active) {
-                                    s.view_focus.focus(w, cx);
+                                    if !restoring || !s.q.read(cx).focus_handle(cx).is_focused(w) {
+                                        s.view_focus.focus(w, cx);
+                                    }
                                     s.reload_page(cx);
                                 }
                                 if let Some(expected) = pending_slot {
                                     let Some(i) = s.empty_index().filter(|&i| {
                                         expected == linked::SlotIdentity::at(&s.main_links[0], i)
+                                            && !s.embeds.bases.unfinished_input()
                                             && s.move_progress.is_none()
                                             && s.review.is_none()
                                             && s.picker.is_none()
@@ -1338,6 +1662,8 @@ impl Desk {
                                     s.take_blank(i, w, cx);
                                 }
                                 s.popouts.push(handle.into());
+                                s.panel_headers
+                                    .restore(Some(handle.window_id()), sidebar_positions);
                                 let quick_tabs = quick_tabs
                                     .into_iter()
                                     .map(|(i, q)| (i, std::rc::Rc::new(std::cell::RefCell::new(q))))
@@ -1346,8 +1672,15 @@ impl Desk {
                                     handle.window_id(),
                                     tabs::WindowRow {
                                         spines: Default::default(),
+                                        stack_view: Default::default(),
+                                        stack_wheel: Default::default(),
+                                        stack_anchor: std::cell::Cell::new(
+                                            strip_position.filter(|p| p.stacked && stacked),
+                                        )
+                                        .into(),
                                         stacked,
-                                        graph_editor_id: graph_editor_id.unwrap_or_else(graph::editor::next_id),
+                                        graph_editor_id: graph_editor_id
+                                            .unwrap_or_else(graph::editor::next_id),
                                         slots,
                                         scroll,
                                         links,
@@ -1362,10 +1695,18 @@ impl Desk {
                                     s.window_blanks.insert(handle.window_id(), blanks);
                                 }
                                 if let Some(saved) = reading_search {
-                                    cx.defer(move|cx|{
-                                        let _=handle.update(cx,|_,win,cx|{
-                                            let Ok(view)=Root::read(win,cx).view().clone().downcast::<Popout>() else{return};
-                                            view.update(cx,|p,cx|p.restore_reading_search(saved,win,cx));
+                                    cx.defer(move |cx| {
+                                        let _ = handle.update(cx, |_, win, cx| {
+                                            let Ok(view) = Root::read(win, cx)
+                                                .view()
+                                                .clone()
+                                                .downcast::<Popout>()
+                                            else {
+                                                return;
+                                            };
+                                            view.update(cx, |p, cx| {
+                                                p.restore_reading_search(saved, win, cx)
+                                            });
                                         });
                                     });
                                 }
@@ -1379,10 +1720,14 @@ impl Desk {
                                         });
                                     });
                                 }
-                                if require_link && let Some(link) = fragment.as_deref()
-                                    && let Some(palette::Target::Blank(i)) = palette::Target::current(s, handle.into())
-                                    && let Some(source) = s.linked_tab(handle.into(), i).map(|l| l.source)
-                                    && let Err(message) = s.window_fragment(handle.into(), source, link, cx)
+                                if require_link
+                                    && let Some(link) = fragment.as_deref()
+                                    && let Some(palette::Target::Blank(i)) =
+                                        palette::Target::current(s, handle.into())
+                                    && let Some(source) =
+                                        s.linked_tab(handle.into(), i).map(|l| l.source)
+                                    && let Err(message) =
+                                        s.window_fragment(handle.into(), source, link, cx)
                                 {
                                     s.status = message;
                                 }
@@ -1449,7 +1794,8 @@ impl Popout {
         self.desk
             .read_with(cx, |d, _| {
                 d.hover.as_ref().is_some_and(|h| {
-                    h.in_window(Some(w.window_handle())) && ((allow_pin && h.pinned) || h.over_card(w.mouse_position()))
+                    h.in_window(Some(w.window_handle()))
+                        && ((allow_pin && h.pinned) || h.over_card(w.mouse_position()))
                 })
             })
             .unwrap_or_default()
@@ -1475,14 +1821,24 @@ impl Popout {
     ) {
         let h = w.window_handle();
         let _ = self.desk.update(cx, |d, cx| {
-            let Some(row) = d.window_rows.get(&h.window_id()) else { return };
+            let Some(row) = d.window_rows.get(&h.window_id()) else {
+                return;
+            };
             if !row.stacked {
                 return d.reorder_window(h, drag.editor, before, cx);
             }
-            let ids = d.window_tabs(h).iter().map(|t| t.e.entity_id()).collect::<Vec<_>>();
-            let Some(from) = ids.iter().position(|&id| id == drag.editor) else { return };
+            let ids = d
+                .window_tabs(h)
+                .iter()
+                .map(|t| t.e.entity_id())
+                .collect::<Vec<_>>();
+            let Some(from) = ids.iter().position(|&id| id == drag.editor) else {
+                return;
+            };
             let blanks = d.window_blanks.get(&h.window_id()).map_or(0, Vec::len);
-            let Some(pos) = row.drop_boundary(w.mouse_position(), ids.len() + blanks) else { return };
+            let Some(pos) = row.drop_boundary(w.mouse_position(), ids.len() + blanks) else {
+                return;
+            };
             let row = d.window_rows.get_mut(&h.window_id()).unwrap();
             let at = row.slots.place_note(Some(from), pos, ids.len(), 0, blanks);
             let next = ids.into_iter().filter(|&id| id != drag.editor).nth(at);
@@ -1529,6 +1885,33 @@ impl Popout {
         if self.blank.input.read(cx).is_composing() || !target.in_window(w.window_handle()) {
             return;
         }
+        self.show_comparison(target, cx);
+    }
+
+    fn compare_linked(
+        &self,
+        target: &conflict::ConflictTarget,
+        index: usize,
+        expected: &linked::SlotIdentity,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let h = w.window_handle();
+        if self.blank.input.read(cx).is_composing()
+            || !self
+                .desk
+                .read_with(cx, |d, _| {
+                    linked::SlotIdentity::detached(d, h, index) == *expected
+                        && expected.linked_view().is_some()
+                })
+                .unwrap_or(false)
+        {
+            return;
+        }
+        self.show_comparison(target, cx);
+    }
+
+    fn show_comparison(&self, target: &conflict::ConflictTarget, cx: &mut Context<Self>) {
         let _ = self.owner.update(cx, |_, parent, cx| {
             let _ = self.desk.update(cx, |d, cx| {
                 // Refocusing a comparison must not discard pending merge choices.
@@ -1560,12 +1943,18 @@ impl Popout {
 
     fn visit_stack_position(&mut self, pos: usize, w: &mut Window, cx: &mut Context<Self>) {
         let h = w.window_handle();
-        let Some(owner) = self.desk.upgrade() else { return };
+        let Some(owner) = self.desk.upgrade() else {
+            return;
+        };
         let d = owner.read(cx);
-        let Some(row) = d.window_rows.get(&h.window_id()).filter(|row| row.stacked) else { return };
+        let Some(row) = d.window_rows.get(&h.window_id()).filter(|row| row.stacked) else {
+            return;
+        };
         let tabs = d.window_tabs(h);
         let (_, range) = self.stack_positions(d, w, &tabs);
-        if pos != range.end && Some(pos) != range.start.checked_sub(1) { return; }
+        if pos != range.end && Some(pos) != range.start.checked_sub(1) {
+            return;
+        }
         let logical = row.slots.logical(pos, tabs.len(), 0);
         if let Some(t) = tabs.get(logical) {
             self.select(t.e.entity_id(), w, cx);
@@ -1574,16 +1963,42 @@ impl Popout {
         }
     }
 
-    fn stack_positions(&self,d:&Desk,w:&Window,ordered:&[&Tab])->(usize,std::ops::Range<usize>){
-        let h=w.window_handle();
-        let Some(row)=d.window_rows.get(&h.window_id()) else {return (0,0..0)};
-        let blanks=d.window_blanks.get(&h.window_id()).map(Vec::as_slice).unwrap_or_default();
-        let index=blanks.iter().position(|&a|a).map(|i|ordered.len()+i)
-            .or_else(||ordered.iter().position(|t|t.popout_selected)).unwrap_or_default();
-        let visual=row.slots.visual(index,ordered.len(),0);
-        let [left,right]=self.panel_widths(d,w);
-        let width=f32::from(w.viewport_size().width-left-right);
-        (visual,stack::visible(width,ordered.len()+blanks.len(),visual))
+    fn stack_positions(
+        &self,
+        d: &Desk,
+        w: &Window,
+        ordered: &[&Tab],
+    ) -> (usize, std::ops::Range<usize>) {
+        let h = w.window_handle();
+        let Some(row) = d.window_rows.get(&h.window_id()) else {
+            return (0, 0..0);
+        };
+        let blanks = d
+            .window_blanks
+            .get(&h.window_id())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let index = blanks
+            .iter()
+            .position(|&a| a)
+            .map(|i| ordered.len() + i)
+            .or_else(|| ordered.iter().position(|t| t.popout_selected))
+            .unwrap_or_default();
+        let visual = row.slots.visual(index, ordered.len(), 0);
+        let [left, right] = self.panel_widths(d, w);
+        let width = f32::from(w.viewport_size().width - left - right);
+        let view = stack::StackView::layout(
+            row,
+            width,
+            ordered.len() + blanks.len(),
+            visual,
+            d.appearance
+                .theme_colors
+                .tasks(d.appearance.light)
+                .stack_metrics(),
+        );
+        row.update_stack(Some(view));
+        (visual, view.range())
     }
 
     fn release(
@@ -1602,6 +2017,12 @@ impl Popout {
             .update(cx, |_, parent, cx| {
                 self.desk
                     .update(cx, |s, cx| {
+                        if close
+                            && (!s.guard_mark_close(w, false, cx)
+                                || all && !s.guard_base_blocks(Some(h), cx))
+                        {
+                            return false;
+                        }
                         let Some(id) = s.window_tab(h).map(|t| t.e.entity_id()) else {
                             if close {
                                 s.archive_window_tabs(h, Some(&self.closed), cx);
@@ -1612,6 +2033,14 @@ impl Popout {
                         };
                         let selected = id;
                         let id = target.unwrap_or(selected);
+                        if !all
+                            && s.window_blocks
+                                .get(&id)
+                                .is_some_and(|b| b.blocks.unfinished_input())
+                        {
+                            s.guard_base_blocks(Some(h), cx);
+                            return false;
+                        }
                         let background = !all
                             && (id != selected
                                 || s.window_blanks
@@ -1621,14 +2050,14 @@ impl Popout {
                         let Some(rank) = ordered.iter().position(|t| t.e.entity_id() == id) else {
                             return false;
                         };
-                        let visual = s.window_rows.get(&h.window_id())
+                        let visual = s
+                            .window_rows
+                            .get(&h.window_id())
                             .map_or(rank, |row| row.slots.visual(rank, ordered.len(), 0));
                         // A conflict elsewhere must not make every window unclosable.
                         // First settle the shared writer, then checkpoint only the
                         // editors affected by this save or close.
-                        if !s.finish_periodic(cx) {
-                            s.checkpoint_except(&[], cx);
-                            cx.notify();
+                        if !s.settle_note_writes(cx) {
                             return false;
                         }
                         let skip: Vec<_> = s
@@ -1642,6 +2071,26 @@ impl Popout {
                             return false;
                         }
                         if close {
+                            // The Dock button moves the current view. Closing one
+                            // tab or the whole window restores the independent main view.
+                            let dock = !all && target.is_none();
+                            let selection = s
+                                .window_tab(h)
+                                .filter(|_| dock)
+                                .and_then(|t| self.returning_selection(s, t, cx));
+                            let returning = if dock {
+                                if !s.guard_move_note(id, cx) {
+                                    return false;
+                                }
+                                let Some(view) =
+                                    s.window_tab(h).and_then(|t| self.returning_view(t, cx))
+                                else {
+                                    return false;
+                                };
+                                Some(view)
+                            } else {
+                                None
+                            };
                             if all {
                                 s.archive_window_tabs(h, Some(&self.closed), cx);
                                 s.window_blanks.remove(&h.window_id());
@@ -1654,7 +2103,12 @@ impl Popout {
                             let mut refresh = false;
                             for (i, t) in s.tabs.iter_mut().enumerate() {
                                 if t.in_window(h) && (all || t.e.entity_id() == id) {
-                                    t.return_to_main(cx);
+                                    if let Some(view) = &returning {
+                                        t.clear_popout();
+                                        t.restore_view(view, cx);
+                                    } else {
+                                        t.return_to_main(cx);
+                                    }
                                     refresh |= i == s.active;
                                 }
                             }
@@ -1662,6 +2116,19 @@ impl Popout {
                                 s.reload_page(cx);
                                 if s.graph.is_none() && s.picker.is_none() {
                                     s.focus_document(parent, cx);
+                                    s.accept_moved_selection(selection);
+                                    if let Some(view) = &returning
+                                        && view.reading == Some(true)
+                                        && let Some(search) = self
+                                            .reader_find
+                                            .as_ref()
+                                            .filter(|f| f.owner == id)
+                                            .and_then(|f| f.snapshot(cx))
+                                    {
+                                        let saved =
+                                            crate::layout::reading_search::Saved::new(view, search);
+                                        s.accept_reader_search(Some((id, saved)), parent, cx);
+                                    }
                                 }
                             }
                             if background {
@@ -1670,7 +2137,8 @@ impl Popout {
                             }
                             if !all && let Some(next) = s.window_neighbor(h, visual) {
                                 if let palette::Target::Editor(id) = next
-                                    && let Some(t) = s.window_tab(h).filter(|t| t.e.entity_id() == id)
+                                    && let Some(t) =
+                                        s.window_tab(h).filter(|t| t.e.entity_id() == id)
                                 {
                                     t.e.update(cx, |e, cx| e.focus(w, cx));
                                 }
@@ -1707,16 +2175,21 @@ impl Render for Popout {
             return div();
         };
         if self.reader_selection.dragging() {
-            let current=self.id.and_then(|id|self.readers.get(&id))
-                .filter(|r|w.is_window_active() && r.focus.is_focused(w) && !r.loading && r.error.is_none());
-            self.reader_selection.keep_drag(current.map(|r|&r.sources));
+            let current = self.id.and_then(|id| self.readers.get(&id)).filter(|r| {
+                w.is_window_active() && r.focus.is_focused(w) && !r.loading && r.error.is_none()
+            });
+            self.reader_selection.keep_drag(current.map(|r| &r.sources));
         }
         self.sync_field_completion(&parent, cx);
         let lang = parent.read(cx).appearance.language;
         if self.input_language != lang {
             self.input_language = lang;
             self.blank.input.update(cx, |input, cx| {
-                input.set_placeholder(lang.text("Название, путь или псевдоним", "Name, path or alias"), w, cx);
+                input.set_placeholder(
+                    lang.text("Название, путь или псевдоним", "Name, path or alias"),
+                    w,
+                    cx,
+                );
             });
             self.search.input.update(cx, |input, cx| {
                 input.set_placeholder(lang.text("Поиск по содержимому", "Search contents"), w, cx);
@@ -1765,7 +2238,10 @@ impl Render for Popout {
         if !s.workspace.bookmarks_enabled {
             self.marks = false;
         }
-        if !s.workspace.live {
+        if !s
+            .window_tab(w.window_handle())
+            .is_some_and(|t| s.note_live(t))
+        {
             self.card_history = None;
         }
         if blank.is_some() || s.window_slides.contains_key(&h.window_id()) || self.id != id {
@@ -1773,18 +2249,28 @@ impl Render for Popout {
             self.card_history = None;
         }
         let picture_owner = if blank.is_some() {
-            linked.as_ref().and_then(|l| l.editor()).map(|e| e.entity_id())
-        } else { id };
+            linked
+                .as_ref()
+                .and_then(|l| l.editor())
+                .map(|e| e.entity_id())
+        } else {
+            id
+        };
         if s.window_slides.contains_key(&h.window_id())
-            || self.picture.as_ref().is_some_and(|p| Some(p.id) != picture_owner) {
+            || self
+                .picture
+                .as_ref()
+                .is_some_and(|p| Some(p.id) != picture_owner)
+        {
             self.picture = None;
         }
         if blank.is_some()
             || !s.workspace.properties
             || s.window_slides.contains_key(&h.window_id())
-            || self.field_sheet.as_ref().is_some_and(|f|
-                Some(f.source.id) != id || self.readers.contains_key(&f.source.id) != f.source.reading
-            )
+            || self.field_sheet.as_ref().is_some_and(|f| {
+                Some(f.source.id) != id
+                    || self.readers.contains_key(&f.source.id) != f.source.reading
+            })
         {
             self.retain_field_input(cx);
             if self.field_sheet.is_some() {
@@ -1797,7 +2283,9 @@ impl Render for Popout {
             .borrow()
             .as_ref()
             .is_some_and(|f| Some(f.id) != id || f.reading != self.readers.contains_key(&f.id))
-            || !t.is_some_and(|t| t.live.1.property_rows.get() > 0 || self.readers.contains_key(&t.e.entity_id()))
+            || !t.is_some_and(|t| {
+                t.live.1.property_rows.get() > 0 || self.readers.contains_key(&t.e.entity_id())
+            })
         {
             self.field_cache.get_mut().take();
         }
@@ -1827,7 +2315,7 @@ impl Render for Popout {
                     .child(s.slide_view(show, w, cx, Self::step_show));
             }
             w.defer(cx, move |w, cx| {
-                let _ = parent.update(cx, |d, cx| {
+                parent.update(cx, |d, cx| {
                     d.window_slides.remove(&w.window_handle().window_id());
                     cx.notify();
                 });
@@ -1893,12 +2381,28 @@ impl Render for Popout {
         self.restore_reopened(w, cx);
         if blank.is_none() {
             if let Some(tab) = parent.read(cx).window_tab(h)
-                && self.id == Some(tab.e.entity_id()) && !tab.opening
+                && self.id == Some(tab.e.entity_id())
+                && !tab.opening
                 && !tab.e.read(cx).is_composing()
                 && tab.open_window_reader.replace(false)
                 && !self.readers.contains_key(&tab.e.entity_id())
             {
                 self.refresh_reader(w, cx);
+            }
+            if let Some(id) = id.filter(|id| Some(*id) == self.id)
+                && let Some(search) = self
+                    .readers
+                    .get_mut(&id)
+                    .and_then(|r| r.moving_search.take())
+            {
+                if self
+                    .reader_find
+                    .as_ref()
+                    .is_some_and(|f| f.owner != id && !f.composing(cx))
+                {
+                    self.reader_find = None;
+                }
+                self.restore_reading_search(search, w, cx);
             }
             self.sync_reader(&parent, h, w, cx);
         }
@@ -1907,9 +2411,14 @@ impl Render for Popout {
         }
         self.resume_block_choice(&parent, w, cx);
         self.sync_link_completion(&parent, w, cx);
+        if let Some(find) = &self.reader_find {
+            find.translate_query(parent.read(cx).appearance.language, w, cx);
+        }
         let d = parent.read(cx);
-        let counts_enabled =
-            w.viewport_size().width >= px(610.) && d.workspace.words && d.appearance.status;
+        let compact_counts = words::counts_compact(w.viewport_size().width);
+        let counts_enabled = words::counts_visible(w.viewport_size().width)
+            && d.workspace.words
+            && d.appearance.status;
         let revision = linked
             .as_ref()
             .filter(|_| counts_enabled)
@@ -1922,8 +2431,24 @@ impl Render for Popout {
             cx,
         );
         let show_counts = blank.is_none() && counts_enabled;
+        let sample = id.filter(|_| show_counts).and_then(|id| {
+            let r = self.readers.get(&id)?;
+            let t = parent
+                .read(cx)
+                .window_tab(h)
+                .filter(|t| t.e.entity_id() == id)?;
+            self.reading_count.sample(
+                parent.read(cx),
+                &self.reader_selection,
+                &r.sources,
+                &r.rows,
+                r.current_for(t, cx),
+            )
+        });
+        self.reading_count.sync(sample, cx);
         let popout = cx.weak_entity();
         let (links, rail, secondary, block_panels, left_header) = parent.update(cx, |d, cx| {
+            d.panel_headers.begin(Some(h.window_id()));
             if show_counts
                 && let Some(tab) = d
                     .tabs
@@ -2006,39 +2531,76 @@ impl Render for Popout {
             }
             d.sync_window_companion(h.window_id(), self.left_key().is_some(), cx);
             d.sync_rail_index(w, cx);
-            d.sync_window_catalog(w,cx);
+            d.sync_window_catalog(w, cx);
             d.sync_window_history(h, cx);
             d.sync_tag_views(cx);
             d.sync_tag_filter(Some(h.window_id()), w, cx);
             let query = self.search.input.read(cx).value();
             (
                 d.window_links(h, self.owner, cx),
-                d.mention_rail(h, self.owner, reader, &query, self.left_key().is_some(), self.panel_widths(d, w), false, cx),
-                d.mention_rail(h, self.owner, reader, &query, self.left_key().is_some(), self.panel_widths(d, w), true, cx),
+                d.mention_rail(
+                    h,
+                    self.owner,
+                    reader,
+                    &query,
+                    self.left_key().is_some(),
+                    self.panel_widths(d, w),
+                    false,
+                    cx,
+                ),
+                d.mention_rail(
+                    h,
+                    self.owner,
+                    reader,
+                    &query,
+                    self.left_key().is_some(),
+                    self.panel_widths(d, w),
+                    true,
+                    cx,
+                ),
                 panels,
-                self.left_key().map(|key| d.window_left_header(h.window_id(), key, popout, cx)),
+                self.left_key()
+                    .map(|key| d.window_left_header(h.window_id(), key, popout, cx)),
             )
         });
+        let bookmark_form = parent.update(cx, |d, cx| {
+            d.mark_edit
+                .as_ref()
+                .filter(|edit| edit.in_window(w))
+                .map(|edit| d.mark_form(edit, cx).into_any_element())
+        });
+        let editing_bookmark = bookmark_form.is_some();
         let left_panel = self.left_panel(parent.read(cx), left_header, w, cx);
         let (left_panel, rail, stack_range) = parent.update(cx, |d, cx| {
-            let (left_panel,rail)=d.arrange_window_panels(h,left_panel,rail,secondary,cx);
-            let mut wanted=std::collections::BTreeSet::new();
-            let mut range=0..0;
-            if let Some(row)=d.window_rows.get(&h.window_id()).filter(|row|row.stacked){
-                let ordered=d.window_tabs(h);
-                let (current,visible)=self.stack_positions(d,w,&ordered);
-                range=visible;
-                for pos in range.clone(){
-                    let i=row.slots.logical(pos,ordered.len(),0);
-                    let path=if let Some(t)=ordered.get(i){t.n.path.as_str()}else{
-                        row.links.get(&(i-ordered.len())).map_or(lang.text(stack::EMPTY_TITLE, "New tab"),|l|l.path(d))
+            let (left_panel, rail) = d.arrange_window_panels(h, left_panel, rail, secondary, cx);
+            let mut wanted = std::collections::BTreeSet::new();
+            let mut range = 0..0;
+            if let Some(row) = d.window_rows.get(&h.window_id()).filter(|row| row.stacked) {
+                let ordered = d.window_tabs(h);
+                let (current, visible) = self.stack_positions(d, w, &ordered);
+                range = visible;
+                for pos in range.clone() {
+                    let i = row.slots.logical(pos, ordered.len(), 0);
+                    let path = if let Some(t) = ordered.get(i) {
+                        t.n.path.as_str()
+                    } else {
+                        row.links
+                            .get(&(i - ordered.len()))
+                            .map_or(lang.text(stack::EMPTY_TITLE, "New tab"), |l| l.path(d))
                     };
-                    wanted.insert((path.to_owned(),pos==current));
+                    wanted.insert((path.to_owned(), pos == current));
                 }
             }
+            if let Some(row) = d.window_rows.get(&h.window_id()).filter(|row| !row.stacked) {
+                row.update_stack(None);
+            }
             self.stack_labels.captions = d.tab_captions();
-            self.stack_labels.prepare(wanted,stack::TabPalette::new(&d.appearance,w.is_window_active()),cx);
-            (left_panel,rail,range)
+            self.stack_labels.prepare(
+                wanted,
+                stack::TabPalette::new(&d.appearance, w.is_window_active()),
+                cx,
+            );
+            (left_panel, rail, range)
         });
         let s = parent.read(cx);
         let t = s.window_tab(h);
@@ -2047,17 +2609,25 @@ impl Render for Popout {
         self.readers.retain(|key, _| ids.contains(key));
         self.trail.retain(&ids, s.window_rows.get(&h.window_id()));
         let reading = blank.is_none() && id.is_some_and(|id| self.readers.contains_key(&id));
-        let completion = s.wiki.windows.get(&h.window_id()).and_then(|slot| slot.popup.as_ref());
+        let completion = s
+            .wiki
+            .windows
+            .get(&h.window_id())
+            .and_then(|slot| slot.popup.as_ref());
         let completing = completion.is_some();
         let tool = |key: &'static str, icon: Icon, label: &'static str| {
             s.link_tool(key, icon, label, label.into())
         };
         let tab_menu = || {
-            tool("window-tab-menu", Icon::More, s.appearance.language.text("Меню вкладки", "Tab menu"))
-                .on_click(cx.listener(|p, _, w, cx| {
-                    cx.stop_propagation();
-                    p.window_command(Cmd::Menu, palette::Source::Key(false), w, cx);
-                }))
+            tool(
+                "window-tab-menu",
+                Icon::More,
+                s.appearance.language.text("Меню вкладки", "Tab menu"),
+            )
+            .on_click(cx.listener(|p, _, w, cx| {
+                cx.stop_propagation();
+                p.window_command(Cmd::Menu, palette::Source::Key(false), w, cx);
+            }))
         };
         let index = ids.iter().position(|v| Some(*v) == id).unwrap_or_default();
         let blanks = s
@@ -2072,8 +2642,14 @@ impl Render for Popout {
             .map(|r| r.slots.clone())
             .unwrap_or_default();
         let visual = slots.visual(blank.map_or(index, |i| ids.len() + i), ids.len(), 0);
-        let stacked=s.window_rows.get(&h.window_id()).is_some_and(|row|row.stacked);
-        self.strip.select(Some((if blank.is_some() { None } else { id }, if stacked {0} else {visual})));
+        let stacked = s
+            .window_rows
+            .get(&h.window_id())
+            .is_some_and(|row| row.stacked);
+        self.strip.select(Some((
+            if blank.is_some() { None } else { id },
+            if stacked { 0 } else { visual },
+        )));
 
         let title = format!(
             "{} — CheKakObs",
@@ -2082,7 +2658,9 @@ impl Render for Popout {
             } else if blank.is_some() {
                 lang.text(stack::EMPTY_TITLE, "New tab")
             } else {
-                t.map_or(lang.text(stack::EMPTY_TITLE, "New tab"), |t| t.n.path.as_str())
+                t.map_or(lang.text(stack::EMPTY_TITLE, "New tab"), |t| {
+                    t.n.path.as_str()
+                })
             }
         );
         if self.title != title {
@@ -2101,23 +2679,32 @@ impl Render for Popout {
             self.reader_find = None;
         }
         let reader = id.and_then(|id| self.readers.get(&id));
-        let status = self.status_message(s, linked_active, blank.is_some(), t, &ordered, reader, cx);
+        let status =
+            self.status_message(s, linked_active, blank.is_some(), t, &ordered, reader, cx);
         let surface = s
             .workspace
             .sync_scroll
             .then(|| self.scroll_surface(s, h, cx))
             .flatten();
-        let render_tab=|pos:usize, vertical:bool|{
+        let render_tab = |pos: usize, vertical: bool| {
             let i = slots.logical(pos, ordered.len(), 0);
-            let spine = |d:Stateful<Div>| d.flex_col().w(px(32.)).h_full().pt_3()
-                .when_some(s.window_rows.get(&h.window_id()), |d,row| {
-                    tabs::spine_hint(d, &row.spines, s.accent(), false)
-                })
-                .on_drop(cx.listener(move|p,drag:&empty_tabs::EmptyDrag,w,cx|{
-                    cx.stop_propagation();
-                    let _=p.desk.update(cx,|d,cx|d.reorder_window_blank(drag,Some(pos),w,cx));
-                }))
-                .gap_2().map(|d|self.stack_labels.palette.spine(d,pos==visual)).overflow_hidden();
+            let spine = |d: Stateful<Div>| {
+                d.flex_col()
+                    .h_full()
+                    .pt_3()
+                    .when_some(s.window_rows.get(&h.window_id()), |d, row| {
+                        tabs::spine_hint(d, &row.spines, s.accent(), false)
+                    })
+                    .on_drop(cx.listener(move |p, drag: &empty_tabs::EmptyDrag, w, cx| {
+                        cx.stop_propagation();
+                        let _ = p
+                            .desk
+                            .update(cx, |d, cx| d.reorder_window_blank(drag, Some(pos), w, cx));
+                    }))
+                    .gap_2()
+                    .map(|d| self.stack_labels.palette.spine(d, pos == visual, true))
+                    .overflow_hidden()
+            };
             if let Some(tab) = ordered.get(i) {
                 let next = tab.e.entity_id();
                 let weak = cx.weak_entity();
@@ -2129,47 +2716,78 @@ impl Render for Popout {
                 let desk = self.desk.clone();
                 let accent = s.accent();
                 div()
-                    .id((if vertical {"window-spine"} else {"editor-tab"}, next))
-                    .role(Role::Button).aria_label(tip.clone())
+                    .id((
+                        if vertical {
+                            "window-spine"
+                        } else {
+                            "editor-tab"
+                        },
+                        next,
+                    ))
+                    .role(Role::Button)
+                    .aria_label(tip.clone())
                     .flex()
                     .items_center()
                     .gap_1()
                     .flex_none()
-                    .when(!vertical, |d| s.horizontal_tab_with_palette(d, blank.is_none() && Some(next) == id, self.stack_labels.palette))
+                    .when(!vertical, |d| {
+                        s.horizontal_tab_with_palette(
+                            d,
+                            blank.is_none() && Some(next) == id,
+                            true,
+                            self.stack_labels.palette,
+                        )
+                    })
                     .tooltip(move |w, cx| {
                         gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                     })
-                    .when(vertical,spine)
+                    .when(vertical, spine)
                     .cursor_pointer()
                     .when(vertical, |d| d.hover(move |d| d.bg(hover)))
                     .when(pinned, |d| d.child(s.glyph(Icon::PinView, 14.)))
-                    .when(!vertical,|d|d.child(div().flex_1().min_w_0().truncate().child(
-                        if tab.conflict.is_some() {
-                            format!("⚠ {}", self.stack_labels.captions.title(&path))
-                        } else {
-                            self.stack_labels.captions.title(&path).to_owned()
-                        },
-                    )))
+                    .when(tab.conflict.is_some(), |d| d.child(s.tab_warning()))
+                    .when(!vertical, |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(self.stack_labels.captions.title(&path).to_owned()),
+                        )
+                    })
                     .map(|row| {
                         row.child(
                             s.tab_close_button(
-                                div().id((if vertical { "close-window-note-spine" } else { "close-window-editor" }, next)),
+                                div().id((
+                                    if vertical {
+                                        "close-window-note-spine"
+                                    } else {
+                                        "close-window-editor"
+                                    },
+                                    next,
+                                )),
                                 blank.is_none() && Some(next) == id,
                                 true,
-                            ).on_click(cx.listener(move |p, _, w, cx| {
-                                cx.stop_propagation();
-                                p.close_note_tab(next, w, cx);
-                            })),
+                            )
+                            .on_click(cx.listener(
+                                move |p, _, w, cx| {
+                                    cx.stop_propagation();
+                                    p.close_note_tab(next, w, cx);
+                                },
+                            )),
                         )
                     })
-                    .when(vertical, |d|d.when(tab.conflict.is_some(),|d|d.child("⚠"))
-                        .child(self.stack_labels.title(&path,pos,pos==visual)))
+                    .when(vertical, |d| {
+                        d.child(self.stack_labels.title(&path, pos, pos == visual, true))
+                    })
                     .on_drag(tabs::DragTab::detached(tab), move |drag, _, w, cx| {
                         drag.begin(desk.clone(), owner, w, cx)
                     })
-                    .when(!vertical, |d| d.drag_over::<tabs::DragTab>(move |d, _, _, _| {
-                        d.border_l_2().border_color(accent)
-                    }))
+                    .when(!vertical, |d| {
+                        d.drag_over::<tabs::DragTab>(move |d, _, _, _| {
+                            d.border_l_2().border_color(accent)
+                        })
+                    })
                     .on_drop(cx.listener(move |s, drag: &tabs::DragTab, w, cx| {
                         cx.stop_propagation();
                         s.reorder(drag, Some(next), w, cx)
@@ -2189,11 +2807,18 @@ impl Render for Popout {
                             .unwrap_or(false);
                         let menu = if let Some(target) = conflict_target.clone() {
                             let window = weak.clone();
-                            menu.item(PopupMenuItem::new(lang.text("Сравнить версии", "Compare versions"))
-                                .on_click(move |_,w,cx| {
-                                    let _ = window.update(cx, |p,cx| p.compare(&target,w,cx));
-                                })).separator()
-                        } else { menu };
+                            menu.item(
+                                PopupMenuItem::new(
+                                    lang.text("Сравнить версии", "Compare versions"),
+                                )
+                                .on_click(move |_, w, cx| {
+                                    let _ = window.update(cx, |p, cx| p.compare(&target, w, cx));
+                                }),
+                            )
+                            .separator()
+                        } else {
+                            menu
+                        };
                         let pin = weak.clone();
                         let window = weak.clone();
                         let duplicate = weak.clone();
@@ -2207,63 +2832,53 @@ impl Render for Popout {
                                     lang.text("Закрепить вкладку", "Pin tab")
                                 })
                                 .on_click(move |_, w, cx| {
-                                    let _ = pin
-                                        .update(cx, |p, cx| p.pin_tab(next, w, cx));
+                                    let _ = pin.update(cx, |p, cx| p.pin_tab(next, w, cx));
                                 }),
                             )
                             .item(
-                                PopupMenuItem::new(lang.text("Открыть связанный вид", "Open linked view"))
-                                    .on_click(move |_, w, cx| {
-                                        let _ = duplicate.update(cx, |p, cx| {
-                                            let h = w.window_handle();
-                                            let _ = p.desk.update(cx, |d, cx| {
-                                                if d.has_window(h)
-                                                    && d.move_progress.is_none()
-                                                    && d.review.is_none()
-                                                    && d.window_tabs(h).iter().any(
-                                                        |t| t.e.entity_id() == next,
-                                                    )
-                                                    && !p
-                                                        .blank
-                                                        .input
-                                                        .read(cx)
-                                                        .is_composing()
-                                                    && !d.window_tab(h).is_some_and(
-                                                        |t| {
-                                                            t.e.read(cx)
-                                                                .is_composing()
-                                                        },
-                                                    )
-                                                {
-                                                    d.duplicate_in_window(
-                                                        h, next, None, cx,
-                                                    );
-                                                }
-                                            });
-                                        });
-                                    }),
-                            )
-                            .item(
                                 PopupMenuItem::new(
-                                    lang.text("Открыть связанный вид в новом окне", "Open linked view in new window"),
+                                    lang.text("Открыть связанный вид", "Open linked view"),
                                 )
                                 .on_click(move |_, w, cx| {
-                                    let _ = window.update(cx, |p, cx| {
-                                        p.duplicate_window(
-                                            palette::Target::Editor(next),
-                                            w,
-                                            cx,
-                                        )
+                                    let _ = duplicate.update(cx, |p, cx| {
+                                        let h = w.window_handle();
+                                        let _ = p.desk.update(cx, |d, cx| {
+                                            if d.has_window(h)
+                                                && d.move_progress.is_none()
+                                                && d.review.is_none()
+                                                && d.window_tabs(h)
+                                                    .iter()
+                                                    .any(|t| t.e.entity_id() == next)
+                                                && !p.blank.input.read(cx).is_composing()
+                                                && !d
+                                                    .window_tab(h)
+                                                    .is_some_and(|t| t.e.read(cx).is_composing())
+                                            {
+                                                d.duplicate_in_window(h, next, None, cx);
+                                            }
+                                        });
                                     });
                                 }),
                             )
                             .item(
-                                PopupMenuItem::new(lang.text("Закрыть вкладку в этом окне", "Close tab in this window"))
-                                    .on_click(move |_, w, cx| {
-                                        let _ = close.update(cx, |p, cx| {
-                                            p.close_note_tab(next, w, cx)
-                                        });
-                                    }),
+                                PopupMenuItem::new(lang.text(
+                                    "Открыть связанный вид в новом окне",
+                                    "Open linked view in new window",
+                                ))
+                                .on_click(move |_, w, cx| {
+                                    let _ = window.update(cx, |p, cx| {
+                                        p.duplicate_window(palette::Target::Editor(next), w, cx)
+                                    });
+                                }),
+                            )
+                            .item(
+                                PopupMenuItem::new(lang.text(
+                                    "Закрыть вкладку в этом окне",
+                                    "Close tab in this window",
+                                ))
+                                .on_click(move |_, w, cx| {
+                                    let _ = close.update(cx, |p, cx| p.close_note_tab(next, w, cx));
+                                }),
                             );
                         let menu = palette::note_menu(
                             menu,
@@ -2273,23 +2888,20 @@ impl Render for Popout {
                             None,
                             cx,
                         );
-                        let menu = transfer::menu(menu, &weak, h, palette::Target::Editor(next), cx);
-                        let menu = closed::group::menu(
-                            menu,
-                            &weak,
-                            h,
-                            palette::Target::Editor(next),
-                            cx,
-                        );
+                        let menu =
+                            transfer::menu(menu, &weak, h, palette::Target::Editor(next), cx);
+                        let menu =
+                            closed::group::menu(menu, &weak, h, palette::Target::Editor(next), cx);
                         if !available {
                             return menu;
                         }
                         menu.item(
-                            PopupMenuItem::new(lang.text("Открыть закрытую вкладку", "Reopen closed tab"))
-                                .on_click(move |_, w, cx| {
-                                    let _ = reopen
-                                        .update(cx, |p, cx| p.reopen_local(w, cx));
-                                }),
+                            PopupMenuItem::new(
+                                lang.text("Открыть закрытую вкладку", "Reopen closed tab"),
+                            )
+                            .on_click(move |_, w, cx| {
+                                let _ = reopen.update(cx, |p, cx| p.reopen_local(w, cx));
+                            }),
                         )
                     })
                     .into_any_element()
@@ -2300,13 +2912,16 @@ impl Render for Popout {
                 let weak = cx.weak_entity();
                 let owner = self.owner;
                 let desk = self.desk.clone();
+                let path = link
+                    .as_ref()
+                    .map_or(lang.text(stack::EMPTY_TITLE, "New tab"), |l| l.path(s));
+                let source = link.as_ref().and_then(|l| s.link_source(l.source));
+                let tip = source.map_or_else(|| path.to_owned(), |t| s.save_tooltip(t, cx));
+                let conflict = link.as_ref().and_then(|l| s.open_conflict_target(l.source));
                 let identity = linked::SlotIdentity::detached(s, h, i);
                 let middle = identity.clone();
                 let label: SharedString = (if let Some(link) = &link {
-                    format!(
-                        "↗ {}",
-                        self.stack_labels.captions.title(link.path(s))
-                    )
+                    format!("↗ {}", self.stack_labels.captions.title(link.path(s)))
                 } else {
                     lang.text(stack::EMPTY_TITLE, "New tab").to_owned()
                 })
@@ -2322,8 +2937,19 @@ impl Render for Popout {
                     label.clone(),
                 );
                 div()
-                    .id((if vertical {"window-blank-spine"} else {"window-blank"}, i))
-                    .role(Role::Button).aria_label(label.clone())
+                    .id((
+                        if vertical {
+                            "window-blank-spine"
+                        } else {
+                            "window-blank"
+                        },
+                        i,
+                    ))
+                    .role(Role::Button)
+                    .aria_label(tip.clone())
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                    })
                     .when(active && !vertical, |d| {
                         #[cfg(all(test, windows))]
                         let d = smoke::toolbar_point(d, 80213);
@@ -2336,55 +2962,80 @@ impl Render for Popout {
                     .items_center()
                     .gap_2()
                     .flex_none()
-                    .when(!vertical, |d| s.horizontal_tab_with_palette(d, active, self.stack_labels.palette))
-                    .when(vertical,|d|spine(d)
-                        .on_drop(cx.listener(|p,drag:&tabs::DragTab,w,cx|{
+                    .when(!vertical, |d| {
+                        s.horizontal_tab_with_palette(d, active, true, self.stack_labels.palette)
+                    })
+                    .when(vertical, |d| {
+                        spine(d).on_drop(cx.listener(|p, drag: &tabs::DragTab, w, cx| {
                             cx.stop_propagation();
-                            p.reorder(drag,None,w,cx)
-                        })))
+                            p.reorder(drag, None, w, cx)
+                        }))
+                    })
                     .cursor_pointer()
                     .when(vertical, |d| d.hover(move |d| d.bg(hover)))
-                    .when(link.as_ref().is_some_and(|l| l.pinned.get()), |d| d.child(s.glyph(Icon::PinView, 14.)))
-                    .when(!vertical,|d|d.child(div().flex_1().min_w_0().truncate().child(label.clone())))
+                    .when(link.as_ref().is_some_and(|l| l.pinned.get()), |d| {
+                        d.child(s.glyph(Icon::PinView, 14.))
+                    })
+                    .when(source.is_some_and(|t| t.conflict.is_some()), |d| {
+                        d.child(s.tab_warning())
+                    })
+                    .when(!vertical, |d| {
+                        d.child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                    })
                     .map(|d| {
                         let slot = middle.clone();
                         d.child(
-                            s.tab_close_button(div().id((if vertical { "close-window-blank-spine" } else { "close-window-blank" }, i)), active, true)
-                                .on_click(cx.listener(move |p, _, w, cx| {
+                            s.tab_close_button(
+                                div().id((
+                                    if vertical {
+                                        "close-window-blank-spine"
+                                    } else {
+                                        "close-window-blank"
+                                    },
+                                    i,
+                                )),
+                                active,
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |p, _, w, cx| {
                                     cx.stop_propagation();
                                     p.close_blank_at(Some((i, count, slot.clone())), false, w, cx);
-                                })),
+                                },
+                            )),
                         )
                     })
-                    .when(vertical,|d|{
-                        let path=link.as_ref().map_or(lang.text(stack::EMPTY_TITLE, "New tab"),|l|l.path(s));
-                        let tip=path.to_owned();
-                        d.when(link.is_some(),|d|d.child("↗"))
-                            .child(self.stack_labels.title(path,pos,pos==visual))
-                            .tooltip(move|w,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(w,cx))
+                    .when(vertical, |d| {
+                        d.when(link.is_some(), |d| d.child("↗"))
+                            .child(self.stack_labels.title(path, pos, pos == visual, true))
                     })
-                    .on_click(
-                        cx.listener(move |s, _, w, cx| {
-                            s.pick_blank(Some(i), w, cx)
-                        }),
-                    )
+                    .on_click(cx.listener(move |s, _, w, cx| s.pick_blank(Some(i), w, cx)))
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |p, _, w, cx| {
                             cx.stop_propagation();
                             w.prevent_default();
-                            p.close_blank_at(
-                                Some((i, count, middle.clone())),
-                                false,
-                                w,
-                                cx,
-                            );
+                            p.close_blank_at(Some((i, count, middle.clone())), false, w, cx);
                         }),
                     )
                     .context_menu(move |menu, _, cx| {
                         let close = weak.clone();
                         let expected = identity.clone();
                         let menu = if let Some(link) = link.clone() {
+                            let menu = if let Some(target) = conflict.clone() {
+                                let window = weak.clone();
+                                let slot = identity.clone();
+                                menu.item(PopupMenuItem::new(target.label(lang)).on_click(
+                                    move |_, w, cx| {
+                                        let _ = window.update(cx, |p, cx| {
+                                            p.compare_linked(&target, i, &slot, w, cx);
+                                        });
+                                    },
+                                ))
+                                .separator()
+                            } else {
+                                menu
+                            };
                             let menu = palette::note_menu(
                                 menu,
                                 &weak,
@@ -2401,32 +3052,23 @@ impl Render for Popout {
                             } else {
                                 lang.text("Закрепить вкладку", "Pin tab")
                             };
-                            menu.item(PopupMenuItem::new(title).on_click(
-                                move |_, w, cx| {
-                                    let _ = pin.update(cx, |p, cx| {
-                                        p.pin_link(i, Some(&link), w, cx)
-                                    });
-                                },
-                            ))
+                            menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
+                                let _ = pin.update(cx, |p, cx| p.pin_link(i, Some(&link), w, cx));
+                            }))
                             .item(
-                                PopupMenuItem::new(
-                                    lang.text("Открыть связанный вид в новом окне", "Open linked view in new window"),
-                                )
+                                PopupMenuItem::new(lang.text(
+                                    "Открыть связанный вид в новом окне",
+                                    "Open linked view in new window",
+                                ))
                                 .on_click(move |_, w, cx| {
                                     let _ = window.update(cx, |p, cx| {
                                         if p.desk
                                             .read_with(cx, |d, _| {
-                                                linked::SlotIdentity::detached(
-                                                    d, h, i,
-                                                ) == check
+                                                linked::SlotIdentity::detached(d, h, i) == check
                                             })
                                             .unwrap_or(false)
                                         {
-                                            p.duplicate_window(
-                                                palette::Target::Blank(i),
-                                                w,
-                                                cx,
-                                            );
+                                            p.duplicate_window(palette::Target::Blank(i), w, cx);
                                         }
                                     });
                                 }),
@@ -2449,13 +3091,8 @@ impl Render for Popout {
                             ),
                         );
                         let menu = transfer::menu(menu, &weak, h, palette::Target::Blank(i), cx);
-                        let menu = closed::group::menu(
-                            menu,
-                            &weak,
-                            h,
-                            palette::Target::Blank(i),
-                            cx,
-                        );
+                        let menu =
+                            closed::group::menu(menu, &weak, h, palette::Target::Blank(i), cx);
                         if !weak
                             .read_with(cx, |p, _| p.closed.available())
                             .unwrap_or(false)
@@ -2464,45 +3101,82 @@ impl Render for Popout {
                         }
                         let reopen = weak.clone();
                         menu.item(
-                            PopupMenuItem::new(lang.text("Открыть закрытую вкладку", "Reopen closed tab"))
-                                .on_click(move |_, w, cx| {
-                                    let _ = reopen
-                                        .update(cx, |p, cx| p.reopen_local(w, cx));
-                                }),
+                            PopupMenuItem::new(
+                                lang.text("Открыть закрытую вкладку", "Reopen closed tab"),
+                            )
+                            .on_click(move |_, w, cx| {
+                                let _ = reopen.update(cx, |p, cx| p.reopen_local(w, cx));
+                            }),
                         )
                     })
                     .into_any_element()
             }
         };
-        let total=ordered.len()+count;
+        let total = ordered.len() + count;
         let edge = |bar: Div, right: bool| {
-            let count = if right { total.saturating_sub(stack_range.end) } else { stack_range.start };
-            if !stacked || count == 0 || stack_range.is_empty() { return bar; }
-            let pos = if right { stack_range.end } else { stack_range.start - 1 };
-            bar.child(s.stack_edge_button(0, right, count).on_click(cx.listener(move |p, _, w, cx| {
-                cx.stop_propagation();
-                p.visit_stack_position(pos, w, cx);
-            })))
+            let count = if right {
+                total.saturating_sub(stack_range.end)
+            } else {
+                stack_range.start
+            };
+            if !stacked {
+                return self.strip.edge(s, bar, 0, right);
+            }
+            if count == 0 || stack_range.is_empty() {
+                return bar;
+            }
+            let pos = if right {
+                stack_range.end
+            } else {
+                stack_range.start - 1
+            };
+            let view = s
+                .window_rows
+                .get(&h.window_id())
+                .and_then(|row| row.stack_view.get());
+            let pan = view.and_then(|v| v.reveal(pos));
+            bar.child(
+                s.stack_edge_button(0, right, count, pan.is_some())
+                    .on_click(cx.listener(move |p, e: &gpui::ClickEvent, w, cx| {
+                        cx.stop_propagation();
+                        if e.modifiers().shift {
+                            if let Some(next) = pan
+                                && let Some(desk) = p.desk.upgrade()
+                                && let Some(row) = desk.read(cx).window_rows.get(&h.window_id())
+                                && row.stacked
+                                && row.stack_view.get() == view
+                            {
+                                row.pan_stack(next);
+                                cx.notify();
+                            }
+                        } else {
+                            p.visit_stack_position(pos, w, cx);
+                        }
+                    })),
+            )
         };
-        let mut horizontal_tabs=Vec::new();
+        let mut horizontal_tabs = Vec::new();
         let mut positions = Vec::new();
-        let mut leading=Vec::new();
-        let mut trailing=Vec::new();
-        if stacked && visual<total {
-            horizontal_tabs.push(render_tab(visual,false));
+        let mut leading = Vec::new();
+        let mut trailing = Vec::new();
+        if stacked && visual < total {
+            horizontal_tabs.push(render_tab(visual, false));
             for pos in stack_range.clone() {
                 positions.push(Some(pos));
                 if pos == visual {
                     positions.push(None); // Editor between the active spine and the next tab.
                 }
-                if pos<=visual {leading.push(render_tab(pos,true));}
-                else {trailing.push(render_tab(pos,true));}
+                if pos <= visual {
+                    leading.push(render_tab(pos, true));
+                } else {
+                    trailing.push(render_tab(pos, true));
+                }
             }
-        }else{
-            horizontal_tabs.extend((0..total).map(|pos|render_tab(pos,false)));
+        } else {
+            horizontal_tabs.extend((0..total).map(|pos| render_tab(pos, false)));
         }
         let body = match s.window_rows.get(&h.window_id()) {
-            Some(row) => tabs::track_spines(div(), row.spines.clone(), positions),
+            Some(row) => tabs::track_spines(div(), row.spines.clone(), positions, row),
             None => div(),
         };
         s.observe_window_scroll(
@@ -2605,6 +3279,26 @@ impl Render for Popout {
                         d.range_key(crate::formatting::RangeKey::Clear, true, w, cx)
                     });
                 }))
+                .capture_action(cx.listener(|s, _: &gpui_component::input::DeleteToPreviousWordStart, w, cx| {
+                    s.editor_action(w, cx, |d, w, cx| {
+                        d.range_key(crate::formatting::RangeKey::Clear, true, w, cx)
+                    });
+                }))
+                .capture_action(cx.listener(|s, _: &gpui_component::input::DeleteToNextWordEnd, w, cx| {
+                    s.editor_action(w, cx, |d, w, cx| {
+                        d.range_key(crate::formatting::RangeKey::Clear, true, w, cx)
+                    });
+                }))
+                .capture_action(cx.listener(|s, _: &gpui_component::input::DeleteToBeginningOfLine, w, cx| {
+                    s.editor_action(w, cx, |d, w, cx| {
+                        d.range_key(crate::formatting::RangeKey::Clear, true, w, cx)
+                    });
+                }))
+                .capture_action(cx.listener(|s, _: &gpui_component::input::DeleteToEndOfLine, w, cx| {
+                    s.editor_action(w, cx, |d, w, cx| {
+                        d.range_key(crate::formatting::RangeKey::Clear, true, w, cx)
+                    });
+                }))
                 .capture_action(
                     cx.listener(|s, _: &gpui_component::input::Backspace, w, cx| {
                         s.editor_action(w, cx, |d, w, cx| {
@@ -2638,6 +3332,13 @@ impl Render for Popout {
             },
         )
         .capture_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+            if s.title_key(e, w, cx) {
+                return;
+            }
+            if editing_bookmark {
+                let _ = s.desk.update(cx, |d, cx| d.mark_form_key(e, w, cx));
+                return;
+            }
             if s.history_press.suppress_repeat(e) {
                 cx.stop_propagation();
                 w.prevent_default();
@@ -2676,6 +3377,10 @@ impl Render for Popout {
             if completing && s.desk.update(cx, |d,cx| d.wiki_key(e,w,cx)).unwrap_or(false) {
                 return;
             }
+            if !completing && s.desk.update(cx, |d,cx| d.vim_key(true,e,w,cx)).unwrap_or(false) {
+                cx.notify();
+                return;
+            }
             if matches!(e.keystroke.key.as_str(), "pageup" | "pagedown" | "escape" | "left" | "right")
                 && s.desk.update(cx, |d, cx| d.pinned_preview_key(Some(w.window_handle()), &e.keystroke, cx)).unwrap_or(false)
             {
@@ -2683,7 +3388,7 @@ impl Render for Popout {
                 w.prevent_default();
                 return;
             }
-            if s.files_key(e, w, cx) || s.search_key(e, w, cx) || s.reference_key(e, w, cx) {
+            if s.marks_key(e, w, cx) || s.files_key(e, w, cx) || s.search_key(e, w, cx) || s.reference_key(e, w, cx) {
                 return;
             }
             let dismiss = e.keystroke.key == "escape"
@@ -2811,7 +3516,7 @@ impl Render for Popout {
                 .map(|bar| edge(bar, false))
                 .child(
                     self.strip
-                        .row()
+                        .row(stacked)
                         .id("window-tabs")
                         .flex()
                         .flex_1()
@@ -2848,7 +3553,7 @@ impl Render for Popout {
                     },
                 )
                 .children([false, true].into_iter().filter_map(|right_edge| {
-                    let note = right_edge != s.workspace.swapped_sidebars;
+                    let note = right_edge != s.sidebars_swapped();
                     let (id, action) = if note {
                         if !s.has_rail() {
                             return None;
@@ -2916,8 +3621,13 @@ impl Render for Popout {
                     .rounded_md().p_2().hover(move|d|d.bg(hover))
                     .when(stacked,|d|d.bg(hover).text_color(s.accent()))
                     .child(s.glyph(Icon::Layout,16.))
-                    .tooltip(move |w,cx|gpui_component::tooltip::Tooltip::new(if stacked {lang.text("Развернуть вкладки", "Unstack tabs")}else{lang.text("Сложить вкладки в стопку", "Stack tabs")}).build(w,cx))
-                    .on_click(cx.listener(|p,_,w,cx|{p.window_command(Cmd::Stack,palette::Source::Status,w,cx);})))
+                    .tooltip(move |w,cx|gpui_component::tooltip::Tooltip::new(if stacked {
+                        lang.text("Развернуть вкладки · Shift + щелчок для центрирования", "Unstack tabs · Shift-click to center")
+                    } else {lang.text("Сложить вкладки в стопку", "Stack tabs")}).build(w,cx))
+                    .on_click(cx.listener(move |p, e: &gpui::ClickEvent, w, cx| {
+                        let cmd = if stacked && e.modifiers().shift { Cmd::CenterStack } else { Cmd::Stack };
+                        p.window_command(cmd, palette::Source::Status, w, cx);
+                    })))
                 .child(self.closed_button(s, cx))
                 .children([false, true].map(|recent| {
                     s.window_tab_button(recent)
@@ -2956,7 +3666,7 @@ impl Render for Popout {
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
-                .when(s.workspace.swapped_sidebars, |row| row.flex_row_reverse())
+                .when(s.sidebars_swapped(), |row| row.flex_row_reverse())
                 .children(left_panel)
                 .child(body.flex().flex_1().min_h_0().min_w_0().children(leading)
                 .child(
@@ -3050,7 +3760,7 @@ impl Render for Popout {
                                         )
                                     })
                                     .when(s.workspace.show_title(), |d| {
-                                        d.child(path.title(s, None))
+                                        d.child(self.title_row(s, &path, id, w, cx))
                                     })
                                     .when(reading, |b| {
                                         b.child(
@@ -3059,6 +3769,7 @@ impl Render for Popout {
                                                 .min_h_0()
                                                 .w_full()
                                                 .text_size(size)
+                                                .when_some(s.appearance.note_line_height(), |d, h| d.line_height(relative(h)))
                                                 .font_family(font)
                                                 .when(s.workspace.readable, |b| {
                                                     b.max_w(px(s.workspace.readable_width() as f32))
@@ -3078,9 +3789,18 @@ impl Render for Popout {
                                                 .min_h_0()
                                                 .font_family(font)
                                                 .text_size(size)
+                                                .when_some(s.appearance.note_line_height(), |d, h| d.line_height(relative(h)))
                                                 .id(("live-window", id))
                                                 .when(s.appearance.font_wheel, |d| d.relative().child(crate::font_wheel::capture(self.desk.clone(), Some(self.owner))))
                                                 .capture_key_down(cx.listener(move |p, ev: &KeyDownEvent, w, cx| {
+                                                    if let Some(key) = live_table::cell_key(ev)
+                                                        && p.id == Some(id) && !p.readers.contains_key(&id)
+                                                        && p.desk.update(cx, |d,cx| {
+                                                            d.live_for(id) && d.window_tab(w.window_handle()).is_some_and(|t|
+                                                                t.e.entity_id()==id && t.surface().move_table_selection(key,w,cx))
+                                                        }).unwrap_or(false) {
+                                                        return;
+                                                    }
                                                     if live::CardCommand::shortcut(ev) && p.id == Some(id) && !p.readers.contains_key(&id)
                                                         && p.desk.update(cx, |d,cx| {
                                                             d.window_tab(w.window_handle()).is_some_and(|t|
@@ -3210,11 +3930,12 @@ impl Render for Popout {
                                                         .bordered(false)
                                                         .font_family(font)
                                                         .text_size(size)
+                                                        .when_some(s.appearance.note_line_height(), |d, h| d.line_height(relative(h)))
                                                         .aria_label(lang.text("Текст заметки", "Note text")),
                                                 )
                                                 .map(|body| crate::drop_text::target(body, t.e.clone(), self.desk.clone(), s.accent()))
                                                 .when(
-                                                    s.workspace.live
+                                                    s.note_live(t)
                                                         && s.workspace.live_property_display() == vault::PropertyDisplay::Visible
                                                         && t.live.1.property_rows.get() > 0,
                                                     |body| {
@@ -3230,7 +3951,7 @@ impl Render for Popout {
                                                     },
                                                 )
                                                 .when(
-                                                    s.workspace.live
+                                                    s.note_live(t)
                                                         && self.field_sheet.is_none()
                                                         && self.palette.is_none()
                                                         && self.blank.quick.is_none()
@@ -3334,11 +4055,15 @@ impl Render for Popout {
                     |d| d.child(self.window_status_controls(s, w, cx)),
                 )
                 .when_some(
-                    t.filter(|_| show_counts && conflict.is_none() && self.window_cells(s, w, cx).is_none()),
-                    |d, t| d.child(t.window_counts(s.appearance.language)),
+                    t.filter(|tab| show_counts && !tab.e.read(cx).is_composing() && conflict.is_none() && self.window_cells(s, w, cx).is_none()),
+                    |d, t| if self.reading_count.selected() {
+                        d.child(self.reading_count.label(s.appearance.language, compact_counts))
+                    } else {
+                        d.child(t.window_counts(s.appearance.language, compact_counts))
+                    },
                 )
                 .when(linked_active && counts_enabled, |d| {
-                    d.child(self.linked_status.label(s.appearance.language))
+                    d.child(self.linked_status.label(s.appearance.language, compact_counts))
                 }),
         )
         .children(s.hover_card_in(Some(h), Some(self.owner), w, cx))
@@ -3348,9 +4073,10 @@ impl Render for Popout {
         .children(self.link_view(s, cx))
         .children(self.field_overlay(s, true, cx))
         .children(self.picture_view(s, cx))
+        .children(bookmark_form)
         .children(s.present_window_video(
             h,
-            completing || self.picture.is_some()
+            editing_bookmark || completing || self.picture.is_some()
                 || self.field_sheet.is_some()
                 || self.palette.is_some()
                 || self.blank.quick.is_some()
@@ -3387,5 +4113,42 @@ impl Popout {
             w.prevent_default();
             cx.notify();
         }
+    }
+}
+
+impl Desk {
+    pub(super) fn finish_trashed_window_tab(
+        &mut self,
+        h: AnyWindowHandle,
+        visual: Option<usize>,
+        id: EntityId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rank) = visual
+            && self.window_neighbor(h, rank).is_none()
+        {
+            self.window_blanks.insert(h.window_id(), vec![true]);
+            self.window_rows
+                .entry(h.window_id())
+                .or_default()
+                .slots
+                .insert(0);
+        }
+        let _ = h.update(cx, |_, other, cx| {
+            if let Ok(view) = Root::read(other, cx).view().clone().downcast::<Popout>() {
+                view.update(cx, |p, cx| {
+                    p.readers.remove(&id);
+                    if visual.is_some() {
+                        other.blur(cx);
+                        if let Some((t, None)) = self.selected_window_note(h)
+                            && !p.readers.contains_key(&t.e.entity_id())
+                        {
+                            t.e.update(cx, |e, cx| e.focus(other, cx));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        });
     }
 }

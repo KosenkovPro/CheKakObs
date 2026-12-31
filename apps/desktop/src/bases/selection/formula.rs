@@ -1,3 +1,9 @@
+type DefinitionReview = (
+    String,
+    Option<rename::appearance::Sample>,
+    Option<vault::bases::RestoreLinks>,
+);
+
 use super::*;
 use vault::bases::{FormulaChange, ViewChange};
 
@@ -23,15 +29,8 @@ impl DefinitionPlan {
 
     pub(crate) fn inspected_job(
         &self,
-    ) -> impl FnOnce(
-        &Vault,
-        &dyn Fn() -> bool,
-    ) -> vault::Result<(
-        String,
-        Option<rename::appearance::Sample>,
-        Option<vault::bases::RestoreLinks>,
-    )> + Send
-    + use<> {
+    ) -> impl FnOnce(&Vault, &dyn Fn() -> bool) -> vault::Result<DefinitionReview> + Send + use<>
+    {
         let patch = self.patch.clone();
         let index = self.index;
         let shared = self.shared_summary.clone();
@@ -429,8 +428,31 @@ impl Desk {
             self.plan_view_change(at, change, cx).map_err(
                 |_| "Check saved view, unique name, destination, supported YAML and view count",
             )?
+        } else if a["mode"] == "moveColumn" {
+            if a.as_object().is_none_or(|obj| {
+                obj.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "mode"
+                            | "path"
+                            | "token"
+                            | "embedRow"
+                            | "ownerRevision"
+                            | "property"
+                            | "index"
+                    )
+                })
+            }) {
+                return Err("Use only property and index with moveColumn");
+            }
+            let (view, _, _) = self
+                .definition_target(at, cx)
+                .map_err(|_| "Refresh the block")?;
+            let keys = crate::bases::mcp::moved_order(view, a)?;
+            self.plan_view_columns(at, &keys, None, &Default::default(), cx)
+                .map_err(|_| "Check saved view and column order")?
         } else if a.get("kind").is_some() || a.get("index").is_some() {
-            return Err("kind requires addView and index requires moveView");
+            return Err("kind requires addView and index requires moveView or moveColumn");
         } else if a["mode"] == "setWidth" {
             if a.as_object().is_none_or(|obj| {
                 obj.keys().any(|k| {

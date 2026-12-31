@@ -31,6 +31,7 @@ fn input<T: SizedSample>(
     device: &cpal::Device,
     config: &StreamConfig,
     tx: SyncSender<Vec<i16>>,
+    paused: Arc<AtomicBool>,
     errors: ErrorTx,
 ) -> Result<Stream>
 where
@@ -43,7 +44,10 @@ where
         .build_input_stream(
             config,
             move |data: &[T], _| {
-                if !failed && tx.try_send(mono(data, channels)).is_err() {
+                if !failed
+                    && !paused.load(Ordering::Acquire)
+                    && tx.try_send(mono(data, channels)).is_err()
+                {
                     failed = true;
                     let _ = err.send("Переполнение очереди записи".into());
                 }
@@ -58,6 +62,7 @@ where
 
 pub struct Capture {
     stream: Option<Stream>,
+    paused: Arc<AtomicBool>,
     writer: std::thread::JoinHandle<Recording>,
     pub errors: Receiver<String>,
     frames: Arc<AtomicU32>,
@@ -72,14 +77,40 @@ impl Capture {
     pub fn seconds(&self) -> u32 {
         self.frames.load(Ordering::Relaxed) / self.rate
     }
-    pub fn finish(self) -> Result<Recording> {
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn set_paused(&self, pause: bool) -> Result<()> {
+        if self.paused() == pause {
+            return Err("Состояние записи изменилось".into());
+        }
+        // Only change the callback gate after a successful device request.
+        // On pause failure the writer must continue to receive every sample.
+        if let Some(stream) = &self.stream {
+            if pause {
+                stream.pause().map_err(error)?;
+            } else {
+                stream.play().map_err(error)?;
+            }
+        }
+        self.paused.store(pause, Ordering::Release);
+        self.take_peak();
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(Recording, Option<String>)> {
         drop(self.stream);
-        self.writer
+        let recording = self
+            .writer
             .join()
-            .map_err(|_| "Поток записи завершился с ошибкой".into())
+            .map_err(|_| "Поток записи завершился с ошибкой".to_owned())?;
+        // A final write can fail after the last UI poll, even during stop.
+        Ok((recording, self.errors.try_recv().ok()))
     }
     pub fn start(v: &vault::Vault, synthetic: Option<bool>) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(128);
+        let paused = Arc::new(AtomicBool::new(false));
         let (err, errors) = mpsc::channel();
         let (stream, rate) = if let Some(allowed) = synthetic {
             if !allowed {
@@ -105,14 +136,26 @@ impl Capture {
                 return Err("Нет канала записи".into());
             }
             let stream = match supported.sample_format() {
-                SampleFormat::F64 => input::<f64>(&device, &config, tx, err.clone()),
-                SampleFormat::I8 => input::<i8>(&device, &config, tx, err.clone()),
-                SampleFormat::U8 => input::<u8>(&device, &config, tx, err.clone()),
-                SampleFormat::U32 => input::<u32>(&device, &config, tx, err.clone()),
-                SampleFormat::F32 => input::<f32>(&device, &config, tx, err.clone()),
-                SampleFormat::I16 => input::<i16>(&device, &config, tx, err.clone()),
-                SampleFormat::I32 => input::<i32>(&device, &config, tx, err.clone()),
-                SampleFormat::U16 => input::<u16>(&device, &config, tx, err.clone()),
+                SampleFormat::F64 => {
+                    input::<f64>(&device, &config, tx, paused.clone(), err.clone())
+                }
+                SampleFormat::I8 => input::<i8>(&device, &config, tx, paused.clone(), err.clone()),
+                SampleFormat::U8 => input::<u8>(&device, &config, tx, paused.clone(), err.clone()),
+                SampleFormat::U32 => {
+                    input::<u32>(&device, &config, tx, paused.clone(), err.clone())
+                }
+                SampleFormat::F32 => {
+                    input::<f32>(&device, &config, tx, paused.clone(), err.clone())
+                }
+                SampleFormat::I16 => {
+                    input::<i16>(&device, &config, tx, paused.clone(), err.clone())
+                }
+                SampleFormat::I32 => {
+                    input::<i32>(&device, &config, tx, paused.clone(), err.clone())
+                }
+                SampleFormat::U16 => {
+                    input::<u16>(&device, &config, tx, paused.clone(), err.clone())
+                }
                 _ => Err("Формат микрофона не поддерживается".into()),
             }?;
             (Some(stream), config.sample_rate.0)
@@ -125,7 +168,22 @@ impl Capture {
         let writer = std::thread::Builder::new()
             .name("wav-writer".into())
             .spawn(move || {
-                for chunk in rx {
+                loop {
+                    use std::sync::mpsc::RecvTimeoutError;
+                    let chunk = match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                        Ok(data) => data,
+                        Err(reason) => {
+                            // Persist short fragments on pause, device stall or stop.
+                            if let Err(e) = audio.flush_fragment() {
+                                let _ = err.send(e);
+                                break;
+                            }
+                            if reason == RecvTimeoutError::Disconnected {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
                     if let Err(e) = audio.push(&chunk) {
                         let _ = err.send(e);
                         break;
@@ -143,6 +201,7 @@ impl Capture {
         }
         Ok(Self {
             stream,
+            paused,
             writer,
             peak,
             errors,
@@ -494,7 +553,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut v = vault::Vault::open(d.path()).unwrap();
         assert!(Capture::start(&v, Some(false)).is_err());
-        let mut recording = Capture::start(&v, Some(true)).unwrap().finish().unwrap();
+        let (mut recording, warning) = Capture::start(&v, Some(true)).unwrap().finish().unwrap();
+        assert_eq!(warning, None);
         assert_eq!(recording.seconds(), 1);
         let path = v.publish_recording(&mut recording).unwrap();
         let (tx, rx) = mpsc::sync_channel(20);

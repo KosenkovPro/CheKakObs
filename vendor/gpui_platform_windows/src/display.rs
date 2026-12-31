@@ -15,6 +15,10 @@ use windows::{
     core::*,
 };
 
+// CheKakObs: preserve physical workspace geometry across display changes.
+mod placement;
+pub(crate) use placement::recover_display;
+
 use crate::logical_point;
 use gpui::{
     Bounds, DevicePixels, DisplayId, Pixels, PlatformDisplay, point, refresh_interval_from_hz, size,
@@ -28,6 +32,8 @@ pub(crate) struct WindowsDisplay {
     bounds: Bounds<Pixels>,
     visible_bounds: Bounds<Pixels>,
     physical_bounds: Bounds<DevicePixels>,
+    work_area: RECT,
+    workspace_offset: POINT,
     uuid: Uuid,
 }
 
@@ -67,6 +73,11 @@ impl WindowsDisplay {
                     (work_area.bottom - work_area.top) as f32 / scale_factor,
                 )
                 .map(gpui::px),
+            },
+            work_area,
+            workspace_offset: POINT {
+                x: work_area.left - monitor_size.left,
+                y: work_area.top - monitor_size.top,
             },
             physical_bounds: Bounds {
                 origin: point(monitor_size.left.into(), monitor_size.top.into()),

@@ -20,6 +20,28 @@ pub(crate) fn path_part(link: &str) -> &str {
     let addr = address(link);
     addr.split_once('#').map_or(addr, |(path, _)| path)
 }
+/// Classify the spelling that actually resolved. A literal filename with
+/// "%2F" takes precedence over decoding the same bytes as a directory separator.
+pub(crate) fn qualified(raw: &str, resolved: &str) -> bool {
+    if raw.contains('/') {
+        return true;
+    }
+    if !raw
+        .as_bytes()
+        .windows(3)
+        .any(|s| s.eq_ignore_ascii_case(b"%2f"))
+    {
+        return false;
+    }
+    let file = resolved.rsplit('/').next().unwrap_or(resolved);
+    if cfg!(windows) {
+        let file = crate::file_paths::key(file);
+        let raw = crate::file_paths::key(raw);
+        return file != raw && file.strip_suffix(".md") != Some(raw.as_ref());
+    }
+    file != raw && file.strip_suffix(".md") != Some(raw)
+}
+
 pub(crate) fn logical(link: &str) -> String {
     link.replace("\\|", "|")
 }
@@ -155,7 +177,12 @@ fn heading_blocks(text: &str) -> Vec<HeadingBlock<'_>> {
             stack.pop();
         }
         headings.push(HeadingBlock {
-            row, end: 0, level, depth: stack.len(), title, underline,
+            row,
+            end: 0,
+            level,
+            depth: stack.len(),
+            title,
+            underline,
         });
         stack.push(headings.len() - 1);
     }
@@ -183,7 +210,8 @@ pub fn section_folds(text: &str) -> Vec<SectionFold> {
         return Vec::new();
     }
     let body = properties::body(text);
-    if text.starts_with("---") && body.len() == text.len()
+    if text.starts_with("---")
+        && body.len() == text.len()
         && (text.starts_with("---\n") || text.starts_with("---\r\n"))
     {
         return Vec::new();
@@ -194,17 +222,23 @@ pub fn section_folds(text: &str) -> Vec<SectionFold> {
         return Vec::new();
     }
     let blank: Vec<_> = text.lines().map(|line| line.trim().is_empty()).collect();
-    headings.into_iter().map(|h| {
-        let body_row = h.underline.unwrap_or(h.row) + 1;
-        let mut end = h.end;
-        while end > body_row && blank.get(end - 1) == Some(&true) {
-            end -= 1;
-        }
-        SectionFold {
-            row: h.row, level: h.level, end, body_row,
-            header_row: h.underline.map_or(h.row, |line| line - 1),
-        }
-    }).collect()
+    headings
+        .into_iter()
+        .map(|h| {
+            let body_row = h.underline.unwrap_or(h.row) + 1;
+            let mut end = h.end;
+            while end > body_row && blank.get(end - 1) == Some(&true) {
+                end -= 1;
+            }
+            SectionFold {
+                row: h.row,
+                level: h.level,
+                end,
+                body_row,
+                header_row: h.underline.map_or(h.row, |line| line - 1),
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn outline_projected<'a>(
@@ -213,40 +247,50 @@ pub(crate) fn outline_projected<'a>(
     known: Option<&[crate::defined_links::Link<'a>]>,
 ) -> Vec<Heading> {
     let links = std::cell::OnceCell::new();
-    heading_blocks(text).into_iter().map(|h| {
-        let HeadingBlock { row, end, level, depth, title, underline } = h;
-        let start = if title.is_empty() {
-            0
-        } else {
-            title.as_ptr() as usize - text.as_ptr() as usize
-        };
-        let refs = if title.contains(['[', '<']) {
-            known.unwrap_or_else(|| {
-                links
-                    .get_or_init(|| {
-                        let defined = crate::defined_links::Defined::parse(text);
-                        crate::web_links::clickable(text, &mask_code(text), &defined)
-                            .collect::<Vec<_>>()
-                    })
-                    .as_slice()
-            })
-        } else {
-            &[]
-        };
-        Heading {
-            row,
-            end,
-            level,
-            depth,
-            title: markup::plain_title(title, start, comments, refs),
-            source_title: if underline.is_some() {
-                title.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+    heading_blocks(text)
+        .into_iter()
+        .map(|h| {
+            let HeadingBlock {
+                row,
+                end,
+                level,
+                depth,
+                title,
+                underline,
+            } = h;
+            let start = if title.is_empty() {
+                0
             } else {
-                title.to_owned()
-            },
-            underline,
-        }
-    }).collect()
+                title.as_ptr() as usize - text.as_ptr() as usize
+            };
+            let refs = if title.contains(['[', '<']) {
+                known.unwrap_or_else(|| {
+                    links
+                        .get_or_init(|| {
+                            let defined = crate::defined_links::Defined::parse(text);
+                            crate::web_links::clickable(text, &mask_code(text), &defined)
+                                .collect::<Vec<_>>()
+                        })
+                        .as_slice()
+                })
+            } else {
+                &[]
+            };
+            Heading {
+                row,
+                end,
+                level,
+                depth,
+                title: markup::plain_title(title, start, comments, refs),
+                source_title: if underline.is_some() {
+                    title.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+                } else {
+                    title.to_owned()
+                },
+                underline,
+            }
+        })
+        .collect()
 }
 
 pub(super) fn atx_title(title: &str) -> &str {
@@ -261,6 +305,51 @@ pub(super) fn block_id(line: &str) -> Option<&str> {
     let id = line.split_whitespace().next_back()?;
     let name = id.strip_prefix('^')?;
     (!name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')).then_some(id)
+}
+
+pub(super) fn block_html_comments(visible: &str, base: usize) -> Vec<std::ops::Range<usize>> {
+    if !visible[base..].contains('^') {
+        return Vec::new();
+    }
+    html_comments(visible, base)
+}
+
+pub(super) fn html_comments(visible: &str, base: usize) -> Vec<std::ops::Range<usize>> {
+    let mut html = vec![];
+    let mut pos = base;
+    while let Some(open) = visible[pos..].find("<!--") {
+        let start = pos + open;
+        pos = visible[start + 4..]
+            .find("-->")
+            .map_or(visible.len(), |n| start + 4 + n + 3);
+        html.push(start..pos);
+    }
+    html
+}
+
+/// Return only the marker's byte range within this line. Never infer a
+/// suffix from whitespace inserted by the code or comment masks.
+pub(super) fn block_suffix(
+    raw: &str,
+    masked: &str,
+    at: usize,
+    html: &[std::ops::Range<usize>],
+) -> Option<std::ops::Range<usize>> {
+    if !raw.contains('^') {
+        return None;
+    }
+    let id = block_id(raw)?;
+    let end = raw.trim_end().len();
+    let range = end - id.len()..end;
+    let byte = at + range.start;
+    if masked.get(range.clone()) != Some(id)
+        || html
+            .get(html.partition_point(|r| r.end <= byte))
+            .is_some_and(|r| r.contains(&byte))
+    {
+        return None;
+    }
+    Some(range)
 }
 
 pub(super) struct BlockTarget<'a> {
@@ -289,6 +378,8 @@ pub struct BlockMarker<'a> {
     pub id: &'a str,
     pub row: usize,
     pub start: Option<usize>,
+    /// Exclusive physical row, absent for duplicates and orphans.
+    pub end: Option<usize>,
     pub duplicate: bool,
 }
 
@@ -296,12 +387,21 @@ pub fn block_markers(text: &str) -> Vec<BlockMarker<'_>> {
     let mut markers = Vec::new();
     let mut counts = std::collections::HashMap::new();
     let targets = scan_blocks(text, None, &mut counts, |id, row| {
-        markers.push(BlockMarker { id, row, start: None, duplicate: false });
+        markers.push(BlockMarker {
+            id,
+            row,
+            start: None,
+            end: None,
+            duplicate: false,
+        });
     });
     let mut targets = targets.into_iter().peekable();
     for marker in &mut markers {
         marker.duplicate = counts[marker.id] > 1;
-        marker.start = targets.next_if(|t| t.marker == marker.row).map(|t| t.rows.start);
+        if let Some(target) = targets.next_if(|t| t.marker == marker.row) {
+            marker.start = Some(target.rows.start);
+            marker.end = Some(target.rows.end);
+        }
     }
     markers
 }
@@ -321,15 +421,7 @@ fn scan_blocks<'a>(
     let mut code = vec![];
     let visible = scan_code(text, Some(&mut code));
     let comments = crate::delimiters::comments(&visible, base);
-    let mut html = vec![];
-    let mut pos = base;
-    while let Some(open) = visible[pos..].find("<!--") {
-        let start = pos + open;
-        pos = visible[start + 4..]
-            .find("-->")
-            .map_or(visible.len(), |n| start + 4 + n + 3);
-        html.push(start..pos);
-    }
+    let html = block_html_comments(&visible, base);
     let mut markers = vec![];
     let mut last_marker = None;
     let mut previous = None;
@@ -343,17 +435,17 @@ fn scan_blocks<'a>(
             continue;
         }
         let prior = previous.replace(row);
-        let Some(id) = block_id(raw) else { continue };
-        let byte = at + raw.trim_end().len() - id.len();
-        if block_id(&visible[at..start]) != Some(id)
-            || [&comments, &html].iter().any(|ranges| {
-                ranges
-                    .get(ranges.partition_point(|r| r.end <= byte))
-                    .is_some_and(|r| r.contains(&byte))
-            })
+        let Some(suffix) = block_suffix(raw, &visible[at..start], at, &html) else {
+            continue;
+        };
+        let byte = at + suffix.start;
+        if comments
+            .get(comments.partition_point(|r| r.end <= byte))
+            .is_some_and(|r| r.contains(&byte))
         {
             continue;
         }
+        let id = &raw[suffix];
         let separate = raw.trim() == id;
         let preceding = last_marker.replace((row, separate));
         if only.is_some_and(|wanted| wanted != id) {
@@ -438,7 +530,10 @@ pub(super) fn fragment_range(text: &str, link: &str) -> Option<std::ops::Range<u
 /// outside the half-open range of the block that it identifies.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FragmentResolution {
-    Found { rows: std::ops::Range<usize>, marker: Option<usize> },
+    Found {
+        rows: std::ops::Range<usize>,
+        marker: Option<usize>,
+    },
     DuplicateBlock(Vec<usize>),
     OrphanBlock(usize),
     Missing,
@@ -451,13 +546,37 @@ impl FragmentResolution {
         let reason = match self {
             Found { rows, .. } => return Ok(rows),
             DuplicateBlock(rows) => {
-                let mut numbers = rows.iter().take(5).map(|row| (row + 1).to_string()).collect::<Vec<_>>().join(", ");
-                if rows.len() > 5 { numbers.push_str(", …"); }
-                format!("{} {numbers}", lang.text("Идентификатор блока повторяется в строках", "Duplicate block ID on lines"))
+                let mut numbers = rows
+                    .iter()
+                    .take(5)
+                    .map(|row| (row + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if rows.len() > 5 {
+                    numbers.push_str(", …");
+                }
+                format!(
+                    "{} {numbers}",
+                    lang.text(
+                        "Идентификатор блока повторяется в строках",
+                        "Duplicate block ID on lines"
+                    )
+                )
             }
-            OrphanBlock(row) => format!("{} {}", lang.text("Нет блока для идентификатора в строке", "No block for ID on line"), row + 1),
-            Invalid => lang.text("Некорректный фрагмент", "Invalid fragment").to_owned(),
-            Missing => lang.text("Фрагмент не найден", "Fragment not found").to_owned(),
+            OrphanBlock(row) => format!(
+                "{} {}",
+                lang.text(
+                    "Нет блока для идентификатора в строке",
+                    "No block for ID on line"
+                ),
+                row + 1
+            ),
+            Invalid => lang
+                .text("Некорректный фрагмент", "Invalid fragment")
+                .to_owned(),
+            Missing => lang
+                .text("Фрагмент не найден", "Fragment not found")
+                .to_owned(),
         };
         Err(reason)
     }
@@ -465,7 +584,9 @@ impl FragmentResolution {
 
 pub fn resolve_fragment(text: &str, link: &str) -> FragmentResolution {
     use FragmentResolution::*;
-    let Some((_, fragment)) = address(link).split_once('#') else { return Invalid };
+    let Some((_, fragment)) = address(link).split_once('#') else {
+        return Invalid;
+    };
     let Ok(needle) = percent_encoding::percent_decode_str(fragment).decode_utf8() else {
         return Invalid;
     };
@@ -474,12 +595,18 @@ pub fn resolve_fragment(text: &str, link: &str) -> FragmentResolution {
             return Invalid;
         }
         let mut positions = Vec::new();
-        let targets = scan_blocks(text, Some(&needle), &mut Default::default(), |_, row| positions.push(row));
+        let targets = scan_blocks(text, Some(&needle), &mut Default::default(), |_, row| {
+            positions.push(row)
+        });
         return match positions.as_slice() {
             [] => Missing,
-            [row] => targets.into_iter().next().map_or(OrphanBlock(*row), |t| Found {
-                rows: t.rows, marker: Some(t.marker),
-            }),
+            [row] => targets
+                .into_iter()
+                .next()
+                .map_or(OrphanBlock(*row), |t| Found {
+                    rows: t.rows,
+                    marker: Some(t.marker),
+                }),
             _ => DuplicateBlock(positions),
         };
     }
@@ -641,6 +768,16 @@ pub struct Outgoing {
 }
 
 impl Outgoing {
+    /// Return the original markup, including any alias and fragment, only for
+    /// the editor snapshot that supplied this occurrence.
+    pub fn spelling<'a>(&self, text: &'a str, index: usize) -> Option<&'a str> {
+        let (_, span) = self.locations.get(index)?;
+        if blake3::hash(text.as_bytes()) != self.revision {
+            return None;
+        }
+        text.get(span.clone())
+    }
+
     /// Build only the visible page of excerpts. Navigation still checks the
     /// full source revision and selects the entire original spelling.
     pub fn location(&self, text: &str, index: usize) -> Option<crate::SearchHit> {
@@ -729,4 +866,18 @@ fn outgoing_uses_visible_captions_and_preserves_destinations() {
     assert_eq!(rows[1].count, 2);
     assert_eq!(rows[2].label, "образец.svg");
     assert_eq!(rows[3].label, "ещё");
+}
+
+#[test]
+fn outgoing_spelling_checks_revision_and_preserves_full_markup() {
+    let wiki = format!("[[А#^id|{}]]", "🦀Маяк".repeat(32));
+    let markdown = "[Пробел](Ёж%2042.md)";
+    let text = format!("До {wiki}\n{markdown}\n{wiki}");
+    let rows = outgoing(&text);
+    assert_eq!(rows[0].count, 2);
+    assert_eq!(rows[0].spelling(&text, 1), Some(wiki.as_str()));
+    assert_eq!(rows[1].spelling(&text, 0), Some(markdown));
+    assert_ne!(rows[0].location(&text, 1).unwrap().matched, wiki);
+    assert!(rows[0].spelling(&text, 2).is_none());
+    assert!(rows[0].spelling(&format!("{text}!"), 1).is_none());
 }

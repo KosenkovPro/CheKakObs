@@ -80,7 +80,7 @@ impl Eval<'_> {
             for arg in rest {
                 let v = self.eval(arg, depth)?;
                 let found = match &first {
-                    Value::String(s) => s.contains(v.as_str().ok_or_else(bad)?),
+                    Value::String(s) => s.contains(computed::string_ref(&v).ok_or_else(bad)?),
                     Value::Array(a) => a.iter().any(|item| member(item, &v)),
                     _ => return Err(bad()),
                 };
@@ -96,6 +96,9 @@ impl Eval<'_> {
             self.file
         };
         if op.ends_with(".hasLink") {
+            if let Some(path) = computed::file_path(&first) {
+                return Ok(file.has_link(path).into());
+            }
             if let Some(path) = computed::path(&first) {
                 return Ok(file
                     .has_link(&format!("{path}{}", computed::fragment(&first)))
@@ -144,6 +147,11 @@ pub(super) fn kind(v: &Value) -> &'static str {
         Value::String(_) => "string",
         Value::Number(_) => "number",
         Value::Bool(_) => "boolean",
+        Value::Object(_) if super::super::html::text(v).is_some() => "html",
+        Value::Object(_) if computed::icon_name(v).is_some() => "icon",
+        Value::Object(_) if computed::image_source(v).is_some() => "image",
+        Value::Object(_) if computed::file_path(v).is_some() => "file",
+        Value::Object(_) if computed::url(v).is_some() => "url",
         Value::Object(_) if computed::path(v).is_some() => "link",
         Value::Object(_) => temporal::kind(v).unwrap_or("object"),
         Value::Null => "null",
@@ -308,8 +316,19 @@ pub(super) fn apply(
         "unique" => {
             let mut seen = BTreeSet::new();
             list.retain(|v| {
+                // Match formula equality while retaining the first display caption.
+                if let Some(path) = computed::path(v) {
+                    return seen.insert(format!(
+                        "link:{}:{path}{}",
+                        path.len(),
+                        computed::fragment(v)
+                    ));
+                }
+                if let Some(address) = computed::url(v) {
+                    return seen.insert(Value::from(address).to_string());
+                }
                 seen.insert(match v.as_f64() {
-                    Some(x) if x == 0. => "0".into(),
+                    Some(0.) => "0".into(),
                     Some(x) => x.to_string(),
                     None => temporal::sort_key(v)
                         .map(|key| format!("{}:{key}", kind(v)))
@@ -333,8 +352,16 @@ pub(super) fn apply(
                         .partial_cmp(&temporal::sort_key(b))
                         .unwrap_or(Ordering::Equal)
                 });
-            } else if list.iter().all(Value::is_string) {
-                list.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            } else if list.iter().all(|v| computed::string_ref(v).is_some()) {
+                list.sort_by(|a, b| computed::string_ref(a).cmp(&computed::string_ref(b)));
+            } else if list.iter().all(|v| computed::path(v).is_some()) {
+                list.sort_by(|a, b| {
+                    computed::path(a)
+                        .cmp(&computed::path(b))
+                        .then_with(|| computed::fragment(a).cmp(computed::fragment(b)))
+                });
+            } else if list.iter().all(|v| computed::file_path(v).is_some()) {
+                list.sort_by(|a, b| computed::file_path(a).cmp(&computed::file_path(b)));
             } else {
                 return Err(bad());
             }

@@ -367,6 +367,29 @@ fn verify_races(s: &mut Desk, w: &mut Window, cx: &mut gpui::Context<Desk>) {
     assert_eq!(s.tabs.len(), 3);
     let a = s.tabs[1].e.clone();
     let b = s.tabs[2].e.clone();
+    // A scheduled completion checkpoints later edits once, without writing the
+    // main file or recursively starting more work while typing continues.
+    let before = s.tabs[1].n.rev.clone();
+    assert!(s.periodic(false, w, cx));
+    a.update(cx, |ed, cx| {
+        ed.replace_text_in_range(Some(0..0), "late ", w, cx)
+    });
+    s.finish_scheduled(cx);
+    assert!(
+        s.pending_save
+            .as_ref()
+            .is_some_and(|job| job.contains(a.entity_id()))
+    );
+    a.update(cx, |ed, cx| ed.replace_text_in_range(Some(0..5), "", w, cx));
+    s.finish_scheduled(cx);
+    assert!(s.pending_save.is_none());
+    assert_eq!(s.v.read("Left.md").unwrap().rev, before);
+    let history = s.v.history("Left.md").unwrap();
+    let draft = history.iter().find(|row| row.draft).unwrap();
+    assert_eq!(
+        s.v.snapshot_text("Left.md", draft).unwrap(),
+        format!("late Left.md{body}")
+    );
     let external = s.v.save("Right.md", &s.tabs[2].n.rev, "снаружи\n").unwrap();
     assert!(s.periodic(true, w, cx));
     assert!(s.pending_save.is_some());

@@ -1,6 +1,7 @@
 use super::*;
 fn request(v: &Vault, to: &str, selection: Option<Range<usize>>) -> ComposeRequest {
     ComposeRequest {
+        heading: None,
         from: "А.md".into(),
         rev: v.read("А.md").unwrap().rev,
         to: to.into(),

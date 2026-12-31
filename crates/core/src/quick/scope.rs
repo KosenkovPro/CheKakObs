@@ -1,7 +1,26 @@
 use crate::{LocalMedia, Vault};
 use std::collections::BTreeSet;
 
-pub const SWITCHER_TYPES: [&str; 7] = ["note", "canvas", "base", "pdf", "image", "audio", "video"];
+pub const SWITCHER_TYPES: [&str; 8] = [
+    "note", "canvas", "base", "pdf", "image", "audio", "video", "file",
+];
+
+fn extension(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').map_or("", |(_, suffix)| suffix)
+}
+
+fn extension_key(value: &str) -> Option<String> {
+    if value == "." {
+        return Some(String::new());
+    }
+    let value = value.strip_prefix('.').unwrap_or(value);
+    (!value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '+' | '\u{307}')))
+    .then(|| value.to_lowercase())
+}
 
 /// Double quotes within a quoted name. Backslashes remain path separators,
 /// including a Windows path ending in a backslash before the closing quote.
@@ -12,10 +31,18 @@ pub fn folder_filter(folder: &str) -> String {
 
 /// Consume a single leading folder filter. Paths retain their case and spaces.
 pub fn folder_prefix(input: &str) -> Option<(String, &str)> {
-    if !input.get(..7)?.eq_ignore_ascii_case("folder:") {
+    path_prefix(input, "folder:")
+}
+
+pub fn file_prefix(input: &str) -> Option<(String, &str)> {
+    path_prefix(input, "file:").filter(|(path, _)| !path.is_empty())
+}
+
+fn path_prefix<'a>(input: &'a str, prefix: &str) -> Option<(String, &'a str)> {
+    if !input.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
         return None;
     }
-    let body = &input[7..];
+    let body = &input[prefix.len()..];
     let (path, rest) = if let Some(mut quoted) = body.strip_prefix('"') {
         let mut path = String::new();
         loop {
@@ -52,7 +79,7 @@ pub fn in_folder(path: &str, folder: &str) -> bool {
 }
 
 pub fn switcher_type(path: &str) -> &'static str {
-    let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let ext = extension(path);
     if ext.eq_ignore_ascii_case("md") {
         return "note";
     }
@@ -62,7 +89,7 @@ pub fn switcher_type(path: &str) -> &'static str {
     if ext.eq_ignore_ascii_case("base") {
         return "base";
     }
-    match Vault::indexed_media_kind(path) {
+    match Vault::media_extension(path) {
         Some(LocalMedia::Picture) => "image",
         Some(LocalMedia::Audio) => "audio",
         Some(LocalMedia::Video) => "video",
@@ -76,6 +103,7 @@ pub struct SwitcherQuery {
     pub text: String,
     pub folder: Option<String>,
     pub types: BTreeSet<&'static str>,
+    pub extensions: BTreeSet<String>,
 }
 
 impl SwitcherQuery {
@@ -92,6 +120,14 @@ impl SwitcherQuery {
             let Some((key, value)) = word.split_once(':') else {
                 break;
             };
+            if key.eq_ignore_ascii_case("ext") {
+                let Some(ext) = extension_key(value) else {
+                    break;
+                };
+                scope.extensions.insert(ext);
+                input = rest.trim_start();
+                continue;
+            }
             if !key.eq_ignore_ascii_case("type") {
                 break;
             }
@@ -109,22 +145,31 @@ impl SwitcherQuery {
     }
 
     pub fn uses_aliases(&self) -> bool {
-        !self.text.trim().is_empty() && (self.types.is_empty() || self.types.contains("note"))
+        !self.text.trim().is_empty()
+            && (self.types.is_empty() || self.types.contains("note"))
+            && (self.extensions.is_empty() || self.extensions.contains("md"))
     }
 
     pub fn filtered(&self) -> bool {
-        self.folder.is_some() || !self.types.is_empty()
+        self.folder.is_some() || !self.types.is_empty() || !self.extensions.is_empty()
     }
 
     pub(super) fn accepts(&self, path: &str) -> bool {
         self.folder.as_ref().is_none_or(|f| in_folder(path, f))
             && (self.types.is_empty() || self.types.contains(switcher_type(path)))
+            && (self.extensions.is_empty()
+                || self.extensions.contains(&extension(path).to_lowercase()))
     }
 
     pub fn render(&self) -> String {
         let mut out = String::new();
         for kind in &self.types {
             out.push_str(&format!("type:{kind} "));
+        }
+        for ext in &self.extensions {
+            out.push_str("ext:");
+            out.push_str(if ext.is_empty() { "." } else { ext });
+            out.push(' ');
         }
         if let Some(folder) = &self.folder {
             out.push_str(&folder_filter(folder));
@@ -136,6 +181,15 @@ impl SwitcherQuery {
     pub fn folder_query(&self, path: &str) -> Option<String> {
         let folder = path.rsplit_once('/').map_or("", |(dir, _)| dir);
         self.with_folder(folder)
+    }
+
+    pub fn extension_query(&self, path: &str) -> Option<String> {
+        let suffix = extension(path);
+        let key = extension_key(if suffix.is_empty() { "." } else { suffix })?;
+        let mut next = self.clone();
+        next.extensions = BTreeSet::from([key]);
+        let query = next.render();
+        (query.chars().count() <= 4096 && !query.chars().any(char::is_control)).then_some(query)
     }
 
     pub fn with_folder(&self, folder: &str) -> Option<String> {

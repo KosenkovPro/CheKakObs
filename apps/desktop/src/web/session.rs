@@ -11,7 +11,73 @@ pub(crate) enum RestorePage {
     Limit,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PagePlan {
+    pub action: RestorePage,
+    pub selected: bool,
+    /// Zero-based index in the saved page list, never a live browser index.
+    pub fallback: Option<usize>,
+}
+
+fn match_pages(
+    states: &[vault::PageState],
+    mut available: Vec<(usize, vault::PageState)>,
+    mut actions: Vec<RestorePage>,
+) -> Vec<PagePlan> {
+    let mut free = 64usize.saturating_sub(available.len());
+    // Reserve all same-group matches before borrowing a tab from another
+    // group. Within the group preserve selected and pinned instances first.
+    for pass in 0..4 {
+        for (state, action) in states.iter().zip(&mut actions) {
+            if *action != RestorePage::Suspend {
+                continue;
+            }
+            let candidate = available.iter().position(|(_, open)| {
+                open.target == state.target
+                    && open.video_time == state.video_time
+                    && (pass >= 3 || open.group == state.group)
+                    && (pass >= 2 || open.selected == state.selected)
+                    && (pass >= 1 || open.pinned == state.pinned)
+            });
+            if let Some(pos) = candidate {
+                *action = RestorePage::Reuse(available.remove(pos).0);
+            }
+        }
+    }
+    for action in &mut actions {
+        if *action == RestorePage::Suspend {
+            if free == 0 {
+                *action = RestorePage::Limit;
+            } else {
+                free -= 1;
+            }
+        }
+    }
+    let mut plan: Vec<_> = actions
+        .into_iter()
+        .map(|action| PagePlan {
+            action,
+            selected: false,
+            fallback: None,
+        })
+        .collect();
+    for (i, state) in states.iter().enumerate().filter(|(_, s)| s.selected) {
+        let next = (i..states.len())
+            .chain((0..i).rev())
+            .find(|&j| states[j].group == state.group && plan[j].action.restorable());
+        if let Some(j) = next {
+            plan[j].selected = true;
+            plan[i].fallback = (j != i).then_some(j);
+        }
+    }
+    plan
+}
+
 impl RestorePage {
+    pub(crate) fn restorable(self) -> bool {
+        matches!(self, Self::Reuse(_) | Self::Suspend)
+    }
+
     pub(crate) fn code(self) -> &'static str {
         match self {
             Self::Reuse(_) => "reuse",
@@ -39,6 +105,10 @@ impl RestorePage {
 }
 
 impl Page {
+    pub(crate) fn transferring(&self) -> bool {
+        self.host.is_some() || self.opening || self.detach_when_ready.is_some()
+    }
+
     pub(crate) fn destination(&self) -> &str {
         self.video.as_deref().unwrap_or(&self.url)
     }
@@ -147,49 +217,53 @@ impl Desk {
         &self,
         states: &[vault::PageState],
         groups: usize,
-    ) -> Vec<RestorePage> {
-        let mut available = self
+    ) -> Vec<PagePlan> {
+        let owners = self.graph_groups();
+        let available = self
             .web
             .items
             .iter()
             .enumerate()
             .filter(|(_, p)| p.remembered())
-            .collect::<Vec<_>>();
-        let mut free = 64usize.saturating_sub(available.len());
-        states
+            .map(|(i, p)| {
+                let owner = self.page_owner(i);
+                let group = owners
+                    .iter()
+                    .position(|g| Arc::ptr_eq(g, owner))
+                    .unwrap_or(0)
+                    + 1;
+                let selected = self.web.active == Some(i) || self.parked_pages().any(|j| i == j);
+                (i, p.session_state(group, selected))
+            })
+            .collect();
+        let actions = states
             .iter()
             .map(|state| {
                 if !state.valid(groups) {
-                    return RestorePage::Invalid;
-                }
-                if state.video_time.is_some() {
-                    if !matches!(
+                    RestorePage::Invalid
+                } else if state.video_time.is_some() {
+                    if matches!(
                         self.v.local_media(&state.target),
                         Some(vault::LocalMedia::Video)
                     ) {
-                        return RestorePage::Missing;
+                        RestorePage::Suspend
+                    } else {
+                        RestorePage::Missing
                     }
                 } else if !self.workspace.web {
-                    return RestorePage::Disabled;
+                    RestorePage::Disabled
+                } else {
+                    RestorePage::Suspend
                 }
-                if let Some(pos) = available.iter().position(|(_, p)| {
-                    p.destination() == state.target
-                        && p.video.as_ref().map(|_| p.time.fragment()) == state.video_time
-                }) {
-                    return RestorePage::Reuse(available.remove(pos).0);
-                }
-                if free == 0 {
-                    return RestorePage::Limit;
-                }
-                free -= 1;
-                RestorePage::Suspend
             })
-            .collect()
+            .collect();
+        match_pages(states, available, actions)
     }
 
     pub(crate) fn restore_pages(
         &mut self,
         states: Vec<vault::PageState>,
+        plan: Vec<PagePlan>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
@@ -197,10 +271,26 @@ impl Desk {
         let expected = states.len();
         let mut reused = std::collections::BTreeSet::new();
         let mut order = Vec::new();
-        let plan = self.saved_page_plan(&states, groups.len());
-        for (state, action) in states.into_iter().zip(plan).take(64) {
-            let i = match action {
-                RestorePage::Reuse(i) => i,
+        for (state, entry) in states.into_iter().zip(plan).take(64) {
+            if state.video_time.is_none() && !self.workspace.web {
+                continue;
+            }
+            let Some(owner) = state.group.checked_sub(1).and_then(|i| groups.get(i)) else {
+                continue;
+            };
+            let i = match entry.action {
+                RestorePage::Reuse(i) => {
+                    let Some(page) = self.web.items.get(i) else {
+                        continue;
+                    };
+                    if !page.remembered()
+                        || page.destination() != state.target
+                        || page.video.as_ref().map(|_| page.time.fragment()) != state.video_time
+                    {
+                        continue;
+                    }
+                    i
+                }
                 RestorePage::Suspend => {
                     let (url, video, time) = if let Some(fragment) = &state.video_time {
                         let Ok(time) = vault::MediaTime::parse(&format!("video{fragment}")) else {
@@ -216,14 +306,13 @@ impl Desk {
                 }
                 _ => continue,
             };
-            let owner = &groups[state.group - 1];
             reused.insert(i);
             order.push(i);
             let p = &mut self.web.items[i];
             p.group = Arc::downgrade(owner);
             p.remembered = Some(state.target);
             p.pinned = state.pinned;
-            if !state.selected {
+            if !entry.selected {
                 continue;
             }
             if Arc::ptr_eq(owner, &self.main_links[0].group) {
@@ -367,7 +456,11 @@ impl Desk {
             .gap_3()
             .p_4()
             .child(self.glyph(Icon::Globe, 28.))
-            .child(lang.text("Вкладка восстановлена", "Tab restored"))
+            .child(if p.video.is_some() {
+                lang.text("Видео ещё не загружено", "Video not loaded yet")
+            } else {
+                lang.text("Страница ещё не загружена", "Page not loaded yet")
+            })
             .child(
                 div()
                     .id(("saved-target", i))
@@ -381,6 +474,8 @@ impl Desk {
                 div()
                     .id(("load-page", i))
                     .role(Role::Button)
+                    .tab_index(0)
+                    .focus_visible(|d| d.underline())
                     .aria_label(label)
                     .cursor_pointer()
                     .rounded_md()
@@ -400,6 +495,137 @@ impl Desk {
             )
     }
 
+    pub(crate) fn page_session_info(&self, i: usize) -> Option<(Value, String)> {
+        let p = self.web.items.get(i)?;
+        let state = p.session_state(1, false);
+        let can_duplicate = state.valid(1)
+            && match &p.video {
+                Some(path) => matches!(self.v.local_media(path), Some(vault::LocalMedia::Video)),
+                None => self.workspace.web,
+            };
+        let info = json!({"target":state.target,"videoTime":state.video_time,
+            "remembered":p.remembered(),"suspended":p.suspended,"canDuplicate":can_duplicate,
+            "canSplit":can_duplicate && self.graph.is_none() && p.host.is_none()
+                && !p.opening && !p.fullscreen.get()});
+        let token = crate::mcp_session::digest_hex(&format!(
+            "{}:{:p}:{info}",
+            p.player_id,
+            Arc::as_ptr(self.page_owner(i))
+        ));
+        Some((info, token))
+    }
+
+    pub(crate) fn split_page_tab(
+        &mut self,
+        i: usize,
+        down: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        tab_search::Views::guard_move(self, cx)?;
+        if !self
+            .page_session_info(i)
+            .is_some_and(|(info, _)| info["canSplit"] == true)
+        {
+            return Err(self.appearance.language.text(
+                "Эту вкладку сейчас нельзя разделить",
+                "This tab cannot be split right now",
+            ));
+        }
+        let owner = self.page_owner(i).clone();
+        let source = &self.web.items[i];
+        // Never replay requests or start a local player while splitting a group.
+        let mut page = self.make_page(
+            source.url.clone(),
+            source.video.clone(),
+            source.time,
+            true,
+            Rc::new(()),
+            w,
+            cx,
+        );
+        let target = self.new_page_group_for(owner, down, w, cx).ok_or(
+            self.appearance
+                .language
+                .text("Не удалось разделить группу", "Could not split group"),
+        )?;
+        let row = if target == PaneTarget::Secondary {
+            &mut self.main_links[1]
+        } else {
+            &mut target.pane_mut(self).ok_or("Group closed")?.branch_links
+        };
+        page.group = Arc::downgrade(&row.group);
+        row.web = Some(Rc::downgrade(&page.life));
+        self.web.items.push(page);
+        cx.notify();
+        Ok(())
+    }
+
+    fn duplicate_page(
+        &mut self,
+        i: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        tab_search::Views::guard_move(self, cx)?;
+        let group = self.page_owner(i).clone();
+        let original = self.web.key(i).ok_or("Page closed")?;
+        let source = &self.web.items[i];
+        // An address is not a browser session. Keep the new instance private
+        // and suspended until the user separately chooses to load or save it.
+        let mut copy = self.make_page(
+            source.url.clone(),
+            source.video.clone(),
+            source.time,
+            true,
+            Rc::new(()),
+            w,
+            cx,
+        );
+        copy.group = Arc::downgrade(&group);
+        let key = Rc::downgrade(&copy.life);
+        let index = self.web.items.len();
+        self.web.items.push(copy);
+        if let Err(message) = self.place_page(index, &group, w, cx) {
+            if let Some(at) = self.web.locate(&key) {
+                let active = self.current_web_key();
+                self.web.items.remove(at);
+                self.web.active = active.and_then(|k| self.web.locate(&k));
+            }
+            return Err(message);
+        }
+        if let (Some(from), Some(anchor)) = (self.web.locate(&key), self.web.locate(&original)) {
+            self.web
+                .move_page(from, anchor + usize::from(from > anchor));
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn page_session_action(
+        &mut self,
+        i: usize,
+        token: &str,
+        operation: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let (info, current) = self.page_session_info(i).ok_or("Page closed")?;
+        if current != token {
+            return Err("Page changed. Review the current destination");
+        }
+        tab_search::Views::guard_tabs(self, cx)?;
+        match operation {
+            "remember" => self.remember_page(i, true, cx),
+            "forget" => self.remember_page(i, false, cx),
+            "load" => self.load_saved_page(i, w, cx),
+            "duplicate" if info["canDuplicate"] == true => self.duplicate_page(i, w, cx),
+            "duplicate" => Err("Page cannot be duplicated"),
+            "splitRight" | "splitDown" => self.split_page_tab(i, operation == "splitDown", w, cx),
+            _ => Err("Unknown page operation"),
+        }
+    }
+
     pub(crate) fn page_session(
         &mut self,
         i: usize,
@@ -407,23 +633,77 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> chekakobs_mcp::Reply {
-        let p = self.web.items.get(i).ok_or("Page closed")?;
-        let state = p.session_state(1, false);
-        let info = json!({"target":state.target,"videoTime":state.video_time,"remembered":p.remembered(),"suspended":p.suspended});
-        let token = crate::mcp_session::digest_hex(&format!("{}:{info}", p.player_id));
+        let (info, token) = self.page_session_info(i).ok_or("Page closed")?;
         let Some(op) = a.get("operation") else {
             return Ok(json!({"page":info,"token":token}));
         };
-        if a["token"] != token || a["target"] != state.target || a["reviewed"] != true {
+        if a["token"] != token || a["target"] != info["target"] || a["reviewed"] != true {
             return Err("Review the current page and supply token, exact target and reviewed=true");
         }
-        tab_search::Views::guard_tabs(self, cx)?;
-        match op.as_str() {
-            Some("remember") => self.remember_page(i, true, cx)?,
-            Some("forget") => self.remember_page(i, false, cx)?,
-            Some("load") => self.load_saved_page(i, w, cx)?,
-            _ => return Err("Unknown page operation"),
-        }
+        self.page_session_action(
+            i,
+            &token,
+            op.as_str().ok_or("Unknown page operation")?,
+            w,
+            cx,
+        )?;
         Ok(json!({"dispatched":true}))
+    }
+}
+
+#[cfg(test)]
+mod page_plan_tests {
+    use super::*;
+
+    fn page(group: usize, selected: bool, pinned: bool) -> vault::PageState {
+        vault::PageState {
+            group,
+            selected,
+            pinned,
+            target: "https://example.invalid/".into(),
+            video_time: None,
+        }
+    }
+
+    #[test]
+    fn reserve_duplicate_instances_before_cross_group_reuse() {
+        let saved = [
+            page(1, false, false),
+            page(2, false, true),
+            page(2, true, false),
+        ];
+        let live = vec![
+            (3, saved[2].clone()),
+            (5, saved[1].clone()),
+            (6, page(3, false, false)),
+        ];
+        let plan = match_pages(&saved, live, vec![RestorePage::Suspend; 3]);
+        assert!(plan[0].action == RestorePage::Reuse(6));
+        assert!(plan[1].action == RestorePage::Reuse(5));
+        assert!(plan[2].action == RestorePage::Reuse(3));
+        assert!(plan[2].selected);
+    }
+
+    #[test]
+    fn unavailable_selection_falls_back_within_its_group_at_capacity() {
+        let mut saved = [
+            page(1, false, false),
+            page(1, true, false),
+            page(2, true, false),
+            page(1, false, false),
+            page(3, true, false),
+        ];
+        saved[1].target = "gone.mp4".into();
+        saved[1].video_time = Some("#t=1".into());
+        saved[2].target = "https://second.invalid/".into();
+        saved[4].target = "https://third.invalid/".into();
+        let live = (0..64).map(|i| (i, page(1, false, false))).collect();
+        let mut actions = vec![RestorePage::Suspend; 5];
+        actions[1] = RestorePage::Missing;
+        let plan = match_pages(&saved, live, actions);
+        assert_eq!(plan[1].fallback, Some(3));
+        assert!(plan[3].selected && !plan[0].selected);
+        assert!(plan[2].action == RestorePage::Limit && plan[2].fallback.is_none());
+        assert!(plan[4].action == RestorePage::Limit && !plan[4].selected);
     }
 }

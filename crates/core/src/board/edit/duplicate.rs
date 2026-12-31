@@ -1,6 +1,13 @@
 use super::*;
 use std::collections::{BTreeSet, HashMap};
 
+struct Clip<'a> {
+    cursor: Cursor<'a>,
+    values: Value,
+    center: (i64, i64),
+    references: clip_refs::References,
+}
+
 impl Board {
     pub fn selection_draft(
         &self,
@@ -12,20 +19,8 @@ impl Board {
         if !selected.contains(&d.index) || selected.len() < 2 {
             return Some(d);
         }
-        let mut included = selected.clone();
-        for &idx in selected {
-            let group = self.nodes.get(idx)?;
-            if matches!(group.kind, Kind::Group { .. }) {
-                let bounds = Geometry::from(group);
-                included.extend(
-                    self.nodes
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, n)| bounds.contains((*n).into()))
-                        .map(|(i, _)| i),
-                );
-            }
-        }
+        let mut included = self.group_contents(selected)?;
+        included.extend(selected.iter().copied());
         d.members = included
             .into_iter()
             .filter(|i| *i != d.index)
@@ -93,22 +88,24 @@ impl Vault {
         x: i32,
         y: i32,
     ) -> Result<CardPlan> {
-        let (source, values, (cx, cy)) = self.checked_clip(path, clip, false)?;
-        self.plan_copies(
+        let Clip {
+            cursor,
+            values,
+            center: (cx, cy),
+            references,
+        } = self.checked_clip(path, clip, false)?;
+        let mut plan = self.plan_copies(
             path,
             rev,
             (i64::from(x) - cx, i64::from(y) - cy),
             None,
-            Some((source, values)),
-        )
+            Some((cursor, values)),
+        )?;
+        plan.clip_refs = references.seal();
+        Ok(plan)
     }
 
-    fn checked_clip<'a>(
-        &self,
-        path: &str,
-        clip: &'a str,
-        cutting: bool,
-    ) -> Result<(Cursor<'a>, Value, (i64, i64))> {
+    fn checked_clip<'a>(&self, path: &str, clip: &'a str, cutting: bool) -> Result<Clip<'a>> {
         if clip.len() > LIMIT {
             return Err("Холст больше 8 МиБ".into());
         }
@@ -125,6 +122,7 @@ impl Vault {
         if source.extra.iter().any(|f| f.owner.is_none()) {
             return Err("Неизвестные поля в корне вставляемого холста".into());
         }
+        let mut references = clip_refs::References::default();
         let mut left = i64::MAX;
         let mut top = i64::MAX;
         let mut right = i64::MIN;
@@ -147,7 +145,7 @@ impl Vault {
                     {
                         return Err("Проверьте путь к файлу карточки".into());
                     }
-                    self.canonical_file(file)?;
+                    references.remember(self, file)?;
                 }
                 Kind::Group {
                     background: Some(file),
@@ -156,7 +154,7 @@ impl Vault {
                     if node.image_path().is_none() || !self.assets.contains(file) {
                         return Err("Проверьте фоновое изображение".into());
                     }
-                    self.canonical_file(file)?;
+                    references.remember(self, file)?;
                 }
                 Kind::Link { url } => {
                     crate::web::address(url)?;
@@ -173,12 +171,19 @@ impl Vault {
         {
             return Err("Карточки не помещаются на холсте при вставке".into());
         }
-        Ok((source, values, center))
+        Ok(Clip {
+            cursor: source,
+            values,
+            center,
+            references,
+        })
     }
 
     pub fn plan_cut(&self, d: &CardDraft) -> Result<CardPlan> {
         let clip = self.canvas_clip(d)?;
-        let (_, values, _) = self.checked_clip(&d.path, &clip, true)?;
+        let Clip {
+            values, references, ..
+        } = self.checked_clip(&d.path, &clip, true)?;
         let ids = values["nodes"]
             .as_array()
             .ok_or("Нет карточек")?
@@ -191,7 +196,9 @@ impl Vault {
         {
             return Err("Изменился состав выделения".into());
         }
-        self.plan_cut_objects(d, ids, clip)
+        let mut plan = self.plan_cut_objects(d, ids, clip)?;
+        plan.clip_refs = references.seal();
+        Ok(plan)
     }
 
     pub fn plan_duplicate(&self, d: &CardDraft, next: Geometry) -> Result<CardPlan> {
@@ -241,6 +248,7 @@ impl Vault {
                 .find(|id| used.insert(id.clone()))
                 .ok_or("Нет свободного ID")
         };
+        let first = expected["nodes"].as_array().map_or(0, Vec::len);
         let mut mapped = HashMap::<String, String>::new();
         let mut edits = Vec::new();
         let mut report = String::new();
@@ -360,7 +368,9 @@ impl Vault {
             edits.push((end..end, format!("{sep}{}", missing.join(","))));
         }
         cursor.copies = copies;
+        let impact = arrange::insertion_impact(&expected, first, mapped.len())?;
         let mut plan = cursor.finish(path, rev, edits, expected, report)?;
+        plan.arrangement = Some(Box::new(impact));
         plan.duplicates = mapped;
         plan.targets = targets;
         Ok(plan)

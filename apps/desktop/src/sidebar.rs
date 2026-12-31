@@ -1,11 +1,12 @@
 use super::*;
+mod dates;
 mod enter;
 mod layout;
-mod dates;
 pub(crate) use dates::HistoryDates;
 pub(crate) use enter::{Enter, Origin};
-mod outgoing;
 pub(crate) mod link_cursor;
+pub(crate) mod link_menu;
+mod outgoing;
 pub(crate) use outgoing::Guard;
 #[derive(Default)]
 pub(super) struct State {
@@ -35,7 +36,7 @@ pub(super) struct State {
     date_scroll: UniformListScrollHandle,
     pub(crate) history_dates: HistoryDates,
     pub(crate) history_base: Option<usize>,
-    pub(super) history_owner: Option<(EntityId, String)>,
+    pub(super) history_owner: Option<(EntityId, String, String)>,
     pub(super) interrupted: Option<String>,
     pub(super) cleanup: Option<Arc<vault::HistoryPlan>>,
 }
@@ -64,6 +65,10 @@ impl Desk {
 
     pub(super) fn supports_view_command(&self, c: &Cmd) -> bool {
         !self.special_view()
+            || (self.can_move_tree() && matches!(c, Cmd::RenameEntry(_) | Cmd::MoveTreeFiles | Cmd::UndoMove))
+            || (self.pdf.active.is_some() && matches!(c,Cmd::Pdf(_) | Cmd::FindInNote(false)))
+            || (matches!(c, Cmd::CopyUri | Cmd::CopyObsidianUri | Cmd::CopyVaultPath | Cmd::CopyNoteLink)
+                && self.reference_path().is_some())
             || (self.graph.is_some() && matches!(c, Cmd::Pin))
             || ((self.board.is_some() || self.active_web_reader().is_some()) && matches!(c, Cmd::FindInNote(false)))
             || (self.selected_link(false).is_some() && editor_menu::linked_action(c))
@@ -92,7 +97,7 @@ impl Desk {
                         | Cmd::OpenExternal
                         | Cmd::GoToLine | Cmd::GoToHeading | Cmd::GoToBlock
                         | Cmd::FoldAll(_)
-                        | Cmd::ToggleFold | Cmd::FoldCursor(_)
+                        | Cmd::ToggleFold | Cmd::FoldCursor(_) | Cmd::FoldBranch(_)
                         | Cmd::FoldLevel(_)
                         | Cmd::FindInNote(false)
                         | Cmd::CopyVaultPath
@@ -103,12 +108,18 @@ impl Desk {
                         | Cmd::PinPanel(_)
                         | Cmd::AddPanelProperty(_)
                 ))
-            || matches!(c, Cmd::ImportClip | Cmd::SyncScroll | Cmd::FontLarger | Cmd::FontSmaller | Cmd::FontReset)
+            || matches!(c, Cmd::ToggleRibbon | Cmd::FocusRibbon | Cmd::ImportClip | Cmd::SyncScroll | Cmd::FontLarger | Cmd::FontSmaller | Cmd::FontReset | Cmd::InterfaceZoom(_) | Cmd::ToggleSpellcheck | Cmd::ToggleDefaultView | Cmd::SwitchTheme | Cmd::ThemeMode(_))
             || (self.empty_index().is_some() && matches!(c, Cmd::Extension(..)))
+            // A declarative panel can describe any main tab. Other package
+            // actions must still pass their own document-specific checks.
+            || (self.file_host.is_none() && self.graph_host.is_none()
+                && (matches!(c, Cmd::PackageView(..))
+                    || matches!(c, Cmd::Extension(_, command)
+                        if matches!(&command.action, vault::extensions::Action::View { .. }))))
             || (self.rename.is_some()
                 && matches!(
                     c,
-                    Cmd::BrowseDestination | Cmd::EditMove | Cmd::PlanMove | Cmd::ApplyMove(_)
+                    Cmd::BrowseDestination | Cmd::EditMove | Cmd::RefreshMove | Cmd::PlanMove | Cmd::ApplyMove(_) | Cmd::Page(_)
                 ))
             || matches!(
                 c,
@@ -122,13 +133,14 @@ impl Desk {
             || (self.split.is_some()
                 && matches!(
                     c,
-                    Cmd::RotateGroups | Cmd::BalanceGroups | Cmd::NextGroup | Cmd::PreviousGroup | Cmd::FocusGroup(_)
+                    Cmd::RotateGroups | Cmd::BalanceGroups | Cmd::ToggleGroupZoom | Cmd::NextGroup | Cmd::PreviousGroup | Cmd::FocusGroup(_)
                 ))
             || (matches!(c, Cmd::Menu | Cmd::Pin)
                 && (self.web.active.is_some() || self.active_file_path().is_some()))
+            || (matches!(c, Cmd::CloseOthers) && (self.web.active.is_some() || self.empty_index().is_some()))
             || (matches!(c, Cmd::Spread(_) | Cmd::Pin | Cmd::CloseOthers) && self.active_file_path().is_some())
             || matches!(c, Cmd::Split(_) | Cmd::Popout)
-            || matches!(c, Cmd::Stack)
+            || matches!(c, Cmd::Stack | Cmd::CenterStack | Cmd::PanStack(_))
             || (self.split.is_some()
                 && matches!(
                     c,
@@ -150,7 +162,7 @@ impl Desk {
                     c,
                     Cmd::PinLinks
                         | Cmd::Link(..)
-                        | Cmd::LinkBeside(..)
+                        | Cmd::SplitLink(..) | Cmd::LinkBeside(..)
                         | Cmd::WindowLink(..)
                         | Cmd::LinkPage(_)
                         | Cmd::Suggest(_)
@@ -343,24 +355,38 @@ impl Desk {
             .as_ref()
             .is_some_and(|p| !p.current(self))
         {
-            self.sidebar.suggestions = None;
+            self.sidebar.saved.suggestion_position =
+                self.sidebar.suggestions.take().map(|p| p.snapshot());
         }
         self.sync_outgoing(w, cx);
+        self.restore_main_suggestions(cx);
     }
     pub(crate) fn history_visible(&self) -> bool {
         self.history.is_some() && self.sidebar_visible() && self.inspector_shows(RightTab::History)
     }
 
     pub(crate) fn history_blocks_dialogs(&self) -> bool {
-        self.sidebar.cleanup.is_some() || (self.history.is_some() && !self.sidebar.secondary_history
-            && self.companion_kind().is_none())
+        self.sidebar.cleanup.is_some()
+            || (self.history.is_some()
+                && !self.sidebar.secondary_history
+                && self.companion_kind().is_none())
     }
 
     pub(crate) fn history_matches(&self, path: &str) -> bool {
-        self.history_visible() && self.sidebar.history_owner.as_ref().is_some_and(|(id, saved)| {
-            saved == path && self.visible_note().is_some_and(|t|
-                !t.opening && t.e.entity_id() == *id && t.n.path == path)
-        })
+        self.history_visible()
+            && self
+                .sidebar
+                .history_owner
+                .as_ref()
+                .is_some_and(|(id, saved, rev)| {
+                    saved == path
+                        && self.visible_note().is_some_and(|t| {
+                            !t.opening
+                                && t.e.entity_id() == *id
+                                && t.n.path == path
+                                && t.n.rev == *rev
+                        })
+                })
     }
 
     pub(crate) fn close_primary_history(&mut self) {
@@ -394,7 +420,9 @@ impl Desk {
             return;
         }
         let changed = match (self.visible_note(), self.sidebar.history_owner.as_ref()) {
-            (Some(t), Some((id, path))) => t.e.entity_id() != *id || t.n.path != *path,
+            (Some(t), Some((id, path, rev))) => {
+                t.e.entity_id() != *id || t.n.path != *path || t.n.rev != *rev
+            }
             (None, None) => false,
             _ => true,
         };
@@ -404,21 +432,39 @@ impl Desk {
     }
 
     pub(crate) fn history_entries(&self) -> Option<&[vault::Snapshot]> {
-        self.sidebar.cleanup.as_ref().map(|plan| plan.entries()).or_else(||self.history.as_deref())
+        self.sidebar
+            .cleanup
+            .as_ref()
+            .map(|plan| plan.entries())
+            .or(self.history.as_deref())
     }
 
-    pub(crate) fn compare_history(&mut self, left: usize, right: usize, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.history_visible() || left == right || self.sidebar.history_request.is_some()
-            || self.review.is_some() || self.move_progress.is_some() || self.jump_busy(cx)
+    pub(crate) fn compare_history(
+        &mut self,
+        left: usize,
+        right: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.history_visible()
+            || left == right
+            || self.sidebar.history_request.is_some()
+            || self.review.is_some()
+            || self.move_progress.is_some()
+            || self.jump_busy(cx)
         {
             return false;
         }
-        let Some(items) = self.history_entries() else { return false };
-        let (Some(a), Some(b)) = (items.get(left), items.get(right)) else { return false };
-        let Some((id, path)) = &self.sidebar.history_owner else { return false };
-        if !self.visible_note().is_some_and(|t| t.e.entity_id() == *id && t.n.path == *path)
-            || a.path != *path || b.path != *path || a.same_entry(b)
-        {
+        let Some(items) = self.history_entries() else {
+            return false;
+        };
+        let (Some(a), Some(b)) = (items.get(left), items.get(right)) else {
+            return false;
+        };
+        let Some((_, path, _)) = &self.sidebar.history_owner else {
+            return false;
+        };
+        if !self.history_matches(path) || a.path != *path || b.path != *path || a.same_entry(b) {
             return false;
         }
         self.inspect_snapshot(a.clone(), Some(b.clone()), false, w, cx);
@@ -426,29 +472,67 @@ impl Desk {
         self.review.is_some()
     }
 
-    fn comparison_button(&self, index: usize, header: bool, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn comparison_button(
+        &self,
+        index: usize,
+        header: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let lang = self.appearance.language;
         let stamp = Arc::downgrade(&self.sidebar.history_stamp);
         let base = self.sidebar.history_base;
         let selected = base == Some(index);
         let (label, tip) = match (base, selected) {
-            (None, _) => (lang.text("А", "A"), lang.text("Выбрать первую версию для сравнения", "Select the first version to compare")),
-            (_, true) => (lang.text("А ×", "A ×"), lang.text("Снять выбор первой версии", "Clear first version")),
-            _ => (lang.text("Б", "B"), lang.text("Сравнить с выбранной версией А", "Compare with version A")),
+            (None, _) => (
+                lang.text("А", "A"),
+                lang.text(
+                    "Выбрать первую версию для сравнения",
+                    "Select the first version to compare",
+                ),
+            ),
+            (_, true) => (
+                lang.text("А ×", "A ×"),
+                lang.text("Снять выбор первой версии", "Clear first version"),
+            ),
+            _ => (
+                lang.text("Б", "B"),
+                lang.text("Сравнить с выбранной версией А", "Compare with version A"),
+            ),
         };
         let hover = self.selected();
-        div().id((if header { "history-clear" } else { "history-pair" },index)).flex_none().w(px(42.)).h(px(30.))
-            .flex().items_center().justify_center().rounded_md().cursor_pointer()
-            .when(selected, |d| d.bg(self.panel_active()).text_color(self.accent()))
-            .hover(move |d| d.bg(hover)).child(label)
-            .tooltip(move |w,cx| gpui_component::tooltip::Tooltip::new(tip).build(w,cx))
-            .on_click(cx.listener(move |s,_,w,cx| {
+        div()
+            .id((
+                if header {
+                    "history-clear"
+                } else {
+                    "history-pair"
+                },
+                index,
+            ))
+            .flex_none()
+            .w(px(42.))
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .when(selected, |d| {
+                d.bg(self.panel_active()).text_color(self.accent())
+            })
+            .hover(move |d| d.bg(hover))
+            .child(label)
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
+            .on_click(cx.listener(move |s, _, w, cx| {
                 cx.stop_propagation();
                 if !stamp.ptr_eq(&Arc::downgrade(&s.sidebar.history_stamp))
                     || s.sidebar.history_base != base
-                    || !s.history_entries().is_some_and(|items| index < items.len()) { return; }
+                    || !s.history_entries().is_some_and(|items| index < items.len())
+                {
+                    return;
+                }
                 if let Some(first) = base.filter(|&first| first != index) {
-                    s.compare_history(first,index,w,cx);
+                    s.compare_history(first, index, w, cx);
                 } else {
                     s.sidebar.history_base = (!selected).then_some(index);
                     cx.notify();
@@ -482,8 +566,9 @@ impl Desk {
         };
         let path = t.n.path.clone();
         let editor = t.e.entity_id();
+        let revision = t.n.rev.clone();
         if full {
-            self.sidebar.history_owner = Some((editor, path.clone()));
+            self.sidebar.history_owner = Some((editor, path.clone(), revision.clone()));
         }
         let query = if full {
             vault::HistoryQuery::All
@@ -498,9 +583,9 @@ impl Desk {
         let cancel = request.clone();
         let v = self.v.clone();
         let target = path.clone();
-        let job = cx
-            .background_executor()
-            .spawn(async move { HistoryDates::load(&v, &target, query, || cancel.strong_count() == 0) });
+        let job = cx.background_executor().spawn(async move {
+            HistoryDates::load(&v, &target, query, || cancel.strong_count() == 0)
+        });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |s, cx| {
@@ -510,10 +595,15 @@ impl Desk {
                 s.sidebar.history_request = None;
                 if full != s.history.is_some()
                     || s.sidebar_without_note()
-                    || !s
-                        .panel_note(RightTab::History)
-                        .is_some_and(|t| t.e.entity_id() == editor && t.n.path == path)
+                    || !s.panel_note(RightTab::History).is_some_and(|t| {
+                        t.e.entity_id() == editor
+                            && t.n.path == path
+                            && (!full || t.n.rev == revision)
+                    })
                 {
+                    if full {
+                        cx.notify();
+                    }
                     return;
                 }
                 match result {
@@ -548,16 +638,57 @@ impl Desk {
         use RightTab::*;
         let side = panel_order::Side::Right;
         let mut tabs = [
-            ("properties", (Properties, Icon::Settings, lang.text("Свойства", "Properties"))),
-            ("outline", (Outline, Icon::Outline, lang.text("Структура", "Outline"))),
-            ("backlinks", (Backlinks, Icon::Incoming, lang.text("Обратные ссылки", "Backlinks"))),
-            ("outgoing", (Outgoing, Icon::Outgoing, lang.text("Исходящие ссылки", "Outgoing links"))),
-            ("mentions", (Mentions, Icon::Mention, lang.text("Без ссылки", "Unlinked mentions"))),
+            (
+                "properties",
+                (
+                    Properties,
+                    Icon::Settings,
+                    lang.text("Свойства", "Properties"),
+                ),
+            ),
+            (
+                "outline",
+                (Outline, Icon::Outline, lang.text("Структура", "Outline")),
+            ),
+            (
+                "backlinks",
+                (
+                    Backlinks,
+                    Icon::Incoming,
+                    lang.text("Обратные ссылки", "Backlinks"),
+                ),
+            ),
+            (
+                "outgoing",
+                (
+                    Outgoing,
+                    Icon::Outgoing,
+                    lang.text("Исходящие ссылки", "Outgoing links"),
+                ),
+            ),
+            (
+                "mentions",
+                (
+                    Mentions,
+                    Icon::Mention,
+                    lang.text("Без ссылки", "Unlinked mentions"),
+                ),
+            ),
             ("tags", (Tags, Icon::Tag, lang.text("Теги", "Tags"))),
-            ("footnotes", (Footnotes, Icon::Footnote, lang.text("Сноски", "Footnotes"))),
-            ("history", (History, Icon::Clock, lang.text("История версий", "Version history"))),
+            (
+                "footnotes",
+                (Footnotes, Icon::Footnote, lang.text("Сноски", "Footnotes")),
+            ),
+            (
+                "history",
+                (
+                    History,
+                    Icon::Clock,
+                    lang.text("История версий", "Version history"),
+                ),
+            ),
         ];
-        side.sort(&self.workspace, &mut tabs);
+        side.sort(self, &mut tabs);
         tabs
     }
 
@@ -577,18 +708,25 @@ impl Desk {
     }
 
     pub(super) fn split_inspector(&self) -> bool {
-        self.left && self.sidebar_visible() && self.drafts.is_none() && self.trash.is_none()
-            && !self.workspace.navigation_inspectors.is_empty()
+        self.left
+            && self.sidebar_visible()
+            && self.drafts.is_none()
+            && self.trash.is_none()
+            && !self.navigation_inspectors().is_empty()
     }
 
     pub(super) fn inspector_docked(&self) -> bool {
-        self.split_inspector() && self.right_tabs().iter().any(|(key, (tab, _, _))|
-            *tab == self.right_tab() && self.workspace.navigation_inspectors.contains(*key))
+        self.split_inspector()
+            && self.right_tabs().iter().any(|(key, (tab, _, _))| {
+                *tab == self.right_tab() && self.navigation_inspectors().contains(*key)
+            })
     }
 
     pub(super) fn inspector_strip(&self) -> bool {
-        self.inspector_docked() && self.right_tabs().iter().any(|(key, (tab, _, _))|
-            !self.workspace.navigation_inspectors.contains(*key) && self.enabled(&command(*tab)))
+        self.inspector_docked()
+            && self.right_tabs().iter().any(|(key, (tab, _, _))| {
+                !self.navigation_inspectors().contains(*key) && self.enabled(&command(*tab))
+            })
     }
 
     pub(super) fn can_show_companion(&self, kind: RightTab) -> bool {
@@ -603,36 +741,57 @@ impl Desk {
             RightTab::History if self.workspace.recovery_enabled => "history",
             _ => return false,
         };
-        self.split_inspector() && !self.inspector_docked()
-            && self.workspace.navigation_inspectors.contains(key)
+        self.split_inspector()
+            && !self.inspector_docked()
+            && self.navigation_inspectors().contains(key)
     }
 
     pub(super) fn companion_kind(&self) -> Option<RightTab> {
-        if !self.split_inspector() { return None; }
+        if !self.split_inspector() {
+            return None;
+        }
         // History opens on explicit selection only. Closing it must not trigger
         // a new full history query on the next render.
-        self.sidebar.saved.companion.filter(|&k| self.can_show_companion(k))
+        self.sidebar
+            .saved
+            .companion
+            .filter(|&k| self.can_show_companion(k))
             .or_else(|| {
                 use RightTab::*;
-                [Tags, Outline, Footnotes, Outgoing, Properties, Backlinks, Mentions]
-                    .into_iter().find(|&k| self.can_show_companion(k))
+                [
+                    Tags, Outline, Footnotes, Outgoing, Properties, Backlinks, Mentions,
+                ]
+                .into_iter()
+                .find(|&k| self.can_show_companion(k))
             })
     }
 
     pub(crate) fn inspector_composing(&self, cx: &App) -> bool {
         let footnotes = self.footnote_list.borrow();
-        self.tag_filter_composing(None, cx) || [
-            self.outline_input(),
-            footnotes.input.as_ref(),
-            self.sidebar.properties.input.as_ref(),
-            self.sidebar.catalog.input.as_ref(),
-            self.sidebar.links.input.as_ref(),
-            self.backlinks.as_ref().map(|p| &p.filter),
-            self.sidebar.companion_links.as_ref().map(|(_, p)| &p.filter),
-        ].into_iter().flatten().any(|q| q.read(cx).is_composing())
+        self.tag_filter_composing(None, cx)
+            || [
+                self.outline_input(),
+                footnotes.input.as_ref(),
+                self.sidebar.properties.input.as_ref(),
+                self.sidebar.catalog.input.as_ref(),
+                self.sidebar.links.input.as_ref(),
+                self.backlinks.as_ref().map(|p| &p.filter),
+                self.sidebar
+                    .companion_links
+                    .as_ref()
+                    .map(|(_, p)| &p.filter),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|q| q.read(cx).is_composing())
     }
 
-    pub(super) fn select_companion(&mut self, kind: RightTab, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_companion(
+        &mut self,
+        kind: RightTab,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use RightTab::*;
         self.sidebar.saved.companion = Some(kind);
         self.sync_history_owner(cx);
@@ -649,7 +808,10 @@ impl Desk {
             }
             Backlinks | Mentions => {
                 self.sync_companion_links(w, cx);
-                self.sidebar.companion_links.as_ref().and_then(|(_, p)| p.show_filter.then(|| p.filter.clone()))
+                self.sidebar
+                    .companion_links
+                    .as_ref()
+                    .and_then(|(_, p)| p.show_filter.then(|| p.filter.clone()))
             }
             Footnotes => {
                 self.sync_footnotes(w, cx);
@@ -681,14 +843,24 @@ impl Desk {
 
     pub(super) fn inspector_header(&self, docked: bool, cx: &Context<Self>) -> Div {
         self.right_header(
-            if docked { self.companion_kind().unwrap_or_else(|| self.right_tab()) } else { self.right_tab() },
+            if docked {
+                self.companion_kind().unwrap_or_else(|| self.right_tab())
+            } else {
+                self.right_tab()
+            },
             None,
             !docked && self.inspector_docked(),
-            |key, tab| self.enabled(&command(tab)) && (!self.split_inspector()
-                || self.workspace.navigation_inspectors.contains(key) == docked),
+            docked,
+            |key, tab| {
+                self.enabled(&command(tab))
+                    && (!self.split_inspector()
+                        || self.navigation_inspectors().contains(key) == docked)
+            },
             |s, tab, w, cx| {
-                if s.right_tab() != tab && !(tab == RightTab::History && s.history_visible())
-                    && s.enabled(&command(tab)) {
+                if s.right_tab() != tab
+                    && !(tab == RightTab::History && s.history_visible())
+                    && s.enabled(&command(tab))
+                {
                     s.action(command(tab), w, cx)
                 }
             },
@@ -696,17 +868,29 @@ impl Desk {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn right_header(
         &self,
         kind: RightTab,
         host: Option<WindowId>,
         vertical: bool,
+        docked: bool,
         enabled: impl Fn(&str, RightTab) -> bool,
         select: impl Fn(&mut Desk, RightTab, &mut Window, &mut Context<Desk>) + Copy + 'static,
         cx: &Context<Self>,
     ) -> Div {
-        let mut header = div().flex().flex_none().items_center()
-            .when(vertical, |bar| bar.flex_col().w(px(40.)).h_full().bg(self.panel()))
+        let labels = self.sidebar_labels() && !vertical;
+        let mut active = None;
+        let mut header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .when(vertical, |bar| {
+                bar.flex_col().w(px(40.)).h_full().bg(self.panel())
+            })
             .when(!vertical, |bar| bar.w_full().h(px(40.)));
         let side = panel_order::Side::Right;
         let tabs = self.right_tabs();
@@ -719,14 +903,19 @@ impl Desk {
             if !visible.contains(&key) {
                 continue;
             }
+            if kind == tab {
+                active = visible.iter().position(|k| *k == key);
+            }
             let hover = self.chrome_hover();
             let item = div()
                 .id(("sidebar-tab", tab as usize))
                 .role(Role::Button)
                 .aria_label(label)
-                .when(vertical, |item| item.w(px(32.)).min_h_0().max_h(px(40.)))
+                .when(vertical, |item| {
+                    item.w(px(32.)).min_h(px(32.)).max_h(px(40.))
+                })
                 .flex_1()
-                .min_w_0()
+                .min_w(px(32.))
                 .h(px(32.))
                 .flex()
                 .items_center()
@@ -736,21 +925,40 @@ impl Desk {
                 .when(kind == tab, |e| e.bg(self.panel_active()))
                 .when(kind != tab, |e| e.hover(move |e| e.bg(hover)))
                 .child(self.glyph(icon, 16.))
+                .when(labels, |item| {
+                    item.flex_none()
+                        .px_2()
+                        .gap_1()
+                        .max_w(px(152.))
+                        .child(panel_order::caption(label))
+                })
                 .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label).build(w, cx))
                 .on_click(cx.listener(move |s, _, w, cx| {
                     select(s, tab, w, cx);
                 }));
-            header = header.child(self.panel_tab(item, side, key, label, &visible, host, cx));
+            header =
+                header.child(self.panel_tab(item, side, key, label, &visible, host, vertical, cx));
         }
-        header
+        let name = if docked { "docked" } else { "inspector" };
+        self.panel_headers
+            .render(self, header, host, name, &visible, active, vertical)
     }
 
-    pub(super) fn sidebar_view(&self, width: Pixels, secondary: Option<RightTab>, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn sidebar_view(
+        &self,
+        width: Pixels,
+        secondary: Option<RightTab>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let lang = self.appearance.language;
         use RightTab::*;
         let kind = secondary.unwrap_or_else(|| self.right_tab());
         let frame = div()
-            .id(if secondary.is_some() { "sidebar-secondary" } else { "sidebar" })
+            .id(if secondary.is_some() {
+                "sidebar-secondary"
+            } else {
+                "sidebar"
+            })
             .w(width)
             .h_full()
             .flex_none()
@@ -769,7 +977,9 @@ impl Desk {
             .p_2();
         let mut frame = frame.child(header);
         if kind == Properties && !self.workspace.properties {
-            return frame.child(right.child(lang.text("Выберите доступную панель", "Select an available pane")));
+            return frame.child(
+                right.child(lang.text("Выберите доступную панель", "Select an available pane")),
+            );
         }
         if kind == Properties {
             let all = self.sidebar.catalog.active;
@@ -782,13 +992,23 @@ impl Desk {
                         div()
                             .rounded_md()
                             .when(!all, |d| d.bg(self.selected()))
-                            .child(self.btn(19731, lang.text("Заметка", "Note").into(), Cmd::Properties, cx)),
+                            .child(self.btn(
+                                19731,
+                                lang.text("Заметка", "Note").into(),
+                                Cmd::Properties,
+                                cx,
+                            )),
                     )
                     .child(
                         div()
                             .rounded_md()
                             .when(all, |d| d.bg(self.selected()))
-                            .child(self.btn(19732, lang.text("Все свойства", "All properties").into(), Cmd::AllProperties, cx)),
+                            .child(self.btn(
+                                19732,
+                                lang.text("Все свойства", "All properties").into(),
+                                Cmd::AllProperties,
+                                cx,
+                            )),
                     ),
             );
             if all {
@@ -848,12 +1068,14 @@ impl Desk {
         }
         if kind == Tags {
             if let Some(tags) = &self.tags {
-                right = right.child(self.tag_view(tags, None, &self.term, cx));
+                return frame.child(self.tag_view(tags, None, &self.term, cx).p_2());
             }
         } else if let Some(t) = document {
             if kind == Outline {
                 let Some(input) = self.outline_input() else {
-                    return frame.child(right.child(lang.text("Обновление структуры…", "Updating outline…")));
+                    return frame.child(
+                        right.child(lang.text("Обновление структуры…", "Updating outline…")),
+                    );
                 };
                 let motion = t.outline.motion.clone();
                 let outline_rows = self.outline_view(t, cx);
@@ -877,14 +1099,23 @@ impl Desk {
             } else if matches!(kind, Backlinks | Mentions) {
                 if secondary.is_some() {
                     if let Some((_, p)) = &self.sidebar.companion_links {
-                        right = right.track_scroll(&p.scroll).child(self.mentions_view(Some(p.filter.entity_id()), p, cx));
+                        right = right.track_scroll(&p.scroll).child(self.mentions_view(
+                            Some(p.filter.entity_id()),
+                            p,
+                            cx,
+                        ));
                     }
                 } else if let Some(p) = &self.backlinks {
-                    right = right.track_scroll(&p.scroll).child(self.mentions_view(None, p, cx));
+                    right = right
+                        .track_scroll(&p.scroll)
+                        .child(self.mentions_view(None, p, cx));
                 }
-            } else if kind == History && let Some(items) = &self.history {
+            } else if kind == History
+                && let Some(items) = &self.history
+            {
                 if self.sidebar.history_request.is_some() {
-                    return frame.child(right.child(lang.text("Загрузка истории…", "Loading history…")));
+                    return frame
+                        .child(right.child(lang.text("Загрузка истории…", "Loading history…")));
                 }
                 if let Some(plan) = &self.sidebar.cleanup
                     && plan.path() == t.n.path
@@ -897,7 +1128,14 @@ impl Desk {
                         cx,
                     ));
                     let text = if count == 0 {
-                        lang.text("Нет старых версий для удаления", "No older versions to delete").to_owned()
+                        lang.text(
+                            "Нет старых версий для удаления",
+                            "No older versions to delete",
+                        )
+                        .to_owned()
+                    } else if !self.history_cleanup_ready(cx) || plan.revision() != t.n.rev {
+                        lang.text("Очистка недоступна. Завершите ввод и сохранение, проверьте конфликты.",
+                            "Cleanup unavailable. Finish input and saving, and check for conflicts.").to_owned()
                     } else {
                         controls = controls.child(div().rounded_md().bg(rgba(0xe0526238)).child(
                             self.btn(
@@ -910,22 +1148,31 @@ impl Desk {
                         let period = plan.retention().label_in(lang);
                         let bytes = plan.bytes();
                         match lang {
-                            vault::UiLanguage::Ru => format!("Безвозвратно удалить версии старше {period}? Всего {bytes} Б. Последняя версия и черновики останутся."),
-                            vault::UiLanguage::En => format!("Permanently delete versions older than {period} ({bytes} bytes)? The latest version and drafts will be kept."),
+                            vault::UiLanguage::Ru => format!(
+                                "Безвозвратно удалить версии старше {period}? Всего {bytes} Б. Последняя версия и черновики останутся."
+                            ),
+                            vault::UiLanguage::En => format!(
+                                "Permanently delete versions older than {period} ({bytes} bytes)? The latest version and drafts will be kept."
+                            ),
                         }
                     };
                     if let Some(base) = self.sidebar.history_base.filter(|i| *i < count) {
-                        controls = controls.child(self.comparison_button(base,true,cx))
-                            .child(format!("{} · {} · {}", lang.text("А", "A"), plan.entries()[base].local_time(), lang.text("выберите Б", "choose B")));
+                        controls = controls
+                            .child(self.comparison_button(base, true, cx))
+                            .child(format!(
+                                "{} · {} · {}",
+                                lang.text("А", "A"),
+                                plan.entries()[base].local_time(),
+                                lang.text("выберите Б", "choose B")
+                            ));
                     }
                     let entries = plan.clone();
                     return frame
-                        .child(
-                            div()
-                                .px_2()
-                                .truncate()
-                                .child(format!("{} · {}", lang.text("Очистка", "Cleanup"), t.n.path)),
-                        )
+                        .child(div().px_2().truncate().child(format!(
+                            "{} · {}",
+                            lang.text("Очистка", "Cleanup"),
+                            t.n.path
+                        )))
                         .child(div().p_2().text_sm().child(text))
                         .child(controls)
                         .child(
@@ -936,18 +1183,34 @@ impl Desk {
                                     range
                                         .filter_map(|i| {
                                             let item = entries.entries().get(i)?;
-                                            Some(div().h(px(38.)).w_full().overflow_hidden().flex().items_center()
-                                                .when(count > 1, |row| row.child(s.comparison_button(i,false,cx)))
-                                                .child(div().min_w_0().flex_1().overflow_hidden().child(s.btn(
-                                                    20000 + i,
-                                                    format!(
-                                                        "{} · {} {}",
-                                                        item.local_time(),
-                                                        item.bytes, lang.text("Б", "B")
+                                            Some(
+                                                div()
+                                                    .h(px(38.))
+                                                    .w_full()
+                                                    .overflow_hidden()
+                                                    .flex()
+                                                    .items_center()
+                                                    .when(count > 1, |row| {
+                                                        row.child(s.comparison_button(i, false, cx))
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .overflow_hidden()
+                                                            .child(s.btn(
+                                                                20000 + i,
+                                                                format!(
+                                                                    "{} · {} {}",
+                                                                    item.local_time(),
+                                                                    item.bytes,
+                                                                    lang.text("Б", "B")
+                                                                ),
+                                                                Cmd::Inspect(item.clone()),
+                                                                cx,
+                                                            )),
                                                     ),
-                                                    Cmd::Inspect(item.clone()),
-                                                    cx,
-                                                ))))
+                                            )
                                         })
                                         .collect::<Vec<_>>()
                                 }),
@@ -964,9 +1227,19 @@ impl Desk {
                     Cmd::ReloadHistory,
                     cx,
                 ));
-                toolbar = toolbar.child(self.btn(19988, lang.text("Архив…", "Archive…").into(), Cmd::HistoryArchive(t.n.path.clone()), cx));
+                toolbar = toolbar.child(self.btn(
+                    19988,
+                    lang.text("Архив…", "Archive…").into(),
+                    Cmd::HistoryArchive(t.n.path.clone()),
+                    cx,
+                ));
                 if secondary.is_some() {
-                    toolbar = toolbar.child(self.btn(19989, lang.text("Закрыть", "Close").into(), Cmd::History, cx));
+                    toolbar = toolbar.child(self.btn(
+                        19989,
+                        lang.text("Закрыть", "Close").into(),
+                        Cmd::History,
+                        cx,
+                    ));
                 }
                 if let Some(error) = &self.sidebar.history_error {
                     return frame.child(toolbar).child(right.child(error.clone()));
@@ -980,27 +1253,69 @@ impl Desk {
                     return frame.child(self.history_dates_view(cx));
                 }
                 if self.sidebar.history_dates.rows.len() > 1 {
-                    toolbar = toolbar.child(self.date_button(None, lang.text("По дате…", "By date…").into(), cx));
+                    toolbar = toolbar.child(self.date_button(
+                        None,
+                        lang.text("По дате…", "By date…").into(),
+                        cx,
+                    ));
                 }
                 if items.len() > 1 {
                     toolbar = toolbar
-                        .child(self.btn(19991, lang.text("↑ Новые", "↑ Newest").into(), Cmd::HistoryEdge(false), cx))
-                        .child(self.btn(19992, lang.text("↓ Старые", "↓ Oldest").into(), Cmd::HistoryEdge(true), cx));
+                        .child(self.btn(
+                            19991,
+                            lang.text("↑ Новые", "↑ Newest").into(),
+                            Cmd::HistoryEdge(false),
+                            cx,
+                        ))
+                        .child(self.btn(
+                            19992,
+                            lang.text("↓ Старые", "↓ Oldest").into(),
+                            Cmd::HistoryEdge(true),
+                            cx,
+                        ));
                 }
                 frame = frame
                     .child(div().px_3().py_1().truncate().child(format!(
                         "{} · {} · {}",
-                        lang.text("Версий", "Versions"), items.len(),
+                        lang.text("Версий", "Versions"),
+                        items.len(),
                         t.n.path
                     )))
                     .child(toolbar)
                     .when(items.len() > 1, |d| {
-                        let hint = self.sidebar.history_base.and_then(|i| items.get(i)).map_or_else(
-                            || lang.text("Сравнить версии · выберите А, затем Б", "Compare versions · Select A, then B").to_owned(),
-                            |a| format!("{} · {}  →  {}", lang.text("А", "A"), a.local_time(), lang.text("выберите Б", "choose B")));
-                        d.child(div().flex().items_center().px_3().py_1().text_xs()
-                            .child(div().flex_1().min_w_0().truncate().child(hint))
-                            .when_some(self.sidebar.history_base, |d,i| d.child(self.comparison_button(i,true,cx))))
+                        let hint = self
+                            .sidebar
+                            .history_base
+                            .and_then(|i| items.get(i))
+                            .map_or_else(
+                                || {
+                                    lang.text(
+                                        "Сравнить версии · выберите А, затем Б",
+                                        "Compare versions · Select A, then B",
+                                    )
+                                    .to_owned()
+                                },
+                                |a| {
+                                    format!(
+                                        "{} · {}  →  {}",
+                                        lang.text("А", "A"),
+                                        a.local_time(),
+                                        lang.text("выберите Б", "choose B")
+                                    )
+                                },
+                            );
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .px_3()
+                                .py_1()
+                                .text_xs()
+                                .child(div().flex_1().min_w_0().truncate().child(hint))
+                                .when_some(self.sidebar.history_base, |d, i| {
+                                    d.child(self.comparison_button(i, true, cx))
+                                }),
+                        )
                     })
                     .child(
                         div()
@@ -1008,12 +1323,16 @@ impl Desk {
                             .flex_wrap()
                             .child(self.btn(
                                 19993,
-                                format!("{} · {}", lang.text("Срок", "Retention"), self.workspace.retention.label_in(lang)),
+                                format!(
+                                    "{} · {}",
+                                    lang.text("Срок", "Retention"),
+                                    self.workspace.retention.label_in(lang)
+                                ),
                                 Cmd::HistoryPeriod,
                                 cx,
                             ))
                             .when(
-                                self.selected_link(false).is_none()
+                                self.history_cleanup_ready(cx)
                                     && !interrupted
                                     && self.workspace.retention != vault::Retention::Unlimited
                                     && !items.is_empty(),
@@ -1041,21 +1360,34 @@ impl Desk {
                             range
                                 .filter_map(|i| {
                                     let item = items.get(i)?;
-                                    let kind = if item.draft {
-                                        lang.text("Черновик", "Draft")
-                                    } else {
-                                        lang.text("Версия", "Version")
-                                    };
+                                    let kind = item.version_label(lang);
                                     let label = format!(
                                         "{} · {kind} · {} {}",
                                         item.local_time(),
-                                        item.bytes, lang.text("Б", "B")
+                                        item.bytes,
+                                        lang.text("Б", "B")
                                     );
-                                    Some(div().h(px(38.)).w_full().overflow_hidden().flex().items_center()
-                                        .when(items.len() > 1, |d| d.child(s.comparison_button(i,false,cx)))
-                                        .child(div().min_w_0().flex_1().overflow_hidden().child(s.btn(
-                                            20000 + i, label, Cmd::Inspect(item.clone()), cx,
-                                        ))))
+                                    Some(
+                                        div()
+                                            .h(px(38.))
+                                            .w_full()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .items_center()
+                                            .when(items.len() > 1, |d| {
+                                                d.child(s.comparison_button(i, false, cx))
+                                            })
+                                            .child(
+                                                div().min_w_0().flex_1().overflow_hidden().child(
+                                                    s.btn(
+                                                        20000 + i,
+                                                        label,
+                                                        Cmd::Inspect(item.clone()),
+                                                        cx,
+                                                    ),
+                                                ),
+                                            ),
+                                    )
                                 })
                                 .collect::<Vec<_>>()
                         }),
@@ -1082,13 +1414,28 @@ impl Desk {
 }
 
 impl Desk {
+    pub(crate) fn history_cleanup_ready(&self, cx: &App) -> bool {
+        self.selected_link(false).is_none()
+            && self.visible_note().is_some_and(|t| {
+                self.history_matches(&t.n.path)
+                    && t.conflict.is_none()
+                    && !t.e.read(cx).is_composing()
+                    && !self
+                        .pending_save
+                        .as_ref()
+                        .is_some_and(|p| p.contains(t.e.entity_id()))
+            })
+    }
+
     pub(super) fn preview_expiry(&mut self, cx: &mut Context<Self>) {
         let Some(i) = self.panel_index(RightTab::History) else {
             return;
         };
         let path = self.tabs[i].n.path.clone();
-        if !self.history_matches(&path) || self.selected_link(false).is_some()
-            || self.sidebar.history_request.is_some() || self.sidebar.cleanup.is_some() {
+        if !self.history_cleanup_ready(cx)
+            || self.sidebar.history_request.is_some()
+            || self.sidebar.cleanup.is_some()
+        {
             return;
         }
         let owner_path = path.clone();
@@ -1109,13 +1456,31 @@ impl Desk {
                     return;
                 }
                 s.sidebar.history_request = None;
-                if s.history_matches(&owner_path) && s.selected_link(false).is_none() && s.workspace.retention == policy {
+                if s.history_matches(&owner_path)
+                    && s.selected_link(false).is_none()
+                    && s.workspace.retention == policy
+                {
                     match result {
-                        Ok(plan) => {
+                        Ok(plan)
+                            if s.visible_note().is_some_and(|t| {
+                                t.conflict.is_none() && plan.revision() == t.n.rev
+                            }) =>
+                        {
                             s.sidebar.history_stamp = Arc::new(());
                             s.sidebar.history_base = None;
-                            s.sidebar.expiry_scroll=Default::default();
+                            s.sidebar.expiry_scroll = Default::default();
                             s.sidebar.cleanup = Some(Arc::new(plan));
+                        }
+                        Ok(_) => {
+                            s.sidebar.history_error = Some(
+                                s.appearance
+                                    .language
+                                    .text(
+                                        "Версия заметки изменилась. Обновите историю.",
+                                        "Note revision changed. Refresh history.",
+                                    )
+                                    .into(),
+                            )
                         }
                         Err(e) => s.sidebar.history_error = Some(e),
                     }
@@ -1152,6 +1517,19 @@ impl Desk {
         if self.wait_for_recovery(cx) {
             return;
         }
+        // Joining a save can advance the revision after the initial UI check.
+        if self.tabs[i].n.rev != plan.revision() || !self.history_matches(plan.path()) {
+            self.status = self
+                .appearance
+                .language
+                .text(
+                    "Версия заметки изменилась. Проверьте очистку заново.",
+                    "Note revision changed. Preview cleanup again.",
+                )
+                .into();
+            self.load_history(true, cx);
+            return;
+        }
         self.sidebar.cleanup = None;
         self.sidebar.history_base = None;
         let lang = self.appearance.language;
@@ -1159,8 +1537,12 @@ impl Desk {
             lang.text("Очистка истории версий…", "Cleaning up version history…"),
             plan.path().to_owned(),
             move |v| {
-                v.apply_history_cleanup(&plan)
-                    .map(|count| format!("{} · {count}", lang.text("Удалено старых версий", "Old versions deleted")))
+                v.apply_history_cleanup(&plan).map(|count| {
+                    format!(
+                        "{} · {count}",
+                        lang.text("Удалено старых версий", "Old versions deleted")
+                    )
+                })
             },
             cx,
         );
@@ -1184,8 +1566,12 @@ impl Desk {
             lang.text("Восстановление истории…", "Restoring history…"),
             path.clone(),
             move |v| {
-                v.recover_history_cleanup(&path)
-                    .map(|count| format!("{} · {count}", lang.text("Восстановлено снимков", "Snapshots restored")))
+                v.recover_history_cleanup(&path).map(|count| {
+                    format!(
+                        "{} · {count}",
+                        lang.text("Восстановлено снимков", "Snapshots restored")
+                    )
+                })
             },
             cx,
         );
@@ -1198,7 +1584,12 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         let receipt = self.recovery_receipt.take();
-        if self.sidebar.history_owner.as_ref().is_some_and(|(_, p)| p == &path) {
+        if self
+            .sidebar
+            .history_owner
+            .as_ref()
+            .is_some_and(|(_, p, _)| p == &path)
+        {
             self.sidebar.history_stamp = Arc::new(());
         }
         let panel = Arc::downgrade(&self.sidebar.history_stamp);
@@ -1211,10 +1602,15 @@ impl Desk {
                 s.move_progress = None;
                 s.invalidate_window_history(Some(&path));
                 let same_panel = panel.ptr_eq(&Arc::downgrade(&s.sidebar.history_stamp))
-                    && s.sidebar.history_owner.as_ref().is_some_and(|(_, p)| p == &path);
+                    && s.sidebar
+                        .history_owner
+                        .as_ref()
+                        .is_some_and(|(_, p, _)| p == &path);
                 let refresh = s.history_matches(&path);
                 if let Some(receipt) = receipt {
-                    let _ = receipt.set(result.as_ref().map(|_| path).map_err(Clone::clone));
+                    let _ = receipt
+                        .result
+                        .set(result.as_ref().map(|_| path).map_err(Clone::clone));
                 }
                 s.status = result.unwrap_or_else(|e| e);
                 if refresh {
@@ -1231,35 +1627,68 @@ impl Desk {
 }
 
 impl Desk {
-    pub(super) fn translate_link_filters(&self, lang: vault::UiLanguage, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn translate_link_filters(
+        &self,
+        lang: vault::UiLanguage,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.translate_window_filters(lang, w, cx);
-        for catalog in std::iter::once(&self.sidebar.catalog).chain(self.window_mentions.values().map(|r| &r.catalog)) {
+        for catalog in std::iter::once(&self.sidebar.catalog)
+            .chain(self.window_mentions.values().map(|r| &r.catalog))
+        {
             if let Some(input) = &catalog.input {
-                input.update(cx, |q, cx| q.set_placeholder(lang.text("Найти свойство в хранилище", "Find property in vault"), w, cx));
+                input.update(cx, |q, cx| {
+                    q.set_placeholder(
+                        lang.text("Найти свойство в хранилище", "Find property in vault"),
+                        w,
+                        cx,
+                    )
+                });
             }
         }
         for tab in self.tabs.iter().chain(self.linked_sources.values()) {
             if let Some(input) = &tab.outline.input {
-                input.update(cx, |q, cx| q.set_placeholder(lang.text("Найти заголовок", "Find heading"), w, cx));
+                input.update(cx, |q, cx| {
+                    q.set_placeholder(lang.text("Найти заголовок", "Find heading"), w, cx)
+                });
             }
         }
         let footnotes = self.footnote_list.borrow().input.clone();
         if let Some(input) = footnotes {
-            input.update(cx, |q, cx| q.set_placeholder(lang.text("Найти сноску", "Find footnote"), w, cx));
+            input.update(cx, |q, cx| {
+                q.set_placeholder(lang.text("Найти сноску", "Find footnote"), w, cx)
+            });
         }
         if let Some(input) = &self.sidebar.properties.input {
-            input.update(cx, |q, cx| q.set_placeholder(lang.text("Найти свойство или значение", "Find property or value"), w, cx));
+            input.update(cx, |q, cx| {
+                q.set_placeholder(
+                    lang.text("Найти свойство или значение", "Find property or value"),
+                    w,
+                    cx,
+                )
+            });
         }
         if let Some(input) = &self.sidebar.links.input {
             input.update(cx, |q, cx| {
-                q.set_placeholder(lang.text("Найти ссылку или подпись", "Find a link or label"), w, cx);
+                q.set_placeholder(
+                    lang.text("Найти ссылку или подпись", "Find a link or label"),
+                    w,
+                    cx,
+                );
             });
         }
-        let panels = self.backlinks.iter()
+        let panels = self
+            .backlinks
+            .iter()
             .chain(self.sidebar.companion_links.iter().map(|(_, p)| p))
             .chain(self.linked_backlinks.iter().map(|l| &l.panel))
             .chain(self.tabs.iter().filter_map(|t| t.footer.as_ref()))
-            .chain(self.window_mentions.values().flat_map(|r| [&r.panel, &r.plain]));
+            .chain(
+                self.window_mentions
+                    .values()
+                    .flat_map(|r| [&r.panel, &r.plain]),
+            );
         for panel in panels {
             panel.filter.update(cx, |q, cx| {
                 q.set_placeholder(lang.text("Фильтр по запросу", "Filter by query"), w, cx);

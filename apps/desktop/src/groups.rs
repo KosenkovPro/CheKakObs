@@ -7,16 +7,17 @@ use vault::{Split, View};
 // Hidden views have no EditorState. Keep their last text as a shared rope,
 // never in the layout file, so their byte offsets can follow local edits.
 pub(super) fn track_ranges(view: &mut View, before: &Rope, after: &Rope) {
-    if (view.selections.is_empty() && view.scroll_anchor.is_none() && view.reading_anchor.is_none()
-        && view.editor_folds.is_none() && view.reading_folds.is_none())
+    if (view.selections.is_empty()
+        && view.scroll_anchor.is_none()
+        && view.reading_anchor.is_none()
+        && view.editor_folds.is_none()
+        && view.reading_folds.is_none())
         || ropes_are_instances(before, after)
         || before == after
     {
         return;
     }
-    view.editor_folds = None;
     view.reading_folds = None;
-    view.reading_anchor = reading::remap(view.reading_anchor, before, after);
     let old = before.to_string();
     let mut ranges = view
         .selections
@@ -24,8 +25,7 @@ pub(super) fn track_ranges(view: &mut View, before: &Rope, after: &Rope) {
         .filter(|&&(a, b, _)| a <= b && old.is_char_boundary(a) && old.is_char_boundary(b))
         .map(|&(a, b, r)| (a..b, r))
         .collect();
-    view.scroll_anchor =
-        reload::remap_view(&old, &after.to_string(), &mut ranges, view.scroll_anchor);
+    reload::remap_hidden(before, after, &old, &after.to_string(), &mut ranges, view);
     view.selections = ranges
         .into_iter()
         .map(|(r, b)| (r.start, r.end, b))
@@ -42,6 +42,7 @@ pub(super) struct Pane {
     pub scroll: reading::Viewport,
     pub state: Split,
     pub mirror: Entity<EditorState>,
+    pub last_reference: std::cell::Cell<Option<(EntityId, u64, usize)>>,
     pub branch_strip: tabs::Strip,
     pub branch_links: tabs::WindowRow,
     hidden: std::collections::HashMap<EntityId, Rope>,
@@ -57,9 +58,23 @@ pub(super) fn ratio_at(position: f32, span: f32, down: bool) -> u16 {
 }
 
 impl Pane {
-    pub(super) fn restore_find(&mut self, find:Option<reading::find::Find>) {
+    pub(crate) fn live_override(&self) -> Option<bool> {
+        self.state
+            .other
+            .iter()
+            .find(|v| v.path == self.state.selected)
+            .and_then(|v| v.live_override)
+    }
+
+    pub(super) fn restore_find(&mut self, find: Option<reading::find::Find>) {
         if self.state.reading {
-            self.reader_find=find.map(|f|f.rebind(self.mirror.entity_id(),self.scroll.clone(),self.selection_focus.clone()));
+            self.reader_find = find.map(|f| {
+                f.rebind(
+                    self.mirror.entity_id(),
+                    self.scroll.clone(),
+                    self.selection_focus.clone(),
+                )
+            });
         }
     }
     pub(super) fn track_hidden(&mut self, id: EntityId, tabs: &[Tab], text: &Rope) {
@@ -104,10 +119,21 @@ impl Tab {
     pub(super) fn capture(&self, editor: &Entity<EditorState>, cx: &App) -> View {
         let e = editor.read(cx);
         let scroll = e.requested_scroll_offset();
+        let (scroll_anchor, block_scroll) = e.saved_viewport_anchor();
         View {
+            live_override: self.live_override,
+            table_anchor_right: if editor == &self.e {
+                self.live.1.table_anchor.saved(e)
+            } else {
+                None
+            },
             detached_reading: None,
             reading_folds: self.reading_scroll.saved_folds(),
-            editor_folds: if editor == &self.e { self.live.saved_folds(e) } else { None },
+            editor_folds: if editor == &self.e {
+                self.live.saved_folds(e)
+            } else {
+                None
+            },
             outline: None,
             window: None,
             detached: false,
@@ -124,7 +150,8 @@ impl Tab {
                 .into_iter()
                 .map(|(r, b)| (r.start, r.end, b))
                 .collect(),
-            scroll_anchor: e.viewport_anchor(),
+            scroll_anchor,
+            block_scroll,
             scroll: (
                 f32::from(scroll.x).round() as i32,
                 f32::from(scroll.y).round() as i32,
@@ -139,9 +166,11 @@ impl Tab {
             if let Some((saved, before)) = &self.main_position {
                 let mut mapped = saved.clone();
                 track_ranges(&mut mapped, before, self.e.read(cx).text());
+                view.table_anchor_right = mapped.table_anchor_right;
                 view.selections = mapped.selections;
                 view.scroll = mapped.scroll;
                 view.scroll_anchor = mapped.scroll_anchor;
+                view.block_scroll = mapped.block_scroll;
                 view.editor_folds = mapped.editor_folds;
             }
             view.reading = Some(true);
@@ -152,7 +181,12 @@ impl Tab {
     pub(super) fn restore_group_view(&mut self, view: View, cx: &mut Context<Desk>) {
         self.pinned = view.pinned;
         if self.popout.is_none() {
+            let mode_changed = self.live_override != view.live_override;
+            self.live_override = view.live_override;
             self.restore_view(&view, cx);
+            if mode_changed {
+                self.e.update(cx, |_, cx| cx.notify());
+            }
         } else if view.revision == self.n.rev {
             // A group change must never reset a detached writer's cursor.
             let text = self.e.read(cx).text().clone();
@@ -202,25 +236,7 @@ pub(super) fn reveal_selections<'a>(
     ranges: impl Iterator<Item = &'a std::ops::Range<usize>>,
     cx: &mut Context<EditorState>,
 ) {
-    let folds = editor.display_map().folded_ranges();
-    if folds.is_empty() {
-        return;
-    }
-    let line = |at| editor.text().byte_to_line_idx(at, ropey::LineType::LF);
-    let mut rows: Vec<_> = ranges.map(|r| (line(r.start), line(r.end))).collect();
-    // Selections are disjoint, so sorting by start also orders their ends.
-    rows.sort_unstable();
-    let open: Vec<_> = folds
-        .iter()
-        .filter(|r| {
-            let i = rows.partition_point(|&(_, end)| end <= r.start_line);
-            rows.get(i).is_some_and(|&(start, _)| start < r.end_line)
-        })
-        .map(|r| r.start_line)
-        .collect();
-    for row in open {
-        editor.set_folded(row, false, cx);
-    }
+    editor.unfold_selection_ranges(ranges, cx);
 }
 pub(super) fn restore_editor(e: &Entity<EditorState>, view: &View, cx: &mut App) {
     let text = e.read(cx).value();
@@ -235,12 +251,13 @@ pub(super) fn restore_editor(e: &Entity<EditorState>, view: &View, cx: &mut App)
             reveal_selection(e, range, cx);
         }
         e.set_selections(ranges, cx);
-        e.restore_viewport(
+        e.restore_saved_viewport(
             point(
                 px(view.scroll.0.min(0) as f32),
                 px(view.scroll.1.min(0) as f32),
             ),
             view.scroll_anchor,
+            view.block_scroll,
             cx,
         )
     });
@@ -282,9 +299,15 @@ impl Desk {
     pub(super) fn capture_pane_note(tab: &Tab, pane: &Pane, pinned: bool, cx: &App) -> View {
         let y = f32::from(pane.scroll.offset().y).round() as i32;
         let mut view = tab.capture(&pane.mirror, cx);
+        view.live_override = pane.live_override();
+        view.table_anchor_right = pane.live.1.table_anchor.saved(pane.mirror.read(cx));
         view.editor_folds = pane.live.saved_folds(pane.mirror.read(cx));
         view.pinned = pinned;
-        track_ranges(&mut view, pane.mirror.read(cx).text(), tab.e.read(cx).text());
+        track_ranges(
+            &mut view,
+            pane.mirror.read(cx).text(),
+            tab.e.read(cx).text(),
+        );
         view.reading_folds = pane.scroll.saved_folds();
         view.reading_anchor = pane.scroll.capture(tab.e.read(cx).text());
         view.reading_y = y;
@@ -314,7 +337,8 @@ impl Desk {
         if state.other.is_empty()
             && state.empty_tabs.is_empty()
             && state.file_slots.is_empty()
-            && (self.row_web(&self.main_links[1]).is_some() || self.row_graph(&self.main_links[1]).is_some())
+            && (self.row_web(&self.main_links[1]).is_some()
+                || self.row_graph(&self.main_links[1]).is_some())
         {
             // Keep a valid fallback for a pane showing only a graph or web page.
             state.empty_tabs.push(true);
@@ -337,6 +361,10 @@ impl Desk {
             return;
         }
         let mut next = self.make_pane(state, w, cx);
+        if let Some(pane_file::Preview::Board(view)) = &mut next.file {
+            self.canvas_cache
+                .resume_preview(view, &self.main_links[1].group);
+        }
         if let Some(old) = &mut self.split
             && old.state.selected == next.state.selected
             && old.state.second_active == next.state.second_active
@@ -378,11 +406,15 @@ impl Desk {
         // Only the canonical tab owns undo history, drafts and writes. The inactive
         // editor is read-only and carries its own selection and scroll position.
         let mirror = cx.new(|cx| {
-            settings::EditorDisplay::from(&self.workspace).build(w, cx)
+            settings::EditorDisplay::from(&self.workspace)
+                .build(w, cx)
                 .replaceable(false)
                 .default_value(text)
         });
-        let live = live::attach(&mirror, self.workspace.live, cx);
+        let enabled = view
+            .and_then(|v| v.live_override)
+            .unwrap_or(self.workspace.live);
+        let live = live::attach(&mirror, enabled, cx);
         let scroll = reading::Viewport::default();
         if let Some((view, tab)) = source
             && view.revision == tab.n.rev
@@ -437,12 +469,20 @@ impl Desk {
             scroll,
             state,
             mirror,
+            last_reference: Default::default(),
             live,
             bounds: Default::default(),
             resizing: None,
         }
     }
     pub(super) fn split_group(&mut self, down: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.web.active {
+            if let Err(message) = self.split_page_tab(i, down, w, cx) {
+                self.status = message.into();
+                cx.notify();
+            }
+            return;
+        }
         if !self.guard_file_edit(cx) {
             return;
         }
@@ -514,8 +554,10 @@ impl Desk {
                 .find(|(p, _)| p != path)
                 .map(|(p, _)| p)
         });
-        let blank =
-            self.graph.is_some() || self.web.active.is_some() || self.empty_index().is_some() || active_file.is_some();
+        let blank = self.graph.is_some()
+            || self.web.active.is_some()
+            || self.empty_index().is_some()
+            || active_file.is_some();
         let t = self.tabs.get(self.active).filter(|_| !blank);
         if !blank && t.is_none() {
             return;
@@ -541,7 +583,9 @@ impl Desk {
             back: vec![],
             ahead: vec![],
         };
-        if let Some(path)=&next { self.move_file_pin(path,false); }
+        if let Some(path) = &next {
+            self.move_file_state(path, false);
+        }
         self.file_slots.retain(|(p, _)| Some(p) != next.as_ref());
         self.restore_split(state, w, cx);
         self.focus_document(w, cx);
@@ -559,6 +603,10 @@ impl Desk {
         let Some(t) = self.tabs.iter().find(|t| t.n.path == p.state.selected) else {
             return;
         };
+        // Never publish an uncommitted IME candidate into another pane.
+        if t.e.read(cx).is_composing() || p.mirror.read(cx).is_composing() {
+            return;
+        }
         if t.e.read(cx).text() != p.mirror.read(cx).text() {
             let text = t.e.read(cx).value();
             let old = p.mirror.read(cx).value();
@@ -566,6 +614,25 @@ impl Desk {
                 .update(cx, |e, cx| reload::replace(e, &old, &text, w, cx));
         }
     }
+    pub(super) fn group_input_pending(&self, cx: &App) -> bool {
+        self.main_base_edit()
+            || self
+                .reader_find
+                .as_ref()
+                .is_some_and(|find| find.composing(cx))
+            || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
+            || self
+                .split
+                .iter()
+                .chain(self.grid.branches.iter().map(|(_, p)| p))
+                .any(|p| {
+                    p.mirror.read(cx).is_composing()
+                        || p.reader_find
+                            .as_ref()
+                            .is_some_and(|find| find.composing(cx))
+                })
+    }
+
     pub(super) fn switch_group(
         &mut self,
         path: Option<String>,
@@ -575,7 +642,7 @@ impl Desk {
         if !self.guard_file_edit(cx) {
             return;
         }
-        if self.split.is_none() || self.tabs.iter().any(|t| t.e.read(cx).is_composing()) {
+        if self.split.is_none() || self.group_input_pending(cx) {
             return;
         }
         if self.split.as_ref().is_some_and(|p| {
@@ -647,7 +714,8 @@ impl Desk {
         }
         // The graph is leaving the foreground. An outgoing pane with no
         // notes still needs a selected local view for rendering and restore.
-        if state.other.is_empty() && state.selected_file.is_none()
+        if state.other.is_empty()
+            && state.selected_file.is_none()
             && !self.empty_tabs.contains(&true)
         {
             if let Some(first) = self.empty_tabs.first_mut() {
@@ -661,8 +729,11 @@ impl Desk {
         self.poll_graph(cx);
         let outgoing_graph = self.park_group_graph();
         let previous = self.split.take().unwrap();
-        let outgoing_find = self.reader_find.take().filter(|f| self.tabs.get(self.active)
-            .is_some_and(|t|t.e.entity_id()==f.owner && t.n.path==state.selected));
+        let outgoing_find = self.reader_find.take().filter(|f| {
+            self.tabs
+                .get(self.active)
+                .is_some_and(|t| t.e.entity_id() == f.owner && t.n.path == state.selected)
+        });
         self.main_links.swap(0, 1);
         self.main_links[0].web = None;
         self.main_links[1].web = outgoing_web;
@@ -696,9 +767,21 @@ impl Desk {
         }
         if same_target {
             reading::retain_folds(&previous.page, &mut self.page);
-            self.tabs[self.active].reading_scroll.remember_folds(&self.page);
-            if let Some(t)=self.tabs.get(self.active).filter(|t|t.reading && t.n.path==previous.state.selected) {
-                self.reader_find=previous.reader_find.map(|f|f.rebind(t.e.entity_id(),t.reading_scroll.clone(),self.view_focus.clone()));
+            self.tabs[self.active]
+                .reading_scroll
+                .remember_folds(&self.page);
+            if let Some(t) = self
+                .tabs
+                .get(self.active)
+                .filter(|t| t.reading && t.n.path == previous.state.selected)
+            {
+                self.reader_find = previous.reader_find.map(|f| {
+                    f.rebind(
+                        t.e.entity_id(),
+                        t.reading_scroll.clone(),
+                        self.view_focus.clone(),
+                    )
+                });
             }
         }
         if let Some(p) = &mut self.split {
@@ -785,6 +868,18 @@ impl Desk {
         true
     }
     pub(super) fn close_group_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.embeds.bases.unfinished_input() {
+            self.status = self
+                .appearance
+                .language
+                .text(
+                    "Завершите или отмените правку встроенной базы перед закрытием",
+                    "Finish or cancel the embedded Base edit before closing",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
         let t = &self.tabs[self.active];
         let index = self
             .group_tabs()
@@ -824,7 +919,7 @@ impl Desk {
         }
     }
     pub(super) fn close_other_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.sync(w, cx) {
+        if !self.guard_group_bases(cx) || !self.sync(w, cx) {
             return;
         }
         self.sync_mirror(w, cx);
@@ -888,6 +983,9 @@ impl Desk {
         let Some(p) = self.split.as_ref() else {
             return active;
         };
+        if let Some(slot) = self.maximized_slot() {
+            return self.with_linked_slot(active, slot, cx);
+        }
         let tabs = self.empty_strip(self.tab_strip(true, None, cx), true, cx);
         let tabs = self.graph_strip(tabs, self.is_stack(true), &self.main_links[1].group, cx);
         let blank = p.state.empty_tabs.contains(&true);
@@ -915,15 +1013,32 @@ impl Desk {
                     .map(|d| self.stack_edge(d, 1, true, cx))
                     .child(self.stack_button(&self.main_links[1].group, p.state.stacked, cx))
                     .child(self.tool(90997, Icon::Add, Cmd::NewOtherTab, cx))
-                    .child(self.pane_tool(PaneTarget::Secondary, 90996, Icon::TabList, Cmd::FindTabs, cx))
+                    .child(self.pane_tool(
+                        PaneTarget::Secondary,
+                        90996,
+                        Icon::TabList,
+                        Cmd::FindTabs,
+                        cx,
+                    ))
                     .when(
-                        !self.workspace.header && graph.is_none() && peer.is_none() && !blank && file.is_none(),
+                        !self.workspace.header
+                            && graph.is_none()
+                            && peer.is_none()
+                            && !blank
+                            && file.is_none(),
                         |d| d.child(self.note_actions(PaneTarget::Secondary, p.state.reading, cx)),
                     )
-                    .when(graph.is_none() && peer.is_none() && !blank && file.is_none()
-                        && self.tabs.iter().any(|t| t.n.path == p.state.selected && t.popout.is_some()), |d| {
-                        d.child(self.btn(90999, "×".into(), Cmd::CloseOtherTab, cx))
-                    }),
+                    .when(
+                        graph.is_none()
+                            && peer.is_none()
+                            && !blank
+                            && file.is_none()
+                            && self
+                                .tabs
+                                .iter()
+                                .any(|t| t.n.path == p.state.selected && t.popout.is_some()),
+                        |d| d.child(self.btn(90999, "×".into(), Cmd::CloseOtherTab, cx)),
+                    ),
             )
             .child(if let Some(g) = graph {
                 self.stack_area(true, self.peer_graph_view(g, cx), cx)

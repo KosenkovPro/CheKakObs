@@ -3,6 +3,19 @@ use crate::board::Side;
 use serde_json::json;
 use std::fmt::Write;
 
+#[path = "objects/placement.rs"]
+mod placement;
+
+pub(super) fn column_limits(g: Geometry, count: usize) -> Option<(usize, usize)> {
+    let capacity = |start: i32, size: u32| {
+        1 + ((8_000_000 - i64::from(start)) / (i64::from(size) + placement::GAP)) as usize
+    };
+    g.translated(0, 0)?;
+    let min = count.div_ceil(capacity(g.y, g.height));
+    let max = count.min(capacity(g.x, g.width));
+    (min > 0 && min <= max).then_some((min, max))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NewCard {
     Text,
@@ -13,7 +26,7 @@ pub enum NewCard {
 enum Operation {
     Insert(Geometry),
     Wrap(Geometry, usize, usize),
-    Files(Geometry, Vec<String>),
+    Files(Geometry, Vec<String>, Vec<(Geometry, bool, String)>, usize),
     Remove { edge: bool },
 }
 struct Incoming {
@@ -40,11 +53,30 @@ impl ObjectDraft {
             _ => None,
         }
     }
+    pub fn file_neighbors(&self) -> impl Iterator<Item = (Geometry, bool)> + '_ {
+        let nodes = match &self.op {
+            Operation::Files(_, _, nodes, _) => nodes.as_slice(),
+            _ => &[],
+        };
+        nodes.iter().map(|(rect, group, _)| (*rect, *group))
+    }
+
     pub fn files(&self) -> bool {
         matches!(self.op, Operation::Files(..))
     }
+    pub fn placement(&self) -> Option<Geometry> {
+        match self.op {
+            Operation::Insert(g) | Operation::Wrap(g, ..) => Some(g),
+            _ => None,
+        }
+    }
+    pub fn incoming_source(&self) -> Option<&str> {
+        self.incoming.as_ref().map(|edge| edge.source.as_str())
+    }
     pub fn connected_geometry(&self) -> Option<(Geometry, Side, Side)> {
-        let Operation::Insert(geometry) = self.op else {return None;};
+        let Operation::Insert(geometry) = self.op else {
+            return None;
+        };
         let incoming = self.incoming.as_ref()?;
         Some((geometry, incoming.from, incoming.to))
     }
@@ -84,11 +116,10 @@ impl Board {
             op: Operation::Insert(g),
         })
     }
-    pub fn group_selection(
+    pub(super) fn group_bounds(
         &self,
-        path: &str,
         selected: &std::collections::BTreeSet<usize>,
-    ) -> Result<ObjectDraft> {
+    ) -> Result<Geometry> {
         let mut left = i64::MAX;
         let mut top = i64::MAX;
         let mut right = i64::MIN;
@@ -110,6 +141,23 @@ impl Board {
             width: (right - left + 48).try_into().map_err(|_| limit)?,
             height: (bottom - top + 72).try_into().map_err(|_| limit)?,
         };
+        if g.x.unsigned_abs() > 8_000_000
+            || g.y.unsigned_abs() > 8_000_000
+            || !(1..=1_000_000).contains(&g.width)
+            || !(1..=1_000_000).contains(&g.height)
+        {
+            return Err(limit.into());
+        }
+        Ok(g)
+    }
+
+    pub fn group_selection(
+        &self,
+        path: &str,
+        selected: &std::collections::BTreeSet<usize>,
+    ) -> Result<ObjectDraft> {
+        let g = self.group_bounds(selected)?;
+        let limit = "Группа выходит за пределы холста";
         let mut draft = self.new_card(path, g)?;
         // Canvas membership is spatial. Put the new layer below all enclosed cards.
         let mut enclosed = self
@@ -130,7 +178,23 @@ impl Board {
             return Err("Проверьте число карточек. На холсте допускается до 3000".into());
         }
         let mut d = self.new_card(path, g)?;
-        d.op = Operation::Files(g, paths);
+        // Freeze geometry from the revision used to create the draft. The
+        // review worker needs no live board access or existing note contents.
+        let existing = self
+            .nodes
+            .iter()
+            .map(|n| {
+                (
+                    Geometry::from(n),
+                    matches!(n.kind, Kind::Group { .. }),
+                    n.id.clone(),
+                )
+            })
+            .collect();
+        let (min, max) =
+            column_limits(g, paths.len()).ok_or("Карточки выходят за границы холста")?;
+        let columns = CardPlan::grid_columns(paths.len()).clamp(min, max);
+        d.op = Operation::Files(g, paths, existing, columns);
         Ok(d)
     }
     pub fn connected_card(
@@ -193,7 +257,7 @@ impl Board {
 }
 impl Vault {
     pub fn plan_file_cards(&self, d: &ObjectDraft) -> Result<CardPlan> {
-        let Operation::Files(g, paths) = &d.op else {
+        let Operation::Files(g, paths, existing, columns) = &d.op else {
             return Err("Нет списка файлов".into());
         };
         let raw = self.read_canvas_revision(&d.path, &d.rev)?;
@@ -203,9 +267,10 @@ impl Vault {
             .flat_map(|k| expected[k].as_array().into_iter().flatten())
             .filter_map(|obj| obj["id"].as_str().map(str::to_owned))
             .collect();
-        let columns = (paths.len() as f64).sqrt().ceil() as i32;
+        let columns = *columns as i32;
         let mut batch = Vec::new();
         let mut targets = Vec::with_capacity(paths.len());
+        let mut placements = Vec::with_capacity(paths.len());
         for (i, path) in paths.iter().enumerate() {
             if path == &d.path
                 || !(self.paths.contains(path)
@@ -226,11 +291,21 @@ impl Vault {
                 })
                 .find(|id| used.insert(id.clone()))
                 .ok_or("Нет свободного ID")?;
-            let x = i64::from(g.x) + i64::from(i as i32 % columns) * (i64::from(g.width) + 28);
-            let y = i64::from(g.y) + i64::from(i as i32 / columns) * (i64::from(g.height) + 28);
+            let x = i64::from(g.x)
+                + i64::from(i as i32 % columns) * (i64::from(g.width) + placement::GAP);
+            let y = i64::from(g.y)
+                + i64::from(i as i32 / columns) * (i64::from(g.height) + placement::GAP);
             if x.abs() > 8_000_000 || y.abs() > 8_000_000 {
                 return Err("Карточки выходят за границы холста".into());
             }
+            placements.push((
+                path.clone(),
+                Geometry {
+                    x: x as i32,
+                    y: y as i32,
+                    ..*g
+                },
+            ));
             targets.push(crate::CanvasMatch::Node(id.clone()));
             batch.push(json!({"id":id,"type":"file","file":path,"x":x,"y":y,"width":g.width,"height":g.height}));
         }
@@ -264,6 +339,43 @@ impl Vault {
         };
         let mut plan = cursor.finish(&d.path, &d.rev, vec![(end..end, insert)], expected, token)?;
         plan.targets = targets;
+        let mut summary = ArrangementImpact::default();
+        plan.impacts = placements
+            .iter()
+            .zip(&plan.targets)
+            .map(|((_, rect), target)| {
+                let crate::CanvasMatch::Node(new_id) = target else {
+                    unreachable!("file placements only create nodes")
+                };
+                let mut impact = PlacementImpact::default();
+                for (other, group, id) in existing {
+                    if !rect.overlaps(*other) {
+                        continue;
+                    }
+                    if *group && other.contains(*rect) {
+                        impact.containing_groups += 1;
+                        summary.entries += 1;
+                        arrange::sample_pair(&mut summary.entry_examples, new_id, id);
+                        continue;
+                    }
+                    summary.new_overlaps += 1;
+                    summary.stationary_overlaps += 1;
+                    arrange::sample_pair(&mut summary.overlap_examples, new_id, id);
+                    if *group {
+                        impact.crossed_groups += 1;
+                    } else {
+                        impact.overlapping_cards += 1;
+                    }
+                    if impact.overlap_examples.len() < 3 && id.len() <= 256 {
+                        impact.overlap_examples.push(id.clone());
+                    }
+                }
+                impact
+            })
+            .collect();
+        plan.arrangement = Some(Box::new(summary));
+        plan.file_columns = columns as usize;
+        plan.file_placements = placements;
         Ok(plan)
     }
     pub fn plan_new_card(&self, d: &ObjectDraft, kind: NewCard, input: &str) -> Result<CardPlan> {
@@ -328,6 +440,7 @@ impl Vault {
                 node["url"] = value.into()
             }
         }
+        let first = before.unwrap_or_else(|| expected["nodes"].as_array().map_or(0, Vec::len));
         let token = node.to_string();
         let (end, insert) = if let Some(end) = cursor.nodes_end {
             let nodes = expected["nodes"]
@@ -372,7 +485,9 @@ impl Vault {
             token.push('\n');
             token.push_str(&value);
         }
+        let impact = arrange::insertion_impact(&expected, first, 1)?;
         let mut plan = cursor.finish(&d.path, &d.rev, edits, expected, token)?;
+        plan.arrangement = Some(Box::new(impact));
         if kind == NewCard::File {
             plan.file_target(value, part);
         }

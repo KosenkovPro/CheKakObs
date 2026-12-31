@@ -49,11 +49,11 @@ impl Vault {
         if !self.assets.contains(path) {
             return None;
         }
-        Self::indexed_media_kind(path)
+        Self::media_extension(path)
     }
 
-    // Only classify paths already obtained from the asset index.
-    pub(crate) fn indexed_media_kind(path: &str) -> Option<LocalMedia> {
+    // Syntax only. Always use local_media before acting on a user-supplied path.
+    pub(crate) fn media_extension(path: &str) -> Option<LocalMedia> {
         if is_image(path) {
             Some(LocalMedia::Picture)
         } else if path.to_ascii_lowercase().ends_with(".pdf") {
@@ -137,17 +137,64 @@ impl Vault {
         self.attachment_target(from, name)
     }
     pub(super) fn attachment_target(&self, from: &str, name: &str) -> Option<Result<String>> {
-        self.locate_attachment(from, name).or_else(|| {
+        self.attachment_with(from, name, |name| {
+            let mut candidates = self.attachment_candidates(name);
+            let path = candidates.next()?;
+            if candidates.next().is_some() {
+                return Some(Err(format!("Уточните путь к вложению · {name}")));
+            }
+            Some(Ok(path.to_owned()))
+        })
+    }
+
+    pub(super) fn attachment_candidates(&self, name: &str) -> impl Iterator<Item = &str> {
+        self.assets
+            .candidates(name)
+            .iter()
+            .chain(self.canvases.candidates(name))
+            .map(AsRef::as_ref)
+    }
+
+    pub(super) fn attachment_with<E>(
+        &self,
+        from: &str,
+        name: &str,
+        short: impl Fn(&str) -> Option<std::result::Result<String, E>>,
+    ) -> Option<std::result::Result<String, E>> {
+        self.indexed_file_with(from, name, true, short)
+    }
+
+    pub(super) fn indexed_file_with<E>(
+        &self,
+        from: &str,
+        name: &str,
+        require_dot: bool,
+        short: impl Fn(&str) -> Option<std::result::Result<String, E>>,
+    ) -> Option<std::result::Result<String, E>> {
+        let find = |name: &str| {
+            if require_dot && !name.contains('.') {
+                return None;
+            }
+            self.locate_attachment(from, name, &short)
+        };
+        find(name).or_else(|| {
+            if !name.contains('%') {
+                return None;
+            }
             let decoded = percent_encoding::percent_decode_str(name)
                 .decode_utf8()
                 .ok()?;
-            (decoded != name)
-                .then(|| self.locate_attachment(from, &decoded))
-                .flatten()
+            (decoded != name).then(|| find(&decoded)).flatten()
         })
     }
-    fn locate_attachment(&self, from: &str, name: &str) -> Option<Result<String>> {
-        if !name.contains('.') || name.contains([':', '\\', '\0']) || name.starts_with('/') {
+
+    fn locate_attachment<E>(
+        &self,
+        from: &str,
+        name: &str,
+        short: impl Fn(&str) -> Option<std::result::Result<String, E>>,
+    ) -> Option<std::result::Result<String, E>> {
+        if name.contains([':', '\\', '\0']) || name.starts_with('/') {
             return None;
         }
         if name.contains('/') {
@@ -163,22 +210,14 @@ impl Vault {
                 }
             }
             let local = parts.join("/");
-            if self.assets.contains(&local) || self.canvases.contains(&local) {
-                return Some(Ok(local));
-            }
-            return (self.assets.contains(name) || self.canvases.contains(name))
-                .then(|| Ok(name.into()));
+            let indexed = |path: &str| {
+                self.assets
+                    .lookup(path)
+                    .or_else(|| self.canvases.lookup(path))
+            };
+            return indexed(&local).or_else(|| indexed(name)).map(Ok);
         }
-        let mut candidates = self
-            .assets
-            .iter()
-            .chain(&self.canvases)
-            .filter(|p| p.rsplit('/').next() == Some(name));
-        let path = candidates.next()?;
-        if candidates.next().is_some() {
-            return Some(Err(format!("Уточните путь к вложению · {name}")));
-        }
-        Some(Ok(path.clone()))
+        short(name)
     }
 
     /// Local pictures inside one link, with source ranges including the '!'.
@@ -212,7 +251,9 @@ impl Vault {
                 let spelling = if address.is_none() {
                     resolved = resolve(source.start, &raw[r])?;
                     &resolved
-                } else { &raw[r] };
+                } else {
+                    &raw[r]
+                };
                 let mut pic = self.picture_at(from, spelling, &source, row)?.ok()?;
                 pic.link = Some((from.to_owned(), target.to_owned()));
                 Some((source, pic))
@@ -255,6 +296,53 @@ impl Vault {
         self.picture(from, raw)
     }
 
+    /// Only resolve indexed Canvas paths. A tile never loads the linked note or a URL.
+    pub fn canvas_picture_at(
+        &self,
+        from: &str,
+        raw: &str,
+        span: &std::ops::Range<usize>,
+        row: Option<&MarkdownRow>,
+    ) -> Option<Result<Picture>> {
+        let logical;
+        let raw = if let Some(row) = row {
+            if !row.contains_span(span) {
+                return None;
+            }
+            logical = crate::references::logical(raw);
+            &logical
+        } else {
+            raw
+        };
+        let source = raw.strip_prefix('!')?;
+        let (r, _, target) = graph::visible_links(source, source).next()?;
+        if r != (0..source.len()) {
+            return None;
+        }
+        self.canvas_picture(from, source, target)
+    }
+
+    pub(crate) fn canvas_picture(
+        &self,
+        from: &str,
+        source: &str,
+        target: &str,
+    ) -> Option<Result<Picture>> {
+        let file = self.board_target(from, target)?;
+        Some(file.and_then(|path| {
+            if !self.is_board(&path) {
+                return Err("Холст недоступен".into());
+            }
+            let caption = graph::inline_label(source, target);
+            let size = dimensions(caption.rsplit('|').next().unwrap_or_default().trim());
+            Ok(Picture {
+                path,
+                size,
+                link: Some((from.to_owned(), target.to_owned())),
+            })
+        }))
+    }
+
     pub fn picture(&self, from: &str, line: &str) -> Option<Result<Picture>> {
         let (target, size) =
             if let Some(inner) = line.strip_prefix("![[").and_then(|s| s.strip_suffix("]]")) {
@@ -288,7 +376,11 @@ impl Vault {
         }
         Some(
             path.unwrap_or_else(|| Err(format!("Изображение недоступно · {name}")))
-                .map(|path| Picture { path, size, link: None }),
+                .map(|path| Picture {
+                    path,
+                    size,
+                    link: None,
+                }),
         )
     }
 

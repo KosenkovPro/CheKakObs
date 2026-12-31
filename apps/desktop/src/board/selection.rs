@@ -1,7 +1,119 @@
 use super::*;
 use std::collections::BTreeSet;
 
+// Stored separately from explicit post-edit targets, which take priority.
+pub(super) struct Resume {
+    nodes: Vec<String>,
+    primary: Option<String>,
+    explicit: bool,
+    edge: Option<String>,
+    find: Option<find::Find>,
+}
+
 impl View {
+    pub(super) fn layout_selection(&self) -> Option<vault::BoardSelection> {
+        if self.pending.is_some() || self.error.is_some() {
+            return self.saved_selection.clone();
+        }
+        let edge = self.selected_edge;
+        let primary = if edge.is_none() {
+            Some(self.selected_node?)
+        } else {
+            None
+        };
+        if edge.is_none() && self.multi.len() > vault::BoardSelection::MAX_NODES {
+            return None;
+        }
+        let saved = vault::BoardSelection {
+            revision: self.data.file_revision().to_owned(),
+            nodes: if edge.is_some() {
+                Vec::new()
+            } else {
+                self.selection().into_iter().collect()
+            },
+            primary,
+            edge,
+            explicit_layer: self.chosen_layer().is_some(),
+        };
+        saved.matches_board(&self.data).then_some(saved)
+    }
+
+    pub(super) fn restore_saved_selection(&mut self) {
+        let Some(saved) = self.saved_selection.take() else {
+            return;
+        };
+        if self.resume.is_some()
+            || self.marked.is_some()
+            || self.pending_edge.is_some()
+            || !self.pending_selection.is_empty()
+            || !saved.matches_board(&self.data)
+        {
+            return;
+        }
+        self.set_nodes(saved.nodes.into_iter().collect());
+        self.selected_node = saved.primary;
+        self.selected_edge = saved.edge;
+        if saved.explicit_layer {
+            self.explicit_layer = saved.primary;
+        }
+    }
+
+    pub(super) fn suspend_view(&mut self) -> Box<Resume> {
+        if let Some(resume) = self.resume.take() {
+            return resume;
+        }
+        let primary = self
+            .selected_node
+            .and_then(|i| self.data.nodes.get(i))
+            .map(|n| n.id.clone());
+        let nodes = self
+            .selection()
+            .into_iter()
+            .filter_map(|i| self.data.nodes.get(i).map(|n| n.id.clone()))
+            .collect();
+        let edge = self
+            .selected_edge
+            .and_then(|i| self.data.edges.get(i))
+            .map(|e| e.id.clone());
+        let explicit = self.selected_node.is_some() && self.explicit_layer == self.selected_node;
+        Box::new(Resume {
+            nodes,
+            primary,
+            explicit,
+            edge,
+            find: self.suspend_find(),
+        })
+    }
+
+    pub(super) fn resume_view(&mut self, cx: &mut Context<Desk>) {
+        let Some(saved) = self.resume.take() else {
+            return;
+        };
+        if self.pending_selection.is_empty() && self.pending_edge.is_none() {
+            if let Some(edge) = saved.edge {
+                self.selected_edge = self.data.edges.iter().position(|e| e.id == edge);
+            } else {
+                let indices = saved
+                    .nodes
+                    .iter()
+                    .filter_map(|id| self.data.index.get(id).copied())
+                    .collect();
+                self.set_nodes(indices);
+                if let Some(primary) = saved
+                    .primary
+                    .and_then(|id| self.data.index.get(&id).copied())
+                {
+                    self.selected_node = Some(primary);
+                    self.explicit_layer = saved.explicit.then_some(primary);
+                }
+            }
+        }
+        self.find = saved.find;
+        if self.find.is_some() {
+            Desk::scan_view(self, true, cx);
+        }
+    }
+
     pub(super) fn queue_selection(
         &mut self,
         focus: Vec<vault::CanvasMatch>,
@@ -96,9 +208,12 @@ impl View {
     }
 
     pub(super) fn viewport_ready(&self) -> bool {
+        self.arrange.is_none() && self.arrangement_idle()
+    }
+
+    pub(super) fn arrangement_idle(&self) -> bool {
         self.edit.is_none()
             && self.history.is_none()
-            && self.arrange.is_none()
             && self.gesture.is_none()
             && self.drag.is_none()
             && self.marquee.is_none()
@@ -108,15 +223,51 @@ impl View {
             && self.error.is_none()
     }
 
-    pub(super) fn layer_at(&self, p: Point<Pixels>, cycle: bool) -> Option<usize> {
-        let mut hits = self
-            .data
+    pub(super) fn layers_at(&self, p: Point<Pixels>) -> impl Iterator<Item = usize> + '_ {
+        self.data
             .nodes
             .iter()
             .enumerate()
             .rev()
-            .filter(|(_, n)| self.screen(n).contains(&p))
-            .map(|(i, _)| i);
+            .filter(move |(_, n)| self.screen(n).contains(&p))
+            .map(|(i, _)| i)
+    }
+
+    pub(super) fn pick_layer(&mut self, p: Point<Pixels>, index: usize) -> bool {
+        if !self.viewport_ready()
+            || self.external.is_some()
+            || self.options_open
+            || !self
+                .data
+                .nodes
+                .get(index)
+                .is_some_and(|node| self.screen(node).contains(&p))
+        {
+            return false;
+        }
+        self.set_nodes([index].into());
+        self.explicit_layer = Some(index);
+        self.hot_node = None;
+        self.excerpt = None;
+        true
+    }
+
+    // A group selected by an ordinary click must not capture subsequent
+    // gestures on its children. Only explicit layer choices take priority.
+    pub(super) fn chosen_layer(&self) -> Option<usize> {
+        self.explicit_layer.filter(|&i| {
+            self.selected_node == Some(i) && self.selected_edge.is_none() && self.multi.is_empty()
+        })
+    }
+
+    pub(super) fn action_layer(&self, p: Point<Pixels>) -> Option<usize> {
+        self.chosen_layer()
+            .filter(|&i| self.screen(&self.data.nodes[i]).contains(&p))
+            .or_else(|| self.layer_at(p, false))
+    }
+
+    pub(super) fn layer_at(&self, p: Point<Pixels>, cycle: bool) -> Option<usize> {
+        let mut hits = self.layers_at(p);
         let first = hits.next()?;
         if cycle && let Some(current) = self.selected_node {
             if current == first {
@@ -129,13 +280,13 @@ impl View {
         Some(first)
     }
 
-    pub(super) fn layer_label(&self, index: usize) -> String {
+    pub(super) fn layer_label(&self, index: usize, lang: vault::UiLanguage) -> String {
         let n = &self.data.nodes[index];
         let value = match &n.kind {
             Kind::Text { text } => text.as_str(),
             Kind::File { file, .. } => file.as_str(),
             Kind::Link { url } => url.as_str(),
-            Kind::Group { label, .. } => label.as_deref().unwrap_or("Группа"),
+            Kind::Group { label, .. } => label.as_deref().unwrap_or(lang.text("Группа", "Group")),
         };
         let title = value
             .trim()
@@ -145,7 +296,13 @@ impl View {
             .chars()
             .take(64)
             .collect::<String>();
-        format!("Слой {} из {} · {title}", index + 1, self.data.nodes.len())
+        format!(
+            "{} {} {} {} · {title}",
+            lang.text("Слой", "Layer"),
+            index + 1,
+            lang.text("из", "of"),
+            self.data.nodes.len()
+        )
     }
 
     /// Returns whether a pointer click may also follow a card destination.
@@ -166,6 +323,8 @@ impl View {
         } else {
             top
         };
+        self.explicit_layer = if cycle { self.selected_node } else { None };
+        self.hot_node = None;
         !cycle && self.selected_node.is_some()
     }
 
@@ -174,6 +333,7 @@ impl View {
     }
 
     pub(super) fn set_nodes(&mut self, mut set: BTreeSet<usize>) {
+        self.explicit_layer = None;
         self.selected_node = set.first().copied();
         if set.len() < 2 {
             set.clear()
@@ -182,6 +342,12 @@ impl View {
         self.selected_edge = None;
         self.marked = None;
     }
+    pub(super) fn selected_clip(&self) -> Option<vault::board::CardDraft> {
+        let node = self.data.nodes.get(self.selected_node?)?;
+        self.data
+            .selection_draft(&self.path, &node.id, &self.selection())
+    }
+
     pub(super) fn selection(&self) -> BTreeSet<usize> {
         let mut set = self.multi.clone();
         set.extend(self.selected_node);
@@ -267,24 +433,37 @@ impl View {
     }
 }
 impl Desk {
+    pub(super) fn copy_selected_cards(&mut self, cx: &mut Context<Self>) -> vault::Result<usize> {
+        let v = self.board.as_ref().ok_or("Холст закрыт")?;
+        if v.diagram_pending() {
+            return Err(self
+                .appearance
+                .language
+                .text("Дождитесь копирования схемы", "Wait for diagram copy")
+                .into());
+        }
+        let draft = v.selected_clip().ok_or("Выберите карточку или группу")?;
+        let text = self.v.canvas_clip(&draft)?;
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let count = draft.count();
+        self.status = format!(
+            "{} · {count}",
+            self.appearance
+                .language
+                .text("Скопировано карточек", "Cards copied")
+        );
+        cx.notify();
+        Ok(count)
+    }
+
     pub(super) fn copy_cards(&mut self, cut: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(v) = self.board.as_ref() else { return };
-        if let Some(index) = v.selected_node
-            && let Some(draft) =
-                v.data
-                    .selection_draft(&v.path, &v.data.nodes[index].id, &v.selection())
-        {
-            if cut {
+        if cut {
+            if let Some(draft) = self.board.as_ref().and_then(View::selected_clip) {
                 self.cut_cards(draft, w, cx);
-            } else {
-                match self.v.canvas_clip(&draft) {
-                    Ok(text) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        self.status = format!("Скопировано карточек · {}", draft.count());
-                    }
-                    Err(error) => self.status = error,
-                }
             }
+        } else if let Err(message) = self.copy_selected_cards(cx) {
+            self.status = message;
+            cx.notify();
         }
     }
     pub(super) fn selection_key(
@@ -297,7 +476,13 @@ impl Desk {
             return false;
         };
         let m = e.keystroke.modifiers;
-        if !m.control && !m.platform && !m.alt && !m.shift && self.view_focus.is_focused(w) && v.scroll_card_key(&e.keystroke.key) {
+        if !m.control
+            && !m.platform
+            && !m.alt
+            && !m.shift
+            && self.view_focus.is_focused(w)
+            && v.scroll_card_key(&e.keystroke.key)
+        {
             w.prevent_default();
             cx.stop_propagation();
             cx.notify();

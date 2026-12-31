@@ -14,7 +14,7 @@ pub(crate) fn display_value(v: &vault::properties::Value) -> std::borrow::Cow<'_
         Kind::Text => v
             .internal_link_label()
             .map(Cow::Owned)
-            .or_else(||v.web_destination().map(|(_,label)|Cow::Borrowed(label)))
+            .or_else(|| v.web_destination().map(|(_, label)| Cow::Borrowed(label)))
             .unwrap_or(Cow::Borrowed(&v.text)),
         Kind::Boolean if v.text == "true" => Cow::Borrowed("☑"),
         Kind::Boolean => Cow::Borrowed("☐"),
@@ -539,6 +539,10 @@ pub(crate) struct Content {
     height: Rc<Cell<Pixels>>,
 }
 impl Content {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep layout inputs separate from the state of the rendered view"
+    )]
     pub(crate) fn new(
         page: Stateful<Div>,
         d: &Desk,

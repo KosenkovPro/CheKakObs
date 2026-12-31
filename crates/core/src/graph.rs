@@ -1,11 +1,14 @@
 use super::*;
 mod cache;
 mod inline;
-pub(crate) use inline::{caption as inline_caption, image as linked_image, images as linked_images, label_range as caption_range};
+pub(crate) use inline::{
+    caption as inline_caption, image as linked_image, images as linked_images,
+    label_range as caption_range,
+};
 mod filter;
 mod missing;
-pub use cache::Snapshot;
-pub use filter::{Group, Selection};
+pub use cache::{Snapshot, Timeline};
+pub use filter::{FilterIssue, FilterPlan, Group, Selection, is_path_filter};
 pub use missing::{MissingPlan, MissingSource, MissingSources};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -103,22 +106,38 @@ pub struct Reference {
 #[derive(Default)]
 pub struct Index {
     pub nodes: Vec<Node>,
+    scoped_to: Option<crate::Exclusions>,
     pub links: Vec<Reference>,
     ids: HashMap<String, usize>,
-    names: HashMap<String, Vec<usize>>,
+    attachments: [std::sync::Arc<crate::file_paths::Lookup>; 2],
+    notes: std::sync::Arc<crate::file_paths::Lookup>,
+    // Search sees every spelling, while the graph keeps one edge per folded tag.
+    tag_variants: HashMap<usize, BTreeSet<std::sync::Arc<str>>>,
 }
-fn tag_sites(text: &str) -> BTreeMap<String, std::ops::Range<usize>> {
+fn tag_sites(
+    text: &str,
+    variants: &mut BTreeSet<std::sync::Arc<str>>,
+) -> BTreeMap<String, std::ops::Range<usize>> {
     let mut names = BTreeMap::new();
     for tag in crate::tags::occurrences(text) {
-        names.entry(tag.name.to_lowercase())
-            .or_insert_with(|| (format!("#{}", tag.name), tag.span));
+        let spelling = format!("#{}", tag.name);
+        match names.entry(tag.name.to_lowercase()) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert((spelling, tag.span));
+            }
+            std::collections::btree_map::Entry::Occupied(slot) => {
+                if slot.get().0 != spelling && !variants.contains(spelling.as_str()) {
+                    variants.insert(spelling.into());
+                }
+            }
+        }
     }
     names.into_values().collect()
 }
 
 #[cfg(test)]
 fn tags(text: &str) -> BTreeSet<String> {
-    tag_sites(text).into_keys().collect()
+    tag_sites(text, &mut BTreeSet::new()).into_keys().collect()
 }
 impl Reference {
     pub fn source_card(&self) -> Option<(&str, &str)> {
@@ -127,7 +146,10 @@ impl Reference {
     }
 
     pub fn source_row(&self) -> Option<u32> {
-        self.site.as_ref().filter(|s| s.revision.is_some()).map(|m| m.row)
+        self.site
+            .as_ref()
+            .filter(|s| s.revision.is_some())
+            .map(|m| m.row)
     }
 
     /// Byte positions in the decoded JSON text field. Preserve CRLF here.
@@ -141,14 +163,26 @@ impl Reference {
     pub fn source_hit(&self) -> Option<crate::SearchHit> {
         let m = self.site.as_ref()?;
         Some(crate::SearchHit {
-            line_offset: 0, span: m.span.clone(), revision: **m.revision.as_ref()?,
-            canvas_raw_span: None, canvas: None, row: m.row, before: String::new(),
-            matched: String::new(), after: String::new(),
+            line_offset: 0,
+            span: m.span.clone(),
+            revision: **m.revision.as_ref()?,
+            canvas_raw_span: None,
+            canvas: None,
+            row: m.row,
+            before: String::new(),
+            matched: String::new(),
+            after: String::new(),
         })
     }
 }
 
 impl Index {
+    pub fn excludes_source(&self, path: &str) -> bool {
+        self.scoped_to
+            .as_ref()
+            .is_some_and(|rules| rules.matches(path))
+    }
+
     fn add(&mut self, path: &str, kind: Kind) -> usize {
         if let Some(i) = self.ids.get(path) {
             return *i;
@@ -159,20 +193,15 @@ impl Index {
             path: path.into(),
             kind,
         });
-        if !matches!(kind, Kind::Missing | Kind::Tag) {
-            self.names
-                .entry(path.rsplit('/').next().unwrap().into())
-                .or_default()
-                .push(id);
-        }
         id
     }
     fn resolve(&self, from: usize, target: &str) -> Option<(usize, bool)> {
         if target.is_empty() {
             return Some((from, false));
         }
-        let markdown = format!("{target}.md");
-        for name in [markdown.as_str(), target] {
+        let markdown =
+            (!target.to_ascii_lowercase().ends_with(".md")).then(|| format!("{target}.md"));
+        for name in markdown.as_deref().into_iter().chain([target]) {
             let mut parts = self.nodes[from].path.split('/').collect::<Vec<_>>();
             parts.pop();
             for part in name.split('/') {
@@ -184,15 +213,41 @@ impl Index {
                     s => parts.push(s),
                 }
             }
-            let candidates = self.names.get(name);
-            let ambiguous = candidates.is_some_and(|v| v.len() > 1);
-            let id = self
-                .ids
-                .get(&parts.join("/"))
-                .or_else(|| self.ids.get(name))
-                .or_else(|| candidates.and_then(|v| v.first()));
-            if let Some(&id) = id
-                && !matches!(self.nodes[id].kind, Kind::Missing | Kind::Tag)
+            let local = parts.join("/");
+            if name.to_ascii_lowercase().ends_with(".md") {
+                let note = |path: &str| {
+                    self.ids
+                        .get(path)
+                        .filter(|&&id| self.nodes[id].kind == Kind::Note)
+                        .or_else(|| self.notes.alternate(path).and_then(|p| self.ids.get(p)))
+                };
+                if let Some(&id) = note(&local)
+                    .or_else(|| note(name))
+                    .or_else(|| self.notes.short(name).and_then(|p| self.ids.get(p)))
+                {
+                    return Some((id, self.notes.candidates(name).len() > 1));
+                }
+                continue;
+            }
+            let file = |path: &str| {
+                self.ids
+                    .get(path)
+                    .filter(|&&id| matches!(self.nodes[id].kind, Kind::Canvas | Kind::Attachment))
+                    .or_else(|| {
+                        self.attachments
+                            .iter()
+                            .find_map(|index| index.alternate(path).and_then(|p| self.ids.get(p)))
+                    })
+            };
+            let mut candidates = self
+                .attachments
+                .iter()
+                .flat_map(|index| index.candidates(name));
+            let first = candidates.next();
+            let ambiguous = candidates.next().is_some();
+            if let Some(&id) = file(&local)
+                .or_else(|| file(name))
+                .or_else(|| first.and_then(|p| self.ids.get(p.as_ref())))
             {
                 return Some((id, ambiguous));
             }
@@ -250,7 +305,10 @@ impl Index {
             card,
             from,
             to,
-            offset: site.as_ref().filter(|s| s.revision.is_some()).map(|m| m.offset),
+            offset: site
+                .as_ref()
+                .filter(|s| s.revision.is_some())
+                .map(|m| m.offset),
             site,
             raw,
             ambiguous,
@@ -281,10 +339,20 @@ impl Vault {
         self.index_until(|| false)
     }
     pub fn index_until(&self, cancel: impl Fn() -> bool + Sync) -> Result<Index> {
-        self.build_index(None, None, cancel)
+        self.build_index(
+            None,
+            None,
+            &crate::Exclusions::default(),
+            &Default::default(),
+            cancel,
+        )
     }
     pub(super) fn path_index(&self) -> Index {
-        let mut index = Index::default();
+        let mut index = Index {
+            notes: self.paths.index().clone(),
+            attachments: [self.assets.index().clone(), self.canvases.index().clone()],
+            ..Default::default()
+        };
         for (paths, kind) in [
             (&self.paths, Kind::Note),
             (&self.canvases, Kind::Canvas),
@@ -350,6 +418,8 @@ impl Default for Options {
     }
 }
 impl Options {
+    pub const MIN_DEPTH: usize = 1;
+    pub const MAX_DEPTH: usize = 10;
     pub const MAX_PINS: usize = 1024;
     fn valid_pin(path: &str, at: [f32; 2]) -> bool {
         !path.is_empty()
@@ -409,6 +479,10 @@ pub struct Vertex {
     pub x: f32,
     pub y: f32,
     pub degree: usize,
+    /// Distinct source vertices in this filtered layout, not reference occurrences.
+    pub incoming: usize,
+    /// Shortest allowed route from the local anchor, respecting link direction.
+    pub hops: Option<usize>,
 }
 #[derive(Default)]
 pub struct Layout {
@@ -416,6 +490,8 @@ pub struct Layout {
     pub edges: Vec<(usize, usize, usize)>,
     pub extent: f32,
     pub frames: Vec<Vec<(f32, f32)>>,
+    /// Visible vertex counts by hop distance. Empty for a global graph.
+    pub levels: Vec<usize>,
 }
 impl Index {
     pub fn layout(&self, options: &Options, cancel: impl Fn() -> bool) -> Layout {
@@ -432,29 +508,77 @@ impl Index {
         self.layout_matching(
             options,
             excluded,
+            true,
             |_, node| filter.is_empty() || node.path.to_lowercase().contains(filter),
             cancel,
         )
     }
+    // A caller may also supply an unfiltered index. A tag or missing
+    // target exists only by virtue of at least one included source. Query
+    // predicates are separate: a user can still search for a tag by itself.
+    fn excluded_nodes(
+        &self,
+        rules: &crate::Exclusions,
+        cancel: impl Fn() -> bool,
+    ) -> Option<Vec<bool>> {
+        if rules.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut hidden = Vec::with_capacity(self.nodes.len());
+        let mut has_hidden_sources = false;
+        for (i, node) in self.nodes.iter().enumerate() {
+            if i % 4096 == 0 && cancel() {
+                return None;
+            }
+            let omit = node.kind != Kind::Tag && rules.matches(&node.path);
+            has_hidden_sources |= omit && matches!(node.kind, Kind::Note | Kind::Canvas);
+            hidden.push(omit);
+        }
+        if has_hidden_sources
+            && !self
+                .scoped_to
+                .as_ref()
+                .is_some_and(|scope| scope.same_rules(rules))
+        {
+            let mut referenced = vec![false; self.nodes.len()];
+            for (i, edge) in self.links.iter().enumerate() {
+                if i % 4096 == 0 && cancel() {
+                    return None;
+                }
+                if !hidden[edge.from] {
+                    referenced[edge.to] = true;
+                }
+            }
+            for (i, node) in self.nodes.iter().enumerate() {
+                hidden[i] |= !referenced[i] && matches!(node.kind, Kind::Tag | Kind::Missing);
+            }
+        }
+        Some(hidden)
+    }
+
     fn layout_matching(
         &self,
         options: &Options,
         excluded: &crate::Exclusions,
+        record_forces: bool,
         matches: impl Fn(usize, &Node) -> bool,
         cancel: impl Fn() -> bool,
     ) -> Layout {
+        let Some(hidden) = self.excluded_nodes(excluded, &cancel) else {
+            return Layout::default();
+        };
         let root = options
             .local
             .as_ref()
-            .filter(|p| !excluded.matches(p))
             .and_then(|p| self.ids.get(p))
-            .copied();
+            .copied()
+            .filter(|&i| hidden.get(i) != Some(&true));
         let mut visible = self
             .nodes
             .iter()
             .enumerate()
             .map(|(i, n)| {
-                if n.kind != Kind::Tag && excluded.matches(&n.path) {
+                if hidden.get(i) == Some(&true) {
                     return false;
                 }
                 if root == Some(i) {
@@ -476,7 +600,10 @@ impl Index {
             Vec::new()
         };
         let mut counts = BTreeMap::new();
-        for r in &self.links {
+        for (i, r) in self.links.iter().enumerate() {
+            if i % 4096 == 0 && cancel() {
+                return Layout::default();
+            }
             if visible[r.from] && visible[r.to] && r.from != r.to {
                 let entry = counts.entry((r.from, r.to)).or_insert(0);
                 if local && *entry == 0 {
@@ -490,14 +617,18 @@ impl Index {
                 *entry += 1;
             }
         }
+        let mut depth = Vec::new();
         if local {
             visible.fill(false);
-            let mut depth = vec![usize::MAX; visible.len()];
+            depth.resize(visible.len(), usize::MAX);
             if let Some(start) = root {
                 let mut queue = VecDeque::from([start]);
                 visible[start] = true;
                 depth[start] = 0;
                 while let Some(id) = queue.pop_front() {
+                    if cancel() {
+                        return Layout::default();
+                    }
                     if depth[id] >= options.depth {
                         continue;
                     }
@@ -523,7 +654,9 @@ impl Index {
         }
         drop(adj);
         let mut degree = vec![0usize; visible.len()];
+        let mut incoming = vec![0usize; visible.len()];
         for &(a, b) in counts.keys() {
+            incoming[b] += 1;
             degree[a] += 1;
             degree[b] += 1;
         }
@@ -531,6 +664,13 @@ impl Index {
             .filter(|&i| visible[i] && (options.orphans || degree[i] > 0 || root == Some(i)))
             .collect::<Vec<_>>();
         ids.sort_by_key(|&i| (root != Some(i), std::cmp::Reverse(degree[i])));
+        // Preserve empty trailing levels so a depth of N always exposes
+        // buckets 0..=N, even when the anchor is filtered out.
+        let mut levels = if local {
+            vec![0usize; options.depth.min(Options::MAX_DEPTH) + 1]
+        } else {
+            Vec::new()
+        };
         let mut map = vec![usize::MAX; visible.len()];
         let mut nodes = ids
             .into_iter()
@@ -545,12 +685,21 @@ impl Index {
                     .copied()
                     .filter(|&p| root != Some(id) && Options::valid_pin(&self.nodes[id].path, p));
                 let [x, y] = fixed.unwrap_or([r * a.cos(), r * a.sin()]);
+                let hops = depth.get(id).copied();
+                if let Some(level) = hops {
+                    if levels.len() <= level {
+                        levels.resize(level + 1, 0usize);
+                    }
+                    levels[level] += 1;
+                }
                 Vertex {
                     id,
+                    hops,
                     pinned: fixed.is_some(),
                     x,
                     y,
                     degree: degree[id],
+                    incoming: incoming[id],
                 }
             })
             .collect::<Vec<_>>();
@@ -565,7 +714,7 @@ impl Index {
         let iterations = if n > 5000 { 16 } else { 80 };
         let mut frames = vec![];
         for step in 0..iterations {
-            if n <= 5000 && n > 0 {
+            if record_forces && n <= 5000 && n > 0 {
                 frames.push(nodes.iter().map(|p| (p.x, p.y)).collect());
             }
             if cancel() {
@@ -617,6 +766,7 @@ impl Index {
             nodes,
             edges,
             extent,
+            levels,
             frames,
         }
     }
@@ -642,7 +792,7 @@ pub(super) fn inline_label(source: &str, target: &str) -> String {
             at = inner.end;
             let image = &source[inner];
             let alt = caption_range(image).map(|r| &image[r]).unwrap_or("");
-            let path = address.map_or(image, |(_,path)|path);
+            let path = address.map_or(image, |(_, path)| path);
             let alt = crate::pictures::sized_caption(alt).unwrap_or(alt);
             value.push_str(if alt.is_empty() { path } else { alt });
         }

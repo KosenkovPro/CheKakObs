@@ -69,7 +69,7 @@ impl Popout {
             {
                 return true;
             }
-            let saved = d.record_search(&s.last_query);
+            let saved = d.record_search(&s.last_query, s.last_case);
             cx.notify();
             saved
         });
@@ -79,7 +79,7 @@ impl Popout {
         }
     }
 
-    pub(super) fn bookmark_query(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn bookmark_query(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let s = &self.search;
         let term = s.input.read(cx).value().to_string();
         if s.input.read(cx).is_composing() || term.trim().is_empty() || term.trim() != s.last_query
@@ -87,28 +87,23 @@ impl Popout {
             return;
         }
         let opened = self
-            .owner
-            .update(cx, |_, main, cx| {
-                self.desk
-                    .update(cx, |d, cx| {
-                        if !d.workspace.bookmarks_enabled
-                            || !d.workspace.search_enabled
-                            || d.jump_busy(cx)
-                            || d.mark_edit.is_some()
-                            || !s.scope.as_ref().is_some_and(|scope| scope.current(d))
-                        {
-                            return false;
-                        }
-                        let mark = Bookmark::Search {
-                            term,
-                            case_sensitive: s.case,
-                        };
-                        main.activate_window();
-                        d.place_marks(vec![MarkItem::Target(mark)], main, cx);
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false)
+            .desk
+            .update(cx, |d, cx| {
+                if !d.workspace.bookmarks_enabled
+                    || !d.workspace.search_enabled
+                    || d.jump_busy(cx)
+                    || d.mcp_dialog_open()
+                    || !s.scope.as_ref().is_some_and(|scope| scope.current(d))
+                {
+                    return false;
+                }
+                let mark = Bookmark::Search {
+                    term,
+                    case_sensitive: s.case,
+                };
+                d.place_marks(vec![MarkItem::Target(mark)], w, cx);
+                cx.notify();
+                true
             })
             .unwrap_or(false);
         if !opened {
@@ -117,27 +112,44 @@ impl Popout {
         }
     }
 
-    pub(super) fn pick_search_suggestion(&mut self, pick: search_panel::Pick,w:&mut Window,cx:&mut Context<Self>) {
+    pub(super) fn pick_search_suggestion(
+        &mut self,
+        pick: search_panel::Pick,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use search_panel::Pick;
         let s = &self.search;
-        if !s.visible || s.input.read(cx).is_composing() || !s.input.read(cx).value().trim().is_empty() || s.menu.is_some() {
+        if !s.visible
+            || s.input.read(cx).is_composing()
+            || !s.input.read(cx).value().trim().is_empty()
+            || s.menu.is_some()
+        {
             return;
         }
         match pick {
             Pick::Run(item) => {
-                if self.desk.read_with(cx,|d,_|d.workspace.search_enabled && d.search_suggestion_rows().contains(&item)).unwrap_or(false) {
-                    self.saved_search(item.term, item.case.unwrap_or(self.search.case),w,cx);
+                if self
+                    .desk
+                    .read_with(cx, |d, _| {
+                        d.workspace.search_enabled && d.search_suggestion_rows().contains(&item)
+                    })
+                    .unwrap_or(false)
+                {
+                    self.saved_search(item.term, item.case.unwrap_or(self.search.case), w, cx);
                 }
             }
-            Pick::Forget(term) => self.option(search_panel::Action::ForgetOne(term),w,cx),
+            Pick::Forget(term) => self.option(search_panel::Action::ForgetOne(term), w, cx),
             Pick::Handled => {}
         }
         cx.notify();
     }
 
-    pub(super) fn search_suggestions(&self, d:&Desk, cx:&Context<Self>) -> impl IntoElement {
-        d.suggestion_list(&self.search.suggestions,|button,pick| {
-            button.on_click(cx.listener(move|p,_,w,cx|p.pick_search_suggestion(pick.clone(),w,cx)))
+    pub(super) fn search_suggestions(&self, d: &Desk, cx: &Context<Self>) -> impl IntoElement {
+        d.suggestion_list(&self.search.suggestions, |button, pick| {
+            button.on_click(
+                cx.listener(move |p, _, w, cx| p.pick_search_suggestion(pick.clone(), w, cx)),
+            )
         })
     }
 }

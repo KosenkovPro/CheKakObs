@@ -19,9 +19,6 @@ impl Direction {
     pub(super) fn shortcut(e: &KeyDownEvent) -> Option<Self> {
         let m = e.keystroke.modifiers;
         let key = e.keystroke.key.as_str();
-        if !m.shift {
-            return None;
-        }
         if !m.platform && !m.control && !m.alt {
             return Self::parse(key);
         }
@@ -125,6 +122,73 @@ fn horizontal(line: &vault::ReadingLine, at: usize, forward: bool, word: bool) -
 }
 
 impl Selection {
+    pub(super) fn step_cell(
+        &mut self,
+        dir: Direction,
+        extend: bool,
+        page: &Arc<Page>,
+        rows: &[vault::ReadingLine],
+        hidden: &[bool],
+    ) -> Result<(), &'static str> {
+        use Direction::*;
+        if self.dragging {
+            return Err("Finish dragging before moving between cells");
+        }
+        let rect = self.rectangle(page).ok_or("Select a table cell first")?;
+        let (r, c) = rect.head;
+        let table = rows
+            .get(r)
+            .and_then(|line| line.table.as_ref())
+            .filter(|t| rect.same(t) && c < t.cells.len() && hidden.get(r) == Some(&false))
+            .ok_or("Table changed")?;
+        let next = match dir {
+            Left => (r, c.saturating_sub(1)),
+            Right => (r, (c + 1).min(table.cells.len().saturating_sub(1))),
+            Home | WordLeft => (r, 0),
+            End | WordRight => (r, table.cells.len().saturating_sub(1)),
+            DocumentStart | DocumentEnd => {
+                let mut row = r;
+                while let Some(next) = if dir == DocumentStart {
+                    row.checked_sub(1)
+                } else {
+                    row.checked_add(1)
+                } {
+                    if !rows.get(next).is_some_and(|line| {
+                        hidden.get(next) == Some(&false)
+                            && line.table.as_ref().is_some_and(|t| rect.same(t))
+                    }) {
+                        break;
+                    }
+                    row = next;
+                }
+                (
+                    row,
+                    if dir == DocumentStart {
+                        0
+                    } else {
+                        table.cells.len().saturating_sub(1)
+                    },
+                )
+            }
+            Up => (r.saturating_sub(1), c),
+            Down => (r + 1, c),
+        };
+        // A movement at an edge keeps the active cell. Releasing Shift
+        // also collapses a reversed rectangle at its moving end.
+        let target = if hidden.get(next.0) == Some(&false)
+            && rows
+                .get(next.0)
+                .and_then(|line| line.table.as_ref())
+                .is_some_and(|t| rect.same(t) && next.1 < t.cells.len())
+        {
+            next
+        } else {
+            rect.head
+        };
+        let anchor = if extend { rect.anchor } else { target };
+        self.select_cells(page, rows, hidden, anchor, target)
+    }
+
     pub(super) fn extend(
         &mut self,
         dir: Direction,
@@ -136,58 +200,15 @@ impl Selection {
         if !self.page.ptr_eq(&Arc::downgrade(page)) || self.dragging {
             return Err("Select a position first");
         }
-        if let Some(rect) = self.rectangle(page) {
-            let (r, c) = rect.head;
-            let table = rows
-                .get(r)
-                .and_then(|line| line.table.as_ref())
-                .filter(|t| rect.same(t))
-                .ok_or("Table changed")?;
-            let next = match dir {
-                Left => (r, c.saturating_sub(1)),
-                Right => (r, (c + 1).min(table.cells.len().saturating_sub(1))),
-                Home | WordLeft => (r, 0),
-                End | WordRight => (r, table.cells.len().saturating_sub(1)),
-                DocumentStart | DocumentEnd => {
-                    let mut row = r;
-                    while let Some(next) = if dir == DocumentStart {
-                        row.checked_sub(1)
-                    } else {
-                        row.checked_add(1)
-                    } {
-                        if !rows.get(next).is_some_and(|line| {
-                            !hidden[next] && line.table.as_ref().is_some_and(|t| rect.same(t))
-                        }) {
-                            break;
-                        }
-                        row = next;
-                    }
-                    (
-                        row,
-                        if dir == DocumentStart {
-                            0
-                        } else {
-                            table.cells.len().saturating_sub(1)
-                        },
-                    )
-                }
-                Up => (r.saturating_sub(1), c),
-                Down => (r + 1, c),
-            };
-            if rows.get(next.0).is_some_and(|line| {
-                !hidden[next.0]
-                    && line
-                        .table
-                        .as_ref()
-                        .is_some_and(|t| rect.same(t) && next.1 < t.cells.len())
-            }) {
-                self.select_cells(page, rows, hidden, rect.anchor, next)?;
-            }
-            return Ok(());
+        if self.rectangle(page).is_some() {
+            return self.step_cell(dir, true, page, rows, hidden);
         }
         if !valid(rows, hidden, self.head) || !valid(rows, hidden, self.anchor) {
             return Err("Selection hidden or changed");
         }
+        // Reader gestures edit the primary span only. The original set of
+        // editor carets stays intact when the reader is closed.
+        self.multiple.clear();
         let (r, b) = self.head;
         let line = &rows[r];
         let forward = matches!(dir, Right | Down | WordRight | DocumentEnd);

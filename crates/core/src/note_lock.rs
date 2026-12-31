@@ -39,6 +39,24 @@ pub(super) struct NoteLock(same_file::Handle);
 
 #[cfg(not(windows))]
 impl NoteLock {
+    pub(crate) fn file_key(file: &File) -> Result<[u64; 3]> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata().map_err(err)?;
+            Ok([meta.dev(), meta.ino(), 0])
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            Err("Недоступен идентификатор файла".into())
+        }
+    }
+
+    pub(crate) fn key(&self) -> Result<[u64; 3]> {
+        Self::file_key(self.0.as_file())
+    }
+
     pub fn acquire(path: &Path) -> Result<Self> {
         let file = File::open(path).map_err(err)?;
         file.try_lock().map_err(|e| match e {
@@ -48,6 +66,12 @@ impl NoteLock {
         let guard = Self(same_file::Handle::from_file(file).map_err(err)?);
         guard.verify(path)?;
         Ok(guard)
+    }
+    pub fn verify_file(&self, file: &File) -> Result<()> {
+        if self.0 != same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)? {
+            return Err(REPLACED.into());
+        }
+        Ok(())
     }
     pub fn verify(&self, path: &Path) -> Result<()> {
         if self.0 != same_file::Handle::from_path(path).map_err(err)? {
@@ -78,7 +102,10 @@ mod windows {
     }
 
     fn identity(path: &Path) -> Result<[u32; 3]> {
-        let file = File::open(path).map_err(err)?;
+        file_identity(&File::open(path).map_err(err)?)
+    }
+
+    fn file_identity(file: &File) -> Result<[u32; 3]> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: live file handle and writable output for the whole call.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
@@ -92,6 +119,14 @@ mod windows {
     }
 
     impl NoteLock {
+        pub(crate) fn file_key(file: &File) -> Result<[u64; 3]> {
+            Ok(file_identity(file)?.map(u64::from))
+        }
+
+        pub(crate) fn key(&self) -> Result<[u64; 3]> {
+            Ok(self.id.map(u64::from))
+        }
+
         pub fn acquire(path: &Path) -> Result<Self> {
             let id = identity(path)?;
             let [volume, hi, lo] = id;
@@ -117,6 +152,12 @@ mod windows {
             let guard = Self { _claim: claim, id };
             guard.verify(path)?;
             Ok(guard)
+        }
+        pub fn verify_file(&self, file: &File) -> Result<()> {
+            if file_identity(file)? != self.id {
+                return Err(REPLACED.into());
+            }
+            Ok(())
         }
         pub fn verify(&self, path: &Path) -> Result<()> {
             if identity(path)? != self.id {

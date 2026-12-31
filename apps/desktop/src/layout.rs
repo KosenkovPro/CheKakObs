@@ -4,10 +4,68 @@ use vault::{Layout, Layouts};
 mod manager;
 pub(crate) mod reading_search;
 pub(super) use manager::Manager;
+
+// Keep the original data.tabs indices for independent window leaders, graph
+// owners and search snapshots. Only compact ranks local to each main group.
+fn compact_missing_notes(data: &mut Layout, tabs: &[Tab]) -> Option<usize> {
+    if !data.empty_tabs.is_empty()
+        && !(data.boards.is_empty() && data.bases.is_empty() && data.pdfs.is_empty())
+    {
+        data.file_slots = manager::main_file_ranks(data);
+    }
+    let opened: std::collections::HashMap<_, _> = tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| (tab.n.path.as_str(), i))
+        .collect();
+    let current: Vec<_> = match &data.split {
+        Some(split) => split.current.iter().map(String::as_str).collect(),
+        None => data.tabs.iter().map(|view| view.path.as_str()).collect(),
+    };
+    let selected = data
+        .tabs
+        .get(data.active)
+        .and_then(|v| current.iter().position(|&path| path == v.path))
+        .unwrap_or(0);
+    let present: Vec<_> = current
+        .iter()
+        .map(|path| opened.contains_key(path))
+        .collect();
+    let focus = data
+        .empty_slots
+        .compact_group(&present, &mut data.file_slots, selected)
+        .and_then(|i| opened.get(current[i]).copied());
+    for pane in data.split.iter_mut().chain(
+        data.grid
+            .iter_mut()
+            .flat_map(|grid| grid.branches.iter_mut().map(|(_, pane)| pane)),
+    ) {
+        let selected = pane
+            .other
+            .iter()
+            .position(|v| v.path == pane.selected)
+            .unwrap_or(0);
+        let present: Vec<_> = pane
+            .other
+            .iter()
+            .map(|v| opened.contains_key(v.path.as_str()))
+            .collect();
+        if let Some(i) = pane
+            .empty_slots
+            .compact_group(&present, &mut pane.file_slots, selected)
+        {
+            pane.selected.clone_from(&pane.other[i].path);
+        }
+        pane.other.retain(|v| opened.contains_key(v.path.as_str()));
+    }
+    focus
+}
+
 impl Desk {
     pub(super) fn tab(&self, n: Note, w: &mut Window, cx: &mut Context<Self>) -> Tab {
         let e = cx.new(|cx| {
-            settings::EditorDisplay::from(&self.workspace).build(w, cx)
+            settings::EditorDisplay::from(&self.workspace)
+                .build(w, cx)
                 .auto_close(self.workspace.auto_close)
                 .markdown_pairing(self.workspace.pair_markdown(), formatting::markdown_body)
                 .selection_pair(formatting::surround_policy(&self.workspace))
@@ -17,7 +75,9 @@ impl Desk {
         // replaces this default with the saved selection, including inside YAML.
         if self.workspace.live
             && let Some(at) = (match self.workspace.live_property_display() {
-                vault::PropertyDisplay::Visible => vault::live_properties(&n.text).map(|(at, _)| at),
+                vault::PropertyDisplay::Visible => {
+                    vault::live_properties(&n.text).map(|(at, _)| at)
+                }
                 vault::PropertyDisplay::Hidden => vault::live_yaml_end(&n.text),
                 vault::PropertyDisplay::Source => None,
             })
@@ -25,10 +85,13 @@ impl Desk {
             e.update(cx, |state, cx| state.set_selected_range(at..at, cx));
         }
         words::observe(&e, cx);
+        vim::State::observe(&e, cx);
         let live = live::attach(&e, self.workspace.live, cx);
         Tab {
+            live_override: None,
             footer: None,
             show_footer: self.workspace.document_backlinks,
+            saved_footer: None,
             popout: None,
             popout_selected: false,
             popout_order: 0,
@@ -47,6 +110,8 @@ impl Desk {
             e,
             draft: None,
             picture_paste: Default::default(),
+            html_paste: Default::default(),
+            vim: Default::default(),
             local_saves: Default::default(),
             save_cache: Default::default(),
             conflict: None,
@@ -108,15 +173,45 @@ impl Desk {
             query.clone_from(parked);
         }
         let search_open = (open != (search_focus || !query.is_empty())).then_some(open);
+        let mut sidebar_positions = std::collections::BTreeMap::new();
+        let mut capture_headers = |owner, host| {
+            let positions = self.panel_headers.snapshot(host);
+            if !positions.is_empty() {
+                sidebar_positions.insert(owner, positions);
+            }
+        };
+        capture_headers(0, None);
+        let mut window_strips = std::collections::BTreeMap::new();
+        let mut window_navigation = std::collections::BTreeMap::new();
         let mut graph_slots = std::collections::BTreeMap::new();
         for (window, (leader, _)) in &windows {
+            capture_headers(*leader + 1, Some(*window));
+            if let Some(h) = self.tabs[*leader].popout
+                && let Some(history) = popout::snapshot_navigation(h, self, cx)
+            {
+                window_navigation.insert(*leader, history);
+            }
             if let Some(row) = self.window_rows.get(window) {
                 graph_slots.insert(row.graph_editor_id, leader + 1);
+                if row.stacked
+                    && let Some(pos) = row.stack_anchor.get()
+                {
+                    window_strips.insert(*leader, pos);
+                } else if !row.stacked
+                    && let Some(h) = self.tabs[*leader].popout
+                    && let Some(pos) = popout::capture_strip(h, cx)
+                {
+                    window_strips.insert(*leader, pos);
+                }
             }
         }
         let mut blank_slot = self.tabs.len();
         let mut result = Layout {
             grid: self.capture_grid(cx),
+            group_strips: Default::default(),
+            window_strips: Default::default(),
+            window_navigation: Default::default(),
+            sidebar_positions: Default::default(),
             group_reading_searches: Default::default(),
             window_reading_searches: Default::default(),
             file_windows: Default::default(),
@@ -143,17 +238,33 @@ impl Desk {
                         .update(cx, |_, other, cx| placement::capture(other, cx))
                         .ok()?;
                     blank_slot += 1;
+                    capture_headers(blank_slot, Some(h.window_id()));
+                    if let Some(history) = popout::snapshot_navigation(*h, self, cx) {
+                        window_navigation.insert(blank_slot - 1, history);
+                    }
                     if let Some(row) = self.window_rows.get(&h.window_id()) {
                         graph_slots.insert(row.graph_editor_id, blank_slot);
+                        if row.stacked
+                            && let Some(pos) = row.stack_anchor.get()
+                        {
+                            window_strips.insert(blank_slot - 1, pos);
+                        } else if !row.stacked
+                            && let Some(pos) = popout::capture_strip(*h, cx)
+                        {
+                            window_strips.insert(blank_slot - 1, pos);
+                        }
                     }
                     let mirrors = self.snapshot_mirrors(h.window_id(), cx);
                     Some(vault::BlankWindow {
-                        stacked: self.window_rows.get(&h.window_id()).is_some_and(|r|r.stacked),
+                        stacked: self
+                            .window_rows
+                            .get(&h.window_id())
+                            .is_some_and(|r| r.stacked),
                         window,
                         tabs,
                         mirrors,
                         quick_tabs: self.snapshot_quick_tabs(h.window_id()),
-                        search: popout::snapshot_search(*h, cx),
+                        search: popout::snapshot_search(*h, self, cx),
                         panel: self.snapshot_window_panel(h.window_id(), cx),
                     })
                 })
@@ -232,7 +343,7 @@ impl Desk {
                 .filter_map(|(leader, _)| {
                     Some((
                         *leader,
-                        popout::snapshot_search(self.tabs[*leader].popout?, cx)?,
+                        popout::snapshot_search(self.tabs[*leader].popout?, self, cx)?,
                     ))
                 })
                 .collect(),
@@ -249,9 +360,12 @@ impl Desk {
                     (!mirrors.is_empty()).then_some((*leader, mirrors))
                 })
                 .collect(),
-            window_stacked: windows.iter().filter_map(|(id,(leader,_))| {
-                self.window_rows.get(id)?.stacked.then_some(*leader)
-            }).collect(),
+            window_stacked: windows
+                .iter()
+                .filter_map(|(id, (leader, _))| {
+                    self.window_rows.get(id)?.stacked.then_some(*leader)
+                })
+                .collect(),
             window_slots: windows
                 .iter()
                 .filter_map(|(id, (leader, _))| {
@@ -301,6 +415,9 @@ impl Desk {
             left: self.left,
             right: self.right,
             widths: self.widths,
+            swapped_sidebars: Some(self.sidebars_swapped()),
+            sidebar_tabs: Some(self.sidebar_tabs_snapshot()),
+            ribbon: Some(self.layout_ribbon_snapshot()),
             navigation_percent: (self.navigation_percent != 50).then_some(self.navigation_percent),
             bookmarks: self.bookmarks,
             history: self.history.is_some() && !self.sidebar.secondary_history,
@@ -331,10 +448,19 @@ impl Desk {
                         .map(|t| (t.n.path.clone(), slot))
                 })
                 .collect(),
-            linked_sizes: self.linked_backlinks.iter().filter_map(|l| {
-                let t = self.tabs.iter().find(|t| t.e.entity_id() == l.note)?;
-                (l.sizes != Default::default()).then(|| (t.n.path.clone(), l.sizes))
-            }).collect(),
+            document_footers: self
+                .tabs
+                .iter()
+                .map(|t| (t.n.path.clone(), t.snapshot_footer(cx)))
+                .collect(),
+            linked_sizes: self
+                .linked_backlinks
+                .iter()
+                .filter_map(|l| {
+                    let t = self.tabs.iter().find(|t| t.e.entity_id() == l.note)?;
+                    (l.sizes != Default::default()).then(|| (t.n.path.clone(), l.sizes))
+                })
+                .collect(),
             linked_backlinks: self
                 .linked_backlinks
                 .iter()
@@ -417,7 +543,9 @@ impl Desk {
         }
         let saved_groups = if result.split.is_some() {
             result.grid.as_ref().map_or(2, |g| g.order.len())
-        } else { 1 };
+        } else {
+            1
+        };
         result.pages = self.capture_pages(saved_groups);
         // Unsaved pages must not invalidate an otherwise recoverable split.
         // Leave a local fallback without persisting the destination.
@@ -434,13 +562,25 @@ impl Desk {
                 result.empty_tabs.push(true);
             }
         }
-        result.extra_graphs = self.extra_graphs.iter().map(|g| {
-            let group = if saved_groups == self.graph_groups().len() { self.graph_position(g) } else { 1 };
-            (group, g.state(false, cx))
-        }).collect();
+        result.extra_graphs = self
+            .extra_graphs
+            .iter()
+            .map(|g| {
+                let group = if saved_groups == self.graph_groups().len() {
+                    self.graph_position(g)
+                } else {
+                    1
+                };
+                (group, g.state(false, cx))
+            })
+            .collect();
         if result.split.is_some() && saved_groups == self.graph_groups().len() {
-            if result.graph_group.is_some() && self.graph_tab.as_ref()
-                .is_some_and(|g| self.graph_visible(g.query.entity_id())) {
+            if result.graph_group.is_some()
+                && self
+                    .graph_tab
+                    .as_ref()
+                    .is_some_and(|g| self.graph_visible(g.query.entity_id()))
+            {
                 result.peer_graphs.insert(0);
             }
             for (i, g) in self.extra_graphs.iter().enumerate() {
@@ -450,8 +590,13 @@ impl Desk {
             }
         }
         // Window identities are process-local. Persist the layout slot instead.
-        for graph in result.graph.iter_mut().chain(result.extra_graphs.iter_mut().map(|(_,g)| g)).chain(result.graph_windows.iter_mut().map(|w| &mut w.graph)) {
-            if let Some(id) = graph.follow_editor.filter(|&n|n != 0) {
+        for graph in result
+            .graph
+            .iter_mut()
+            .chain(result.extra_graphs.iter_mut().map(|(_, g)| g))
+            .chain(result.graph_windows.iter_mut().map(|w| &mut w.graph))
+        {
+            if let Some(id) = graph.follow_editor.filter(|&n| n != 0) {
                 graph.follow_editor = graph_slots.get(&id).copied();
                 graph.follow_note = graph.follow_editor.is_some();
             }
@@ -462,14 +607,64 @@ impl Desk {
         }
         let slots = std::iter::once(&result.file_slots)
             .chain(result.split.iter().map(|s| &s.file_slots))
-            .chain(result.grid.iter().flat_map(|g| g.branches.iter().map(|(_,s)| &s.file_slots)));
-        let rows = self.main_links.iter().chain(self.grid.branches.iter().map(|(_,p)| &p.branch_links));
-        for (i,(row,files)) in rows.zip(slots).enumerate() {
+            .chain(
+                result
+                    .grid
+                    .iter()
+                    .flat_map(|g| g.branches.iter().map(|(_, s)| &s.file_slots)),
+            );
+        let rows = self
+            .main_links
+            .iter()
+            .chain(self.grid.branches.iter().map(|(_, p)| &p.branch_links));
+        for (i, (row, files)) in rows.zip(slots).enumerate() {
             let mut pins = row.file_pins.clone();
-            pins.retain(|p| files.iter().any(|(path,_)| path==p));
-            if !pins.is_empty() { result.group_file_pins.insert(i,pins); }
+            pins.retain(|p| files.iter().any(|(path, _)| path == p));
+            if !pins.is_empty() {
+                result.group_file_pins.insert(i, pins);
+            }
         }
-        reading_search::capture(self,&mut result,cx);
+        result.window_strips = window_strips;
+        for (key, mut history) in window_navigation {
+            history.back.retain(|v| result.window_visit_allowed(key, v));
+            history
+                .forward
+                .retain(|v| result.window_visit_allowed(key, v));
+            if !history.is_empty() {
+                result.window_navigation.insert(key, history);
+            }
+        }
+        result.sidebar_positions = sidebar_positions;
+        let current = usize::from(self.split.as_ref().is_some_and(|p| p.state.second_active));
+        let strips = std::iter::once((&self.strips[current], result.stacked))
+            .chain(
+                result
+                    .split
+                    .iter()
+                    .map(|p| (&self.strips[1 - current], p.stacked)),
+            )
+            .chain(
+                self.grid
+                    .branches
+                    .iter()
+                    .map(|(_, p)| (&p.branch_strip, p.state.stacked)),
+            );
+        let rows = self
+            .main_links
+            .iter()
+            .chain(self.grid.branches.iter().map(|(_, p)| &p.branch_links));
+        for (i, ((strip, stacked), row)) in strips.zip(rows).enumerate() {
+            let position = if stacked {
+                row.stack_anchor.get()
+            } else {
+                tabs::position::capture(strip.viewport())
+            };
+            if let Some(pos) = position {
+                result.group_strips.insert(i, pos);
+            }
+        }
+        manager::StripOrder::capture_groups(self, &mut result);
+        reading_search::capture(self, &mut result, cx);
         result
     }
 
@@ -483,25 +678,56 @@ impl Desk {
 
     fn layout_ready(&self) -> vault::Result<()> {
         if std::rc::Rc::weak_count(&self.window_openings) != 0 {
-            return Err("Открываются окна. Повторите действие после их загрузки.".into());
+            return Err(self
+                .appearance
+                .language
+                .text(
+                    "Открываются окна. Повторите действие после их загрузки.",
+                    "Windows are opening. Try again once they load.",
+                )
+                .into());
         }
         Ok(())
     }
 
     pub(super) fn save_session(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.save_session_pinned(w, cx).is_some()
+    }
+
+    pub(super) fn prepare_session_exit(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<vault::ParkedNoteGuard>> {
         if !self.guard_window_fields(cx) || !self.sync(w, cx) {
-            return false;
+            return None;
         }
+        match self.pin_parked_notes(cx) {
+            Ok(guards) => Some(guards),
+            Err(error) => {
+                self.status = error;
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    pub(super) fn save_session_pinned(
+        &mut self,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<vault::ParkedNoteGuard>> {
+        let guards = self.prepare_session_exit(w, cx)?;
         if self.v.name().is_none()
             || std::env::var_os("CK_BENCH").is_some()
             || std::env::var_os("CK_TABS").is_some()
         {
-            return true;
+            return Some(guards);
         }
         if let Err(message) = self.layout_ready() {
             self.status = message;
             cx.notify();
-            return false;
+            return None;
         }
         let mut next = self.layouts.clone();
         next.recent.clone_from(&self.recent_documents);
@@ -509,11 +735,12 @@ impl Desk {
         if let Err(e) = self.commit_layouts(next) {
             self.layout_error = Some(e);
             cx.notify();
-            return false;
+            return None;
         }
-        true
+        Some(guards)
     }
 
+    #[cfg(test)]
     pub(super) fn startup(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let layouts = if self.v.name().is_some() {
             self.v.layouts()
@@ -528,10 +755,28 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.startup_for_document(layouts, false, w, cx)
+    }
+
+    pub(super) fn startup_for_document(
+        &mut self,
+        layouts: vault::Result<Layouts>,
+        explicit_document: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(windows)]
+        {
+            self.index_events = self
+                .v
+                .name()
+                .map(|_| index_events::Monitor::start(&self.v, cx));
+        }
         if self.v.name().is_none() {
             self.focus_document(w, cx);
             return;
         }
+        self.scan_startup_drafts(cx);
         self.layout_error = None;
         self.layouts = layouts.unwrap_or_else(|e| {
             self.layout_error = Some(e);
@@ -550,6 +795,10 @@ impl Desk {
             self.left = true;
             self.right = true;
             self.widths = Layout::default().widths;
+            self.layout_swapped = None;
+            self.layout_sidebar_tabs = None;
+            self.panel_headers.restore(None, Default::default());
+            self.layout_ribbon = None;
             self.navigation_percent = 50;
 
             self.case_sensitive = false;
@@ -559,7 +808,13 @@ impl Desk {
             self.collapsed.clear();
             self.term.clear();
             self.q.update(cx, |q, cx| q.set_value("", w, cx));
-            let start = self.v.startup_document(&self.workspace).map(str::to_owned);
+            // Explorer supplies the first document on the next frame. An existing
+            // layout above still restores its tabs in full.
+            let start = if explicit_document {
+                None
+            } else {
+                self.v.startup_document(&self.workspace).map(str::to_owned)
+            };
             self.refresh_at(self.v.clone(), start.clone(), cx);
             if let Some(p) = start {
                 self.action(Cmd::Open(p), w, cx)
@@ -587,12 +842,51 @@ impl Desk {
     ) -> usize {
         let mut tabs = Vec::new();
         let mut missing = 0;
-        let reading_searches=reading_search::take(&mut data);
+        // Preserve the saved strip order before missing files and unavailable views
+        // are removed. A position alone cannot identify the original tab.
+        let strip_order = manager::StripOrder::saved(&data);
+        let unavailable: std::collections::BTreeSet<_> = data
+            .boards
+            .iter()
+            .filter(|t| !self.workspace.canvas || !self.v.is_board(&t.path))
+            .map(|t| t.path.clone())
+            .chain(
+                data.bases
+                    .iter()
+                    .filter(|t| !self.workspace.bases || !self.v.is_base(&t.path))
+                    .map(|t| t.path.clone()),
+            )
+            .chain(
+                data.pdfs
+                    .iter()
+                    .filter(|t| {
+                        self.v.local_media(&t.path) != Some(vault::LocalMedia::Pdf)
+                            || self.v.pdf_stamp(&t.path).is_none()
+                    })
+                    .map(|t| t.path.clone()),
+            )
+            .collect();
+        manager::restore_file_focus(&mut data, &unavailable);
+        missing += unavailable.len();
+        // Match live instances before resetting the old groups and selections.
+        let group_count = 1
+            + usize::from(data.split.is_some())
+            + data.grid.as_ref().map_or(0, |grid| grid.branches.len());
+        let page_plan = self.saved_page_plan(&data.pages, group_count);
+        let preserve_peer = self.needs_peer_for_views(&data, &page_plan);
+        missing += self.prepare_graph_restore(&mut data);
+        let reading_searches = reading_search::take(&mut data);
         let mut detached = std::collections::BTreeMap::new();
         let mut graph_ids = std::collections::BTreeMap::new();
-        for graph in data.graph.iter_mut().chain(data.extra_graphs.iter_mut().map(|(_,g)| g)).chain(data.graph_windows.iter_mut().map(|w| &mut w.graph)) {
-            if let Some(slot) = graph.follow_editor.filter(|&n|n != 0) {
-                graph.follow_editor = Some(*graph_ids.entry(slot).or_insert_with(graph::editor::next_id));
+        for graph in data
+            .graph
+            .iter_mut()
+            .chain(data.extra_graphs.iter_mut().map(|(_, g)| g))
+            .chain(data.graph_windows.iter_mut().map(|w| &mut w.graph))
+        {
+            if let Some(slot) = graph.follow_editor.filter(|&n| n != 0) {
+                graph.follow_editor =
+                    Some(*graph_ids.entry(slot).or_insert_with(graph::editor::next_id));
             }
         }
         let mut active = 0;
@@ -613,9 +907,17 @@ impl Desk {
                 continue;
             };
             let mut t = self.tab(n, w, cx);
+            if let Some(footer) = data.document_footers.get(&view.path) {
+                t.show_footer = footer.visible;
+                t.saved_footer = footer.visible.then(|| footer.clone());
+            }
             t.pinned = view.pinned;
             t.reading = data.reading;
+            t.live_override = view.live_override;
             t.restore_view(view, cx);
+            if t.live_override.is_some() {
+                t.e.update(cx, |_, cx| cx.notify());
+            }
             if view.revision == t.n.rev
                 && let Some(state) = &view.outline
             {
@@ -643,22 +945,46 @@ impl Desk {
             }
             tabs.push(t)
         }
-        self.reader_find=None;
+        if tabs.len() < data.tabs.len()
+            && let Some(replacement) = compact_missing_notes(&mut data, &tabs)
+        {
+            active = replacement;
+        }
+        self.reader_find = None;
         self.split = None;
         self.grid = Default::default();
         self.empty_tabs.clear();
         self.empty_slots = Default::default();
         self.stacked = data.stacked;
+        self.strips = Default::default();
         self.tabs = tabs;
         self.window_rows.clear();
         self.main_links = Default::default();
         self.linked_sources.clear();
+        // A note may have only linked views after its writer was closed.
+        // Recover their shared editing mode before attaching any mirrors.
+        let mirror_modes: std::collections::BTreeMap<_, _> = data
+            .window_mirrors
+            .values()
+            .chain(data.blank_windows.iter().map(|w| &w.mirrors))
+            .chain([&data.main_mirrors, &data.secondary_mirrors])
+            .chain(data.branch_mirrors.values())
+            .flat_map(|slots| slots.values())
+            .filter_map(|visit| match visit {
+                vault::Visit::At(view) | vault::Visit::Linked { view, .. } => {
+                    Some((view.path.as_str(), view.live_override?))
+                }
+                vault::Visit::Path(_) => None,
+            })
+            .collect();
         for path in data.mirror_sources.keys() {
             if self.tabs.iter().any(|t| t.n.path == *path) {
                 continue;
             }
             if let Ok(note) = self.v.read(path) {
-                let t = self.tab(note, w, cx);
+                let mut t = self.tab(note, w, cx);
+                t.live_override = mirror_modes.get(path.as_str()).copied();
+                t.e.update(cx, |_, cx| cx.notify());
                 self.linked_sources.insert(t.e.entity_id(), t);
             } else {
                 missing += 1;
@@ -669,6 +995,7 @@ impl Desk {
         self.window_blanks.clear();
         self.clear_file_windows(cx);
         self.popouts.clear();
+        self.panel_headers = Default::default();
         self.graph_editor = Default::default();
         self.window_epoch = Arc::new(());
         self.property_steps = Default::default();
@@ -677,9 +1004,11 @@ impl Desk {
         self.active = active;
         let mut catalog = std::mem::take(&mut self.sidebar.catalog);
         catalog.reset_view();
-        catalog.active=data.main_panel.catalog_active;
-        catalog.by_count=data.main_panel.catalog_by_count;
-        catalog.initial_query=data.main_panel.catalog_filter.clone();
+        catalog.active = data.main_panel.catalog_active;
+        catalog.by_count = data.main_panel.catalog_by_count;
+        catalog.reverse = data.main_panel.catalog_reverse;
+        catalog.parked = data.main_panel.catalog_position.clone();
+        catalog.initial_query = data.main_panel.catalog_filter.clone();
         self.sidebar = Default::default();
         self.sidebar.catalog = catalog;
         self.footnote_list.take();
@@ -738,6 +1067,16 @@ impl Desk {
             .filter(|p| self.v.contains_note(p.path()))
             .collect();
         self.widths = data.widths;
+        self.layout_swapped = data.swapped_sidebars;
+        self.layout_sidebar_tabs = data.sidebar_tabs.clone();
+        self.panel_headers
+            .restore(None, data.sidebar_positions.remove(&0).unwrap_or_default());
+        self.layout_ribbon = data.ribbon.clone();
+        self.ribbon_scroll = ScrollHandle::new();
+        self.ribbon_motion = Default::default();
+        self.ribbon_restore = std::rc::Rc::new(std::cell::RefCell::new(
+            data.ribbon.as_ref().and_then(|r| r.position.clone()),
+        ));
         self.navigation_percent = data.navigation_percent.unwrap_or(50).clamp(20, 80);
         self.left = data.left;
         self.right = data.right;
@@ -813,8 +1152,7 @@ impl Desk {
         if self.workspace.canvas {
             let mut selected = None;
             for mut state in data.boards {
-                if !self.v.is_board(&state.path) {
-                    missing += 1;
+                if unavailable.contains(&state.path) {
                     continue;
                 }
                 if state.active {
@@ -830,8 +1168,7 @@ impl Desk {
         if self.workspace.bases {
             let mut selected = None;
             for mut state in data.bases {
-                if !self.v.is_base(&state.path) {
-                    missing += 1;
+                if unavailable.contains(&state.path) {
                     continue;
                 }
                 if state.active {
@@ -846,10 +1183,7 @@ impl Desk {
         }
         let mut active_pdf = None;
         for mut tab in data.pdfs {
-            if self.v.local_media(&tab.path) != Some(vault::LocalMedia::Pdf)
-                || self.v.pdf_stamp(&tab.path).is_none()
-            {
-                missing += 1;
+            if unavailable.contains(&tab.path) {
                 continue;
             }
             if tab.active {
@@ -865,11 +1199,16 @@ impl Desk {
         self.empty_tabs.splice(..0, data.empty_tabs);
         self.empty_slots = data.empty_slots;
         let mut pins = data.group_file_pins;
-        let available:std::collections::BTreeSet<_>=self.file_items().into_iter().map(|(p,_)|p.to_owned()).collect();
+        let available: std::collections::BTreeSet<_> = self
+            .file_items()
+            .into_iter()
+            .map(|(p, _)| p.to_owned())
+            .collect();
+        self.file_slots.retain(|(path, _)| available.contains(path));
         let mut queries = data.group_quick_tabs;
         let mut restore_queries = |i: usize, row: &mut tabs::WindowRow, len: usize| {
-            row.file_pins=pins.remove(&i).unwrap_or_default();
-            row.file_pins.retain(|p|available.contains(p));
+            row.file_pins = pins.remove(&i).unwrap_or_default();
+            row.file_pins.retain(|p| available.contains(p));
             row.quick_tabs = queries
                 .remove(&i)
                 .unwrap_or_default()
@@ -892,7 +1231,15 @@ impl Desk {
         if let Some(mut split) = data.split {
             split
                 .file_slots
-                .retain(|(p, _)| self.file_items().iter().any(|(path, _)| path == p));
+                .retain(|(path, _)| available.contains(path));
+            // The graph and page owners are assigned after the panes exist.
+            if preserve_peer
+                && split.other.is_empty()
+                && split.file_slots.is_empty()
+                && split.empty_tabs.is_empty()
+            {
+                split.empty_tabs.push(true);
+            }
             self.restore_split(split, w, cx);
             if let Some(grid) = data.grid {
                 self.restore_grid(grid, w, cx);
@@ -910,7 +1257,9 @@ impl Desk {
         let groups = self.graph_groups();
         let mut visible_graphs = Vec::new();
         if let Some(g) = self.graph.as_mut().or(self.graph_tab.as_mut()) {
-            let group = data.graph_group.and_then(|n| n.checked_sub(1))
+            let group = data
+                .graph_group
+                .and_then(|n| n.checked_sub(1))
                 .and_then(|i| groups.get(i))
                 .unwrap_or(&self.main_links[0].group);
             g.group = Arc::downgrade(group);
@@ -920,12 +1269,19 @@ impl Desk {
         }
         if self.workspace.graph {
             for (index, (position, state)) in data.extra_graphs.into_iter().enumerate() {
-                if state.options.local.as_ref().is_some_and(|p| !self.v.contains_note(p)) {
+                if state
+                    .options
+                    .local
+                    .as_ref()
+                    .is_some_and(|p| !self.v.contains_note(p))
+                {
                     missing += 1;
                     continue;
                 }
                 let mut g = self.make_graph(state, w, cx);
-                let owner = position.checked_sub(1).and_then(|i| groups.get(i))
+                let owner = position
+                    .checked_sub(1)
+                    .and_then(|i| groups.get(i))
                     .unwrap_or(&self.main_links[0].group);
                 g.group = Arc::downgrade(owner);
                 if data.peer_graphs.contains(&(index + 1)) {
@@ -945,30 +1301,66 @@ impl Desk {
         if let Some(i) = self.empty_index() {
             self.show_empty(Some(i), w, cx);
         }
-        let skipped_pages = self.restore_pages(data.pages, w, cx);
+        let skipped_pages = self.restore_pages(data.pages, page_plan, w, cx);
         missing += skipped_pages;
         // Restore all non-document views before deciding if a pane is empty.
-        if self.split.as_ref().is_some_and(|p| p.state.current.is_empty())
-            && !self.special_view() && self.graph.is_none()
+        if self
+            .split
+            .as_ref()
+            .is_some_and(|p| p.state.current.is_empty())
+            && !self.special_view()
+            && self.graph.is_none()
         {
             self.settle_groups(w, cx);
         }
-        reading_search::restore(self,reading_searches,w,cx);
+        if self.sidebar.saved.tree_position.is_some() {
+            self.keep_manual_tree_position();
+        }
+        let current = usize::from(self.split.as_ref().is_some_and(|p| p.state.second_active));
+        strip_order.restore_groups(self, &mut data.group_strips);
+        for (i, row) in self
+            .main_links
+            .iter()
+            .chain(self.grid.branches.iter().map(|(_, p)| &p.branch_links))
+            .enumerate()
+        {
+            row.stack_anchor
+                .set(data.group_strips.get(&i).copied().filter(|p| p.stacked));
+        }
+        self.strips[current].restore_anchor(data.group_strips.remove(&0));
+        if self.split.is_some() {
+            self.strips[1 - current].restore_anchor(data.group_strips.remove(&1));
+        }
+        for (i, (_, pane)) in self.grid.branches.iter().enumerate() {
+            pane.branch_strip
+                .restore_anchor(data.group_strips.remove(&(i + 2)));
+        }
+        reading_search::restore(self, reading_searches, w, cx);
         if restore_search && data.search_focus && self.left && !self.bookmarks {
             self.q.update(cx, |q, cx| q.focus(w, cx))
         }
-        for (index,blank) in data.blank_windows.into_iter().enumerate() {
+        for (index, blank) in data.blank_windows.into_iter().enumerate() {
             self.detach_group(
                 vec![],
                 blank.window.as_ref(),
                 popout::WindowLayout {
-                    graph_editor_id: graph_ids.get(&(data.tabs.len()+index+1)).copied(),
+                    restoring: true,
+                    graph_editor_id: graph_ids.get(&(data.tabs.len() + index + 1)).copied(),
                     stacked: blank.stacked,
+                    sidebar_positions: data
+                        .sidebar_positions
+                        .remove(&(data.tabs.len() + index + 1))
+                        .unwrap_or_default(),
+                    strip_position: data.window_strips.remove(&(data.tabs.len() + index)),
                     quick_tabs: blank.quick_tabs,
                     search: blank.search,
                     panel: blank.panel,
                     blanks: blank.tabs,
                     mirrors: blank.mirrors,
+                    navigation: data
+                        .window_navigation
+                        .remove(&(data.tabs.len() + index))
+                        .unwrap_or_default(),
                     ..Default::default()
                 },
                 w,
@@ -977,19 +1369,20 @@ impl Desk {
         }
         for (leader, mut members) in detached {
             members.sort_by_key(|&(order, _, _)| order);
-            let readers = members.iter().filter_map(|&(_, i, id)| {
-                let id = id?;
-                let tab = self.tabs.iter().find(|t| t.e.entity_id() == id)?;
-                let saved = data.tabs.get(i)?;
-                let position = saved.detached_reading.as_ref()?;
-                if saved.revision != tab.n.rev || saved.path != tab.n.path { return None; }
-                let mut view = tab.capture(&tab.e, cx);
-                view.reading = Some(true);
-                view.reading_anchor = position.anchor;
-                view.reading_y = position.y;
-                view.reading_folds = position.folds.clone();
-                Some((tab.e.clone(), view))
-            }).collect();
+            let readers = members
+                .iter()
+                .filter_map(|&(_, i, id)| {
+                    let id = id?;
+                    let tab = self.tabs.iter().find(|t| t.e.entity_id() == id)?;
+                    let saved = data.tabs.get(i)?;
+                    let position = saved.detached_reading.as_ref()?;
+                    if saved.revision != tab.n.rev || saved.path != tab.n.path {
+                        return None;
+                    }
+                    let view = tab.reading_view_at(position, cx);
+                    Some((tab.e.clone(), view))
+                })
+                .collect();
             let mut slots = data.window_slots.get(&leader).cloned().unwrap_or_default();
             let mut blanks = data.window_blanks.get(&leader).cloned().unwrap_or_default();
             let mirrors = data
@@ -1001,6 +1394,12 @@ impl Desk {
                 .iter()
                 .position(|&(_, i, _)| i == leader)
                 .unwrap_or(0);
+            let strip_position = data.window_strips.remove(&leader).and_then(|pos| {
+                let paths = members
+                    .iter()
+                    .filter_map(|&(_, i, editor)| editor.map(|_| data.tabs[i].path.as_str()));
+                strip_order.window(leader, pos, paths)
+            });
             let (mut ids, selected) =
                 slots.compact_window(members.into_iter().map(|(_, _, editor)| editor), selected);
             if ids.is_empty() {
@@ -1028,13 +1427,20 @@ impl Desk {
                 ids,
                 data.tabs[leader].window.as_ref(),
                 popout::WindowLayout {
+                    restoring: true,
                     blanks,
                     slots,
                     mirrors,
                     require_link: false,
-                    graph_editor_id: graph_ids.get(&(leader+1)).copied(),
+                    graph_editor_id: graph_ids.get(&(leader + 1)).copied(),
                     stacked: data.window_stacked.contains(&leader),
+                    strip_position,
+                    sidebar_positions: data
+                        .sidebar_positions
+                        .remove(&(leader + 1))
+                        .unwrap_or_default(),
                     panel: data.window_panels.get(&leader).cloned(),
+                    navigation: data.window_navigation.remove(&leader).unwrap_or_default(),
                     quick_tabs: data
                         .window_quick_tabs
                         .get(&leader)
@@ -1042,7 +1448,10 @@ impl Desk {
                         .unwrap_or_default(),
                     search: data.window_searches.get(&leader).cloned(),
                     readers,
-                    reading_search:data.window_reading_searches.remove(&leader).map(|s|reading_search::Saved::new(&data.tabs[leader],s)),
+                    reading_search: data
+                        .window_reading_searches
+                        .remove(&leader)
+                        .map(|s| reading_search::Saved::new(&data.tabs[leader], s)),
                 },
                 w,
                 cx,
@@ -1050,8 +1459,22 @@ impl Desk {
         }
         if self.workspace.graph {
             for saved in data.graph_windows {
-                if saved.graph.options.local.as_ref().is_some_and(|path| !self.v.contains_note(path))
-                    || self.open_graph_window(crate::graph::window::Origin::Restore, saved.graph, saved.panel, saved.placement.as_ref(), w, cx).is_err()
+                if saved
+                    .graph
+                    .options
+                    .local
+                    .as_ref()
+                    .is_some_and(|path| !self.v.contains_note(path))
+                    || self
+                        .open_graph_window(
+                            crate::graph::window::Origin::Restore,
+                            saved.graph,
+                            saved.panel,
+                            saved.placement.as_ref(),
+                            w,
+                            cx,
+                        )
+                        .is_err()
                 {
                     missing += 1;
                 }
@@ -1068,16 +1491,25 @@ impl Desk {
         }
         for (path, pos) in data.file_windows {
             if self.file_items().iter().any(|(p, _)| *p == path) {
-                self.detach_file(path, Some(&pos), w, cx);
+                self.restore_file_window(path, &pos, w, cx);
             }
         }
         if missing > 0 {
             let lang = self.appearance.language;
-            self.status = format!("{} · {missing}", lang.text("Недоступные вкладки и окна", "Unavailable tabs and windows"));
+            self.status = format!(
+                "{} · {missing}",
+                lang.text("Недоступные вкладки и окна", "Unavailable tabs and windows")
+            );
             if skipped_pages > 0 {
-                self.status.push_str(&format!(" · {} {skipped_pages}", lang.text("из них веб и видео", "including web and video tabs")));
+                self.status.push_str(&format!(
+                    " · {} {skipped_pages}",
+                    lang.text("из них веб и видео", "including web and video tabs")
+                ));
             }
-            self.status.push_str(lang.text(". Проверьте файлы, черновики и настройки", ". Check files, drafts and settings"));
+            self.status.push_str(lang.text(
+                ". Проверьте файлы, черновики и настройки",
+                ". Check files, drafts and settings",
+            ));
         }
         cx.notify();
         missing
@@ -1141,21 +1573,39 @@ impl Desk {
         }
     }
     pub(super) fn panel_widths(&self, w: &Window) -> [Pixels; 2] {
-        let available = (f32::from(w.viewport_size().width) - 380.).max(160.);
+        let viewport = (f32::from(w.viewport_size().width) - self.ribbon_width()).max(0.);
+        // Match detached windows on narrow displays. Shrink the rendered
+        // panels only, leaving the saved layout intact when the window grows.
+        let budget = (viewport * 0.70).max(0.);
+        let available = viewport - 337.;
         let requested = self.widths.map(f32::from);
         if self.inspector_docked() {
             let strip = if self.inspector_strip() { 40. } else { 0. };
-            return [px(requested[0].min((available - strip).max(160.))), px(strip)];
+            let room = (available - strip).max(160.).min((budget - strip).max(0.));
+            return [px(requested[0].min(room)), px(strip)];
         }
         if !self.left || !self.sidebar_visible() {
-            return requested.map(|width| px(width.min(available)));
+            return requested.map(|width| px(width.min(available.max(160.).min(budget))));
         }
         // Keep a narrow sidebar at its requested width and let the other use the spare room.
-        let half = (available / 2.).max(160.);
+        let half = available.max(320.).min(budget) / 2.;
         std::array::from_fn(|i| {
             let spare = (half - requested[1 - i]).max(0.);
             px(requested[i].min(half + spare))
         })
+    }
+
+    pub(super) fn center_width(&self, w: &Window, widths: [Pixels; 2]) -> Pixels {
+        let mut width = w.viewport_size().width - px(self.ribbon_width());
+        if self.left {
+            width -= widths[0] + px(5.);
+        }
+        if self.inspector_docked() {
+            width -= widths[1];
+        } else if self.sidebar_visible() {
+            width -= widths[1] + px(5.);
+        }
+        width.max(px(0.))
     }
 
     pub(super) fn divider(&self, i: usize, cx: &Context<Self>) -> impl IntoElement {

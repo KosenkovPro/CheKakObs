@@ -7,6 +7,7 @@ pub(super) enum OpenMode {
     #[default]
     Default,
     Beside,
+    Split,
     Window,
     Toggle,
 }
@@ -15,7 +16,7 @@ pub(super) enum Destination {
     Picture(String),
     Web(String),
     Pdf(vault::PdfTarget),
-    Audio(String, vault::MediaTime),
+    Audio(String, Option<vault::MediaTime>),
     Video(String, vault::MediaTime),
     Canvas(String),
     Base(String, String),
@@ -26,14 +27,27 @@ pub(super) enum Destination {
     Fold(String, usize, String, bool),
 }
 
-pub(super) fn window_chord(m: gpui::Modifiers) -> bool {
-    (m.control || m.platform) && m.shift && m.alt
+pub(super) fn placement_chord(m: gpui::Modifiers) -> bool {
+    (m.control || m.platform) && m.alt
 }
 
 impl Destination {
-    pub(super) fn picture_link(view:&View, node:&Node, vault:&vault::Vault, pic:&vault::Picture)->Option<Self> {
-        let (from,target)=pic.link.as_ref()?;
-        Self::inline(view,node,vault,&vault::Inline::Link{from:from.clone(),target:target.clone()})
+    pub(super) fn picture_link(
+        view: &View,
+        node: &Node,
+        vault: &vault::Vault,
+        pic: &vault::Picture,
+    ) -> Option<Self> {
+        let (from, target) = pic.link.as_ref()?;
+        Self::inline(
+            view,
+            node,
+            vault,
+            &vault::Inline::Link {
+                from: from.clone(),
+                target: target.clone(),
+            },
+        )
     }
 
     pub(super) fn inline(
@@ -53,16 +67,67 @@ impl Destination {
                 }
                 Some(Self::Link(from.clone(), target.clone()))
             }
+            vault::Inline::Picture(pic) if vault.is_board(&pic.path) => {
+                Some(Self::Canvas(pic.path.clone()))
+            }
             vault::Inline::Picture(pic) => Some(Self::Picture(pic.path.clone())),
             vault::Inline::Tag(name) => Some(Self::Tag(name.clone())),
             _ => None,
         }
     }
 
+    pub(super) fn places(&self, desk: &Desk, cx: &App) -> crate::navigation::LinkPlaces {
+        use crate::navigation::LinkPlaces;
+        use vault::FileKind;
+        let owner = desk.file_host.as_ref().and_then(|host| host.owner_desk(cx));
+        let desk = match (&desk.file_host, &owner) {
+            (Some(_), Some(owner)) => owner.read(cx),
+            (Some(_), None) => return LinkPlaces::default(),
+            _ => desk,
+        };
+        let (kind, path) = match self {
+            Self::Link(from, target) => return desk.link_places(from, target),
+            Self::Note(path, _) => (FileKind::Note, path),
+            Self::Pdf(t) => (FileKind::Pdf, &t.path),
+            Self::Canvas(path) => (FileKind::Canvas, path),
+            Self::Base(path, _) => (FileKind::Base, path),
+            Self::Picture(path) => (FileKind::Image, path),
+            Self::Audio(path, _) => (FileKind::Audio, path),
+            Self::Video(path, _) => (FileKind::Video, path),
+            _ => return LinkPlaces::default(),
+        };
+        LinkPlaces {
+            beside: kind == FileKind::Note && desk.v.contains_note(path),
+            split: crate::navigation::LinkOpen::supports_split(kind)
+                && desk.can_split_document(path),
+            window: desk.can_window_document(kind, path),
+        }
+    }
+
+    pub(super) fn placement(&self, m: gpui::Modifiers) -> Option<OpenMode> {
+        if !placement_chord(m) {
+            return None;
+        }
+        if m.shift {
+            self.modes().contains(&"window").then_some(OpenMode::Window)
+        } else {
+            matches!(
+                self,
+                Self::Note(..) | Self::Link(..) | Self::Pdf(_) | Self::Canvas(_) | Self::Base(..)
+            )
+            .then_some(OpenMode::Split)
+        }
+    }
+
     pub(super) fn modes(&self) -> &'static [&'static str] {
         match self {
             Self::Link(..) | Self::Note(..) => &["default", "beside", "window"],
-            Self::Pdf(_) => &["default", "window"],
+            Self::Pdf(_)
+            | Self::Canvas(_)
+            | Self::Base(..)
+            | Self::Picture(_)
+            | Self::Audio(..)
+            | Self::Video(..) => &["default", "window"],
             Self::Tag(_) => &["default", "toggle"],
             _ => &["default"],
         }
@@ -75,10 +140,11 @@ impl Destination {
         w: &mut Window,
         cx: &mut Context<Desk>,
     ) {
-        let mode = if m.control || m.platform {
+        let mode = if let Some(mode) = self.placement(m) {
+            mode
+        } else if m.control || m.platform {
             match self {
                 Self::Tag(_) => OpenMode::Toggle,
-                Self::Note(..) | Self::Link(..) | Self::Pdf(_) if window_chord(m) => OpenMode::Window,
                 Self::Note(..) | Self::Link(..) => OpenMode::Beside,
                 _ => OpenMode::Default,
             }
@@ -98,16 +164,22 @@ impl Destination {
             Self::Pdf(t) => {
                 json!({"kind":"pdf","path":t.path,"page":t.page,"area":t.area,"selection":t.selection,"annotation":t.annotation,"color":t.color,"width":t.width,"height":t.height})
             }
-            Self::Audio(path, time) | Self::Video(path, time) => {
+            Self::Audio(path, segment) => {
+                let (start, end) = segment.unwrap_or_default().milliseconds();
+                json!({"kind":"audio","path":path,"startMs":start,"endMs":end,"segment":segment.is_some()})
+            }
+            Self::Video(path, time) => {
                 let (start, end) = time.milliseconds();
-                json!({"kind":if matches!(self,Self::Audio(..)){"audio"}else{"video"},"path":path,"startMs":start,"endMs":end})
+                json!({"kind":"video","path":path,"startMs":start,"endMs":end})
             }
             Self::Canvas(path) => json!({"kind":"canvas","path":path}),
             Self::Base(path, part) | Self::Note(path, part) => {
                 json!({"kind":if matches!(self,Self::Base(..)){"base"}else{"note"},"path":path,"subpath":part})
             }
             Self::Link(from, target) => json!({"kind":"link","from":from,"target":target}),
-            Self::Fold(_, block, identifier, collapsed) => json!({"kind":"calloutFold","block":block,"identifier":identifier,"collapsed":collapsed}),
+            Self::Fold(_, block, identifier, collapsed) => {
+                json!({"kind":"calloutFold","block":block,"identifier":identifier,"collapsed":collapsed})
+            }
             Self::Tag(name) => json!({"kind":"tag","tag":name}),
         }
     }
@@ -138,6 +210,53 @@ impl Destination {
             );
             return;
         }
+        if matches!(mode, OpenMode::Window) && !self.places(desk, cx).window {
+            desk.status = desk
+                .appearance
+                .language
+                .text(
+                    "Нельзя открыть в отдельном окне",
+                    "Cannot open in a separate window",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
+        if matches!(mode, OpenMode::Split) {
+            if !self.places(desk, cx).split {
+                desk.status = desk
+                    .appearance
+                    .language
+                    .text(
+                        "Документ недоступен для открытия справа",
+                        "Document unavailable for opening to the right",
+                    )
+                    .into();
+                cx.notify();
+                return;
+            }
+            let result = match self {
+                Self::Note(path, part) => return desk.action(Cmd::FollowSplit(path, part), w, cx),
+                Self::Link(from, target) => {
+                    return desk.action(Cmd::SplitLink(from, target), w, cx);
+                }
+                Self::Pdf(t) => {
+                    // A Canvas preview carries the parsed page, selection and region.
+                    desk.quick_file_split(&t.path, false, w, cx)
+                        .map(|()| desk.show_pdf(t, false, w, cx))
+                }
+                Self::Base(path, part) => {
+                    desk.split_file_link(vault::FileTarget::Base(path), &part, false, w, cx)
+                }
+                Self::Canvas(path) => desk.quick_file_split(&path, false, w, cx),
+                _ => return,
+            };
+            if let Err(message) = result {
+                desk.status = message;
+                cx.notify();
+            }
+            return;
+        }
         match self {
             Self::PrepareNote(source) => {
                 if desk.mcp_dialog_open() || desk.jump_busy(cx) || !desk.guard_file_edit(cx) {
@@ -149,16 +268,45 @@ impl Destination {
                 cx.notify();
             }
             Self::Fold(..) => unreachable!(),
+            Self::Picture(path) if matches!(mode, OpenMode::Window) => {
+                if let Err(message) = desk.open_quick_file(&path, true, w, cx) {
+                    desk.status = message;
+                    cx.notify();
+                }
+            }
             Self::Picture(path) => desk.show_picture(Some(path), w, cx),
             Self::Web(url) => desk.open_web(&url, w, cx),
             Self::Pdf(t) => desk.follow_pdf(t, matches!(mode, OpenMode::Window), w, cx),
-            Self::Audio(path, time) => {
-                if let Err(message) = desk.play_audio(Ok(path), time, None, w, cx) {
+            Self::Audio(path, segment) => {
+                let result = if matches!(mode, OpenMode::Window) {
+                    desk.launch_audio_at(path, segment, w, cx)
+                } else {
+                    desk.play_audio(Ok(path), segment.unwrap_or_default(), None, w, cx)
+                };
+                if let Err(message) = result {
+                    desk.status = message;
+                    cx.notify();
+                }
+            }
+            Self::Video(path, time) if matches!(mode, OpenMode::Window) => {
+                if let Err(message) = desk.launch_video_at(&path, time, true, w, cx) {
                     desk.status = message;
                     cx.notify();
                 }
             }
             Self::Video(path, time) => desk.open_video(path, time, w, cx),
+            Self::Canvas(path) if matches!(mode, OpenMode::Window) => {
+                if let Err(message) = desk.open_quick_file(&path, true, w, cx) {
+                    desk.status = message;
+                    cx.notify();
+                }
+            }
+            Self::Base(path, part) if matches!(mode, OpenMode::Window) => {
+                if let Err(message) = desk.open_base_link_window(path, &part, w, cx) {
+                    desk.status = message;
+                    cx.notify();
+                }
+            }
             Self::Canvas(path) => desk.action(Cmd::Open(path), w, cx),
             Self::Base(path, part) => desk.show_base_link(path, &part, w, cx),
             Self::Note(path, part) => desk.action(
@@ -204,7 +352,9 @@ impl View {
             if let Some(m) = &preview.media {
                 return match vault.local_media(&m.path) {
                     Some(LocalMedia::Video) => Some(Video(m.path.clone(), m.time)),
-                    Some(LocalMedia::Audio) => Some(Audio(m.path.clone(), m.time)),
+                    Some(LocalMedia::Audio) => {
+                        Some(Audio(m.path.clone(), m.explicit_time.then_some(m.time)))
+                    }
                     _ => None,
                 };
             }
@@ -214,7 +364,10 @@ impl View {
         };
         let part = subpath.as_deref().unwrap_or_default();
         if vault.local_media(file) == Some(LocalMedia::Pdf) {
-            return vault::PdfTarget::new(file.clone()).fragment(part).ok().map(Pdf);
+            return vault::PdfTarget::new(file.clone())
+                .fragment(part)
+                .ok()
+                .map(Pdf);
         }
         if vault.is_base(file) {
             return Some(Base(file.clone(), part.into()));
@@ -234,5 +387,63 @@ impl View {
             return Some(Picture(file.clone()));
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn canvas_document_shortcuts_preserve_alt_and_window_gestures() {
+        for platform in [false, true] {
+            let split = gpui::Modifiers {
+                control: !platform,
+                platform,
+                alt: true,
+                ..Default::default()
+            };
+            let window = gpui::Modifiers {
+                shift: true,
+                ..split
+            };
+            for target in [
+                Destination::Note("A.md".into(), "#Title".into()),
+                Destination::Canvas("Map.canvas".into()),
+                Destination::Base("List.base".into(), "#Table".into()),
+                Destination::Pdf(vault::PdfTarget::new("Guide.pdf".into())),
+                Destination::Link("A.md".into(), "B#Heading".into()),
+            ] {
+                assert!(matches!(target.placement(split), Some(OpenMode::Split)));
+                assert!(matches!(target.placement(window), Some(OpenMode::Window)));
+                assert!(
+                    target
+                        .placement(gpui::Modifiers {
+                            alt: true,
+                            ..Default::default()
+                        })
+                        .is_none()
+                );
+                assert!(
+                    target
+                        .placement(gpui::Modifiers {
+                            alt: false,
+                            ..split
+                        })
+                        .is_none()
+                );
+            }
+            for target in [
+                Destination::Picture("map.png".into()),
+                Destination::Audio("clip.wav".into(), None),
+                Destination::Video("clip.mp4".into(), Default::default()),
+            ] {
+                assert!(target.placement(split).is_none());
+                assert!(matches!(target.placement(window), Some(OpenMode::Window)));
+            }
+            let tag = Destination::Tag("work".into());
+            assert!(tag.placement(split).is_none());
+            assert!(tag.placement(window).is_none());
+        }
     }
 }

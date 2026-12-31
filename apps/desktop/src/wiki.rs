@@ -269,8 +269,11 @@ impl Desk {
                         // Keep the user's choice across the names-only to full index transition.
                         // A matching label alone may represent a different destination.
                         let chosen = p.list.choices.get(p.selected).filter(|_| p.navigated);
-                        let found = chosen.and_then(|c| list.choices.iter()
-                            .position(|row| row.path == c.path && row.link == c.link && row.label == c.label));
+                        let found = chosen.and_then(|c| {
+                            list.choices.iter().position(|row| {
+                                row.path == c.path && row.link == c.link && row.label == c.label
+                            })
+                        });
                         p.navigated = found.is_some();
                         p.selected = found.unwrap_or(0);
                         p.list = list;
@@ -450,14 +453,15 @@ impl Desk {
         (source, target): (vault::Note, vault::Note),
         cx: &mut Context<Self>,
     ) {
+        let mut status = format!("{} · {}", source.path, target.path);
         for t in self.tabs.iter_mut().chain(self.linked_sources.values_mut()) {
             if t.n.path == target.path {
                 t.outline.clear_restore();
                 t.window_selection = None;
-                if let Some(draft) = t.draft.take() {
-                    let _ = draft.clear();
+                t.n = target.clone();
+                if let Some(message) = t.retire_after_edit(&self.v) {
+                    status.push_str(&format!(" · {message}"));
                 }
-                t.n = target.clone()
             } else if t.n.path == source.path {
                 t.n = source.clone()
             } else {
@@ -469,10 +473,8 @@ impl Desk {
             tags.update_note(&source);
             tags.update_note(&target)
         }
-        self.invalidate_live_source(&source.path);
-        self.invalidate_live_source(&target.path);
-        self.after_notes_changed(cx);
-        self.status = format!("{} · {}", source.path, target.path)
+        self.after_notes_changed([source.path, target.path].into(), cx);
+        self.status = status
     }
     pub(super) fn paired_step(
         &self,
@@ -565,9 +567,15 @@ impl Desk {
     }
 
     pub(super) fn replay_wiki_history(
-        &mut self, undo: bool, capture: bool, w: &mut Window, cx: &mut Context<Self>,
+        &mut self,
+        undo: bool,
+        capture: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
     ) -> bool {
-        let Some(t) = self.wiki_tab(w) else { return false };
+        let Some(t) = self.wiki_tab(w) else {
+            return false;
+        };
         let editor = t.e.clone();
         let id = editor.entity_id();
         let state = editor.read(cx);
@@ -586,7 +594,9 @@ impl Desk {
         };
         // This step owns two files. Do not let the editor pop its stack until
         // both revision-checked writes have succeeded.
-        if capture { cx.stop_propagation(); }
+        if capture {
+            cx.stop_propagation();
+        }
         let state = editor.read(cx);
         let pair = &pairs[index].1;
         if pair.applied() != undo
@@ -704,7 +714,11 @@ impl Desk {
         match key {
             "escape" => *self.wiki.slot(owner) = None,
             "home" | "end" if len > 0 => {
-                self.wiki.slot(owner).as_mut().unwrap().highlight(if key == "home" { 0 } else { len - 1 });
+                self.wiki
+                    .slot(owner)
+                    .as_mut()
+                    .unwrap()
+                    .highlight(if key == "home" { 0 } else { len - 1 });
             }
             "pageup" | "pagedown" if len > 0 => {
                 let p = self.wiki.slot(owner).as_mut().unwrap();
@@ -713,7 +727,11 @@ impl Desk {
             }
             "up" | "down" if len > 0 => {
                 let delta = if key == "down" { 1 } else { len - 1 };
-                self.wiki.slot(owner).as_mut().unwrap().highlight((selected + delta) % len);
+                self.wiki
+                    .slot(owner)
+                    .as_mut()
+                    .unwrap()
+                    .highlight((selected + delta) % len);
             }
             "enter" if p.enter_in_editor() => {
                 *self.wiki.slot(owner) = None;
@@ -775,8 +793,13 @@ impl Desk {
             let token = p.token();
             let caption = page::Caption::new(c, &p.query, lang);
             let row_label = format!("{} · {}", c.label, caption.detail);
-            let (title, detail) = picker::QuickLabel::paint_fields(&c.label, &caption.detail,
-                &caption.title_marks, &caption.detail_marks, self.appearance.light);
+            let (title, detail) = picker::QuickLabel::paint_fields(
+                &c.label,
+                &caption.detail,
+                &caption.title_marks,
+                &caption.detail_marks,
+                self.appearance.light,
+            );
             list = list.child(
                 div()
                     .id(("wiki", i))
@@ -823,47 +846,87 @@ impl Desk {
             }
             .into()
         } else if p.list.more {
-            format!("{} / {} · {} {} · {}", p.selected + 1, p.list.choices.len(),
-                lang.text("всего", "total"), p.list.matched,
-                lang.text("Уточните запрос", "Narrow search"))
+            format!(
+                "{} / {} · {} {} · {}",
+                p.selected + 1,
+                p.list.choices.len(),
+                lang.text("всего", "total"),
+                p.list.matched,
+                lang.text("Уточните запрос", "Narrow search")
+            )
         } else {
             format!(
                 "{} / {}{}   ↑ ↓   {}  {}   Esc  {}",
                 p.selected + 1,
                 p.list.choices.len(),
-                if p.pending {
-                    "…"
-                } else {
-                    ""
-                },
+                if p.pending { "…" } else { "" },
                 if p.enter_in_editor() { "Tab" } else { "Enter" },
                 lang.text("Вставить", "Insert"),
                 lang.text("Закрыть", "Close")
             )
         };
-        let mut footer = div().flex().items_center().gap_1().text_xs().px_1()
-            .text_color(self.accent())
-            .child(div().id("wiki-page-help").min_w_0().flex_1().truncate()
-                .tooltip(move |w,cx|gpui_component::tooltip::Tooltip::new(lang.text(
+        let mut footer =
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .px_1()
+                .text_color(self.accent())
+                .child(
+                    div()
+                        .id("wiki-page-help")
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(lang.text(
                     "Home / End  Первая или последняя строка · PgUp / PgDn  По страницам",
-                    "Home / End  First or last result · PgUp / PgDn  Change page")).build(w,cx))
-                .child(help));
+                    "Home / End  First or last result · PgUp / PgDn  Change page")).build(w,cx)
+                        })
+                        .child(help),
+                );
         if p.list.choices.len() > page {
             for (forward, enabled, glyph, hint) in [
-                (false, visible.start > 0, "‹", lang.text("Предыдущая страница · PgUp", "Previous page · PgUp")),
-                (true, visible.end < p.list.choices.len(), "›", lang.text("Следующая страница · PgDn", "Next page · PgDn")),
+                (
+                    false,
+                    visible.start > 0,
+                    "‹",
+                    lang.text("Предыдущая страница · PgUp", "Previous page · PgUp"),
+                ),
+                (
+                    true,
+                    visible.end < p.list.choices.len(),
+                    "›",
+                    lang.text("Следующая страница · PgDn", "Next page · PgDn"),
+                ),
             ] {
                 let stamp = p.token();
-                footer = footer.child(div().id(("wiki-page", usize::from(forward)))
-                    .role(Role::Button).aria_label(hint).rounded_sm().px_2().text_base().child(glyph)
-                    .tooltip(move |w,cx|gpui_component::tooltip::Tooltip::new(hint).build(w,cx))
-                    .when(!enabled, |b|b.opacity(0.35))
-                    .when(enabled, |b|b.cursor_pointer().hover(move|d|d.bg(hover)))
-                    .on_mouse_down(MouseButton::Left,cx.listener(move|s,_,w,cx|{
-                        cx.stop_propagation();
-                        w.prevent_default();
-                        if enabled { turn(s, Motion::Page(forward), &stamp, w, cx); }
-                    })));
+                footer = footer.child(
+                    div()
+                        .id(("wiki-page", usize::from(forward)))
+                        .role(Role::Button)
+                        .aria_label(hint)
+                        .rounded_sm()
+                        .px_2()
+                        .text_base()
+                        .child(glyph)
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(hint).build(w, cx)
+                        })
+                        .when(!enabled, |b| b.opacity(0.35))
+                        .when(enabled, |b| b.cursor_pointer().hover(move |d| d.bg(hover)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, _, w, cx| {
+                                cx.stop_propagation();
+                                w.prevent_default();
+                                if enabled {
+                                    turn(s, Motion::Page(forward), &stamp, w, cx);
+                                }
+                            }),
+                        ),
+                );
             }
         }
         list = list.child(footer);

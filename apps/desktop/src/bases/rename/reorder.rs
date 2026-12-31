@@ -17,7 +17,113 @@ impl Render for Drag {
             .child(self.title.clone())
     }
 }
+#[derive(Clone)]
+struct ColumnDrag {
+    source: Drag,
+    at: Option<(Host, usize)>,
+}
+
 impl Desk {
+    pub(in crate::bases) fn column_move_target(
+        &self,
+        header: Stateful<Div>,
+        view: &View,
+        at: Option<(Host, usize)>,
+        to: usize,
+        title: &str,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        if !view.mcp_idle() || view.checking || view.interrupted_range {
+            return header;
+        }
+        let generation = Arc::downgrade(&view.generation);
+        let target = generation.clone();
+        let drag = ColumnDrag {
+            source: Drag {
+                generation: generation.clone(),
+                from: to,
+                title: title.to_owned(),
+            },
+            at,
+        };
+        let accent = self.accent();
+        header
+            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.source.clone()))
+            .drag_over::<ColumnDrag>(move |d, drag, _, _| {
+                if drag.at == at && drag.source.from != to && drag.source.generation.ptr_eq(&target)
+                {
+                    d.bg(accent.opacity(0.3))
+                } else {
+                    d
+                }
+            })
+            .on_drop(cx.listener(move |_, drag: &ColumnDrag, w, cx| {
+                cx.stop_propagation();
+                let from = drag.source.from;
+                if from == to || drag.at != at || !drag.source.generation.ptr_eq(&generation) {
+                    return;
+                }
+                // Wait until GPUI releases the drag before checking the edit target.
+                let desk = cx.weak_entity();
+                let id = generation.clone();
+                w.defer(cx, move |w, cx| {
+                    let _ = desk.update(cx, |s, cx| {
+                        let Some(v) = s.panel_mut(at, &id) else {
+                            return;
+                        };
+                        if !id.ptr_eq(&Arc::downgrade(&v.generation))
+                            || v.checking
+                            || v.interrupted_range
+                            || !v.mcp_idle()
+                            || v.source
+                        {
+                            return;
+                        }
+                        let Some(t) = v
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.as_ref().ok())
+                            .and_then(|d| d.table.as_ref().ok())
+                        else {
+                            return;
+                        };
+                        if t.presentation != Presentation::Table
+                            || from >= t.headers.len()
+                            || to >= t.headers.len()
+                        {
+                            return;
+                        }
+                        let Some(order) = (0..t.headers.len())
+                            .map(|i| t.column_key(i).map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                        else {
+                            return;
+                        };
+                        if at.is_some() {
+                            s.preview_embedded_move(at, &id, order, from, to, w, cx);
+                            return;
+                        }
+                        s.rename_step(Step::Columns, w, cx);
+                        let Some(cols) = s
+                            .base
+                            .as_mut()
+                            .and_then(|v| v.edit.as_mut())
+                            .filter(|e| e.titles.is_some() && e.plan.is_none())
+                            .and_then(|e| e.columns.as_mut())
+                        else {
+                            return;
+                        };
+                        if cols.order != order {
+                            return;
+                        }
+                        let key = cols.order.remove(from);
+                        cols.order.insert(to, key);
+                        s.rename_step(Step::Preview, w, cx);
+                    });
+                });
+            }))
+    }
+
     pub(in crate::bases) fn view_move_target(
         &self,
         d: Stateful<Div>,

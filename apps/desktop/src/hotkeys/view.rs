@@ -16,8 +16,11 @@ pub(crate) struct CommandView {
     stacked: Option<bool>,
     synced: Option<bool>,
     navigation: Option<bool>,
+    ribbon: Option<bool>,
     note_sidebar: Option<bool>,
     graph: bool,
+    pdf: Option<(bool, bool, bool)>,
+    pdf_search: Option<crate::pdf::SearchOptions>,
 }
 
 impl CommandView {
@@ -57,6 +60,91 @@ impl CommandView {
     // Labels and MCP preconditions describe the same transition.
     fn transition(self, id: &str) -> Option<(&'static str, &'static str, &'static str)> {
         Some(match id {
+            "find-in-note" if self.pdf.is_some() => {
+                ("findPdf", "PDF · Найти текст…", "PDF · Find text…")
+            }
+            "pdf-search-options" if self.pdf_search?.expanded => (
+                "disablePdfSearchOptions",
+                "PDF · Свернуть настройки поиска",
+                "PDF · Collapse search options",
+            ),
+            "pdf-search-options" if self.pdf_search.is_some() => (
+                "enablePdfSearchOptions",
+                "PDF · Развернуть настройки поиска",
+                "PDF · Expand search options",
+            ),
+            "pdf-match-case" if self.pdf_search?.search.case_sensitive => (
+                "disablePdfMatchCase",
+                "PDF · Игнорировать регистр",
+                "PDF · Ignore case",
+            ),
+            "pdf-match-case" if self.pdf_search.is_some() => (
+                "enablePdfMatchCase",
+                "PDF · Учитывать регистр",
+                "PDF · Match case",
+            ),
+            "pdf-whole-words" if self.pdf_search?.search.whole_words => (
+                "disablePdfWholeWords",
+                "PDF · Искать части слов",
+                "PDF · Allow partial matches",
+            ),
+            "pdf-whole-words" if self.pdf_search.is_some() => (
+                "enablePdfWholeWords",
+                "PDF · Искать слова целиком",
+                "PDF · Match whole words",
+            ),
+            "pdf-diacritics" if self.pdf_search?.search.diacritics => (
+                "disablePdfDiacritics",
+                "PDF · Игнорировать диакритику",
+                "PDF · Ignore diacritics",
+            ),
+            "pdf-diacritics" if self.pdf_search.is_some() => (
+                "enablePdfDiacritics",
+                "PDF · Учитывать диакритику",
+                "PDF · Match diacritics",
+            ),
+            "pdf-highlight-all" if self.pdf_search?.highlight_all => (
+                "disablePdfHighlightAll",
+                "PDF · Подсветить только текущее совпадение",
+                "PDF · Highlight current match only",
+            ),
+            "pdf-highlight-all" if self.pdf_search.is_some() => (
+                "enablePdfHighlightAll",
+                "PDF · Подсветить все совпадения",
+                "PDF · Highlight all matches",
+            ),
+            "pdf-sidebar" if self.pdf?.0 => (
+                "hidePdfSidebar",
+                "PDF · Скрыть боковую панель",
+                "PDF · Hide sidebar",
+            ),
+            "pdf-sidebar" if self.pdf.is_some() => (
+                "showPdfSidebar",
+                "PDF · Показать боковую панель",
+                "PDF · Show sidebar",
+            ),
+            "pdf-annotations" if self.pdf?.1 => (
+                "hidePdfAnnotations",
+                "PDF · Скрыть аннотации",
+                "PDF · Hide annotations",
+            ),
+            "pdf-annotations" if self.pdf.is_some() => (
+                "showPdfAnnotations",
+                "PDF · Показать аннотации",
+                "PDF · Show annotations",
+            ),
+            "pdf-region" if self.pdf?.2 => (
+                "cancelPdfRegion",
+                "PDF · Отменить выделение области",
+                "PDF · Cancel region selection",
+            ),
+            "pdf-region" if self.pdf.is_some() => (
+                "selectPdfRegion",
+                "PDF · Выделить область",
+                "PDF · Select region",
+            ),
+            "toggle-ribbon" if self.ribbon? => ("hideRibbon", "Скрыть ленту", "Hide ribbon"),
+            "toggle-ribbon" => ("showRibbon", "Показать ленту", "Show ribbon"),
             "left" if self.navigation? => (
                 "hideNavigation",
                 "Скрыть панель навигации",
@@ -152,8 +240,11 @@ impl Desk {
                 view.read = Some(Read::Return);
             }
         }
+        view.ribbon = Some(self.ribbon_shown());
+        view.pdf = self.pdf.command_toggles();
+        view.pdf_search = self.pdf.find.as_ref().map(|f| f.search_options());
         view.window(self.stacked, self.workspace.sync_scroll)
-            .sidebars(self.left, self.right)
+            .sidebars(self.left, self.right_panel_open())
             .graph(self.graph.is_some())
     }
 }

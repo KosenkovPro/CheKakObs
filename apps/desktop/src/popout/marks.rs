@@ -1,4 +1,5 @@
 use super::*;
+use crate::search_panel::SearchOpen;
 use crate::{
     bookmarks::{Rows, target_label},
     mark_edit::Drag,
@@ -7,6 +8,67 @@ use std::rc::Rc;
 use vault::{Bookmark, MarkChange, MarkItem};
 
 impl Popout {
+    pub(super) fn marks_key(
+        &mut self,
+        e: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::bookmarks::Step;
+        if !self.marks || !self.mark_cursor.focus.is_focused(w) {
+            return false;
+        }
+        let Some(desk) = self.desk.upgrade() else {
+            return false;
+        };
+        let d = desk.read(cx);
+        let rows = d.visible_marks();
+        let step = self
+            .mark_cursor
+            .key(&rows, e, self.mark_cursor.page(&self.mark_scroll, d), d);
+        if step.is_none() && !matches!(e.keystroke.key.as_str(), "enter" | "escape") {
+            return false;
+        }
+        let lang = d.appearance.language;
+        let blocked = d.jump_busy(cx)
+            || d.mark_edit.is_some()
+            || !d.workspace.bookmarks_enabled
+            || cx.has_active_drag();
+        cx.stop_propagation();
+        w.prevent_default();
+        if blocked {
+            return true;
+        }
+        match step {
+            Some(Step::Select(pos)) => self.mark_cursor.select(pos, &rows, &self.mark_scroll),
+            Some(Step::Reveal(item)) => {
+                if let Some(path) = crate::bookmarks::reveal::path(&item) {
+                    let _ = self.reveal_bookmark(path, w, cx);
+                }
+            }
+            Some(Step::Transfer(key)) => {
+                desk.update(cx, |d, cx| d.transfer_mark_key(&rows, key, cx))
+            }
+            Some(Step::Copy(pos)) => {
+                use crate::bookmarks::clipboard;
+                let row = &rows.rows[pos].1;
+                clipboard::copy_default(row, lang, cx);
+            }
+            Some(Step::Edit(item)) => desk.update(cx, |d, cx| {
+                d.change_mark(crate::mark_edit::Action::Rename(item), w, cx);
+                cx.notify();
+            }),
+            Some(Step::Fold(item) | Step::Open(item)) => {
+                let m = e.keystroke.modifiers;
+                self.visit_bookmark(&rows, item, SearchOpen::from_modifiers(m), w, cx);
+            }
+            Some(Step::Exit) => self.close_palette(w, cx),
+            _ => {}
+        }
+        cx.notify();
+        true
+    }
+
     fn move_mark(
         &mut self,
         drag: &Drag,
@@ -34,6 +96,7 @@ impl Popout {
     pub(super) fn mcp_visit_bookmark(
         &mut self,
         target: palette::Target,
+        name: &str,
         a: &serde_json::Value,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -49,34 +112,104 @@ impl Popout {
             return Err("Finish window input first");
         }
         let h = w.window_handle();
-        let (rows, item) = self
-            .desk
-            .read_with(cx, |d, cx| {
-                if palette::Target::current(d, h) != Some(target)
-                    || d.window_slides.contains_key(&h.window_id())
-                {
-                    return Err("Focus the requested note first");
+        let desk = self.desk.upgrade().ok_or("Workspace closed")?;
+        let d = desk.read(cx);
+        if palette::Target::current(d, h) != Some(target)
+            || d.window_slides.contains_key(&h.window_id())
+            || !d.has_window(h)
+        {
+            return Err("Focus the requested tab first");
+        }
+        if name == "desktop_bookmarks" {
+            return d.read_bookmarks(a, &self.mark_cursor, &self.mark_scroll, self.marks, w, cx);
+        }
+        let op = a["operation"].as_str().ok_or("Missing operation")?;
+        if matches!(
+            op,
+            "file" | "folder" | "group" | "edit" | "remove" | "set" | "apply" | "cancel"
+        ) {
+            return desk.update(cx, |d, cx| d.mcp_bookmarks(name, a, w, cx));
+        }
+        if op != "open" && !self.marks {
+            return Err("Show bookmarks first");
+        }
+        if op == "reveal" {
+            let path = d.checked_bookmark_reveal(a, cx)?;
+            self.reveal_bookmark(&path, w, cx)?;
+            return Ok(serde_json::json!({"state":"revealed","path":path}));
+        }
+        if matches!(
+            op,
+            "copy" | "fold" | "foldAll" | "move" | "pickUp" | "cancelMove"
+        ) {
+            // These operations affect the shared tree and never create or edit a form.
+            if d.mark_edit.is_some() {
+                return Err("Finish the bookmark form first");
+            }
+            return desk.update(cx, |d, cx| d.mcp_bookmarks(name, a, w, cx));
+        }
+        if op != "open" {
+            use crate::bookmarks::Step;
+            let rows = d.check_mark_action(a, cx)?;
+            match self
+                .mark_cursor
+                .command(&rows, &self.mark_scroll, d, a, w)?
+            {
+                Step::Select(pos) => self.mark_cursor.select(pos, &rows, &self.mark_scroll),
+                Step::Focus => self.mark_cursor.focus.focus(w, cx),
+                Step::Exit => self.close_palette(w, cx),
+                Step::Scroll(y) => self
+                    .mark_scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(point(px(0.), -y)),
+                Step::Fold(item) => {
+                    let result = desk.update(cx, |d, cx| {
+                        if d.save_mark_change(MarkChange::Fold(item), cx) {
+                            None
+                        } else {
+                            Some(d.status.clone())
+                        }
+                    });
+                    if let Some(error) = result {
+                        return Ok(serde_json::json!({"state":"error","error":error}));
+                    }
                 }
-                d.checked_mark_open(a, cx)
-            })
-            .map_err(|_| "Workspace closed")??;
-        self.visit_bookmark(&rows, item, a["duplicate"] == true, w, cx);
+                Step::Open(_)
+                | Step::Edit(_)
+                | Step::Copy(_)
+                | Step::Transfer(_)
+                | Step::Reveal(_) => return Err("Use an explicit bookmark index"),
+            }
+            cx.notify();
+            return Ok(serde_json::json!({"state":"dispatched"}));
+        }
+        let (rows, item, open) = d.checked_mark_open(a, cx)?;
+        self.visit_bookmark(&rows, item, open, w, cx);
         Ok(serde_json::json!({"state":"dispatched"}))
     }
-    fn visit_bookmark(
+    pub(crate) fn visit_bookmark(
         &mut self,
         rows: &Rc<Rows>,
         item: MarkItem,
-        duplicate: bool,
+        open: SearchOpen,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let h = w.window_handle();
-        let Ok(true) = self.desk.read_with(cx, |d, _| {
-            d.workspace.bookmarks_enabled
+        let Ok(Some(open)) = self.desk.read_with(cx, |d, _| {
+            (d.workspace.bookmarks_enabled
                 && rows.current(d)
                 && d.has_window(h)
-                && d.mark_edit.is_none()
+                && d.mark_edit.is_none())
+            .then(|| {
+                if crate::bookmarks::open::supports(d, &item, open) {
+                    open
+                } else {
+                    SearchOpen::Current
+                }
+            })
         }) else {
             return;
         };
@@ -85,6 +218,21 @@ impl Popout {
                 let _ = self
                     .desk
                     .update(cx, |d, cx| d.organize_marks(MarkChange::Fold(item), cx));
+                return;
+            }
+            MarkItem::Target(Bookmark::Folder(path)) if self.marks => {
+                if self.reveal_bookmark(path, w, cx).is_err() {
+                    self.format_error = self
+                        .desk
+                        .read_with(cx, |d, _| {
+                            d.appearance.language.text(
+                        "Не удалось показать папку. Проверьте путь и включите дерево файлов.",
+                        "Cannot reveal folder. Check the path and enable the file explorer."
+                    ).to_owned()
+                        })
+                        .ok();
+                    cx.notify();
+                }
                 return;
             }
             MarkItem::Target(Bookmark::Search {
@@ -98,13 +246,29 @@ impl Popout {
                 {
                     self.saved_search(term.clone(), *case_sensitive, w, cx);
                 } else {
-                    self.format_error = Some("Поиск выключен".into());
+                    self.format_error = self
+                        .desk
+                        .read_with(cx, |d, _| {
+                            d.appearance
+                                .language
+                                .text("Поиск выключен", "Search is disabled")
+                                .to_owned()
+                        })
+                        .ok();
                     cx.notify();
                 }
                 return;
             }
             _ => {}
         }
+        let Some(target) = self
+            .desk
+            .read_with(cx, |d, _| palette::Target::current(d, h))
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
         let desk = self.desk.clone();
         let owner = self.owner;
         let rows = rows.clone();
@@ -113,6 +277,8 @@ impl Popout {
             let _ = owner.update(cx, |_, main, cx| {
                 let _ = desk.update(cx, |d, cx| {
                     if !d.workspace.bookmarks_enabled
+                        || palette::Target::current(d, h) != Some(target)
+                        || d.window_slides.contains_key(&h.window_id())
                         || !rows.current(d)
                         || !d.has_window(h)
                         || d.jump_busy(cx)
@@ -123,7 +289,15 @@ impl Popout {
                     {
                         return;
                     }
+                    let duplicate = open == SearchOpen::Duplicate;
                     let result = match item {
+                        ref item if matches!(open, SearchOpen::Place(_)) => {
+                            let result = d.place_bookmark(item, open, main, cx);
+                            if result.is_ok() && open != SearchOpen::WINDOW {
+                                main.activate_window();
+                            }
+                            result
+                        }
                         MarkItem::File(path) if d.v.contains_note(&path) => {
                             search::open_result(d, h, path, None, None, duplicate, true, main, cx)
                         }
@@ -134,7 +308,11 @@ impl Popout {
                         {
                             d.open_quick_file(&path, true, main, cx)
                         }
-                        MarkItem::File(_) => Err("Файл закладки недоступен".into()),
+                        MarkItem::File(_) => Err(d
+                            .appearance
+                            .language
+                            .text("Файл закладки недоступен", "Bookmark file unavailable")
+                            .into()),
                         MarkItem::Target(
                             ref mark @ (Bookmark::Heading { ref path, .. }
                             | Bookmark::Block { ref path, .. }),
@@ -156,12 +334,19 @@ impl Popout {
         });
     }
 
-    pub(super) fn marks_view(&self, d: &Desk, h: AnyWindowHandle, cx: &Context<Self>) -> Div {
+    pub(super) fn marks_view(
+        &self,
+        d: &Desk,
+        h: AnyWindowHandle,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let lang = d.appearance.language;
         let rows = d.visible_marks();
+        let style = crate::tree_style::Style::new(d);
         let hover = d.selected();
         let accent = d.accent();
-        let owner = self.owner;
+
+        let tab = palette::Target::current(d, h);
         let current = d
             .window_blanks
             .get(&h.window_id())
@@ -171,6 +356,10 @@ impl Popout {
                 |i| d.linked_tab(h, i).map(|l| l.path(d).to_owned()),
             );
         let mut panel = div()
+            .id("window-bookmark-focus")
+            .track_focus(&self.mark_cursor.focus)
+            .tab_index(0)
+            .flex_1()
             .flex()
             .flex_col()
             .min_h_0()
@@ -185,49 +374,86 @@ impl Popout {
                     .items_center()
                     .py_1()
                     .gap_1()
-                    .child(div().flex_1().text_color(accent).child(lang.text("Закладки", "Bookmarks")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(accent)
+                            .child(lang.text("Закладки", "Bookmarks")),
+                    )
                     .when_some(d.fold_marks_button(&rows), |row, (button, fold)| {
                         let source = rows.clone();
                         row.child(button.on_click(cx.listener(move |p, _, _, cx| {
                             let _ = p.desk.update(cx, |d, cx| d.fold_marks(&source, fold, cx));
                         })))
                     })
-                    .when_some(current, |row, path| {
+                    .child(
+                        div()
+                            .id("new-window-bookmark-group")
+                            .role(Role::Button)
+                            .aria_label(lang.text("Новая группа", "New group"))
+                            .cursor_pointer()
+                            .px_2()
+                            .rounded_md()
+                            .hover(move |b| b.bg(hover))
+                            .child(Desk::colored_glyph(Icon::FolderPlus, 15., accent))
+                            .tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(
+                                    lang.text("Новая группа", "New group"),
+                                )
+                                .build(w, cx)
+                            })
+                            .on_click(cx.listener({
+                                let snapshot = rows.clone();
+                                move |p, _, w, cx| {
+                                    let _ = p.desk.update(cx, |d, cx| {
+                                        if d.workspace.bookmarks_enabled
+                                            && d.has_window(h)
+                                            && snapshot.current(d)
+                                            && !d.mcp_dialog_open()
+                                            && !d.jump_busy(cx)
+                                        {
+                                            d.edit_mark(None, false, w, cx);
+                                        }
+                                    });
+                                }
+                            })),
+                    )
+                    .when_some(current.clone(), |row, path| {
                         row.child(
                             div()
                                 .id("mark-window-tab")
                                 .role(Role::Button)
-                                .aria_label(lang.text("Добавить текущую заметку в закладки", "Bookmark current note"))
+                                .aria_label(lang.text(
+                                    "Добавить текущую заметку в закладки",
+                                    "Bookmark current note",
+                                ))
                                 .cursor_pointer()
                                 .px_2()
                                 .rounded_md()
                                 .hover(move |b| b.bg(hover))
                                 .child("+")
                                 .tooltip(move |w, cx| {
-                                    gpui_component::tooltip::Tooltip::new(
-                                        lang.text("Текущая заметка в закладки…", "Bookmark current note…"),
-                                    )
+                                    gpui_component::tooltip::Tooltip::new(lang.text(
+                                        "Текущая заметка в закладки…",
+                                        "Bookmark current note…",
+                                    ))
                                     .build(w, cx)
                                 })
-                                .on_click(cx.listener(move |p, _, _, cx| {
-                                    let path = path.clone();
-                                    let desk = p.desk.clone();
-                                    cx.defer(move |cx| {
-                                        let _ = owner.update(cx, |_, main, cx| {
-                                            let _ = desk.update(cx, |d, cx| {
-                                                if !d.workspace.bookmarks_enabled
-                                                    || !d.has_window(h)
-                                                    || !d.v.contains_note(&path)
-                                                    || d.mark_edit.is_some()
-                                                    || d.picker.is_some()
-                                                    || d.jump_busy(cx)
-                                                {
-                                                    return;
-                                                }
-                                                d.place_marks(vec![MarkItem::File(path)], main, cx);
-                                                main.activate_window();
-                                            });
-                                        });
+                                .on_click(cx.listener(move |p, _, w, cx| {
+                                    let _ = p.desk.update(cx, |d, cx| {
+                                        if d.workspace.bookmarks_enabled
+                                            && d.has_window(h)
+                                            && palette::Target::current(d, h) == tab
+                                            && d.v.contains_note(&path)
+                                            && !d.mcp_dialog_open()
+                                            && !d.jump_busy(cx)
+                                        {
+                                            d.place_marks(
+                                                vec![MarkItem::File(path.clone())],
+                                                w,
+                                                cx,
+                                            );
+                                        }
                                     });
                                 })),
                         )
@@ -247,7 +473,11 @@ impl Popout {
             );
         panel = panel.children(d.transfer_bar(self.desk.clone()));
         if rows.rows.is_empty() {
-            return panel.child(div().p_2().child(lang.text("Пока нет закладок", "No bookmarks yet")));
+            return panel.child(
+                div()
+                    .p_2()
+                    .child(lang.text("Пока нет закладок", "No bookmarks yet")),
+            );
         }
         panel = panel.child(
             uniform_list(
@@ -261,36 +491,33 @@ impl Popout {
                             let group = key.group();
                             let fallback = match &key {
                                 MarkItem::File(path) => path.clone(),
-                                MarkItem::Target(m) => target_label(m),
+                                MarkItem::Target(m) => target_label(m, lang),
                                 MarkItem::Group(_) => row.title.clone(),
                             };
-                            let label = if group {
-                                format!("{}  {}", if row.folded { "▸" } else { "▾" }, row.title)
-                            } else if !row.title.is_empty() {
-                                row.title.clone()
-                            } else {
-                                fallback.trim_end_matches(".md").to_owned()
-                            };
+                            let label = crate::bookmarks::clipboard::label(row, lang);
                             let drag = Drag {
                                 snapshot: Rc::downgrade(&rows),
                                 item: key.clone(),
                                 label: label.clone(),
                             };
-                            let owner = _p.desk.clone();
+                            let desk = _p.desk.clone();
                             let transfer = drag.clone();
                             let target = key.clone();
                             let snapshot = rows.clone();
                             Some(
-                                div()
-                                    .id(("window-mark", *i))
-                                    .h(px(32.))
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .pl(px((row.depth.min(12) * 10 + 6) as f32))
-                                    .rounded_md()
+                                style
+                                    .row_frame(
+                                        div().id(("window-mark", *i)),
+                                        row.depth,
+                                        group,
+                                        matches!(&key, MarkItem::File(path) if current.as_ref() == Some(path)),
+                                        false,
+                                        _p.mark_cursor.selected.as_ref() == Some(&key),
+                                    )
+                                    .role(Role::Button)
+                                    .aria_label(label.clone())
                                     .cursor_pointer()
-                                    .hover(move |b| b.bg(hover))
+                                    .child(style.bookmark_icon(&key, row.folded))
                                     .child(div().min_w_0().flex_1().truncate().child(label))
                                     .tooltip(move |w, cx| {
                                         gpui_component::tooltip::Tooltip::new(fallback.clone())
@@ -314,16 +541,26 @@ impl Popout {
                                     }))
                                     .on_click(cx.listener(move |p, e: &ClickEvent, w, cx| {
                                         let m = e.modifiers();
+                                        p.mark_cursor.selected = Some(key.clone());
+                                        if group {
+                                            p.mark_cursor.focus.focus(w, cx);
+                                        }
                                         p.visit_bookmark(
                                             &snapshot,
                                             key.clone(),
-                                            m.control || m.platform,
+                                            SearchOpen::from_modifiers(m),
                                             w,
                                             cx,
                                         );
                                     }))
                                     .context_menu(move |menu, _, cx| {
-                                        crate::bookmarks::transfer_menu(menu, &owner, &transfer, cx)
+                                        crate::bookmarks::row_menu(
+                                            menu,
+                                            &desk,
+                                            &transfer,
+                                            Some(h),
+                                            cx,
+                                        )
                                     }),
                             )
                         })
@@ -340,7 +577,10 @@ impl Popout {
                 .id("window-root-marks")
                 .text_xs()
                 .py_2()
-                .child(lang.text("Перетащите сюда для возврата в корень", "Drop here to move to the root"))
+                .child(lang.text(
+                    "Перетащите сюда для возврата в корень",
+                    "Drop here to move to the root",
+                ))
                 .drag_over::<Drag>(move |b, _, _, _| b.border_t_2().border_color(accent))
                 .on_drop(cx.listener(|p, drag: &Drag, _, cx| p.move_mark(drag, None, false, cx))),
         )
@@ -357,24 +597,16 @@ impl Desk {
         main: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
-        let position = |text: &str| -> vault::Result<_> {
-            let row = mark.row(text)?;
-            let at = if row == 0 {
-                0
-            } else {
-                text.match_indices('\n')
-                    .nth(row as usize - 1)
-                    .map(|(i, _)| i + 1)
-                    .ok_or("Положение закладки изменилось")?
-            };
-            Ok((row, at..at))
-        };
+        let position = |text: &str| crate::bookmarks::open::position(mark, text);
         let existing = self
             .tabs
             .iter()
             .chain(self.linked_sources.values())
             .find(|t| t.n.path == path);
         if let Some(t) = existing {
+            if t.e.read(cx).is_composing() {
+                return Err("Завершите ввод перед переходом к закладке".into());
+            }
             let hit = position(&t.e.read(cx).value())?;
             self.window_match(h, t.e.entity_id(), Some(hit), duplicate, cx)
         } else {

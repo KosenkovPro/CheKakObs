@@ -1,5 +1,7 @@
-//! Destination policy for newly pasted pictures and microphone recordings.
+//! Destination policy for attachments, pasted pictures and microphone recordings.
 use super::*;
+mod import;
+pub use import::{AttachmentSources, PreparedAttachments};
 
 impl Vault {
     pub fn check_attachment_folder(&self, rule: &str) -> Result<()> {

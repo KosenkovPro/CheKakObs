@@ -64,15 +64,9 @@ impl Drag {
     fn operation(&self, target: &Self) -> Option<Op> {
         match (&self.origin, &target.origin) {
             (Origin::Editor(a, before), Origin::Editor(b, now))
-                if a == b && ropes_are_instances(before, now) =>
-            {
-                ()
-            }
+                if a == b && ropes_are_instances(before, now) => {}
             (Origin::Reading(a, page), Origin::Reading(b, other))
-                if a.ptr_eq(b) && page == other && a.strong_count() != 0 =>
-            {
-                ()
-            }
+                if a.ptr_eq(b) && page == other && a.strong_count() != 0 => {}
             _ => return None,
         }
         match (self.item, target.item) {

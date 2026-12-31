@@ -49,14 +49,15 @@ pub(super) struct Index {
     link_start: usize,
     pub(super) links_folded: bool,
     pub(super) parked_links: Option<vault::OutgoingPosition>,
+    pub(super) parked_suggestions: Option<vault::SuggestionPosition>,
     filtered_count: std::cell::RefCell<Option<(String, usize)>>,
     text: String,
-    enter: Option<sidebar::Enter>,
+    enter: Option<sidebar::Enter<Modifiers>>,
     pending: Option<Task<()>>,
     subscription: Option<Subscription>,
     limit: usize,
     expanded: Option<(usize, usize)>,
-    scroll: ScrollHandle,
+    pub(super) scroll: ScrollHandle,
 }
 const REFERENCE_TABS: [RightTab; 4] = [
     RightTab::Outline,
@@ -68,10 +69,17 @@ const REFERENCE_TABS: [RightTab; 4] = [
 pub(super) struct Indices([Index; 4]);
 
 impl Desk {
-    pub(crate) fn translate_window_filters(&self, lang: vault::UiLanguage, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn translate_window_filters(
+        &self,
+        lang: vault::UiLanguage,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         for rail in self.window_mentions.values() {
             for (index, label) in rail.index.0.iter().zip(Indices::labels(lang)) {
-                index.input.update(cx, |q, cx| q.set_placeholder(label, w, cx));
+                index
+                    .input
+                    .update(cx, |q, cx| q.set_placeholder(label, w, cx));
             }
         }
     }
@@ -183,6 +191,7 @@ impl Index {
             link_start: 0,
             links_folded: false,
             parked_links: None,
+            parked_suggestions: None,
             filtered_count: Default::default(),
             text: String::new(),
             enter: None,
@@ -253,12 +262,21 @@ impl Index {
         if s.kind != RightTab::Outgoing || s.path != t.n.path || self.text != t.n.text {
             return None;
         }
-        link_cursor::snapshot(&s.path, &t.n.rev, &self.filter(cx), self.link_start,
-            self.limit, self.expanded, &self.link_cursor, &self.scroll)
+        link_cursor::snapshot(
+            &s.path,
+            &t.n.rev,
+            &self.filter(cx),
+            self.link_start,
+            self.limit,
+            self.expanded,
+            &self.link_cursor,
+            &self.scroll,
+        )
     }
 
     fn fold_links(&mut self, folded: bool) {
-        if self.links_folded != folded && self.pending.is_none()
+        if self.links_folded != folded
+            && self.pending.is_none()
             && let Some(s) = &mut self.source
             && s.kind == RightTab::Outgoing
         {
@@ -275,7 +293,9 @@ impl Index {
             return self.links.len();
         }
         let mut cached = self.filtered_count.borrow_mut();
-        if let Some((filter, count)) = cached.as_ref() && filter == query {
+        if let Some((filter, count)) = cached.as_ref()
+            && filter == query
+        {
             return *count;
         }
         let count = self.outgoing(query).count();
@@ -343,18 +363,36 @@ impl Desk {
         if let Some(p) = rail.suggestions.as_ref()
             && (!rail.visible
                 || !rail.shows(RightTab::Outgoing)
-                || !rail.source(self).is_some_and(|t| {
-                    p.matches(self, t)
-                        && rail.index[RightTab::Outgoing]
-                            .source
-                            .as_ref()
-                            .is_some_and(|s| s.matches(t, RightTab::Outgoing, cx))
-                }))
+                || !rail
+                    .source(self)
+                    .is_some_and(|t| p.valid_buffer(self, t, cx)))
         {
-            self.window_mentions.get_mut(&key).unwrap().suggestions = None;
+            self.window_mentions
+                .get_mut(&key)
+                .unwrap()
+                .park_suggestions();
         }
         for kind in REFERENCE_TABS {
             self.sync_reference_tab(w, kind, cx);
+        }
+        let rail = &self.window_mentions[&key];
+        let index = &rail.index[RightTab::Outgoing];
+        if rail.shows(RightTab::Outgoing)
+            && rail.suggestions.is_none()
+            && let Some(saved) = &index.parked_suggestions
+            && let Some(t) = rail.source(self)
+            && !t.opening
+            && !t.e.read(cx).is_composing()
+            && index.pending.is_none()
+            && index
+                .source
+                .as_ref()
+                .is_some_and(|s| s.matches(t, RightTab::Outgoing, cx))
+        {
+            let panel = self.restore_suggestions(t, Some(key), saved.clone(), cx);
+            let rail = self.window_mentions.get_mut(&key).unwrap();
+            rail.index[RightTab::Outgoing].parked_suggestions = None;
+            rail.suggestions = panel;
         }
     }
 
@@ -362,11 +400,16 @@ impl Desk {
         let h = w.window_handle();
         let key = h.window_id();
         let rail = &self.window_mentions[&key];
-        let Some(t) = rail.source(self).filter(|_| rail.shows(kind)&&!(kind==RightTab::Properties&&rail.catalog.active)) else {
+        let Some(t) = rail
+            .source(self)
+            .filter(|_| rail.shows(kind) && !(kind == RightTab::Properties && rail.catalog.active))
+        else {
             if rail.index[kind].source.is_some() {
                 let parked = if kind == RightTab::Outgoing {
                     rail.index[kind].snapshot_links(self, cx)
-                } else { None };
+                } else {
+                    None
+                };
                 let index = &mut self.window_mentions.get_mut(&key).unwrap().index[kind];
                 index.parked_links = parked;
                 index.clear();
@@ -454,12 +497,18 @@ impl Desk {
                 .await;
             let _ = this.update(cx, |d, cx| {
                 let saved_revision = if let Parsed::Links(text, _) = &parsed {
-                    d.window_mentions.get(&key)
+                    d.window_mentions
+                        .get(&key)
                         .and_then(|r| r.index[kind].source.as_ref())
                         .filter(|s| token.ptr_eq(&Arc::downgrade(&s.token)))
-                        .and_then(|s| d.link_source(s.id).filter(|t| t.n.path == s.path && t.n.text == *text))
+                        .and_then(|s| {
+                            d.link_source(s.id)
+                                .filter(|t| t.n.path == s.path && t.n.text == *text)
+                        })
                         .map(|t| t.n.rev.clone())
-                } else { None };
+                } else {
+                    None
+                };
                 let Some(r) = d.window_mentions.get_mut(&key) else {
                     return;
                 };
@@ -507,13 +556,22 @@ impl Desk {
                             && let Some(revision) = saved_revision
                         {
                             let query = index.filter(cx);
-                            let step = link_cursor::restore(&saved, &s.path, &revision, &query,
-                                &index.links, index.outgoing(&query).map(|(i, _)| i), false);
+                            let step = link_cursor::restore(
+                                &saved,
+                                &s.path,
+                                &revision,
+                                &query,
+                                &index.links,
+                                index.outgoing(&query).map(|(i, _)| i),
+                                false,
+                            );
                             if let Some(step) = step {
                                 index.limit = saved.limit;
                                 index.link_start = step.start;
                                 index.expanded = step.expanded;
-                                index.link_cursor.resume(&saved, index.links_folded, &index.scroll);
+                                index
+                                    .link_cursor
+                                    .resume(&saved, index.links_folded, &index.scroll);
                             }
                         }
                     }
@@ -522,7 +580,7 @@ impl Desk {
                     done.detach();
                 }
                 if let Some(enter) = index.enter.take() {
-                    enter.dispatch(cx, move |d, input, duplicate, _, cx| {
+                    enter.dispatch(cx, move |d, input, modifiers, _, cx| {
                         if d.window_mentions.get(&key).is_some_and(|r| {
                             r.index[kind].input == *input
                                 && r.index[kind]
@@ -530,7 +588,7 @@ impl Desk {
                                     .as_ref()
                                     .is_some_and(|s| token.ptr_eq(&Arc::downgrade(&s.token)))
                         }) {
-                            d.open_first_reference(h, kind, duplicate, false, cx);
+                            d.open_first_reference(h, kind, modifiers, false, cx);
                         }
                     });
                 }
@@ -591,12 +649,96 @@ impl Desk {
             });
         });
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
+    fn window_link_menu(
+        &self,
+        button: Stateful<Div>,
+        h: AnyWindowHandle,
+        token: Arc<()>,
+        index: &Index,
+        group: usize,
+        at: Option<usize>,
+        row: &vault::Outgoing,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        use crate::sidebar::link_menu::{self, Action};
+        let desk = cx.weak_entity();
+        let filter = index.input.read(cx).value();
+        let start = index.link_start;
+        let Some(source) = self.rail_source(h, &token, cx) else {
+            return button.into_any_element();
+        };
+        let origin = (desk.clone(), source.n.path.clone());
+        link_menu::menu(
+            button,
+            self.appearance.language,
+            row,
+            origin,
+            at.is_some(),
+            move |action, _, cx| {
+                let _ = desk.update(cx, |d, cx| {
+                    if d.mcp_dialog_open()
+                        || d.jump_busy(cx)
+                        || cx.has_active_drag()
+                        || d.rail_source(h, &token, cx).is_none()
+                    {
+                        return;
+                    }
+                    let Some(r) = d.window_mentions.get(&h.window_id()) else {
+                        return;
+                    };
+                    let index = &r.index[RightTab::Outgoing];
+                    if index.links_folded
+                        || index.input.read(cx).value() != filter
+                        || index.link_start != start
+                        || !index
+                            .outgoing(&index.filter(cx))
+                            .skip(start)
+                            .take(index.limit)
+                            .any(|(i, _)| i == group)
+                        || at.is_some_and(|j| {
+                            !index.expanded.is_some_and(|(i, first)| {
+                                i == group && (first..first + EXCERPTS).contains(&j)
+                            })
+                        })
+                    {
+                        return;
+                    }
+                    let Some(link) = index.links.get(group) else {
+                        return;
+                    };
+                    match action {
+                        Action::Follow(mode) => {
+                            d.rail_link(h, token.clone(), link.target.clone(), mode, cx)
+                        }
+                        Action::Source(duplicate) => {
+                            let Some(hit) = at.and_then(|j| link.location(&index.text, j)) else {
+                                return;
+                            };
+                            if let Some(range) = hit.selection_in(&index.text) {
+                                d.rail_position(h, token.clone(), hit.row, range, duplicate, cx);
+                            }
+                        }
+                        Action::Copy(part) => {
+                            if link_menu::copy(link, &index.text, at, part, cx).is_some() {
+                                d.search_panel.match_copy = None;
+                            }
+                        }
+                    }
+                });
+            },
+        )
+    }
+
     fn rail_link(
         &self,
         h: AnyWindowHandle,
         token: Arc<()>,
         link: String,
-        duplicate: bool,
+        opening: crate::navigation::LinkOpen,
         cx: &mut Context<Self>,
     ) {
         let this = cx.weak_entity();
@@ -617,11 +759,7 @@ impl Desk {
                 let Ok(view) = Root::read(w, cx).view().clone().downcast::<Popout>() else {
                     return;
                 };
-                let cmd = if duplicate {
-                    Cmd::LinkBeside(path, link)
-                } else {
-                    Cmd::Link(path, link)
-                };
+                let cmd = opening.command(path, link);
                 view.update(cx, |p, cx| p.route_from(cmd, None, Some(token), w, cx));
             });
         });
@@ -649,6 +787,10 @@ impl Desk {
             cx.notify();
         }
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(super) fn reference_view(
         &self,
         h: AnyWindowHandle,
@@ -691,15 +833,18 @@ impl Desk {
         if kind == RightTab::Outgoing {
             let stamp = s.token.clone();
             let folded = index.links_folded;
-            body = body.child(self.outgoing_heading(index.outgoing_count(&query), folded)
-                .on_click(cx.listener(move |d, _, _, cx| {
-                    cx.stop_propagation();
-                    if !d.jump_busy(cx) && !cx.has_active_drag() {
-                        d.index_action(h, &stamp, cx, |x| x.fold_links(!folded));
-                    }
-                })));
+            body = body.child(
+                self.outgoing_heading(index.outgoing_count(&query), folded)
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        cx.stop_propagation();
+                        if !d.jump_busy(cx) && !cx.has_active_drag() {
+                            d.index_action(h, &stamp, cx, |x| x.fold_links(!folded));
+                        }
+                    })),
+            );
             if folded {
-                return body.child(list.child(self.window_suggestions(h, host, r, t, &s.token, cx)));
+                return body
+                    .child(list.child(self.window_suggestions(h, host, r, t, &s.token, cx)));
             }
         }
         if matches!(
@@ -763,27 +908,30 @@ impl Desk {
                     }
                 });
             } else if query.is_empty() {
-                body = body.child(lang.text("Для переноса откройте исходную вкладку в режиме редактирования", "Open the original tab in editing mode to move sections"));
+                body = body.child(lang.text(
+                    "Для переноса откройте исходную вкладку в режиме редактирования",
+                    "Open the original tab in editing mode to move sections",
+                ));
+            }
+            let mut outline_tools = div().flex().items_center().gap_1();
+            if tree.visible("").next().is_some() {
+                outline_tools = outline_tools.child(self.outline_copy_menu(
+                    s.id,
+                    s.token.clone(),
+                    Some(h),
+                    &index.input,
+                    cx,
+                ));
             }
             if query.is_empty() && tree.visible("").any(|(i, _)| tree.parent(i)) {
-                body = body.child(
-                    div()
-                        .id("fold-window-outline")
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(hover))
-                        .child(if tree.folded.is_empty() {
-                            lang.text("Свернуть всё", "Collapse all")
-                        } else {
-                            lang.text("Развернуть всё", "Expand all")
-                        })
+                outline_tools = outline_tools.child(
+                    self.outline_fold_all("fold-window-outline", tree.folded.is_empty())
                         .on_click(cx.listener(move |d, _, _, cx| {
                             d.index_action(h, &token, cx, |x| x.tree.toggle(None))
                         })),
                 );
             }
+            body = body.child(outline_tools);
             let cursor_row = match Target::current(self, h) {
                 Some(Target::Blank(k)) => self
                     .linked_tab(h, k)
@@ -847,20 +995,18 @@ impl Desk {
                 if tree.parent(i) && query.is_empty() {
                     let token = s.token.clone();
                     row = row.child(
-                        div()
-                            .id(("fold-heading", i))
-                            .w(px(18.))
-                            .flex_shrink_0()
-                            .text_color(self.muted_text())
-                            .cursor_pointer()
-                            .child(if tree.folded.contains(&i) {
-                                "▸"
-                            } else {
-                                "▾"
-                            })
-                            .on_click(cx.listener(move |d, _, _, cx| {
-                                d.index_action(h, &token, cx, |x| x.tree.toggle(Some(i)))
-                            })),
+                        self.outline_arrow(
+                            ("fold-heading", i),
+                            &heading.title,
+                            tree.folded.contains(&i),
+                        )
+                        .on_click(cx.listener(
+                            move |d, e: &ClickEvent, _, cx| {
+                                d.index_action(h, &token, cx, |x| {
+                                    x.tree.toggle_branch(i, e.modifiers().shift)
+                                })
+                            },
+                        )),
                     );
                 } else {
                     row = row.child(
@@ -874,7 +1020,6 @@ impl Desk {
                 let desk = cx.weak_entity();
                 let origin = mark_edit::Heading::Window {
                     window: h,
-                    host,
                     token: token.clone(),
                     revision: t.n.rev.clone(),
                 };
@@ -931,7 +1076,7 @@ impl Desk {
                             .truncate()
                             .cursor_pointer()
                             .hover(move |d| d.bg(hover))
-                            .child(title.clone())
+                            .child(self.outline_title(&title, &query))
                             .tooltip(move |w, cx| {
                                 gpui_component::tooltip::Tooltip::new(format!(
                                     "{} · {} {}",
@@ -988,7 +1133,11 @@ impl Desk {
                                 div()
                                     .id(("window-expand-link", i))
                                     .role(Role::Button)
-                                    .aria_label(format!("{} · {}", lang.text("Упоминания", "Mentions"), label))
+                                    .aria_label(format!(
+                                        "{} · {}",
+                                        lang.text("Упоминания", "Mentions"),
+                                        label
+                                    ))
                                     .rounded_sm()
                                     .hover(move |d| d.bg(hover))
                                     .p_1()
@@ -1005,7 +1154,11 @@ impl Desk {
                                 div()
                                     .id(("window-follow", i))
                                     .role(Role::Button)
-                                    .aria_label(format!("{} · {}", lang.text("Перейти", "Go to"), target))
+                                    .aria_label(format!(
+                                        "{} · {}",
+                                        lang.text("Перейти", "Go to"),
+                                        target
+                                    ))
                                     .rounded_sm()
                                     .px_1()
                                     .flex_1()
@@ -1020,8 +1173,29 @@ impl Desk {
                                             .build(w, cx)
                                     })
                                     .on_click(cx.listener(move |d, e: &ClickEvent, _, cx| {
-                                        d.rail_link(h, token.clone(), target.clone(), other(e), cx)
-                                    })),
+                                        d.rail_link(
+                                            h,
+                                            token.clone(),
+                                            target.clone(),
+                                            crate::navigation::LinkOpen::from_modifiers(
+                                                e.modifiers(),
+                                                false,
+                                            ),
+                                            cx,
+                                        )
+                                    }))
+                                    .map(|btn| {
+                                        self.window_link_menu(
+                                            btn,
+                                            h,
+                                            s.token.clone(),
+                                            index,
+                                            i,
+                                            None,
+                                            link,
+                                            cx,
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -1079,7 +1253,19 @@ impl Desk {
                                                     cx,
                                                 );
                                             }
-                                        })),
+                                        }))
+                                        .map(|btn| {
+                                            self.window_link_menu(
+                                                btn,
+                                                h,
+                                                s.token.clone(),
+                                                index,
+                                                i,
+                                                Some(j),
+                                                link,
+                                                cx,
+                                            )
+                                        }),
                                 ),
                                 (i, Some(j)),
                                 &index.scroll,
@@ -1162,9 +1348,13 @@ impl Popout {
         cx: &mut Context<Self>,
     ) -> bool {
         let h = w.window_handle();
-        if self.desk.read_with(cx,|d,cx|d.catalog_window_focused(w,cx)).unwrap_or(false){
-            let _=self.desk.update(cx,|d,cx|d.catalog_key(e,w,cx));
-            return true
+        if self
+            .desk
+            .read_with(cx, |d, cx| d.catalog_window_focused(w, cx))
+            .unwrap_or(false)
+        {
+            let _ = self.desk.update(cx, |d, cx| d.catalog_key(e, w, cx));
+            return true;
         }
         if self
             .desk
@@ -1202,11 +1392,42 @@ impl Popout {
                 let input = index.input.clone();
                 let empty = input.read(cx).value().is_empty();
                 if kind == RightTab::Outgoing
+                    && empty
+                    && let Some(p) = r.suggestions.as_ref()
+                    && let Some(cmd) = p.key_command(e)
+                    && let Some(s) = &index.source
+                {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    if !cx.has_active_drag() && !d.jump_busy(cx) {
+                        d.window_suggestion_key(
+                            self.owner,
+                            s.token.clone(),
+                            p.stamp(),
+                            cmd,
+                            e.keystroke.modifiers,
+                            w,
+                            cx,
+                        );
+                    }
+                    return;
+                }
+                if kind == RightTab::Outgoing
+                    && empty
+                    && r.suggestions.as_ref().is_some_and(|p| p.reserves_key(e))
+                {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                if kind == RightTab::Outgoing
                     && let Some(fold) = link_cursor::fold_key(e, empty, index.links_folded)
                 {
                     w.prevent_default();
                     cx.stop_propagation();
-                    if !e.is_held && !d.jump_busy(cx) && !cx.has_active_drag()
+                    if !e.is_held
+                        && !d.jump_busy(cx)
+                        && !cx.has_active_drag()
                         && let Some(s) = &index.source
                     {
                         let stamp = s.token.clone();
@@ -1286,7 +1507,9 @@ impl Popout {
             if kind == RightTab::Outline {
                 let index = &r.index[kind];
                 let input = index.input.clone();
-                if let Some(direction) = outline::direction(e, input.read(cx).value().is_empty()) {
+                if let Some(direction) =
+                    outline::outline_direction(e, input.read(cx).value().is_empty())
+                {
                     w.prevent_default();
                     cx.stop_propagation();
                     if !cx.has_active_drag()
@@ -1332,7 +1555,7 @@ impl Popout {
                     d.focus_window_note(w, cx)
                 }
                 "enter" if !e.is_held => {
-                    let duplicate = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
+                    let modifiers = e.keystroke.modifiers;
                     d.sync_rail_index(w, cx);
                     let Some(r) = d.window_mentions.get_mut(&h.window_id()) else {
                         return;
@@ -1342,9 +1565,9 @@ impl Popout {
                     }
                     if r.index[kind].pending.is_some() {
                         r.index[kind].enter =
-                            Some(sidebar::Enter::new(&r.index[kind].input, duplicate, w, cx));
+                            Some(sidebar::Enter::new(&r.index[kind].input, modifiers, w, cx));
                     } else {
-                        d.open_first_reference(h, kind, duplicate, editing, cx);
+                        d.open_first_reference(h, kind, modifiers, editing, cx);
                     }
                 }
                 _ => return,
@@ -1371,10 +1594,11 @@ impl Desk {
         &self,
         h: AnyWindowHandle,
         kind: RightTab,
-        duplicate: bool,
+        modifiers: Modifiers,
         editing: bool,
         cx: &mut Context<Self>,
     ) {
+        let duplicate = modifiers.control || modifiers.platform;
         let Some(r) = self.window_mentions.get(&h.window_id()) else {
             return;
         };
@@ -1417,8 +1641,8 @@ impl Desk {
                 Some(Event::Source(row, duplicate)) => {
                     self.property_position(h, s, row, duplicate, cx)
                 }
-                Some(Event::Edit(key, op)) => {
-                    self.edit_window_property(h, src.clone(), key, op, cx)
+                Some(Event::Edit(key, op, check)) => {
+                    self.edit_window_property(h, src.clone(), key, op, check, cx)
                 }
                 _ => {}
             }
@@ -1455,7 +1679,13 @@ impl Desk {
                     self.rail_position(h, token, hit.row, range, duplicate, cx);
                 }
             } else {
-                self.rail_link(h, token, link.target.clone(), duplicate, cx);
+                self.rail_link(
+                    h,
+                    token,
+                    link.target.clone(),
+                    crate::navigation::LinkOpen::from_modifiers(modifiers, false),
+                    cx,
+                );
             }
         }
     }
@@ -1821,7 +2051,7 @@ impl Desk {
                 })
                 .ok_or("Open footnotes, properties or outgoing in the requested window")?,
         };
-        if !r.shows(kind)||kind==RightTab::Properties&&r.catalog.active {
+        if !r.shows(kind) || kind == RightTab::Properties && r.catalog.active {
             return Err("Requested reference panel is hidden");
         }
         let index = &r.index[kind];
@@ -1847,14 +2077,19 @@ impl Desk {
                         && !fields.iter().any(|f| f.read_only),
                 )
             }
-            RightTab::Footnotes => Data::Notes(&index.notes),
+            RightTab::Footnotes => Data::Notes(&index.notes, &source.text),
             RightTab::Outgoing => {
                 indices = index
                     .outgoing(&index.filter(cx))
                     .map(|(i, _)| i)
                     .collect::<Vec<_>>();
-                Data::Links(&index.text, &index.links, &indices, index.links_folded,
-                    crate::tree_style::Style::new(self).describe_heading())
+                Data::Links(
+                    &index.text,
+                    &index.links,
+                    &indices,
+                    index.links_folded,
+                    crate::tree_style::Style::new(self).describe_heading(),
+                )
             }
             _ => return Err("Open footnotes, properties or outgoing in the requested window"),
         };
@@ -1872,8 +2107,11 @@ impl Desk {
             expanded: index.expanded,
             data,
         };
-        match session.dispatch(panel, self.appearance.language, name, a, w, cx)? {
+        match session.dispatch(panel, self, name, a, w, cx)? {
             Effect::Done(reply) => {
+                if name == "desktop_reference_control" && a["operation"] == "copyResult" {
+                    self.search_panel.match_copy = None;
+                }
                 if name == "desktop_reference_control" && a["operation"] == "filter" {
                     self.index_action(h, &token, cx, |x| x.reset_list());
                 }
@@ -1882,12 +2120,34 @@ impl Desk {
             Effect::Property(event) => {
                 use crate::properties::rows::Event;
                 match event {
+                    Event::Navigate(route) => {
+                        if t.conflict.is_some() {
+                            return Err(WAIT);
+                        }
+                        self.defer_rail_property_navigation(h, token, route, cx);
+                    }
+                    Event::Inspect(request) => {
+                        let fields = index
+                            .fields
+                            .as_ref()
+                            .ok_or(WAIT)?
+                            .fields
+                            .as_ref()
+                            .map_err(|_| WAIT)?;
+                        let intent = request.resolve(fields);
+                        return self.inspect_panel_property(intent, Some((h, token)), w, cx);
+                    }
                     Event::Source(row, duplicate) => {
                         self.property_position(h, source, row, duplicate, cx)
                     }
-                    Event::Edit(key, op) => {
-                        self.edit_window_property(h, index.fields.clone().ok_or(WAIT)?, key, op, cx)
-                    }
+                    Event::Edit(key, op, check) => self.edit_window_property(
+                        h,
+                        index.fields.clone().ok_or(WAIT)?,
+                        key,
+                        op,
+                        check,
+                        cx,
+                    ),
                     Event::Page(i, to) => self.index_action(h, &token, cx, |x| {
                         x.link_cursor.select(None);
                         x.expanded = Some((i, to));
@@ -1909,10 +2169,14 @@ impl Desk {
             Effect::Note(Action::Jump(row, range, edit)) => {
                 self.note_position(h, token, row, range, edit, cx)
             }
+            Effect::Note(Action::Copy(range)) => {
+                let text = source.text.clone();
+                return self.copy_footnote_range(&text, range, cx);
+            }
             Effect::Note(Action::Duplicate(row, range)) => {
                 self.rail_position(h, token, row, range, true, cx)
             }
-            Effect::Link(target, beside) => self.rail_link(h, token, target, beside, cx),
+            Effect::Link(target, opening) => self.rail_link(h, token, target, opening, cx),
             Effect::Hit(hit, duplicate) => {
                 let range = hit.selection_in(&index.text).ok_or(WAIT)?;
                 self.rail_position(h, token, hit.row, range, duplicate, cx)

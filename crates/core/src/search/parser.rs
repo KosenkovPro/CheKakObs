@@ -1,4 +1,4 @@
-use regex::{Regex, RegexBuilder};
+use super::context::Pattern;
 
 type Parsed<T> = std::result::Result<T, &'static str>;
 const EXPECTED: &str = "Ожидается слово, фраза или группа";
@@ -22,6 +22,8 @@ enum Mode {
     Scalar,
 }
 
+use super::temporal::Calendar;
+
 pub(super) enum Expr {
     All(Vec<Expr>),
     Any(Vec<Expr>),
@@ -32,7 +34,7 @@ pub(super) enum Expr {
         case: bool,
     },
     Pattern {
-        re: Regex,
+        re: Pattern,
         literal: Option<String>,
         case: bool,
     },
@@ -40,20 +42,34 @@ pub(super) enum Expr {
     Field(Box<Expr>, Option<Box<Expr>>),
     Null,
     Compare(&'static str, f64),
+    Calendar(&'static str, Calendar, String),
     Exists,
 }
 impl Expr {
     pub fn parse(query: &str, case: bool) -> Parsed<Self> {
+        Self::parse_located(query, case).map_err(|(message, _)| message)
+    }
+
+    pub(super) fn parse_located(
+        query: &str,
+        case: bool,
+    ) -> Result<Self, (&'static str, std::ops::Range<usize>)> {
         if query.len() > 4096 {
-            return Err(COMPLEX);
+            return Err((COMPLEX, query.floor_char_boundary(4096)..query.len()));
         }
         let mut p = Parser {
             rest: query,
             nodes: 0,
+            marked: query.len(),
         };
-        let expr = p.or(Mode::Text, case, 0)?;
+        let expr = p.or(Mode::Text, case, 0).map_err(|message| {
+            let start = query.len() - p.marked;
+            let end = query.len() - p.rest.len();
+            (message, start..end)
+        })?;
         if !p.rest.is_empty() {
-            return Err("Лишняя закрывающая скобка");
+            let start = query.len() - p.rest.len();
+            return Err(("Лишняя закрывающая скобка", start..start + 1));
         }
         Ok(expr)
     }
@@ -95,6 +111,8 @@ impl Expr {
 struct Parser<'a> {
     rest: &'a str,
     nodes: usize,
+    // Bytes remaining at the start of the active term, including nested groups.
+    marked: usize,
 }
 impl Parser<'_> {
     fn space(&mut self) {
@@ -140,23 +158,29 @@ impl Parser<'_> {
             items.push(self.atom(mode, case, depth)?);
         }
         match items.len() {
-            0 => Err(EXPECTED),
+            0 => {
+                self.marked = self.rest.len();
+                Err(EXPECTED)
+            }
             1 => Ok(items.pop().unwrap()),
             _ => Ok(Expr::All(items)),
         }
     }
     fn atom(&mut self, mode: Mode, case: bool, depth: usize) -> Parsed<Expr> {
+        self.space();
+        let opening = self.rest.len();
+        self.marked = opening;
         self.nodes += 1;
         if depth >= 24 || self.nodes > 96 {
             return Err(COMPLEX);
         }
-        self.space();
         if self.rest.is_empty() || self.rest.starts_with(')') || self.is_or() {
             return Err(EXPECTED);
         }
         if self.eat("(") {
             let group = self.or(mode, case, depth + 1)?;
             if !self.eat(")") {
+                self.marked = opening;
                 return Err("Не закрыта группа (…)");
             }
             return Ok(group);
@@ -170,16 +194,21 @@ impl Parser<'_> {
         }
         // A pasted wiki link is a single search term, including spaces in
         // its filename. A single opening bracket still starts a property.
-        if mode == Mode::Text && (self.rest.starts_with("[[") || self.rest.starts_with("![[")) {
+        if matches!(mode, Mode::Text | Mode::Value)
+            && (self.rest.starts_with("[[") || self.rest.starts_with("![["))
+        {
             let embed = self.rest.starts_with('!');
             let rest = &self.rest[2 + usize::from(embed)..];
-            let (inner, tail) = rest.split_once("]]").ok_or("Не закрыта ссылка [[…]]")?;
+            let Some((inner, tail)) = rest.split_once("]]") else {
+                self.rest = "";
+                return Err("Не закрыта ссылка [[…]]");
+            };
+            self.rest = tail;
             if inner.contains(['[', ']', '\n', '\r'])
                 || crate::references::address(inner).trim().is_empty()
             {
                 return Err("Укажите адрес внутри [[…]]");
             }
-            self.rest = tail;
             let target = crate::references::logical(inner);
             return Ok(Expr::Wiki {
                 target,
@@ -195,6 +224,7 @@ impl Parser<'_> {
                 None
             };
             if !self.eat("]") {
+                self.marked = opening;
                 return Err("Не закрыто условие свойства […]");
             }
             return Ok(Expr::Field(Box::new(key), value));
@@ -240,6 +270,19 @@ impl Parser<'_> {
         let regex = !quoted && self.eat("/");
         let value = if quoted || regex {
             self.delimited(if regex { '/' } else { '"' })?
+        } else if mode == Mode::Value && self.rest.starts_with(['<', '>']) {
+            let op = if self.rest.as_bytes().get(1) == Some(&b'=') {
+                2
+            } else {
+                1
+            };
+            let tail = self.rest[op..].trim_start();
+            let end = tail
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '('))
+                .unwrap_or(tail.len());
+            let token = format!("{}{}", &self.rest[..op], &tail[..end]);
+            self.rest = &tail[end..];
+            token
         } else {
             let simple = self
                 .rest
@@ -277,11 +320,15 @@ impl Parser<'_> {
             }
             for op in [">=", "<=", ">", "<"] {
                 if let Some(num) = value.strip_prefix(op) {
+                    let num = num.trim_start();
+                    if let Some(date) = Calendar::parse(num) {
+                        return Ok(Expr::Calendar(op, date, num.to_owned()));
+                    }
                     let n = num
                         .parse::<f64>()
                         .ok()
                         .filter(|n| n.is_finite())
-                        .ok_or("После сравнения нужно число")?;
+                        .ok_or("Укажите число, ГГГГ-ММ-ДД или дату со временем через T")?;
                     return Ok(Expr::Compare(op, n));
                 }
             }
@@ -293,14 +340,7 @@ impl Parser<'_> {
         } else {
             regex::escape(&value)
         };
-        let re = RegexBuilder::new(&pattern)
-            .case_insensitive(!case)
-            .multi_line(true)
-            .size_limit(2 << 20)
-            .dfa_size_limit(1 << 20)
-            .nest_limit(48)
-            .build()
-            .map_err(|_| "Проверьте регулярное выражение или его размер")?;
+        let re = Pattern::new(&pattern, case)?;
         Ok(Expr::Pattern {
             case,
             re,
@@ -326,6 +366,7 @@ impl Parser<'_> {
                 out.push(c)
             }
         }
+        self.rest = "";
         Err(if delimiter == '/' {
             "Не закрыто регулярное выражение /…/"
         } else {

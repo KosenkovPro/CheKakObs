@@ -113,8 +113,7 @@ impl Popout {
             writable,
             revision,
             h,
-            &d.v,
-            &d.workspace,
+            d,
             t.conflict.is_none(),
             (d.workspace.search_enabled && !self.search.input.read(cx).is_composing())
                 .then(|| self.search.input.read(cx).value().to_string()),
@@ -146,6 +145,10 @@ enum ListAction {
     Pick(Pick, &'static str),
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GPUI window and entity contexts are passed separately from view state"
+)]
 fn list_request(
     tool: &str,
     a: &Value,
@@ -156,11 +159,12 @@ fn list_request(
     writable: bool,
     revision: &str,
     h: AnyWindowHandle,
-    vault: &Vault,
-    workspace: &vault::Workspace,
+    desk: &Desk,
     can_follow: bool,
     search: Option<String>,
 ) -> Result<ListAction, &'static str> {
+    let vault = &desk.v;
+    let workspace = &desk.workspace;
     let id = src.id;
     let open = serial != 0;
     let cursor = sheet.and_then(|s| s.cursor);
@@ -185,6 +189,7 @@ fn list_request(
             src.reading,
             search,
             can_follow,
+            desk.document_pane_signature(),
             journal,
             preferred
         ])
@@ -229,6 +234,10 @@ fn list_request(
                         "searchQuery":f.search_query(Some(item)),
                         "tagName":vault::tags::property_tag(&f.key, &v.text),
                         "webLink":(current && can_follow && workspace.web).then(||v.web_link()).flatten(),
+                        "canOpenWindow":can_follow && link.as_ref().is_some_and(|l|
+                            desk.can_window_document(l.kind, &l.path)),
+                        "canSplit":can_follow && link.as_ref().is_some_and(|l|
+                            crate::navigation::LinkOpen::supports_split(l.kind) && desk.can_split_document(&l.path)),
                         "noteLink":link.as_ref().filter(|l| l.kind == vault::FileKind::Note),
                         "missingLink":link.as_ref().filter(|l| l.kind == vault::FileKind::MissingNote),
                         "attachmentLink":link.as_ref().filter(|l| !matches!(l.kind, vault::FileKind::Note | vault::FileKind::MissingNote))
@@ -334,19 +343,14 @@ fn list_request(
             if op == "prepareNote" {
                 vault.check_missing_property(journal, &src.path, &link)?;
             }
-            let mut m = Modifiers::default();
-            match a["paneType"].as_str() {
-                None | Some("default") => (),
-                Some("tab") if link.kind == vault::FileKind::Note => m.control = true,
-                Some("window")
-                    if matches!(link.kind, vault::FileKind::Note | vault::FileKind::Pdf) =>
-                {
-                    m.control = true;
-                    m.alt = true;
-                    m.shift = true;
-                }
-                _ => return Err(INVALID),
+            if (a["paneType"] == "split" && !desk.can_split_document(&link.path))
+                || (a["paneType"] == "window" && !desk.can_window_document(link.kind, &link.path))
+            {
+                return Err(INVALID);
             }
+            let m =
+                crate::navigation::LinkOpen::property_modifiers(link.kind, a["paneType"].as_str())
+                    .ok_or(INVALID)?;
             (Pick::Follow(link, m), "dispatched")
         }
         "open" if !open => (Pick::List, "list"),
@@ -418,8 +422,7 @@ impl Desk {
             writable,
             revision,
             w.window_handle(),
-            &self.v,
-            &self.workspace,
+            self,
             t.conflict.is_none(),
             (self.workspace.search_enabled && !self.q.read(cx).is_composing())
                 .then(|| self.q.read(cx).value().to_string()),

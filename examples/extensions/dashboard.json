@@ -1,0 +1,39 @@
+{
+  "api": 1,
+  "id": "writing-desk",
+  "name": "Работа с текстом",
+  "author": "CheKakObs",
+  "version": "1.1.0",
+  "commands": [
+    {
+      "id": "dashboard",
+      "name": "Панель заметки",
+      "action": {
+        "type": "view",
+        "widgets": [
+          {"type": "note"},
+          {"type": "metrics"},
+          {"type": "actions", "commands": ["outline", "references", "fields"]},
+          {"type": "counter", "event": "revisionChanged", "label": "Новых ревизий за сеанс"},
+          {"type": "activity", "events": ["activeNote", "revisionChanged", "conflictChanged", "modeChanged", "vaultCreate", "vaultModify", "vaultRename", "vaultDelete"]}
+        ]
+      }
+    },
+    {
+      "id": "workspace",
+      "name": "Панель вкладок",
+      "action": {
+        "type": "view",
+        "widgets": [
+          {"type": "activeView"},
+          {"type": "workspace"},
+          {"type": "counter", "event": "activeViewChanged", "label": "Смен вкладки"},
+          {"type": "activity", "events": ["activeViewChanged", "layoutChanged", "modeChanged"]}
+        ]
+      }
+    },
+    {"id": "outline", "name": "Структура", "action": {"type": "outline"}},
+    {"id": "references", "name": "Обратные ссылки", "action": {"type": "backlinks"}},
+    {"id": "fields", "name": "Свойства", "action": {"type": "properties"}}
+  ]
+}

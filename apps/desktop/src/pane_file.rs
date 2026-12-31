@@ -10,10 +10,27 @@ impl Tab {
 pub(super) enum Preview {
     Board(Box<board::View>),
     Base(Box<bases::View>),
-    Pdf(vault::PdfTarget, vault::PdfState),
+    Pdf(vault::PdfTarget, Box<vault::PdfState>),
     Error(String),
 }
 impl Preview {
+    pub(super) fn relocate(&mut self, old: &str, new: &str) {
+        let update = |path: &mut String| {
+            if let Some(next) = vault::relocated(path, old, new) {
+                *path = next;
+            }
+        };
+        match self {
+            Self::Board(view) => update(&mut view.path),
+            Self::Base(view) => update(&mut view.path),
+            Self::Pdf(target, state) => {
+                update(&mut target.path);
+                update(&mut state.path);
+            }
+            Self::Error(_) => {}
+        }
+    }
+
     pub fn images(&self) -> Option<&Arc<Vec<String>>> {
         match self {
             Self::Board(view) => Some(&view.images),
@@ -24,6 +41,61 @@ impl Preview {
 }
 
 impl Desk {
+    // Remove shared copies before closing the writer. Otherwise close_shared
+    // can promote a disabled preview back into the main tab collection.
+    pub(super) fn remove_module_previews(
+        &mut self,
+        disabled: impl Fn(&str) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        for row in &mut self.main_links {
+            row.file_pins.retain(|path| !disabled(path));
+        }
+        let mut reload = Vec::new();
+        for pane in self
+            .split
+            .iter_mut()
+            .chain(self.grid.branches.iter_mut().map(|(_, p)| p))
+        {
+            pane.branch_links.file_pins.retain(|path| !disabled(path));
+            let state = &mut pane.state;
+            state.shared.retain(|file| !disabled(file.path()));
+            state.file_slots.retain(|(path, _)| !disabled(path));
+            if !state.selected_file.as_deref().is_some_and(&disabled) {
+                continue;
+            }
+            pane.file = None;
+            state.selected_file = None;
+            // The mirror already holds the last active note and its scroll.
+            if !state.other.is_empty() || state.empty_tabs.contains(&true) {
+                continue;
+            }
+            if let Some((path, _)) = state.file_slots.first() {
+                reload.push((
+                    pane.mirror.entity_id(),
+                    path.clone(),
+                    state.shared_view(path).cloned(),
+                ));
+                state.selected_file = Some(path.clone());
+            } else if let Some(first) = state.empty_tabs.first_mut() {
+                *first = true;
+            } else {
+                state.empty_tabs.push(true);
+            }
+        }
+        for (id, path, shared) in reload {
+            let preview = self.preview_file(&path, shared.as_ref(), cx);
+            if let Some(pane) = self
+                .split
+                .iter_mut()
+                .chain(self.grid.branches.iter_mut().map(|(_, p)| p))
+                .find(|pane| pane.mirror.entity_id() == id)
+            {
+                pane.file = Some(preview);
+            }
+        }
+    }
+
     pub(super) fn other_file_path(&self) -> Option<&str> {
         let state = &self.split.as_ref()?.state;
         let path = state.selected_file.as_deref()?;
@@ -177,7 +249,7 @@ impl Desk {
             vault::FileView::Base(state) => Preview::Base(Box::new(self.load_base(state, cx))),
             vault::FileView::Pdf(state) => {
                 let target = state.target(self.v.pdf_stamp(path));
-                Preview::Pdf(target, state.clone())
+                Preview::Pdf(target, Box::new(state.clone()))
             }
         }
     }

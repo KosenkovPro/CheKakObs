@@ -73,7 +73,7 @@ impl Vault {
         index: &usize,
         column: usize,
         pixels: Option<u16>,
-        rev: &String,
+        rev: &str,
     ) -> Result<RenamePlan> {
         let raw = &doc.source;
         let table = doc.table.as_ref().map_err(Clone::clone)?;
@@ -184,7 +184,7 @@ impl Vault {
         Ok(RenamePlan {
             remap: Some(PositionChange::Width(column)),
             path: path.into(),
-            rev: rev.clone(),
+            rev: rev.to_owned(),
             original: raw.clone(),
             replacement,
             extra,

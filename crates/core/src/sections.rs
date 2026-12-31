@@ -2,6 +2,7 @@ use super::*;
 use std::ops::Range;
 
 mod editor;
+mod rename_heading;
 mod reorder;
 pub use editor::{SectionAction, edit_section, edit_section_with_order};
 

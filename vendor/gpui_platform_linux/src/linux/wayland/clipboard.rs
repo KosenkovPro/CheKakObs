@@ -19,16 +19,40 @@ pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
 
 /// Text mime types that we'll accept from other programs.
-pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
+pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 3] = TEXT_MIME_TYPES;
+
+// CheKakObs: bind each protocol source to its own bytes. Requests may arrive
+// after another copy or after the primary selection has already changed.
+pub(crate) struct SelectionSource {
+    pub(super) marker: String,
+    pub(super) text: String,
+}
+
+struct LocalSelection {
+    marker: String,
+    item: ClipboardItem,
+    pending: bool,
+}
+
+impl LocalSelection {
+    fn install(slot: &mut Option<Self>, item: ClipboardItem) -> SelectionSource {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let marker = format!("application/x-chekakobs-selection-{}-{id}", std::process::id());
+        let text = item.text().unwrap_or_default();
+        *slot = Some(Self { marker: marker.clone(), item, pending: true });
+        SelectionSource { marker, text }
+    }
+}
 
 pub(crate) struct Clipboard {
     connection: Connection,
     loop_handle: LoopHandle<'static, ()>,
-    self_mime: String,
 
     // Internal clipboard
-    contents: Option<ClipboardItem>,
-    primary_contents: Option<ClipboardItem>,
+    contents: Option<LocalSelection>,
+    primary_contents: Option<LocalSelection>,
 
     // External clipboard
     cached_read: Option<ClipboardItem>,
@@ -141,7 +165,6 @@ impl Clipboard {
         Self {
             connection,
             loop_handle,
-            self_mime: format!("pid/{}", std::process::id()),
 
             contents: None,
             primary_contents: None,
@@ -153,52 +176,54 @@ impl Clipboard {
         }
     }
 
-    pub fn set(&mut self, item: ClipboardItem) {
-        self.contents = Some(item);
+    pub fn set(&mut self, item: ClipboardItem) -> SelectionSource {
+        self.cached_read = None;
+        LocalSelection::install(&mut self.contents, item)
     }
 
-    pub fn set_primary(&mut self, item: ClipboardItem) {
-        self.primary_contents = Some(item);
+    pub fn set_primary(&mut self, item: ClipboardItem) -> SelectionSource {
+        self.cached_primary_read = None;
+        LocalSelection::install(&mut self.primary_contents, item)
+    }
+
+    pub fn cancel(&mut self, source: &SelectionSource, primary: bool) {
+        let slot = if primary { &mut self.primary_contents } else { &mut self.contents };
+        if slot.as_ref().is_some_and(|s| s.marker == source.marker) {
+            *slot = None;
+        }
     }
 
     pub fn set_offer(&mut self, data_offer: Option<DataOffer<WlDataOffer>>) {
         self.cached_read = None;
+        if let Some(local) = &mut self.contents {
+            local.pending = false;
+        }
         self.current_offer = data_offer;
     }
 
     pub fn set_primary_offer(&mut self, data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>) {
         self.cached_primary_read = None;
+        if let Some(local) = &mut self.primary_contents {
+            local.pending = false;
+        }
         self.current_primary_offer = data_offer;
     }
 
-    pub fn self_mime(&self) -> String {
-        self.self_mime.clone()
-    }
-
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_bytes(fd, text.as_bytes().to_owned());
-        }
-    }
-
-    pub fn send_primary(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self
-            .primary_contents
-            .as_ref()
-            .and_then(|contents| contents.text())
-        {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+    pub fn send(&self, source: &SelectionSource, mime: String, fd: OwnedFd) {
+        if TEXT_MIME_TYPES.contains(&mime.as_str()) {
+            self.send_bytes(fd, source.text.as_bytes().to_owned());
         }
     }
 
     pub fn read(&mut self) -> Option<ClipboardItem> {
+        if let Some(local) = &self.contents
+            && (local.pending || self.current_offer.as_ref().is_some_and(|o| o.has_mime_type(&local.marker)))
+        {
+            return Some(local.item.clone());
+        }
         let offer = self.current_offer.as_ref()?;
         if let Some(cached) = self.cached_read.clone() {
             return Some(cached);
-        }
-
-        if offer.has_mime_type(&self.self_mime) {
-            return self.contents.clone();
         }
 
         let item = offer
@@ -210,13 +235,14 @@ impl Clipboard {
     }
 
     pub fn read_primary(&mut self) -> Option<ClipboardItem> {
+        if let Some(local) = &self.primary_contents
+            && (local.pending || self.current_primary_offer.as_ref().is_some_and(|o| o.has_mime_type(&local.marker)))
+        {
+            return Some(local.item.clone());
+        }
         let offer = self.current_primary_offer.as_ref()?;
         if let Some(cached) = self.cached_primary_read.clone() {
             return Some(cached);
-        }
-
-        if offer.has_mime_type(&self.self_mime) {
-            return self.primary_contents.clone();
         }
 
         let item = offer

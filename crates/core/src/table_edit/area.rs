@@ -67,6 +67,110 @@ pub(super) fn structural_range(
     ))
 }
 
+/// Keep the byte span in row-major order even when the fixed corner is
+/// top right or bottom left. A single direction bit cannot encode both axes.
+#[derive(Clone, Copy)]
+pub enum CellArrow {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Return the raw active cell only when both corner cells are fully selected.
+/// The source selection stays intact until a navigation or edit succeeds.
+pub fn active_cell_range(
+    rows: &[MarkdownRow],
+    sel: &Range<usize>,
+    reversed: bool,
+    anchor_right: bool,
+    content: impl Fn(Range<usize>) -> Option<Range<usize>>,
+) -> Option<Range<usize>> {
+    let block = area(rows, sel).ok()?;
+    let raw = |bottom: bool, right: bool| {
+        let y = if bottom {
+            block.y.end - 1
+        } else {
+            block.y.start
+        };
+        let x = if right {
+            block.x.end - 1
+        } else {
+            block.x.start
+        };
+        Some(block.rows.get(physical(y))?.cells.get(x)?.clone())
+    };
+    let first = raw(false, false)?;
+    let last = raw(true, true)?;
+    let start = content(first.clone())?;
+    if start.start != sel.start
+        || (if first == last {
+            start.end
+        } else {
+            content(last)?.end
+        }) != sel.end
+    {
+        return None;
+    }
+    raw(!reversed, !anchor_right)
+}
+
+/// Move from the active corner of a whole-cell selection. Horizontal
+/// steps wrap within this table only, without appending a row.
+pub fn step_cell_selection(
+    rows: &[MarkdownRow],
+    sel: &Range<usize>,
+    reversed: bool,
+    anchor_right: bool,
+    arrow: CellArrow,
+    content: impl Fn(Range<usize>) -> Option<Range<usize>>,
+) -> Option<Range<usize>> {
+    let source = active_cell_range(rows, sel, reversed, anchor_right, &content)?;
+    let target = match arrow {
+        CellArrow::Up | CellArrow::Down => {
+            crate::vertical_cell_ranges(rows, source, matches!(arrow, CellArrow::Up))?.1
+        }
+        CellArrow::Left | CellArrow::Right => {
+            crate::adjacent_cell_range(rows, source, matches!(arrow, CellArrow::Left))?
+        }
+    };
+    content(target)
+}
+
+pub fn extend_cell_selection(
+    rows: &[MarkdownRow],
+    sel: &Range<usize>,
+    reversed: bool,
+    anchor_right: bool,
+    arrow: CellArrow,
+    content: impl Fn(Range<usize>) -> Option<Range<usize>>,
+) -> Option<(Range<usize>, bool, bool)> {
+    let block = area(rows, sel).ok()?;
+    let cell = |y: usize, x: usize| content(block.rows.get(physical(y))?.cells.get(x)?.clone());
+    let span = |y1: usize, x1: usize, y2: usize, x2: usize| {
+        Some(cell(y1.min(y2), x1.min(x2))?.start..cell(y1.max(y2), x1.max(x2))?.end)
+    };
+    let ends = |r: Range<usize>, back| {
+        if back {
+            (r.end - 1, r.start)
+        } else {
+            (r.start, r.end - 1)
+        }
+    };
+    let (ay, mut y) = ends(block.y.clone(), reversed);
+    let (ax, mut x) = ends(block.x.clone(), anchor_right);
+    if span(ay, ax, y, x)? != *sel {
+        return None;
+    }
+    match arrow {
+        CellArrow::Up => y = y.saturating_sub(1),
+        CellArrow::Down => y = (y + 1).min(block.rows.len().checked_sub(2)?),
+        CellArrow::Left => x = x.saturating_sub(1),
+        CellArrow::Right => x = (x + 1).min(block.rows.first()?.cells.len().checked_sub(1)?),
+    }
+    Some((span(ay, ax, y, x)?, (y, x) < (ay, ax), x < ax))
+}
+
 /// Physical source rows (including the delimiter if crossed) and zero-based
 /// columns for painting. Avoid enumerating off-screen cells in large tables.
 pub fn table_selection_bounds(
@@ -77,6 +181,51 @@ pub fn table_selection_bounds(
     let first = block.rows[physical(block.y.start)].row;
     let last = block.rows[physical(block.y.end - 1)].row;
     Some((first..last + 1, block.x))
+}
+
+/// Whole-cell rectangles only. Linear selections crossing partial cells
+/// remain ordinary text even if both endpoints happen to be in this table.
+pub fn table_rectangle_bounds(
+    rows: &[MarkdownRow],
+    sel: &Range<usize>,
+    content: impl Fn(&Range<usize>) -> Option<Range<usize>>,
+) -> Option<(Range<usize>, Range<usize>)> {
+    let block = area(rows, sel).ok()?;
+    if block.y.len() == 1 && block.x.len() == 1 {
+        return None;
+    }
+    let top = &block.rows[physical(block.y.start)];
+    let bottom = &block.rows[physical(block.y.end - 1)];
+    if content(top.cells.get(block.x.start)?)?.start != sel.start
+        || content(bottom.cells.get(block.x.end - 1)?)?.end != sel.end
+    {
+        return None;
+    }
+    Some((top.row..bottom.row + 1, block.x))
+}
+
+/// Limit paint work to visible source lines, independent of rectangle height.
+/// The separator row has no selected cells.
+pub fn table_highlight_ranges(
+    rows: &[MarkdownRow],
+    bounds: &(Range<usize>, Range<usize>),
+    visible: Range<usize>,
+) -> Vec<Range<usize>> {
+    let (ys, xs) = bounds;
+    if xs.is_empty() || ys.is_empty() || visible.is_empty() {
+        return Vec::new();
+    }
+    let first = rows.partition_point(|r| r.row < ys.start || r.source.end <= visible.start);
+    rows[first..]
+        .iter()
+        .take_while(|r| r.row < ys.end && r.source.start < visible.end)
+        .filter(|r| !r.divider())
+        .filter_map(|r| {
+            let from = r.cells.get(xs.start)?.start.max(visible.start);
+            let to = r.cells.get(xs.end - 1)?.end.min(visible.end);
+            (from < to).then_some(from..to)
+        })
+        .collect()
 }
 
 /// Row and column count plus the original byte ranges in row-major order.
@@ -157,6 +306,44 @@ pub fn rectangle_origin(src: &str, sel: Range<usize>) -> Option<Range<usize>> {
     )
 }
 
+pub(super) fn text_targets(
+    src: &str,
+    rows: &[MarkdownRow],
+    span: &Range<usize>,
+    mode: super::CellTextMode,
+) -> Result<Vec<(Range<usize>, bool)>> {
+    let block = area(rows, span)?;
+    if endpoints(src, &block)? != *span {
+        return Err("Для вставки текста в диапазон выделите ячейки целиком".into());
+    }
+    let count = block.x.len() * block.y.len();
+    if count > 4096 {
+        return Err("За один раз можно заполнить до 4096 ячеек".into());
+    }
+    let mut targets = Vec::with_capacity(count);
+    for y in block.y {
+        for raw in &block.rows[physical(y)].cells[block.x.clone()] {
+            let cell =
+                crate::cell_content(src, raw.clone()).ok_or("Положение ячейки изменилось")?;
+            let range = match mode {
+                super::CellTextMode::Replace => cell,
+                super::CellTextMode::Prepend => cell.start..cell.start,
+                super::CellTextMode::Append => cell.end..cell.end,
+            };
+            targets.push((range, false));
+        }
+    }
+    Ok(targets)
+}
+
+pub(super) fn text_bounds(
+    src: &str,
+    rows: &[MarkdownRow],
+    span: Range<usize>,
+) -> Result<Range<usize>> {
+    endpoints(src, &area(rows, &span)?)
+}
+
 fn endpoints(src: &str, block: &Area<'_>) -> Result<Range<usize>> {
     let content = |y, x: usize| {
         crate::cell_content(src, block.rows[physical(y)].cells[x].clone())
@@ -170,11 +357,174 @@ fn endpoints(src: &str, block: &Area<'_>) -> Result<Range<usize>> {
 
 /// Expand the logical rectangle without selecting Markdown delimiters in the editor.
 pub fn copy_table_part(src: &str, sel: Range<usize>, scope: TableCopy) -> Result<String> {
+    copy_tsv(src, sel, scope, false, None)
+}
+
+/// Export reading text without opening links or loading any embedded files.
+pub fn copy_table_text(src: &str, sel: Range<usize>, scope: TableCopy) -> Result<String> {
+    copy_tsv(src, sel, scope, true, None)
+}
+
+/// Both formats come from the same projected cell text, never from raw HTML.
+pub struct TableClipboard {
+    pub html: String,
+    pub tsv: String,
+}
+
+pub fn copy_table_html(src: &str, sel: Range<usize>, scope: TableCopy) -> Result<TableClipboard> {
+    let mut html = String::from("<table>");
+    let tsv = copy_tsv(src, sel, scope, true, Some(&mut html))?;
+    html.push_str("</table>");
+    Ok(TableClipboard { html, tsv })
+}
+
+/// Project a rectangle from the rendered rows, including any resolved labels.
+/// Callers validate page identity and visibility before passing this slice.
+pub fn reading_cells_html(
+    rows: &[crate::ReadingLine],
+    columns: std::ops::RangeInclusive<usize>,
+    limit: usize,
+) -> Option<String> {
+    if columns.is_empty() {
+        return None;
+    }
+    let first = &rows.first()?.table.as_ref()?.original;
+    let mut html = String::from("<table>");
+    let mut body = false;
+    for (i, line) in rows.iter().enumerate() {
+        let row = line.table.as_ref()?;
+        if !std::sync::Arc::ptr_eq(&first.align, &row.original.align) {
+            return None;
+        }
+        let header = row.original.row == row.original.header;
+        if header {
+            if i != 0 {
+                return None;
+            }
+            html.push_str("<thead>");
+        } else if !body {
+            html.push_str("<tbody>");
+            body = true;
+        }
+        html.push_str("<tr>");
+        for x in columns.clone() {
+            let span = row.cells.get(x)?;
+            let text = line.text.get(span.clone())?;
+            if text.len() > limit.saturating_sub(html.len()) {
+                return None;
+            }
+            let mut cell = crate::markup::Output {
+                text: text.into(),
+                ..Default::default()
+            };
+            for (r, style) in &line.formats {
+                let start = span.start.max(r.start);
+                let end = span.end.min(r.end);
+                if start < end {
+                    cell.formats
+                        .push((start - span.start..end - span.start, *style));
+                }
+            }
+            html_cell(&mut html, &cell, header, *first.align.get(x)?);
+            if html.len() > limit {
+                return None;
+            }
+        }
+        html.push_str("</tr>");
+        if header {
+            html.push_str("</thead>");
+        }
+    }
+    if body {
+        html.push_str("</tbody>");
+    }
+    html.push_str("</table>");
+    (html.len() <= limit).then_some(html)
+}
+
+fn html_cell(
+    out: &mut String,
+    cell: &crate::markup::Output,
+    header: bool,
+    align: crate::ColumnAlignment,
+) {
+    use crate::ColumnAlignment::*;
+    out.push_str(if header { "<th scope=\"col\"" } else { "<td" });
+    out.push_str(match align {
+        Left => " style=\"text-align:left\">",
+        Center => " style=\"text-align:center\">",
+        Right => " style=\"text-align:right\">",
+        None => ">",
+    });
+    super::html::write_inline(out, cell);
+    out.push_str(if header { "</th>" } else { "</td>" });
+}
+
+// Shared by HTML/TSV export and sorting by displayed values. Link definitions
+// can be outside the table, so resolve them only once per document edit.
+pub(super) struct Projection<'a> {
+    source: &'a str,
+    comments: &'a [Range<usize>],
+    links: Vec<crate::defined_links::Link<'a>>,
+}
+
+impl<'a> Projection<'a> {
+    pub(super) fn new(source: &'a str, comments: &'a [Range<usize>]) -> Self {
+        let visible = crate::references::mask_code(source);
+        let defined = crate::defined_links::Defined::parse(source);
+        let links = crate::web_links::clickable(source, &visible, &defined).collect();
+        Self {
+            source,
+            comments,
+            links,
+        }
+    }
+
+    pub(super) fn cell(&self, src: &str, range: Range<usize>) -> Result<crate::markup::Output> {
+        let r = crate::cell_content(src, range).ok_or("Положение ячейки изменилось")?;
+        // Never feed hidden source bytes to the link caption renderer.
+        let raw = self
+            .source
+            .get(r.clone())
+            .ok_or("Проверьте границы комментария в ячейке")?;
+        Ok(crate::markup::visible_inline(
+            raw,
+            r.start,
+            self.comments,
+            &self.links,
+            true,
+        ))
+    }
+}
+
+fn copy_tsv(
+    src: &str,
+    sel: Range<usize>,
+    scope: TableCopy,
+    plain: bool,
+    mut html: Option<&mut String>,
+) -> Result<String> {
     src.get(sel.clone()).ok_or("Положение курсора изменилось")?;
     let rows = markdown_rows(src);
     let block = expanded(&rows, sel, scope)?;
+    // Definitions and comments can start outside the selected cells.
+    let (source, comments) = if plain {
+        crate::delimiters::project(src)
+    } else {
+        (std::borrow::Cow::Borrowed(src), Vec::new())
+    };
+    let projection = plain.then(|| Projection::new(&source, &comments));
     let mut out = String::new();
     for y in block.y.clone() {
+        if let Some(h) = html.as_deref_mut() {
+            if y == 0 {
+                h.push_str("<thead>");
+            }
+            if y == block.y.start.max(1) {
+                h.push_str("<tbody>");
+            }
+            h.push_str("<tr>");
+        }
         if y != block.y.start {
             out.push('\n')
         }
@@ -182,9 +532,33 @@ pub fn copy_table_part(src: &str, sel: Range<usize>, scope: TableCopy) -> Result
             if x != block.x.start {
                 out.push('\t')
             }
-            let cell = src[block.rows[physical(y)].cells[x].clone()].trim();
-            let cell = crate::markup::spreadsheet_text(cell);
-            append_tsv_cell(&mut out, &cell)?;
+            let range = block.rows[physical(y)].cells[x].clone();
+            if let Some(projection) = &projection {
+                let cell = projection.cell(src, range)?;
+                append_tsv_cell(&mut out, &cell.text)?;
+                if let Some(h) = html.as_deref_mut() {
+                    let align = block.rows[0]
+                        .align
+                        .get(x)
+                        .copied()
+                        .unwrap_or(crate::ColumnAlignment::None);
+                    html_cell(h, &cell, y == 0, align);
+                    if h.len() > 16 * 1024 * 1024 {
+                        return Err("Размер HTML-таблицы превышает 16 МиБ".into());
+                    }
+                }
+            } else {
+                let cell = crate::markup::spreadsheet_text(src[range].trim());
+                append_tsv_cell(&mut out, &cell)?;
+            }
+        }
+        if let Some(h) = html.as_deref_mut() {
+            h.push_str("</tr>");
+            if y == 0 {
+                h.push_str("</thead>");
+            } else if y + 1 == block.y.end {
+                h.push_str("</tbody>");
+            }
         }
     }
     // Distinguish a trailing empty row from a spreadsheet's final newline.
@@ -195,17 +569,31 @@ pub fn copy_table_part(src: &str, sel: Range<usize>, scope: TableCopy) -> Result
 }
 
 pub fn append_tsv_cell(out: &mut String, cell: &str) -> Result<()> {
+    visit_tsv_cell(cell, |part| {
+        out.push_str(part);
+        Some(())
+    })
+    .ok_or_else(|| "В ячейке есть управляющие символы".into())
+}
+
+/// Emit the same quoted field for bounded readers and clipboard copies.
+/// Quotes are doubled without allocating a second copy of the cell.
+pub fn visit_tsv_cell(cell: &str, mut emit: impl FnMut(&str) -> Option<()>) -> Option<()> {
     if cell.contains(['\r', '\0']) {
-        return Err("В ячейке есть управляющие символы".into());
+        return None;
     }
-    if cell.contains(['"', '\t', '\n']) {
-        out.push('"');
-        out.push_str(&cell.replace('"', "\"\""));
-        out.push('"');
-    } else {
-        out.push_str(cell);
+    if !cell.contains(['"', '\t', '\n']) {
+        return emit(cell);
     }
-    Ok(())
+    emit("\"")?;
+    let mut start = 0;
+    for (at, _) in cell.match_indices('"') {
+        emit(&cell[start..at])?;
+        emit("\"\"")?;
+        start = at + 1;
+    }
+    emit(&cell[start..])?;
+    emit("\"")
 }
 
 pub(crate) fn escape_pipes(text: &str) -> String {
@@ -221,30 +609,175 @@ pub(crate) fn escape_pipes(text: &str) -> String {
     out
 }
 
+/// Copy the edge of a complete rectangle without round-tripping through TSV.
+pub(super) fn fill(
+    src: &str,
+    rows: &[MarkdownRow],
+    ys: Range<usize>,
+    xs: Range<usize>,
+    action: super::TableAction,
+) -> Result<FormatEdit> {
+    use super::TableAction::*;
+    // A whole-column selection includes the header. Only data cells take
+    // part in a fill, both as sources and destinations.
+    let data = ys.start.max(2)..ys.end;
+    if data.is_empty() {
+        return Err("Выберите ячейки под заголовком".into());
+    }
+    if matches!(action, FillDown | FillUp) && data.len() < 2 {
+        return Err("Выберите не менее двух строк данных".into());
+    }
+    if matches!(action, FillRight | FillLeft) && xs.len() < 2 {
+        return Err("Выберите не менее двух столбцов".into());
+    }
+    let content = |y: usize, x: usize| {
+        crate::cell_content(src, rows[y].cells[x].clone()).ok_or("Положение ячейки изменилось")
+    };
+    let start = rows[data.start].source.start;
+    let end = rows[data.end - 1].source.end;
+    let mut text = String::new();
+    let mut cursor = start;
+    let mut growth = 0usize;
+    for y in data.clone() {
+        let mut size = rows[y].source.len();
+        for x in xs.clone() {
+            let from = match action {
+                FillDown => (data.start, x),
+                FillUp => (data.end - 1, x),
+                FillRight => (y, xs.start),
+                FillLeft => (y, xs.end - 1),
+                _ => unreachable!(),
+            };
+            if from == (y, x) {
+                continue;
+            }
+            let value = &src[content(from.0, from.1)?];
+            let to = content(y, x)?;
+            if &src[to.clone()] == value {
+                continue;
+            }
+            // Trimmed source text may end in a backslash. Keep it from
+            // escaping a pipe immediately after a compact destination.
+            let pad = src.as_bytes().get(to.end) == Some(&b'|')
+                && value.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
+            let inserted = value.len() + usize::from(pad);
+            size = size - to.len() + inserted;
+            growth += inserted.saturating_sub(to.len());
+            if growth > 16 * 1024 * 1024 {
+                return Err("Объём новых ячеек превышает 16 МиБ".into());
+            }
+            text.push_str(&src[cursor..to.start]);
+            text.push_str(value);
+            if pad {
+                text.push(' ');
+            }
+            cursor = to.end;
+        }
+        if size > 8192 {
+            return Err("После заполнения строка превысит 8192 байта".into());
+        }
+    }
+    text.push_str(&src[cursor..end]);
+    super::checked_range(
+        src,
+        start..end,
+        text,
+        rows[0].source.start,
+        rows.len(),
+        rows[0].cells.len(),
+        (ys, xs),
+    )
+}
+
 /// None clears the selected rectangle. A single cell anchors the top left
 /// of a paste. An explicit rectangle must match the clipboard dimensions.
 pub fn replace_cells(src: &str, sel: Range<usize>, clipboard: Option<&str>) -> Result<FormatEdit> {
+    paste_range(src, sel, clipboard, false, false)
+}
+
+/// Repeat a rectangular TSV pattern only across complete selected data cells.
+pub fn repeat_cells(src: &str, sel: Range<usize>, clipboard: &str) -> Result<FormatEdit> {
+    paste_range(src, sel, Some(clipboard), true, false)
+}
+
+/// Transpose parsed fields, never delimiters inside quoted TSV values.
+/// Orientation changes only the clipboard block, not the destination table.
+pub fn paste_transposed(
+    src: &str,
+    sel: Range<usize>,
+    clipboard: &str,
+    repeat: bool,
+) -> Result<FormatEdit> {
+    paste_range(src, sel, Some(clipboard), repeat, true)
+}
+
+fn paste_range(
+    src: &str,
+    sel: Range<usize>,
+    clipboard: Option<&str>,
+    repeat: bool,
+    transpose: bool,
+) -> Result<FormatEdit> {
     src.get(sel.clone()).ok_or("Положение курсора изменилось")?;
     let rows = markdown_rows(src);
     let block = area(&rows, &sel)?;
     let values = clipboard.map(parse).transpose()?;
-    let (h, w) = values
+    let (tile_h, tile_w) = values
         .as_ref()
         .map_or((block.y.len(), block.x.len()), |v| (v.len(), v[0].len()));
-    if (block.x.len() > 1 || block.y.len() > 1) && (block.x.len() != w || block.y.len() != h) {
-        return Err("Размеры выделения и вставляемого диапазона не совпадают".into());
+    let (tile_h, tile_w) = if transpose {
+        (tile_w, tile_h)
+    } else {
+        (tile_h, tile_w)
+    };
+    if block.x.start + tile_w > 64 {
+        return Err("Вставка выйдет за пределы 64 столбцов".into());
     }
+    let (top, h, w) = if repeat {
+        if endpoints(src, &block)? != sel {
+            return Err("Для заполнения выделите ячейки целиком".into());
+        }
+        let top = block.y.start.max(1);
+        let height = block.y.end.saturating_sub(top);
+        if height == 0 || height % tile_h != 0 || block.x.len() % tile_w != 0 {
+            return Err(
+                "Блок должен целиком повторяться в выделенных ячейках под заголовком".into(),
+            );
+        }
+        (top, height, block.x.len())
+    } else {
+        if (block.x.len() > 1 || block.y.len() > 1)
+            && (block.x.len() != tile_w || block.y.len() != tile_h)
+        {
+            return Err("Размеры выделения и вставляемого диапазона не совпадают".into());
+        }
+        (block.y.start, tile_h, tile_w)
+    };
     let old = block.rows[0].cells.len();
     let width = old.max(block.x.start + w);
-    let height = block.rows.len().max(physical(block.y.start + h - 1) + 1);
+    let height = block.rows.len().max(physical(top + h - 1) + 1);
     if width > 64 {
         return Err("Вставка выйдет за пределы 64 столбцов".into());
     }
     let mut text = String::new();
-    let newline = if src.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut growth = 0usize;
     for i in 0..height {
         if i > 0 {
-            text.push_str(newline)
+            // New rows inherit the last local boundary. Existing rows retain
+            // their own endings even in mixed LF/CRLF documents.
+            let boundary = i.min(block.rows.len() - 1);
+            text.push_str(
+                &src[block.rows[boundary - 1].source.end..block.rows[boundary].source.start],
+            );
+        }
+        let y = i.saturating_sub(1);
+        let affected = i != 1 && (top..top + h).contains(&y);
+        if !affected
+            && width == old
+            && let Some(row) = block.rows.get(i)
+        {
+            text.push_str(&src[row.source.clone()]);
+            continue;
         }
         let mut line = if let Some(row) = block.rows.get(i) {
             Line {
@@ -263,12 +796,22 @@ pub fn replace_cells(src: &str, sel: Range<usize>, clipboard: Option<&str>) -> R
         };
         line.cells
             .resize(width, if i == 1 { " --- " } else { "  " });
-        let y = i.saturating_sub(1);
-        if i != 1 && (block.y.start..block.y.start + h).contains(&y) {
+        if affected {
             for x in 0..w {
-                line.cells[block.x.start + x] = values
-                    .as_ref()
-                    .map_or("  ", |v| v[y - block.y.start][x].as_str());
+                let target = &mut line.cells[block.x.start + x];
+                let value = values.as_ref().map_or("  ", |v| {
+                    let (r, c) = ((y - top) % tile_h, x % tile_w);
+                    if transpose {
+                        v[c][r].as_str()
+                    } else {
+                        v[r][c].as_str()
+                    }
+                });
+                growth += value.len().saturating_sub(target.len());
+                if repeat && growth > 16 * 1024 * 1024 {
+                    return Err("Объём новых ячеек превышает 16 МиБ".into());
+                }
+                *target = value;
             }
         }
         let start = text.len();
@@ -278,6 +821,28 @@ pub fn replace_cells(src: &str, sel: Range<usize>, clipboard: Option<&str>) -> R
         }
     }
     let start = block.rows[0].source.start;
+    if repeat || transpose {
+        let span = if repeat {
+            (
+                physical(block.y.start)..physical(block.y.end - 1) + 1,
+                block.x,
+            )
+        } else {
+            (
+                physical(top)..physical(top + h - 1) + 1,
+                block.x.start..block.x.start + w,
+            )
+        };
+        return super::checked_range(
+            src,
+            start..block.rows.last().unwrap().source.end,
+            text,
+            start,
+            height,
+            width,
+            span,
+        );
+    }
     checked(
         src,
         start..block.rows.last().unwrap().source.end,
@@ -299,6 +864,178 @@ mod tests {
         after.replace_range(e.range, &e.text);
         (after, e.selections[0].0.clone())
     }
+    #[test]
+    fn html_export_respects_original_headers_alignment_and_hidden_text() {
+        let src = "| Имя | Где |\r\n| :--- | ---: |\r\n| **Ёж** | [Лес](https://example.org) %%тайна%% |\r\n| A & B | сад |";
+        let at = src.find("Лес").unwrap();
+        let data = copy_table_html(src, at..at, TableCopy::Table).unwrap();
+        assert_eq!(
+            data.tsv,
+            copy_table_text(src, at..at, TableCopy::Table).unwrap()
+        );
+        for hidden in ["тайна", "example.org", "**"] {
+            assert!(!data.html.contains(hidden));
+            assert!(!data.tsv.contains(hidden));
+        }
+        assert!(
+            data.html
+                .contains("<thead><tr><th scope=\"col\" style=\"text-align:left\">Имя</th>")
+        );
+        assert!(data.html.contains("<strong>Ёж</strong>"));
+        assert!(data.html.contains("A &amp; B"));
+        let column = copy_table_html(src, at..at, TableCopy::Column).unwrap();
+        assert!(column.html.contains("text-align:right"));
+        assert!(!column.html.contains("Имя"));
+        let row = copy_table_html(src, at..at, TableCopy::Row).unwrap();
+        assert!(row.html.starts_with("<table><tbody><tr><td"));
+        assert!(!row.html.contains("<th"));
+        assert!(!row.html.contains("сад"));
+        let mut h = String::new();
+        let cell = crate::markup::Output {
+            text: "<img src=x>\n&".into(),
+            ..Default::default()
+        };
+        html_cell(&mut h, &cell, false, crate::ColumnAlignment::None);
+        assert_eq!(h, "<td>&lt;img src=x&gt;<br>&amp;</td>");
+    }
+
+    #[test]
+    fn transpose_paste_extends_both_axes_and_selects_only_inserted_cells() {
+        let src = "---\r\nkey: yes\r\n---\r\n\r\n|A|B|\r\n|---|---:|\r\n|x|y|\r\n\r\nend";
+        let at = src.rfind('y').unwrap();
+        let edit = paste_transposed(src, at..at, "ё\tb\tc\r\n\"d\te\"\tf\tg", false).unwrap();
+        let mut out = src.to_owned();
+        out.replace_range(edit.range, &edit.text);
+        assert!(out.contains("|A|B|  |\r\n|---|---:| --- |\r\n|x| ё | d&#9;e |"));
+        assert!(out.ends_with("|  | c | g |\r\n\r\nend"));
+        assert_eq!(
+            copy_cells(&out, edit.selections[0].0.clone()).unwrap(),
+            "ё\t\"d\te\"\nb\tf\nc\tg"
+        );
+        assert!(paste_transposed(src, at..at, &"1\n".repeat(64), false).is_err());
+    }
+
+    #[test]
+    fn transpose_repeat_checks_dimensions_after_rotation_and_skips_header() {
+        let src = "|A|B|\n|---|---|\n|a|b|\n|c|d|";
+        let span = 1..src.rfind('d').unwrap() + 1;
+        let edit = paste_transposed(src, span.clone(), "1\t2", true).unwrap();
+        let mut out = src.to_owned();
+        out.replace_range(edit.range, &edit.text);
+        assert_eq!(out, "|A|B|\n|---|---|\n| 1 | 1 |\n| 2 | 2 |");
+        assert!(paste_transposed(src, span, "1\t2\t3", true).is_err());
+    }
+
+    #[test]
+    fn rectangular_highlight_omits_neighbors_and_partial_text() {
+        let rows = markdown_rows(SRC);
+        let cell = |r: &Range<usize>| crate::cell_content(SRC, r.clone());
+        let start = cell(&rows[0].cells[1]).unwrap().start;
+        let end = cell(&rows[3].cells[1]).unwrap().end;
+        let bounds = table_rectangle_bounds(&rows, &(start..end), cell).unwrap();
+        let painted = table_highlight_ranges(&rows, &bounds, 0..SRC.len());
+        assert_eq!(
+            painted,
+            vec![
+                rows[0].cells[1].clone(),
+                rows[2].cells[1].clone(),
+                rows[3].cells[1].clone()
+            ]
+        );
+        assert_eq!(
+            table_highlight_ranges(&rows, &bounds, rows[2].source.clone()),
+            vec![rows[2].cells[1].clone()]
+        );
+        let partial = SRC.find("сад").unwrap() + "са".len();
+        assert!(table_rectangle_bounds(&rows, &(start..partial), cell).is_none());
+    }
+
+    #[test]
+    fn tab_from_rectangle_appends_only_at_empty_final_corner() {
+        let src = "| а | б |\r\n|---|---|\r\n| в |  |";
+        let rows = markdown_rows(src);
+        let last = crate::cell_content(src, rows[2].cells[1].clone()).unwrap();
+        let span = src.find('а').unwrap()..last.end;
+        let active = |back, right| {
+            active_cell_range(&rows, &span, back, right, |r| crate::cell_content(src, r)).unwrap()
+        };
+        assert_eq!(crate::cell_content(src, active(false, false)), Some(last));
+        let edit = crate::edit_table(
+            src,
+            &[(active(false, false), false)],
+            crate::TableAction::AppendRow,
+        )
+        .unwrap();
+        let mut out = src.to_owned();
+        out.replace_range(edit.range, &edit.text);
+        assert_eq!(out, format!("{src}\r\n|  |  |"));
+        assert_eq!(
+            &src[crate::adjacent_cell(src, &rows, active(true, false), false).unwrap()],
+            "в"
+        );
+        assert_eq!(
+            &src[crate::adjacent_cell(src, &rows, active(false, true), true).unwrap()],
+            "б"
+        );
+        assert!(crate::adjacent_cell(src, &rows, active(true, true), true).is_none());
+    }
+
+    #[test]
+    fn arrows_step_from_active_corner_without_crossing_tables() {
+        use CellArrow::*;
+        let src = "| а | б | в |\r\n|---|---|---|\r\n| г | д | е |\r\n| ж | з | и |\r\n\r\n| к | л |\r\n|---|---|";
+        let rows = markdown_rows(src);
+        let step = |span, back, right, arrow| {
+            step_cell_selection(&rows, &span, back, right, arrow, |r| {
+                crate::cell_content(src, r)
+            })
+            .map(|r| &src[r])
+        };
+        let span = src.find('б').unwrap()..src.find('е').unwrap() + 'е'.len_utf8();
+        assert_eq!(step(span.clone(), true, false, Right), Some("г"));
+        assert_eq!(step(span.clone(), false, true, Up), Some("б"));
+        assert_eq!(step(span.clone(), false, false, Down), Some("и"));
+        assert_eq!(step(span.clone(), true, true, Left), Some("а"));
+        assert_eq!(step(span.start..span.start, false, false, Right), None);
+        let end = src.find('и').unwrap();
+        assert_eq!(step(end..end + 'и'.len_utf8(), false, false, Right), None);
+    }
+
+    #[test]
+    fn shift_arrows_cross_both_axes_without_losing_anchor() {
+        use CellArrow::*;
+        let src = "| а | б | в |\r\n|---|---|---|\r\n| г | д | е |\r\n| ж | з | и |";
+        let rows = markdown_rows(src);
+        let at = src.find('д').unwrap();
+        let initial = at..at + 'д'.len_utf8();
+        let mut current = (initial.clone(), false, false);
+        for (arrow, expected, reversed, right) in [
+            (Up, "б\nд", true, false),
+            (Right, "б\tв\nд\tе", true, false),
+            (Right, "б\tв\nд\tе", true, false),
+            (Down, "д\tе", false, false),
+            (Down, "д\tе\nз\tи", false, false),
+            (Left, "д\nз", false, false),
+            (Left, "г\tд\nж\tз", false, true),
+            (Up, "г\tд", true, true),
+            (Right, "д", false, false),
+        ] {
+            current = extend_cell_selection(&rows, &current.0, current.1, current.2, arrow, |r| {
+                crate::cell_content(src, r)
+            })
+            .unwrap();
+            assert_eq!(copy_cells(src, current.0.clone()).unwrap(), expected);
+            assert_eq!((current.1, current.2), (reversed, right));
+        }
+        assert_eq!(current.0, initial);
+        assert!(
+            extend_cell_selection(&rows, &(at..at), false, false, Up, |r| crate::cell_content(
+                src, r
+            ))
+            .is_none()
+        );
+    }
+
     #[test]
     fn corner_selection_skips_divider_and_preserves_surroundings() {
         let sel = SRC.find('№').unwrap()..SRC.find("сад").unwrap();

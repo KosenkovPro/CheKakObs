@@ -8,6 +8,19 @@ use super::{
     InputBaseState, Replace, RopeExt as _, Search, movement::MoveDirection, state::ScrollPadding,
 };
 
+#[path = "search/selection_scope.rs"]
+mod selection_scope;
+
+/// Summary of an exact edit. The replacement text is never retained.
+pub struct ReplacementPreview {
+    pub matched: usize,
+    pub changed: usize,
+    pub lines: std::ops::RangeInclusive<usize>,
+    pub span: Range<usize>,
+    pub before_bytes: usize,
+    pub after_bytes: usize,
+}
+
 /// Stateful, presentation-independent search engine used by text inputs.
 #[derive(Debug, Clone)]
 pub struct SearchMatcher {
@@ -18,6 +31,9 @@ pub struct SearchMatcher {
     current_match_ix: usize,
     replacing: bool,
     whole_word: bool,
+    scope: Option<Vec<Range<usize>>>,
+    body_only: bool,
+    replacement_error: Option<String>,
 }
 
 /// One search over an input: the query, how the built-in panel shows it, and
@@ -35,6 +51,10 @@ pub struct SearchSession {
     pub replacement: String,
     pub anchor_offset: Option<usize>,
     pub matcher: SearchMatcher,
+    body_start: Option<fn(&Rope) -> Option<usize>>,
+    // One persistent rope snapshot per scoped session, shared with the panel.
+    // Unknown edits must not cause guessed offsets to become writable.
+    previous_scope: Option<Rc<(Rope, Vec<Range<usize>>)>>,
     /// A search is in progress and its matches are highlighted: the panel is
     /// open, or a query was set without it and not closed since.
     active: bool,
@@ -51,11 +71,23 @@ impl Default for SearchSession {
             replacement: String::new(),
             anchor_offset: None,
             matcher: SearchMatcher::new(),
+            body_start: None,
+            previous_scope: None,
         }
     }
 }
 
 impl SearchSession {
+    pub fn selection_restore_pending(&self) -> bool {
+        self.previous_scope.is_some()
+            && !self.matcher.body_only()
+            && self.matcher.selection_scope().is_some_and(|s| s.is_empty())
+    }
+
+    pub fn can_toggle_body(&self) -> bool {
+        self.body_start.is_some() && (self.matcher.scope.is_none() || self.matcher.body_only())
+    }
+
     pub(crate) fn open(&mut self, replace_mode: bool, replaceable: bool) {
         self.open = true;
         self.active = true;
@@ -113,7 +145,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.searchable {
             return;
         }
+        self.search_session.matcher.replacement_error = None;
         self.search_activation_revision = self.search_activation_revision.wrapping_add(1);
+        self.search_session.previous_scope = None;
+        let was_scoped = self.search_session.matcher.scope.take().is_some();
         self.search_session
             .open(replace_mode, self.is_replaceable());
         let selected = self.selected_text().to_string();
@@ -133,8 +168,16 @@ impl<M: InputModeKind> InputBaseState<M> {
             None
         };
         let case_insensitive = self.search_session.case_insensitive;
-        self.search_session.update_query(query, case_insensitive);
-        self.search_session.matcher.update(&self.text);
+        let session = &mut self.search_session;
+        if query_changed {
+            session.matcher.text = self.text.clone();
+            session.update_query(query, case_insensitive);
+        } else if was_scoped {
+            session.matcher.text = self.text.clone();
+            session.matcher.update_matches();
+        } else {
+            session.matcher.update(&self.text);
+        }
         if query_changed && let Some(anchor) = self.search_session.anchor_offset {
             self.search_session.matcher.update_cursor_by_offset(anchor);
         }
@@ -148,6 +191,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         query: String,
         case_insensitive: bool,
         whole_word: bool,
+        body_only: bool,
         index: usize,
         source: Option<(usize, usize, usize)>,
         exact: Option<Range<usize>>,
@@ -156,13 +200,24 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.searchable || self.is_composing() {
             return;
         }
+        self.search_session.matcher.replacement_error = None;
         self.search_activation_revision = self.search_activation_revision.wrapping_add(1);
+        self.search_session.previous_scope = None;
+        let scope = body_only.then(|| self.search_body_ranges());
         let session = &mut self.search_session;
+        let changed = session.matcher.scope != scope || session.matcher.whole_word != whole_word
+            || session.matcher.text != self.text;
+        session.matcher.text = self.text.clone();
+        session.matcher.scope = scope;
+        session.matcher.body_only = body_only;
+        session.matcher.whole_word = whole_word;
         session.open(false, false);
         session.anchor_offset = None;
-        session.update_query(query, case_insensitive);
-        session.matcher.set_whole_word(whole_word);
-        session.matcher.update(&self.text);
+        if session.query != query || session.case_insensitive != case_insensitive {
+            session.update_query(query, case_insensitive);
+        } else if changed {
+            session.matcher.update_matches();
+        }
         let exact_index = exact.and_then(|range| {
             let hits = session.matcher.matched_ranges();
             let index = hits.partition_point(|hit| hit.start < range.start);
@@ -254,9 +309,14 @@ impl<M: InputModeKind> InputBaseState<M> {
             None
         };
         self.search_session.activate();
-        self.search_session.update_query(query, case_insensitive);
-        self.search_session.matcher.set_whole_word(whole_word);
-        self.search_session.matcher.update(&self.text);
+        if query != self.search_session.query || case_insensitive != self.search_session.case_insensitive {
+            // Updating the query already scans the text with the new options.
+            self.search_session.matcher.whole_word = whole_word;
+            self.search_session.update_query(query, case_insensitive);
+        } else {
+            self.search_session.matcher.set_whole_word(whole_word);
+        }
+        self.sync_search_matcher();
         if query_changed && let Some(anchor) = self.search_session.anchor_offset {
             self.search_session.matcher.update_cursor_by_offset(anchor);
         }
@@ -299,6 +359,18 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// End the search: hide the built-in panel and the match highlights. The
     /// query is kept so the next [`InputBaseState::open_search`] resumes it.
     pub fn close_search(&mut self, cx: &mut Context<Self>) {
+        self.search_session.previous_scope = None;
+        self.search_session.matcher.replacement_error = None;
+        let matcher = &mut self.search_session.matcher;
+        if matcher.scope.take().is_some() {
+            // Discard the scoped results. Navigation and reopening both sync
+            // against the live rope; closing must not scan the whole note.
+            matcher.text = Rope::new();
+            matcher.matched_ranges = Rc::new(Vec::new());
+            matcher.current_match_ix = 0;
+            matcher.body_only = false;
+            matcher.replacing = false;
+        }
         self.search_session.close();
         cx.notify();
     }
@@ -362,6 +434,9 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         self.sync_search_matcher();
         let matcher = &mut self.search_session.matcher;
+        if self.search_plan.is_some() || matcher.scope.is_some() {
+            return self.replace_planned_matches(false, replacement, window, cx) > 0;
+        }
         let Some(range) = matcher
             .matched_ranges()
             .get(matcher.current_match_index())
@@ -394,6 +469,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             return 0;
         }
         self.sync_search_matcher();
+        if self.search_plan.is_some() || self.search_session.matcher.scope.is_some() {
+            return self.replace_planned_matches(true, replacement, window, cx);
+        }
         let ranges = self.search_session.matcher.matched_ranges();
         if ranges.is_empty() {
             return 0;
@@ -421,7 +499,13 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     /// Recompute the matches if the text changed since the last scan.
     fn sync_search_matcher(&mut self) {
-        self.search_session.matcher.update(&self.text);
+        if self.search_session.matcher.selection_scope().is_none() {
+            self.search_session.matcher.update(&self.text);
+        } else if self.search_session.matcher.text != self.text {
+            self.refresh_scoped_search();
+        } else {
+            self.search_session.matcher.replacing = false;
+        }
     }
 
     /// An input that is not `searchable` leaves the shortcut to its
@@ -464,6 +548,9 @@ impl SearchMatcher {
             current_match_ix: 0,
             replacing: false,
             whole_word: false,
+            scope: None,
+            body_only: false,
+            replacement_error: None,
         }
     }
 
@@ -472,6 +559,10 @@ impl SearchMatcher {
         if self.text.eq(text) {
             self.replacing = false;
             return;
+        }
+        if let Some(scope) = &mut self.scope {
+            // Unknown external edits must not widen a scoped replacement.
+            scope.clear();
         }
         self.text = text.clone();
         self.update_matches();
@@ -517,6 +608,20 @@ impl SearchMatcher {
         self.whole_word
     }
 
+    pub fn replacement_error(&self) -> Option<&str> {
+        self.replacement_error.as_deref()
+    }
+
+    /// The application computes the body boundary independently of selections.
+    pub fn body_only(&self) -> bool {
+        self.scope.is_some() && self.body_only
+    }
+
+    /// Current UTF-8 ranges. An empty slice means the scope is unavailable.
+    pub fn selection_scope(&self) -> Option<&[Range<usize>]> {
+        self.scope.as_deref()
+    }
+
     pub fn matched_ranges(&self) -> Rc<Vec<Range<usize>>> {
         self.matched_ranges.clone()
     }
@@ -541,10 +646,9 @@ impl SearchMatcher {
 
     /// `2/5`: the current match and the total, `0/0` without matches.
     pub fn label(&self) -> String {
-        match self.current() {
-            Some(ix) => format!("{}/{}", ix + 1, self.len()),
-            None => "0/0".into(),
-        }
+        let counts = format!("{}/{}", self.current().map_or(0, |i| i + 1), self.len());
+        let counts = if self.scope.is_some() { format!("[{counts}]") } else { counts };
+        if self.replacement_error.is_some() { format!("⚠ {counts}") } else { counts }
     }
 
     fn peek(&self) -> Option<Range<usize>> {
@@ -557,12 +661,8 @@ impl SearchMatcher {
     }
 
     pub fn update_cursor_by_offset(&mut self, offset: usize) {
-        for (ix, range) in self.matched_ranges.iter().enumerate() {
-            self.current_match_ix = ix;
-            if range.contains(&offset) || range.end >= offset {
-                return;
-            }
-        }
+        let ix = self.matched_ranges.partition_point(|range| range.end < offset);
+        self.set_current_match_index(ix);
     }
 
     /// Preserve the current logical match while a replacement mutates text.
@@ -584,45 +684,99 @@ impl SearchMatcher {
         }
     }
 
-    fn update_matches(&mut self) {
-        let mut ranges = Vec::new();
-        if let Some(query) = &self.query {
-            let text = self.text.to_string();
-            if let Some(pattern) = &self.unicode_query {
-                if self.whole_word {
-                    let mut at = 0;
-                    while let Some(found) = pattern.find_at(&text, at) {
-                        let range = found.range();
-                        if has_whole_word_boundaries(&text, &range) {
-                            at = range.end;
-                            ranges.push(range);
-                        } else {
-                            at = range.start
-                                + text[range.start..].chars().next().unwrap().len_utf8();
-                        }
+    // Own matches by their start byte. The right overlap covers the longest
+    // possible literal match even when Unicode simple folding changes its
+    // UTF-8 length. A match extending into the next window consumes its prefix.
+    fn scan_span(
+        &self,
+        query: &AhoCorasick,
+        span: &Range<usize>,
+        buffer: &mut String,
+        ranges: &mut Vec<Range<usize>>,
+    ) {
+        if span.is_empty() || span.end > self.text.len()
+            || !self.text.is_char_boundary(span.start) || !self.text.is_char_boundary(span.end)
+        {
+            return;
+        }
+        let max_match = query.max_pattern_len().saturating_mul(if self.unicode_query.is_some() { 4 } else { 1 });
+        let step = (128 * 1024).max(max_match);
+        let mut start = span.start;
+        while start < span.end {
+            let mut cutoff = start.saturating_add(step).min(span.end);
+            while !self.text.is_char_boundary(cutoff) { cutoff += 1; }
+            let mut end = cutoff.saturating_add(max_match).min(span.end);
+            while !self.text.is_char_boundary(end) { end += 1; }
+
+            // Whole-word checks include real neighbours outside the selection.
+            let mut left = start;
+            let mut right = end;
+            if self.whole_word && left > 0 {
+                left -= 1;
+                while !self.text.is_char_boundary(left) { left -= 1; }
+            }
+            if self.whole_word && right < self.text.len() {
+                right += 1;
+                while !self.text.is_char_boundary(right) { right += 1; }
+            }
+            buffer.clear();
+            buffer.reserve(right - left);
+            for chunk in self.text.slice(left..right).chunks() {
+                buffer.push_str(chunk);
+            }
+            let part = &buffer[start - left..end - left];
+            if !self.whole_word {
+                // Keep the search engine's iterator state for dense matches.
+                let mut consumed = cutoff;
+                let mut accept = |hit: Range<usize>| {
+                    if hit.start >= cutoff - start { return false; }
+                    consumed = consumed.max(start + hit.end);
+                    ranges.push(start + hit.start..start + hit.end);
+                    true
+                };
+                if let Some(pattern) = &self.unicode_query {
+                    for hit in pattern.find_iter(part) {
+                        if !accept(hit.range()) { break; }
                     }
                 } else {
-                    ranges.extend(pattern.find_iter(&text).map(|m| m.range()));
-                }
-            } else if self.whole_word {
-                // Filter overlapping matches before enforcing non-overlap, so an
-                // earlier match that fails the boundary check cannot consume a
-                // later match that passes it.
-                let mut previous_end = 0;
-                for found in query.find_overlapping_iter(text.as_bytes()) {
-                    let range = found.range();
-                    if range.start < previous_end || !has_whole_word_boundaries(&text, &range) {
-                        continue;
+                    for hit in query.find_iter(part.as_bytes()) {
+                        if !accept(hit.range()) { break; }
                     }
-                    previous_end = range.end;
-                    ranges.push(range);
                 }
-            } else {
-                ranges.extend(
-                    query
-                        .stream_find_iter(text.as_bytes())
-                        .map(|result| result.expect("input search match").range()),
-                );
+                start = consumed;
+                continue;
+            }
+            let mut at = 0;
+            while at < cutoff - start {
+                let found = if let Some(pattern) = &self.unicode_query {
+                    pattern.find_at(part, at).map(|m| m.range())
+                } else {
+                    query.find(&part.as_bytes()[at..]).map(|m| at + m.start()..at + m.end())
+                };
+                let Some(hit) = found else { break };
+                if hit.start >= cutoff - start || hit.is_empty() { break; }
+                let range = start + hit.start..start + hit.end;
+                if has_whole_word_boundaries(buffer, &(range.start - left..range.end - left)) {
+                    at = hit.end;
+                    ranges.push(range);
+                } else {
+                    // A rejected substring must not hide an overlapping word.
+                    at = hit.start + part[hit.start..].chars().next().unwrap().len_utf8();
+                }
+            }
+            start = cutoff.max(start + at);
+        }
+    }
+
+    fn update_matches(&mut self) {
+        self.replacement_error = None;
+        let mut ranges = Vec::new();
+        if let Some(query) = &self.query {
+            let full = 0..self.text.len();
+            let spans = self.scope.as_deref().unwrap_or_else(|| std::slice::from_ref(&full));
+            let mut buffer = String::new();
+            for span in spans {
+                self.scan_span(query, span, &mut buffer, &mut ranges);
             }
         }
         self.matched_ranges = Rc::new(ranges);

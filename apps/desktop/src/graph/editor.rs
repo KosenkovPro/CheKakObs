@@ -44,6 +44,119 @@ impl Desk {
         self.graph_editor_note(handle)
     }
 
+    pub(super) fn graph_search_expression(&self, cx: &App) -> Option<String> {
+        let q = self.q.read(cx);
+        if !self.workspace.search_enabled || q.is_composing() {
+            return None;
+        }
+        let text = q.value();
+        if text.trim().is_empty() || text.contains(['\n', '\r', '\0']) {
+            return None;
+        }
+        // A bare graph term is a legacy path filter. Force search syntax.
+        let prefix = if self.case_sensitive {
+            "match-case:"
+        } else {
+            ""
+        };
+        let expression = format!("{prefix}({text})");
+        (expression.len() <= 4096).then_some(expression)
+    }
+
+    pub(super) fn graph_filter_field(
+        &self,
+        g: &Graph,
+        input: &Entity<InputState>,
+        cx: &Context<Self>,
+    ) -> Div {
+        use crate::search_panel::Operator;
+        let desk = cx.weak_entity();
+        let owner = self
+            .graph_host
+            .as_ref()
+            .map(|host| host.parent.clone())
+            .unwrap_or_else(|| desk.clone());
+        let graph_id = g.query.entity_id();
+        let field = input.clone();
+        let lang = self.appearance.language;
+        let button = Button::new(("graph-filter-menu", input.entity_id()))
+            .ghost()
+            .label("▾")
+            .tooltip(lang.text("Операторы поиска", "Search operators"))
+            .dropdown_menu(move |mut menu, _, cx| {
+                let source = owner
+                    .read_with(cx, |d, cx| d.graph_search_expression(cx))
+                    .ok()
+                    .flatten();
+                let before = field.read(cx).value();
+                let range = field.read(cx).selected_range();
+                for op in source
+                    .as_ref()
+                    .map(|_| None)
+                    .into_iter()
+                    .chain(Operator::all().map(Some))
+                {
+                    let label = op.map(|o| o.label(lang)).unwrap_or_else(|| {
+                        lang.text("Взять запрос из поиска", "Use vault search query")
+                    });
+                    let desk = desk.clone();
+                    let owner = owner.clone();
+                    let field = field.clone();
+                    let source = source.clone();
+                    let before = before.clone();
+                    let range = range.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                        if op.is_none()
+                            && owner
+                                .read_with(cx, |d, cx| d.graph_search_expression(cx))
+                                .ok()
+                                .flatten()
+                                != source
+                        {
+                            return;
+                        }
+                        let _ = desk.update(cx, |d, cx| {
+                            let Some(graph) = d.graph.as_ref() else {
+                                return;
+                            };
+                            let main = graph.query.entity_id() == field.entity_id();
+                            if graph.query.entity_id() != graph_id
+                                || !graph.panel_open
+                                || !graph.sections[usize::from(!main)]
+                                || graph.color_edit.is_some()
+                                || (!main && !graph.inputs.iter().any(|r| r.input == field))
+                                || field.read(cx).value() != before
+                                || field.read(cx).is_composing()
+                                || d.mcp_dialog_open()
+                            {
+                                return;
+                            }
+                            let result = if let Some(op) = op {
+                                field.update(cx, |q, cx| q.set_selected_range(range.clone(), cx));
+                                op.insert_graph(&field, w, cx)
+                            } else {
+                                apply_search(&field, source.as_deref(), w, cx)
+                            };
+                            if let Err(message) = result {
+                                d.status = message.into();
+                            } else {
+                                d.poll_graph(cx);
+                            }
+                            cx.notify();
+                        });
+                    }));
+                }
+                menu.scrollable(true).max_h(px(360.))
+            });
+        let row = div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .child(div().flex_1().min_w_0().child(Input::new(input)))
+            .child(button);
+        g.reveal_field(row, input.entity_id())
+    }
+
     pub(super) fn graph_source_menu(&self, graph: &Graph, cx: &Context<Self>) -> impl IntoElement {
         let desk = cx.weak_entity();
         let owner = self
@@ -136,4 +249,18 @@ impl Graph {
         };
         self.follow_center(path, cx)
     }
+}
+
+pub(super) fn apply_search(
+    field: &Entity<InputState>,
+    source: Option<&str>,
+    w: &mut Window,
+    cx: &mut App,
+) -> Result<(), &'static str> {
+    use crate::field_history::{FieldEdit, Limit};
+    let text = source.ok_or("Enter a vault search query first")?;
+    vault::NoteQuery::parse(text, false)
+        .map_err(|_| "Invalid or overly complex vault search expression")?;
+    crate::search_panel::select_text(field, 0..field.read(cx).value().len(), w, cx)?;
+    FieldEdit::Replace(text.to_owned()).apply(field, Limit::VaultSearchBytes, w, cx)
 }

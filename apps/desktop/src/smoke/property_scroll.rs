@@ -26,8 +26,10 @@ pub(super) fn advance(
         let scroll = &media.property_scroll;
         match *step {
             1 => {
-                if !state.display_map().is_folded_at(0) || media.property_rows.get() == 0
-                    || scroll.bounds().size.height <= px(0.) {
+                if !state.display_map().is_folded_at(0)
+                    || media.property_rows.get() == 0
+                    || scroll.bounds().size.height <= px(0.)
+                {
                     return false;
                 }
                 assert_eq!(state.scroll_y_f64(), 0.);

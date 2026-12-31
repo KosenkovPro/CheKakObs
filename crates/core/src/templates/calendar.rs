@@ -1,6 +1,6 @@
 //! Explicit calendar tokens. A formatted path is never interpreted as a
 //! strftime program. The same parts drive display and reverse date lookup.
-use super::{Date, DateTime, Deserialize, Result, Serialize, err};
+use super::{Date, DateTime, Deserialize, Result, Serialize};
 use jiff::civil::{ISOWeekDate, Weekday};
 use std::fmt::Write;
 
@@ -128,11 +128,44 @@ impl DateLocale {
             ["вс", "пн", "вт", "ср", "чт", "пт", "сб"][i]
         }
     }
+    fn weekday_index(self, day: Weekday) -> i8 {
+        match self {
+            Self::Ru => day.to_monday_one_offset() - 1,
+            Self::En => day.to_sunday_zero_offset(),
+        }
+    }
+
+    fn local_week(self, date: Date) -> (i16, i8) {
+        if self == Self::Ru {
+            let iso = date.iso_week_date();
+            return (iso.year(), iso.week());
+        }
+        // In the Sunday-first calendar the week containing January 1 is
+        // week one. Its Saturday determines both the year and week number.
+        let saturday = date.day_of_year() + 6 - i16::from(self.weekday_index(date.weekday()));
+        if saturday > date.days_in_year() {
+            (date.year() + 1, 1)
+        } else {
+            (date.year(), ((saturday - 1) / 7 + 1) as i8)
+        }
+    }
+
+    fn local_date(self, year: i16, week: i16, day: Weekday) -> Option<Date> {
+        if !(1..=53).contains(&week) {
+            return None;
+        }
+        let anchor = Date::new(year, 1, if self == Self::Ru { 4 } else { 1 }).ok()?;
+        let delta = 7 * (week - 1) + i16::from(self.weekday_index(day))
+            - i16::from(self.weekday_index(anchor.weekday()));
+        let date = anchor.checked_add(jiff::Span::new().days(delta)).ok()?;
+        (self.local_week(date) == (year, week as i8)).then_some(date)
+    }
+
     fn ordinal(self, n: i16, token: &str) -> String {
         let suffix = if !self.english() {
             if token == "Do" {
                 "-го"
-            } else if token == "Wo" {
+            } else if matches!(token, "Wo" | "wo") {
                 "-я"
             } else {
                 "-й"
@@ -195,10 +228,10 @@ pub(super) struct Pattern {
     locale: DateLocale,
 }
 const TOKENS: &[&str] = &[
-    "YYYY", "YY", "GGGG", "GG", "MMMM", "MMM", "MM", "Mo", "M", "DDDo", "DDDD", "DDD", "DD", "Do",
-    "D", "dddd", "ddd", "dd", "d", "E", "WW", "Wo", "W", "Qo", "Q", "HH", "H", "hh", "h", "kk",
-    "k", "mm", "m", "ss", "s", "SSS", "SS", "S", "A", "a", "LTS", "LT", "LLLL", "LLL", "LL", "L",
-    "llll", "lll", "ll", "l",
+    "YYYY", "YY", "GGGG", "GG", "gggg", "gg", "MMMM", "MMM", "MM", "Mo", "M", "DDDo", "DDDD",
+    "DDD", "DD", "Do", "D", "dddd", "ddd", "dd", "do", "d", "E", "e", "ww", "wo", "w", "WW", "Wo",
+    "W", "Qo", "Q", "HH", "H", "hh", "h", "kk", "k", "mm", "m", "ss", "s", "SSS", "SS", "S", "A",
+    "a", "LTS", "LT", "LLLL", "LLL", "LL", "L", "llll", "lll", "ll", "l",
 ];
 
 impl Pattern {
@@ -218,12 +251,12 @@ impl Pattern {
             if !(p.has(&["YYYY", "YY"])
                 && (p.has(&["DDD", "DDDD", "DDDo"])
                     || (p.has(&["M", "MM", "MMM", "MMMM", "Mo"]) && p.has(&["D", "DD", "Do"])))
-                || p.has(&["GG", "GGGG"])
-                    && p.has(&["W", "WW", "Wo"])
-                    && p.has(&["E", "d", "dd", "ddd", "dddd"]))
+                || ((p.has(&["GG", "GGGG"]) && p.has(&["W", "WW", "Wo"]))
+                    || (p.has(&["gg", "gggg"]) && p.has(&["w", "ww", "wo"])))
+                    && p.has(&["E", "e", "d", "do", "dd", "ddd", "dddd"]))
             {
                 return Err(
-                    "Укажите год, месяц и день, день года с годом или год, неделю и день ISO"
+                    "Укажите год, месяц и день, день года с годом или год недели, неделю и день недели"
                         .into(),
                 );
             }
@@ -282,7 +315,7 @@ impl Pattern {
         } else if self.has(&["H", "HH", "h", "hh", "k", "kk"]) {
             Some(3_600_000)
         } else if self.has(&[
-            "D", "DD", "Do", "DDD", "DDDD", "DDDo", "d", "dd", "ddd", "dddd", "E",
+            "D", "DD", "Do", "DDD", "DDDD", "DDDo", "d", "do", "dd", "ddd", "dddd", "E", "e",
         ]) {
             Some(86_400_000)
         } else {
@@ -293,6 +326,7 @@ impl Pattern {
         let mut out = String::new();
         let loc = self.locale;
         let iso = at.iso_week_date();
+        let local = loc.local_week(at.date());
         let dow = at.weekday().to_sunday_zero_offset() as usize;
         let h = at.hour();
         for part in &self.parts {
@@ -306,6 +340,7 @@ impl Pattern {
             let n: i16 = match t {
                 "YYYY" | "YY" => at.year(),
                 "GGGG" | "GG" => iso.year(),
+                "gggg" | "gg" => local.0,
                 "M" | "MM" | "Mo" => at.month().into(),
                 "MMM" | "MMMM" => {
                     out.push_str(loc.month(at.month() as usize - 1, t == "MMM", genitive));
@@ -316,7 +351,9 @@ impl Pattern {
                 "Q" | "Qo" => ((at.month() - 1) / 3 + 1).into(),
                 "W" | "WW" | "Wo" => iso.week().into(),
                 "E" => at.weekday().to_monday_one_offset().into(),
-                "d" => dow as i16,
+                "d" | "do" => dow as i16,
+                "e" => loc.weekday_index(at.weekday()).into(),
+                "w" | "ww" | "wo" => local.1.into(),
                 "dd" | "ddd" | "dddd" => {
                     out.push_str(loc.weekday(dow, t));
                     continue;
@@ -357,8 +394,8 @@ impl Pattern {
                 _ => unreachable!(),
             };
             match t {
-                "YYYY" | "GGGG" => write!(out, "{n:04}").unwrap(),
-                "YY" | "GG" => write!(out, "{:02}", n.rem_euclid(100)).unwrap(),
+                "YYYY" | "GGGG" | "gggg" => write!(out, "{n:04}").unwrap(),
+                "YY" | "GG" | "gg" => write!(out, "{:02}", n.rem_euclid(100)).unwrap(),
                 "DDDD" => write!(out, "{n:03}").unwrap(),
                 _ if t.ends_with('o') => out.push_str(&loc.ordinal(n, t)),
                 "DDD" => write!(out, "{n}").unwrap(),
@@ -372,49 +409,151 @@ impl Pattern {
 
 pub(super) struct Daily {
     pattern: Pattern,
-    matcher: regex::Regex,
 }
+
 impl Daily {
     pub fn new(input: &str, locale: DateLocale) -> Result<Self> {
-        let pattern = Pattern::parse(input, locale, true)?;
-        let mut re = String::from(r"\A");
-        for part in &pattern.parts {
-            match part {
-                Part::Literal(s) => re.push_str(&regex::escape(s)),
-                Part::Token(t, _) => {
-                    let value = match *t {
-                        "YYYY" | "GGGG" => r"[0-9]{4}",
-                        "YY" | "GG" | "MM" | "DD" | "WW" => r"[0-9]{2}",
-                        "DDDD" => r"[0-9]{3}",
-                        "DDD" => r"[0-9]{1,3}",
-                        "M" | "D" | "W" => r"[0-9]{1,2}",
-                        "d" | "E" | "Q" => r"[0-9]",
-                        "MMM" | "MMMM" | "dd" | "ddd" | "dddd" => r"[a-zA-Zа-яё]+\.?",
-                        "Mo" | "Do" | "DDDo" | "Wo" | "Qo" => {
-                            r"[0-9]{1,3}(?:st|nd|rd|th|-го|-й|-я)"
-                        }
-                        _ => return Err("Проверьте формат ежедневной заметки".into()),
-                    };
-                    re.push('(');
-                    re.push_str(value);
-                    re.push(')');
-                }
-            }
-        }
-        re.push_str(r"\z");
         Ok(Self {
-            pattern,
-            matcher: regex::Regex::new(&re).map_err(err)?,
+            pattern: Pattern::parse(input, locale, true)?,
         })
     }
-    pub fn date(&self, file: &str) -> Option<Date> {
-        let caps = self.matcher.captures(file)?;
-        let mut fields = caps.iter().skip(1);
+
+    // A constant prefix followed by fixed-width chronological fields makes
+    // canonical file names sort by date, regardless of any trailing fields.
+    pub(super) fn chronological_prefix(&self) -> Option<String> {
+        let mut prefix = String::new();
+        let mut fields = Vec::with_capacity(3);
+        for part in &self.pattern.parts {
+            match part {
+                Part::Literal(s) if fields.is_empty() => prefix.push_str(s),
+                Part::Literal(_) => continue,
+                Part::Token(t, _) => fields.push(*t),
+            }
+            match fields.as_slice() {
+                ["YYYY", "DDDD"]
+                | ["YYYY", "MM", "DD"]
+                | ["GGGG", "WW", "E"]
+                | ["gggg", "ww", "e"] => return Some(prefix),
+                [_, _, _] => break,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub(super) fn verified_name(&self, at: DateTime) -> Option<String> {
+        let name = self.pattern.format(at);
+        (self.date(&name).ok()? == Some(at.date())).then_some(name)
+    }
+
+    pub fn date(&self, file: &str) -> Result<Option<Date>> {
+        // Numeric fields may have more than one valid boundary. In YYYYMD,
+        // 2026112 means both Jan 12 and Nov 2. A greedy match followed by
+        // formatting the first date alone would silently accept one of them.
+        // Traverse depth first, keeping only the current field slices and
+        // alternate boundaries. Reject excessive work instead of guessing.
+        let mut pending = Vec::new();
+        let mut fields = Vec::new();
+        let mut found = None;
+        let (mut index, mut offset) = (0, 0);
+        let mut budget = 8192usize;
+        loop {
+            budget = budget
+                .checked_sub(1)
+                .ok_or("Слишком сложное имя ежедневной заметки. Добавьте разделители")?;
+            let rest = &file[offset..];
+            match self.pattern.parts.get(index) {
+                None => {
+                    if rest.is_empty()
+                        && let Some(day) = self.decode(file, &fields)
+                    {
+                        if found.is_some_and(|prior| prior != day) {
+                            return Err("Одно имя соответствует нескольким датам. Используйте MM и DD или разделители".into());
+                        }
+                        found = Some(day);
+                    }
+                }
+                Some(Part::Literal(literal)) => {
+                    if rest.starts_with(literal) {
+                        offset += literal.len();
+                        index += 1;
+                        continue;
+                    }
+                }
+                Some(Part::Token(token, genitive)) => {
+                    let mut accept = |width: usize| {
+                        pending.push((index + 1, offset, offset + width, fields.len()));
+                    };
+                    let locale = self.pattern.locale;
+                    match *token {
+                        "MMM" | "MMMM" => {
+                            for i in 0..12 {
+                                let name = locale.month(i, *token == "MMM", *genitive);
+                                if rest.starts_with(name) {
+                                    accept(name.len());
+                                }
+                            }
+                        }
+                        "dd" | "ddd" | "dddd" => {
+                            for i in 0..7 {
+                                let name = locale.weekday(i, token);
+                                if rest.starts_with(name) {
+                                    accept(name.len());
+                                }
+                            }
+                        }
+                        t => {
+                            let (min, max) = match t {
+                                "YYYY" | "GGGG" | "gggg" => (4, 4),
+                                "YY" | "GG" | "gg" | "MM" | "DD" | "WW" | "ww" => (2, 2),
+                                "DDDD" => (3, 3),
+                                "DDD" | "DDDo" => (1, 3),
+                                "M" | "D" | "W" | "w" | "Mo" | "Do" | "Wo" | "wo" => (1, 2),
+                                "d" | "E" | "e" | "Q" | "do" | "Qo" => (1, 1),
+                                _ => return Err("Проверьте формат ежедневной заметки".into()),
+                            };
+                            for width in min..=max {
+                                let Some(digits) = rest.get(..width) else {
+                                    break;
+                                };
+                                if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                                    break;
+                                }
+                                if t.ends_with('o') {
+                                    let label = locale.ordinal(
+                                        digits.parse().map_err(|_| "Проверьте номер дня")?,
+                                        t,
+                                    );
+                                    if rest.starts_with(&label) {
+                                        accept(label.len());
+                                    }
+                                } else {
+                                    accept(width);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((next, start, end, keep)) = pending.pop() else {
+                break;
+            };
+            fields.truncate(keep);
+            fields.push(&file[start..end]);
+            index = next;
+            offset = end;
+        }
+        Ok(found)
+    }
+
+    fn decode(&self, file: &str, values: &[&str]) -> Option<Date> {
+        let mut fields = values.iter().copied();
         let (mut year, mut month, mut day, mut ordinal) = (None, None, None, None);
+        let (mut local_year, mut local_week) = (None, None);
         let (mut iso, mut week, mut weekday) = (None, None, None);
         for part in &self.pattern.parts {
             let Part::Token(t, g) = part else { continue };
-            let v = fields.next()??.as_str();
+            let v = fields.next()?;
             let number = || {
                 v.trim_end_matches(|c: char| !c.is_ascii_digit())
                     .parse::<i16>()
@@ -425,6 +564,9 @@ impl Daily {
                 "YYYY" => year = number(),
                 "YY" if year.is_none() => year = short(),
                 "GGGG" => iso = number(),
+                "gggg" => local_year = number(),
+                "gg" if local_year.is_none() => local_year = short(),
+                "w" | "ww" | "wo" => local_week = number(),
                 "GG" if iso.is_none() => iso = short(),
                 "M" | "MM" | "Mo" => month = Some(number()? as i8),
                 "MMM" | "MMMM" => {
@@ -438,7 +580,16 @@ impl Daily {
                 "DDD" | "DDDD" | "DDDo" => ordinal = number(),
                 "W" | "WW" | "Wo" => week = Some(number()? as i8),
                 "E" => weekday = Weekday::from_monday_one_offset(number()? as i8).ok(),
-                "d" => weekday = Weekday::from_sunday_zero_offset(number()? as i8).ok(),
+                "d" | "do" => {
+                    weekday = Weekday::from_sunday_zero_offset(i8::try_from(number()?).ok()?).ok()
+                }
+                "e" => {
+                    let local = number()? as i8;
+                    weekday = match self.pattern.locale {
+                        DateLocale::En => Weekday::from_sunday_zero_offset(local).ok(),
+                        DateLocale::Ru => Weekday::from_monday_one_offset(local + 1).ok(),
+                    };
+                }
                 "dd" | "ddd" | "dddd" => {
                     weekday = Weekday::from_sunday_zero_offset(
                         (0..7).find(|&i| self.pattern.locale.weekday(i, t) == v)? as i8,
@@ -457,8 +608,12 @@ impl Daily {
                 .day_of_year(d)
                 .build()
                 .ok()?
+        } else if let (Some(y), Some(w)) = (iso, week) {
+            ISOWeekDate::new(y, w, weekday?).ok()?.date()
         } else {
-            ISOWeekDate::new(iso?, week?, weekday?).ok()?.date()
+            self.pattern
+                .locale
+                .local_date(local_year?, local_week?, weekday?)?
         };
         // Repeated fields, folder names, ordinal suffixes and weekdays must
         // all describe the same calendar day.

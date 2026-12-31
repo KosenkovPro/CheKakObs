@@ -1,4 +1,6 @@
 use super::*;
+#[path = "fold_batch.rs"]
+mod batch;
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -75,7 +77,8 @@ impl Desk {
                 .map_err(|_| "Reading window closed")?;
         }
         let open_find = name == "desktop_reading_selection_control" && a["operation"] == "find";
-        let open_selection = name == "desktop_reading_selection_control" && a["operation"] == "openSelection";
+        let open_selection =
+            name == "desktop_reading_selection_control" && a["operation"] == "openSelection";
         let light = self.appearance.light;
         let split = hit.and_then(|h| h.visible_split_note(self));
         if (open_find || open_selection)
@@ -102,13 +105,26 @@ impl Desk {
             // this pane's mirror and share its header state without moving focus.
             let id = pane.mirror.entity_id();
             if name.starts_with("desktop_reading_code") {
-                let result=pane.embeds.code.request(id,&pane.embeds.sources,&pane.page,&self.selection_hidden(&pane.page),name,a,w)?;
-                if name=="desktop_reading_code_control" {cx.notify();}
+                let result = pane.embeds.code.request(
+                    id,
+                    &pane.embeds.sources,
+                    &pane.page,
+                    &self.selection_hidden(&pane.page),
+                    name,
+                    a,
+                    w,
+                )?;
+                if name == "desktop_reading_code_control" {
+                    cx.notify();
+                }
                 return Ok(result);
             }
             if name.starts_with("desktop_reading_selection") {
                 let hidden = self.selection_hidden(&pane.page);
-                if !pane.scroll.displays(&pane.embeds.viewport, &self.appearance) {
+                if !pane
+                    .scroll
+                    .displays(&pane.embeds.viewport, &self.appearance)
+                {
                     return Err("Wait for the reading pane to paint");
                 }
                 let pane = target.pane_mut(self).ok_or("Reading pane changed")?;
@@ -123,8 +139,9 @@ impl Desk {
                     cx,
                 )?;
                 if open_selection {
-                    self.open_reader_selection(target,w,cx)
-                        .map_err(|_|"Selection unavailable. Check source revisions and refresh the reader")?;
+                    self.open_reader_selection(target, w, cx).map_err(
+                        |_| "Selection unavailable. Check source revisions and refresh the reader",
+                    )?;
                 }
                 if open_find {
                     self.start_split_find(target, w, cx);
@@ -154,7 +171,16 @@ impl Desk {
             }
             let folding = self.workspace.folding();
             let pane = target.pane_mut(self).ok_or("Reading pane changed")?;
-            let result = request(id, &pane.embeds.sources, &mut pane.page, panel, folding, light, name, a)?;
+            let result = request(
+                id,
+                &pane.embeds.sources,
+                &mut pane.page,
+                panel,
+                folding,
+                light,
+                name,
+                a,
+            )?;
             if name == "desktop_reading_fold_control" {
                 pane.scroll.remember_folds(&pane.page);
                 if let Some(find) = self.pane_find(target) {
@@ -178,13 +204,26 @@ impl Desk {
             return Err("Focus the reading view and wait for rendering");
         }
         if name.starts_with("desktop_reading_code") {
-            let result=self.embeds.code.request(id,&self.embeds.sources,&self.page,&self.selection_hidden(&self.page),name,a,w)?;
-            if name=="desktop_reading_code_control" {cx.notify();}
+            let result = self.embeds.code.request(
+                id,
+                &self.embeds.sources,
+                &self.page,
+                &self.selection_hidden(&self.page),
+                name,
+                a,
+                w,
+            )?;
+            if name == "desktop_reading_code_control" {
+                cx.notify();
+            }
             return Ok(result);
         }
         if name.starts_with("desktop_reading_selection") {
             let hidden = self.selection_hidden(&self.page);
-            if !tab.reading_scroll.displays(&self.embeds.viewport, &self.appearance) {
+            if !tab
+                .reading_scroll
+                .displays(&self.embeds.viewport, &self.appearance)
+            {
                 return Err("Wait for the reading pane to paint");
             }
             let result = self.reader_selection.request(
@@ -198,8 +237,10 @@ impl Desk {
                 cx,
             )?;
             if open_selection {
-                self.open_reader_selection(PaneTarget::Active,w,cx)
-                    .map_err(|_|"Selection unavailable. Check source revisions and refresh the reader")?;
+                self.open_reader_selection(PaneTarget::Active, w, cx)
+                    .map_err(
+                        |_| "Selection unavailable. Check source revisions and refresh the reader",
+                    )?;
             }
             if open_find {
                 self.start_reader_find(w, cx);
@@ -231,7 +272,16 @@ impl Desk {
             }
             return Ok(reply);
         }
-        let result = request(id, &self.embeds.sources, &mut self.page, panel, self.workspace.folding(), light, name, a)?;
+        let result = request(
+            id,
+            &self.embeds.sources,
+            &mut self.page,
+            panel,
+            self.workspace.folding(),
+            light,
+            name,
+            a,
+        )?;
         if name == "desktop_reading_fold_control" {
             tab.reading_scroll.remember_folds(&self.page);
             if let Some(find) = self.reader_find.as_ref().filter(|f| f.owner == id) {
@@ -245,6 +295,10 @@ impl Desk {
 }
 
 // Rendered indices distinguish repeated embeds even when their source lines match.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The request needs both source identity and the current view snapshot"
+)]
 pub(crate) fn request(
     id: EntityId,
     sources: &Arc<vault::ReadingSources>,
@@ -268,7 +322,11 @@ pub(crate) fn request(
         rows.len()
     ));
     let properties = panel.as_ref().map(|p| p.describe());
-    hash.update([folding.headings as u8, folding.indents as u8, folding.tab_size]);
+    hash.update([
+        folding.headings as u8,
+        folding.indents as u8,
+        folding.tab_size,
+    ]);
     hash.update(json!(properties).to_string());
     hash.update(json!(colors::tasks(light)).to_string());
     let mut total = 0;
@@ -291,9 +349,17 @@ pub(crate) fn request(
                 row.source_row,
                 row.text.len()
             ));
-            hash.update(format!("/{}:{:?}:{}:{:?}/", row.layout.list_depth, row.layout.marker,
-                row.heading_level, row.task.as_ref().map(|t| t.done)));
-            hash.update(format!("{:?}/{:?}/", row.layout.heading_rows, row.layout.indent_columns));
+            hash.update(format!(
+                "/{}:{:?}:{}:{:?}/",
+                row.layout.list_depth,
+                row.layout.marker,
+                row.heading_level,
+                row.task.as_ref().map(|t| t.done)
+            ));
+            hash.update(format!(
+                "{:?}/{:?}/",
+                row.layout.heading_rows, row.layout.indent_columns
+            ));
             hash.update(row.text.as_bytes());
             if let Some(origin) = &row.origin {
                 hash.update(origin.path.as_bytes());
@@ -335,33 +401,17 @@ pub(crate) fn request(
         );
     }
     if let Some(batch) = a.get("folds") {
-        if ["index", "kind", "page", "level", "nested", "folded"].iter().any(|k| a.get(*k).is_some()) {
+        if ["index", "kind", "page", "level", "nested", "folded"]
+            .iter()
+            .any(|k| a.get(*k).is_some())
+        {
             return Err("Supply folds without single-row or document options");
         }
-        let changes = batch.as_array().filter(|v| (1..=1024).contains(&v.len()))
+        let changes = batch
+            .as_array()
+            .filter(|v| (1..=1024).contains(&v.len()))
             .ok_or("Expected 1-1024 folds")?;
-        let mut updates = std::collections::BTreeMap::new();
-        for change in changes {
-            let i = change["index"].as_u64().and_then(|n| usize::try_from(n).ok())
-                .ok_or("Expected zero-based index")?;
-            let row = rows.get(i).ok_or("Unknown reading row")?;
-            let callout = match change["kind"].as_str() {
-                Some("block") if row.layout.fold_end.is_some() => false,
-                Some("callout") if row.callout.as_ref().is_some_and(|c| c.fold.is_some()) => true,
-                _ => return Err("No such fold on this row"),
-            };
-            let closed = change["folded"].as_bool().ok_or("Expected folded boolean")?;
-            if updates.insert((i, callout), closed).is_some() {
-                return Err("Duplicate reading fold");
-            }
-        }
-        for ((i, callout), closed) in updates {
-            if callout {
-                if let Some(c) = &mut rows[i].callout { c.fold = Some(closed); }
-            } else {
-                rows[i].layout.folded = closed;
-            }
-        }
+        batch::apply(rows, changes)?;
         return Ok(json!({"state":"applied","count":changes.len()}));
     }
     let closed = a["folded"].as_bool().ok_or("Expected folded")?;
@@ -413,13 +463,10 @@ pub(crate) fn request(
         {
             lists::set_block(rows, i as usize, a["nested"] == true, closed);
         }
-        (Some(i), Some("callout")) if a.get("nested").is_none() => {
-            let value = rows
-                .get_mut(i as usize)
-                .and_then(|r| r.callout.as_mut())
-                .and_then(|c| c.fold.as_mut())
-                .ok_or("No foldable callout here")?;
-            *value = closed;
+        (Some(i), Some("callout")) => {
+            if !lists::set_callout(rows, i as usize, a["nested"] == true, closed) {
+                return Err("No foldable callout here");
+            }
         }
         _ => return Err("Expected a foldable index and kind or omit both for all rows"),
     }

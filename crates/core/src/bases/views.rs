@@ -72,11 +72,21 @@ impl View {
 
 impl Vault {
     pub(super) fn base_cover(&self, from: &str, v: Value) -> Option<Cover> {
-        let raw = match &v {
-            Value::Array(a) => a.first()?.as_str()?,
-            _ => v.as_str()?,
+        let value = match &v {
+            Value::Array(a) => a.first()?,
+            other => other,
+        };
+        if super::computed::image_source(value).is_some() {
+            return Some(
+                super::computed::local_image(value)
+                    .map(|p| Cover::Image(p.into()))
+                    .unwrap_or(Cover::Unavailable),
+            );
         }
-        .trim();
+        let raw = super::computed::file_path(value)
+            .or_else(|| super::computed::path(value))
+            .or_else(|| value.as_str())?
+            .trim();
         if raw.is_empty() {
             return None;
         }

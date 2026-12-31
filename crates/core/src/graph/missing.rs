@@ -200,6 +200,7 @@ impl MissingSource {
             .destination(v)
             .filter(|path| !path.chars().any(char::is_control))
             .ok_or("Ссылка уже разрешена или не указывает на допустимую новую заметку")?;
+        v.require_recovery_name(&destination)?;
         Ok(MissingPlan {
             link: self.clone(),
             revision,

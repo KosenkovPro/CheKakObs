@@ -7,7 +7,7 @@ use std::ops::Range;
 pub(super) struct Anchor {
     at: usize,
     separate: bool,
-    rows: Range<usize>,
+    pub(super) rows: Range<usize>,
     fragment: String,
     digest: String,
 }
@@ -157,6 +157,8 @@ pub(super) fn visit_candidates(
     } else {
         Vec::new()
     };
+    let query = crate::suggest::block_query(needle);
+    let limit = 130.max(query.chars().count() + 12);
     for root in roots(text) {
         let s = &text[root.span.clone()];
         let at = root.span.end;
@@ -180,18 +182,14 @@ pub(super) fn visit_candidates(
                 .lines()
                 .next()
                 .is_some_and(|l| references::block_id(l) == Some(l.trim()))
-            || !s.to_lowercase().contains(needle)
         {
             continue;
         }
+        let flat = crate::suggest::flat_text(s);
+        let Some((label, _)) = crate::suggest::block_excerpt(&flat, &query, limit) else {
+            continue;
+        };
         let id = fresh_id(&digest, at, &mut ids);
-        let label = s
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(130)
-            .collect::<String>();
         if !visit(
             Anchor {
                 at,

@@ -1,5 +1,8 @@
 use super::*;
 mod agent;
+mod network;
+mod pdf;
+pub(crate) use self::pdf::PdfSettings;
 use vault::publish::{Edition, FileState, Plan};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -9,6 +12,7 @@ enum Filter {
     Unchanged,
     Removed,
     Selected,
+    Linked,
     Blocked,
 }
 impl Filter {
@@ -20,6 +24,7 @@ impl Filter {
             Self::Unchanged => checked.is_some() && plan.file_state(path) == FileState::Unchanged,
             Self::Removed => checked != Some(true) && plan.previously_published(path),
             Self::Selected => checked == Some(true),
+            Self::Linked => checked != Some(true),
             Self::Blocked => checked.is_none(),
         }
     }
@@ -30,6 +35,8 @@ struct SiteForm {
     previous_query: String,
 }
 pub(super) struct Panel {
+    pdf: PdfSettings,
+    network: Option<network::Form>,
     site: Option<SiteForm>,
     note: Option<String>,
     token: Arc<()>,
@@ -50,8 +57,29 @@ pub(super) struct Panel {
 }
 const TEXT_PAGE: usize = 16384;
 type SiteRow<'a> = (&'a str, &'a str, Option<bool>);
+type Sources<'a> = std::collections::BTreeMap<&'a str, Vec<&'a str>>;
+
 impl Panel {
-    fn visible_rows<'a>(&self, plan: &'a Plan, query: &str) -> (Vec<SiteRow<'a>>, usize) {
+    fn visible_rows<'a>(
+        &self,
+        plan: &'a Plan,
+        query: &str,
+        lang: vault::UiLanguage,
+    ) -> (Vec<SiteRow<'a>>, usize, Sources<'a>) {
+        let linked = self.filter == Filter::Linked && !self.folders && !self.exceptions;
+        let mut sources = if linked {
+            plan.publication_sources()
+        } else {
+            Sources::new()
+        };
+        // Surface a matching source first even when many notes share a target.
+        if !query.is_empty() {
+            for paths in sources.values_mut() {
+                if let Some(i) = paths.iter().position(|s| s.to_lowercase().contains(query)) {
+                    paths.swap(0, i);
+                }
+            }
+        }
         let p = self;
         let rows = if p.exceptions {
             plan.exceptions()
@@ -59,22 +87,22 @@ impl Panel {
                     (
                         path,
                         if approved {
-                            "Подтверждено"
+                            lang.text("Подтверждено", "Approved")
                         } else if selected {
-                            "Проверить"
+                            lang.text("Проверить", "Review")
                         } else {
-                            "Снято"
+                            lang.text("Снято", "Deselected")
                         },
                         Some(selected),
                     )
                 })
                 .collect()
         } else if p.folders {
-            plan.folders()
+            plan.folders_in(lang)
                 .map(|(f, status)| (f, status, None))
                 .collect()
         } else {
-            plan.rows()
+            plan.rows_in(lang)
         };
         let count = rows.iter().filter(|r| r.2 == Some(true)).count();
         let rows: Vec<_> = rows
@@ -82,22 +110,27 @@ impl Panel {
             .filter(|(path, status, checked)| {
                 p.exceptions
                     || ((p.folders || p.filter.accepts(plan, path, *checked))
+                        && (!linked || sources.contains_key(path))
                         && (query.is_empty()
+                            || sources
+                                .get(path)
+                                .is_some_and(|paths| paths[0].to_lowercase().contains(query))
                             || path.to_lowercase().contains(query)
                             || status.to_lowercase().contains(query)))
             })
             .collect();
-        (rows, count)
+        (rows, count, sources)
     }
 }
 impl Desk {
-    fn prompt_publish_file(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    fn prompt_publish_file(&mut self, pdf: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let ext = if pdf { "pdf" } else { "html" };
         let name = self
             .publish
             .as_ref()
             .and_then(|p| p.note.as_deref())
             .and_then(|p| std::path::Path::new(p).file_stem())
-            .map(|n| format!("{}.html", n.to_string_lossy()))
+            .map(|n| format!("{}.{ext}", n.to_string_lossy()))
             .unwrap_or_else(|| "index.html".into());
         let Some(p) = self.publish.as_mut() else {
             return;
@@ -105,16 +138,28 @@ impl Desk {
         let Some(edition) = p.edition.clone() else {
             return;
         };
-        if p.busy {
+        if p.busy
+            || (pdf
+                && (!cfg!(windows)
+                    || p.note.is_none()
+                    || !p.visual.as_ref().is_some_and(|view| view.printable())))
+        {
             return;
         }
         if edition.strict_line_breaks() != self.workspace.strict_line_breaks {
-            p.error = "Обновите просмотр после изменения режима переносов".into();
+            p.error = self
+                .appearance
+                .language
+                .text(
+                    "Обновите просмотр после изменения режима переносов",
+                    "Refresh after changing line breaks",
+                )
+                .into();
             cx.notify();
             return;
         }
         let dialog = rfd::AsyncFileDialog::new()
-            .add_filter("HTML", &["html"])
+            .add_filter(ext.to_ascii_uppercase(), &[ext])
             .set_file_name(name)
             .save_file();
         let owner = w.window_handle();
@@ -133,7 +178,12 @@ impl Desk {
                         };
                         p.busy = false;
                         if let Some(file) = file {
-                            d.save_publish(file.path(), w, cx);
+                            if pdf {
+                                #[cfg(windows)]
+                                d.save_note_pdf(file.path().to_owned(), w, cx);
+                            } else {
+                                d.save_publish(file.path(), w, cx);
+                            }
                         }
                         cx.notify();
                     });
@@ -148,10 +198,22 @@ impl Desk {
         self.start_edition(None, w, cx)
     }
     pub(super) fn begin_note_export(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.enabled(&Cmd::ExportNote) || !self.sync(w, cx) {
+        if self.enabled(&Cmd::ExportNote) {
+            self.export_editor(self.tabs[self.active].e.entity_id(), w, cx);
+        }
+    }
+    pub(crate) fn export_editor(&mut self, id: EntityId, w: &mut Window, cx: &mut Context<Self>) {
+        if self.publish.is_some()
+            || self.review.is_some()
+            || (!self.linked_sources.contains_key(&id) && !self.sync_one_note(id, w, cx))
+        {
             return;
         }
-        let Some(t) = self.tabs.get(self.active) else {
+        let Some(t) = self.link_source(id).filter(|t| {
+            !t.opening
+                && !t.e.read(cx).is_composing()
+                && t.e.read(cx).value().as_ref() == t.n.text.as_str()
+        }) else {
             return;
         };
         self.start_edition(Some((t.n.path.clone(), t.n.rev.clone())), w, cx)
@@ -162,7 +224,13 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| InputState::new(w, cx).placeholder("Поиск по пути или состоянию"));
+        let input = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(
+                self.appearance
+                    .language
+                    .text("Поиск по пути или состоянию", "Search by path or status"),
+            )
+        });
         let subscription = cx.observe(&input, |s, _, cx| {
             if let Some(p) = &mut s.publish {
                 p.offset = 0
@@ -171,6 +239,8 @@ impl Desk {
         });
         let token = Arc::new(());
         self.publish = Some(Panel {
+            pdf: PdfSettings::default(),
+            network: None,
             site: None,
             note: note.as_ref().map(|(path, _)| path.clone()),
             input: input.clone(),
@@ -247,6 +317,13 @@ impl Desk {
         cx.notify()
     }
     pub(super) fn close_publish(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .publish
+            .as_ref()
+            .is_some_and(|p| p.network.is_some() && p.busy)
+        {
+            return;
+        }
         self.publish = None;
         self.focus_document(w, cx);
         cx.notify()
@@ -283,7 +360,7 @@ impl Desk {
             let options = plan.site().clone();
             let title = cx.new(|cx| {
                 InputState::new(w, cx)
-                    .placeholder("Заметки")
+                    .placeholder(self.appearance.language.text("Заметки", "Notes"))
                     .default_value(options.name.clone())
             });
             let previous_query = p.input.read(cx).value().to_string();
@@ -351,9 +428,78 @@ impl Desk {
         .detach();
         cx.notify()
     }
+    #[cfg(windows)]
+    fn save_note_pdf(&mut self, file: std::path::PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = &mut self.publish else {
+            return;
+        };
+        let (Some(view), Some(edition)) = (&panel.visual, panel.edition.clone()) else {
+            return;
+        };
+        let rx = match view.pdf(panel.pdf) {
+            Ok(rx) => rx,
+            Err(error) => {
+                panel.error = error;
+                cx.notify();
+                return;
+            }
+        };
+        panel.busy = true;
+        let lang = self.appearance.language;
+        let owner = w.window_handle();
+        cx.spawn(async move |this, cx| {
+            let timeout = rx.downgrade();
+            let delay = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(90));
+            let _timer = cx.background_executor().spawn(async move {
+                delay.await;
+                if let Some(rx) = timeout.upgrade() {
+                    rx.close();
+                }
+            });
+            let result = rx.recv().await.unwrap_or_else(|_| {
+                Err(lang
+                    .text(
+                        "WebView2 не вернул PDF. Повторите экспорт",
+                        "WebView2 did not return a PDF. Export again.",
+                    )
+                    .into())
+            });
+            let _ = owner.update(cx, |_, w, cx| {
+                let _ = this.update(cx, |d, cx| {
+                    let Some(p) = d.publish.as_mut().filter(|p| {
+                        p.busy
+                            && p.note.is_some()
+                            && p.edition.as_ref().is_some_and(|e| Arc::ptr_eq(e, &edition))
+                    }) else {
+                        return;
+                    };
+                    p.busy = false;
+                    match result {
+                        Ok(data) => d.save_edition(&file, Some(&data), w, cx),
+                        Err(error) => p.error = error,
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn save_publish(
         &mut self,
         file: &std::path::Path,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_edition(file, None, w, cx);
+    }
+
+    fn save_edition(
+        &mut self,
+        file: &std::path::Path,
+        pdf: Option<&[u8]>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -362,13 +508,47 @@ impl Desk {
             return;
         };
         if edition.strict_line_breaks() != self.workspace.strict_line_breaks {
-            p.error = "Обновите просмотр после изменения режима переносов".into();
+            p.error = self
+                .appearance
+                .language
+                .text(
+                    "Обновите просмотр после изменения режима переносов",
+                    "Refresh after changing line breaks",
+                )
+                .into();
             cx.notify();
             return;
         }
-        match plan.export(&self.v, edition, file) {
+        if let Some(path) = &p.note
+            && self.tabs.iter().any(|t| {
+                &t.n.path == path
+                    && (t.opening
+                        || t.e.read(cx).is_composing()
+                        || t.e.read(cx).value().as_ref() != t.n.text.as_str())
+            })
+        {
+            p.error = self
+                .appearance
+                .language
+                .text(
+                    "В заметке есть несохранённые изменения. Повторите экспорт",
+                    "The note has unsaved changes. Export again.",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
+        let (kind, result) = match pdf {
+            Some(data) => ("PDF", plan.export_pdf(&self.v, edition, file, data)),
+            None => ("HTML", plan.export(&self.v, edition, file)),
+        };
+        match result {
             Ok(()) => {
-                self.status = format!("HTML сохранён · {}", file.display());
+                self.status = format!(
+                    "{kind} {} · {}",
+                    self.appearance.language.text("сохранён", "saved"),
+                    file.display()
+                );
                 self.close_publish(w, cx)
             }
             Err(e) => {
@@ -378,6 +558,10 @@ impl Desk {
         }
     }
     pub(super) fn publish_view(&self, p: &Panel, cx: &Context<Self>) -> impl IntoElement {
+        if let (Some(form), Some(edition)) = (&p.network, &p.edition) {
+            return self.network_view(p, form, edition, cx);
+        }
+        let lang = self.appearance.language;
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
@@ -416,56 +600,83 @@ impl Desk {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll();
-        let mut header = div().flex().flex_col().gap_2();
+        let mut header = div().flex().flex_col().gap_2().child(
+            div()
+                .text_sm()
+                .text_color(self.muted_text())
+                .child(self.appearance.language.text(
+                    "Локальный просмотр. Отправка на сервер требует отдельного подтверждения.",
+                    "Local preview. Upload requires separate confirmation.",
+                )),
+        );
         if p.busy {
             body = body.child(if p.edition.is_some() {
-                "Выберите новый файл HTML вне хранилища…"
+                lang.text(
+                    "Сохранение копии вне хранилища…",
+                    "Saving a copy outside the vault…",
+                )
             } else {
-                "Проверяем файлы…"
+                lang.text("Проверяем файлы…", "Checking files…")
             })
         } else if let Some(e) = &p.edition {
             header = header
                 .child(format!(
-                    "{} · файлов {} · {} КиБ · скрыто ссылок и HTML {} · {}",
+                    "{} · {} {} · {} {} · {} {} · {}",
                     if p.changes {
-                        "Изменения"
+                        lang.text("Изменения", "Changes")
                     } else if visual {
-                        "Локальный HTML"
+                        lang.text("Локальный HTML", "Local HTML")
                     } else {
-                        "Текстовый просмотр"
+                        lang.text("Текстовый просмотр", "Text preview")
                     },
-                    e.files(),
-                    e.bytes().div_ceil(1024),
-                    e.hidden,
-                    if e.strict_line_breaks() { "Строгие переносы" } else { "Одиночные переносы" }
+                    lang.text("файлов", "files"), e.files(),
+                    e.bytes().div_ceil(1024), lang.text("КиБ", "KiB"),
+                    lang.text("скрыто ссылок и HTML", "hidden links and HTML"), e.hidden,
+                    if e.strict_line_breaks() { lang.text("Строгие переносы", "Strict line breaks") } else { lang.text("Одиночные переносы", "Single line breaks") }
                 ))
                 .child(
-                    if single {"Локальная копия без свойств и комментариев. Для PDF выберите «Печать / PDF» или откройте сохранённый HTML в браузере."} else {"Сохранится новый HTML вне хранилища. Старые копии останутся без изменений."},
+                    if single {lang.text("Локальная копия без свойств и комментариев. Для PDF откройте предпросмотр. Сохраняйте копию вне хранилища.", "Local copy without properties or comments. Open the preview for PDF. Save outside the vault.")} else {lang.text("Сохранится новый HTML вне хранилища. Старые копии останутся без изменений.", "Save a new HTML file outside the vault. Existing copies will stay unchanged.")},
                 );
+            if e.tag_count > 0 {
+                header = header.child(format!(
+                    "{} · {}",
+                    lang.text(
+                        "Тегов в меню сайта с учётом родительских",
+                        "Site tags including parents"
+                    ),
+                    e.tag_count
+                ));
+            }
             if e.strict_line_breaks() != self.workspace.strict_line_breaks {
-                header = header.child(
+                header = header.child(lang.text(
                     "Режим переносов изменился. Обновите просмотр перед сохранением или печатью.",
-                );
+                    "Line break settings changed. Refresh the preview before saving or printing.",
+                ));
             }
             actions = actions.child(
-                button("edition-refresh", "Обновить")
+                button("edition-refresh", lang.text("Обновить", "Refresh"))
                     .on_click(cx.listener(|s, _, _, cx| s.review_publish(cx))),
             );
             if !single {
-                header = header.child(format!(
-                    "Добавится {} · изменено {} · без изменений {} · не войдёт {}",
+                header = header.child(e.comparison_label(lang)).child(format!(
+                    "{} · {} {} · {} {} · {} {} · {} {}",
+                    lang.text("Файлы", "Files"),
+                    lang.text("добавится", "added"),
                     e.added,
+                    lang.text("изменено", "changed"),
                     e.changed,
+                    lang.text("без изменений", "unchanged"),
                     e.files() - e.added - e.changed,
+                    lang.text("не войдёт", "removed"),
                     e.removed.len()
                 ));
                 actions = actions.child(
                     button(
                         "site-changes",
                         if p.changes {
-                            "Текст"
+                            lang.text("Текст", "Text")
                         } else {
-                            "Изменения"
+                            lang.text("Изменения", "Changes")
                         },
                     )
                     .on_click(cx.listener(|s, _, _, cx| {
@@ -501,7 +712,12 @@ impl Desk {
                                     }
                                 },
                             )))
-                            .child(format!("Страница {} из {pages}", current + 1))
+                            .child(format!(
+                                "{} {} {} {pages}",
+                                lang.text("Страница", "Page"),
+                                current + 1,
+                                lang.text("из", "of")
+                            ))
                             .child(button("review-next", "›").on_click(cx.listener(
                                 move |s, _, _, cx| {
                                     if let Some(p) = &mut s.publish {
@@ -524,41 +740,53 @@ impl Desk {
                         .child(site.view());
                     #[cfg(not(windows))]
                     {
-                        actions = actions.child(button("edition-focus", "Показать окно").on_click(
-                            cx.listener(|d, _, _, cx| {
-                                if let Some(p) = &mut d.publish
-                                    && let Some(view) = &p.visual
-                                {
-                                    p.error = view.focus().err().unwrap_or_default();
-                                    cx.notify();
-                                }
-                            }),
-                        ));
+                        actions = actions.child(
+                            button("edition-focus", lang.text("Показать окно", "Show window"))
+                                .on_click(cx.listener(|d, _, _, cx| {
+                                    if let Some(p) = &mut d.publish
+                                        && let Some(view) = &p.visual
+                                    {
+                                        p.error = view.focus().err().unwrap_or_default();
+                                        cx.notify();
+                                    }
+                                })),
+                        );
                     }
                     if site.printable()
                         && e.strict_line_breaks() == self.workspace.strict_line_breaks
                     {
-                        actions = actions.child(button("edition-print", "Печать / PDF…").on_click(
-                            cx.listener(|s, _, _, cx| {
-                                if let Some(panel) = &mut s.publish
-                                    && let Some(view) = &panel.visual
-                                {
-                                    panel.error = view.print().err().unwrap_or_default();
-                                    cx.notify();
-                                }
-                            }),
-                        ));
+                        #[cfg(windows)]
+                        if single {
+                            header = header.child(self.pdf_controls(p, cx));
+                            actions = actions.child(
+                                button("edition-pdf", lang.text("Сохранить PDF…", "Save PDF…"))
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.prompt_publish_file(true, w, cx)
+                                    })),
+                            );
+                        }
+                        actions = actions.child(
+                            button("edition-print", lang.text("Печать / PDF…", "Print / PDF…"))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if let Some(panel) = &mut s.publish
+                                        && let Some(view) = &panel.visual
+                                    {
+                                        panel.error = view.print().err().unwrap_or_default();
+                                        cx.notify();
+                                    }
+                                })),
+                        );
                     }
                 }
                 actions = actions.child(
                     button(
                         "review-mode",
                         if visual {
-                            "Текст"
+                            lang.text("Текст", "Text")
                         } else if single {
-                            "Предпросмотр"
+                            lang.text("Предпросмотр", "Preview")
                         } else {
-                            "Вид сайта"
+                            lang.text("Вид сайта", "Site preview")
                         },
                     )
                     .on_click(cx.listener(|d, _, w, cx| {
@@ -571,8 +799,8 @@ impl Desk {
                 );
             }
             if !single {
-                actions = actions.child(button("site-back", "Назад").on_click(cx.listener(
-                    |s, _, _, cx| {
+                actions = actions.child(button("site-back", lang.text("Назад", "Back")).on_click(
+                    cx.listener(|s, _, _, cx| {
                         if let Some(p) = &mut s.publish {
                             {
                                 p.visual = None;
@@ -581,20 +809,34 @@ impl Desk {
                             p.error.clear()
                         }
                         cx.notify()
-                    },
-                )));
+                    }),
+                ));
             }
             if e.strict_line_breaks() == self.workspace.strict_line_breaks {
+                if !single {
+                    actions = actions.child(
+                        button(
+                            "site-online",
+                            self.appearance
+                                .language
+                                .text("В интернет…", "Publish online…"),
+                        )
+                        .on_click(cx.listener(|s, _, w, cx| s.open_publication_network(w, cx))),
+                    );
+                }
                 actions = actions.child(
-                    button("site-save", "Сохранить HTML…")
-                        .on_click(cx.listener(|s, _, w, cx| s.prompt_publish_file(w, cx))),
+                    button("site-save", lang.text("Сохранить HTML…", "Save HTML…"))
+                        .on_click(cx.listener(|s, _, w, cx| s.prompt_publish_file(false, w, cx))),
                 );
             }
         } else if single {
             if p.plan.is_some() {
                 actions = actions.child(
-                    button("retry-review", "Повторить просмотр")
-                        .on_click(cx.listener(|s, _, _, cx| s.review_publish(cx))),
+                    button(
+                        "retry-review",
+                        lang.text("Повторить просмотр", "Retry preview"),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| s.review_publish(cx))),
                 );
             }
         } else if let (Some(form), Some(plan)) = (&p.site, &p.plan) {
@@ -605,7 +847,7 @@ impl Desk {
                 .collect();
             let offset = p.offset.min(paths.len().saturating_sub(1) / 100 * 100);
             header = header
-                .child("Название сайта")
+                .child(lang.text("Название сайта", "Site title"))
                 .child(Input::new(&form.title))
                 .child(
                     div()
@@ -617,9 +859,9 @@ impl Desk {
                             button(
                                 "site-outline",
                                 if form.options.hide_outline {
-                                    "Оглавление · выкл."
+                                    lang.text("Оглавление · выкл.", "Outline off")
                                 } else {
-                                    "Оглавление · вкл."
+                                    lang.text("Оглавление · вкл.", "Outline on")
                                 },
                             )
                             .on_click(cx.listener(|s, _, _, cx| {
@@ -629,21 +871,41 @@ impl Desk {
                                 }
                             })),
                         )
-                        .child(button("site-auto", "Автоматически").on_click(cx.listener(
-                            |s, _, _, cx| {
+                        .child(
+                            button(
+                                "site-tags",
+                                if form.options.hide_tags {
+                                    lang.text("Указатель тегов · выкл.", "Tag index off")
+                                } else {
+                                    lang.text("Указатель тегов · вкл.", "Tag index on")
+                                },
+                            )
+                            .on_click(cx.listener(|s, _, _, cx| {
                                 if let Some(f) = s.publish.as_mut().and_then(|p| p.site.as_mut()) {
-                                    f.options.home = None;
+                                    f.options.hide_tags = !f.options.hide_tags;
                                     cx.notify();
                                 }
-                            },
-                        )))
+                            })),
+                        )
+                        .child(
+                            button("site-auto", lang.text("Автоматически", "Automatic")).on_click(
+                                cx.listener(|s, _, _, cx| {
+                                    if let Some(f) =
+                                        s.publish.as_mut().and_then(|p| p.site.as_mut())
+                                    {
+                                        f.options.home = None;
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                        )
                         .child(
                             button(
                                 "site-backlinks",
                                 if form.options.hide_backlinks {
-                                    "Обратные ссылки · выкл."
+                                    lang.text("Обратные ссылки · выкл.", "Backlinks off")
                                 } else {
-                                    "Обратные ссылки · вкл."
+                                    lang.text("Обратные ссылки · вкл.", "Backlinks on")
                                 },
                             )
                             .on_click(cx.listener(|s, _, _, cx| {
@@ -655,15 +917,23 @@ impl Desk {
                         ),
                 )
                 .child(format!(
-                    "Стартовая заметка · {}",
-                    form.options.home.as_deref().unwrap_or("Первая по пути")
+                    "{} · {}",
+                    lang.text("Стартовая заметка", "Home note"),
+                    form.options
+                        .home
+                        .as_deref()
+                        .unwrap_or(lang.text("Первая по пути", "First by path"))
                 ))
-                .child(div().text_sm().child(
+                .child(div().text_sm().child(lang.text(
                     "Выберите из отмеченных заметок. Настройки сохранятся после экспорта HTML.",
-                ))
+                    "Choose a selected note. Settings will be saved after HTML export.",
+                )))
                 .child(Input::new(&p.input));
             if paths.is_empty() {
-                body = body.child("Подходящих отмеченных заметок нет");
+                body = body.child(lang.text(
+                    "Подходящих отмеченных заметок нет",
+                    "No matching selected notes",
+                ));
             }
             for (i, &path) in paths.iter().enumerate().skip(offset).take(100) {
                 let chosen = path.to_owned();
@@ -711,11 +981,11 @@ impl Desk {
             }
             actions = actions
                 .child(
-                    button("site-apply", "Применить")
+                    button("site-apply", lang.text("Применить", "Apply"))
                         .on_click(cx.listener(|s, _, w, cx| s.configure_site(true, w, cx))),
                 )
                 .child(
-                    button("site-discard", "Отмена")
+                    button("site-discard", lang.text("Отмена", "Cancel"))
                         .on_click(cx.listener(|s, _, w, cx| s.configure_site(false, w, cx))),
                 );
         } else if let Some(plan) = &p.plan {
@@ -725,11 +995,15 @@ impl Desk {
                 .iter()
                 .filter(|(_, selected, approved)| *selected && !*approved)
                 .count();
-            let (rows, count) = p.visible_rows(plan, &query);
+            let (rows, count, sources) = p.visible_rows(plan, &query, lang);
             let offset = p.offset.min(rows.len().saturating_sub(1) / 100 * 100);
             if p.exceptions {
-                header=header.child("Заметки с publish: true в исключённых папках")
-                    .child(format!("Выбрано {count} из {} · ждут подтверждения {pending}. Снимите лишние отметки и подтвердите выбор на этой странице. Изображения из исключённых папок останутся скрыты.",conflicts.len()));
+                header=header.child(lang.text("Заметки с publish: true в исключённых папках", "Notes with publish: true in excluded folders"))
+                    .child(format!("{} {count} {} {} · {} {pending}. {}",
+                        lang.text("Выбрано", "Selected"), lang.text("из", "of"), conflicts.len(),
+                        lang.text("ждут подтверждения", "pending approval"),
+                        lang.text("Снимите лишние отметки и подтвердите выбор на этой странице. Изображения из исключённых папок останутся скрыты.",
+                            "Deselect unwanted notes and approve this page. Images in excluded folders stay hidden.")));
             } else {
                 if !conflicts.is_empty() {
                     header = header.child(
@@ -737,36 +1011,68 @@ impl Desk {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(button("site-exceptions", "Проверить исключения").on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    if let Some(p) = &mut s.publish {
-                                        p.exceptions = true;
-                                        p.folders = false;
-                                        p.offset = 0;
-                                        p.error.clear();
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(
+                                button(
+                                    "site-exceptions",
+                                    lang.text("Проверить исключения", "Review exceptions"),
+                                )
+                                .on_click(cx.listener(
+                                    |s, _, _, cx| {
+                                        if let Some(p) = &mut s.publish {
+                                            p.exceptions = true;
+                                            p.folders = false;
+                                            p.offset = 0;
+                                            p.error.clear();
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
                             .child(format!(
-                                "publish: true · {} · не подтверждено {pending}",
-                                conflicts.len()
+                                "publish: true · {} · {} {pending}",
+                                conflicts.len(),
+                                lang.text("не подтверждено", "pending")
                             )),
                     );
                 }
-                header=header.child(if p.folders{"Нажмите на папку, чтобы сменить правило. Заметки с publish: true в исключённых папках требуют подтверждения. publish: false всегда исключается.".into()}else{format!("Выбрано файлов · {count}. Ссылки на исключённые страницы и внешние сайты скрываются.")})
+                header=header.child(if p.folders{lang.text("Нажмите на папку, чтобы сменить правило. Заметки с publish: true в исключённых папках требуют подтверждения. publish: false всегда исключается.", "Click a folder to change its rule. Confirm notes marked publish: true in excluded folders. Notes marked publish: false are always excluded.").into()}else{format!("{} · {count}. {}", lang.text("Выбрано файлов", "Selected files"), lang.text("Ссылки на исключённые страницы и внешние сайты скрываются.", "Links to excluded pages and external sites are hidden."))})
                 .child(Input::new(&p.input));
             }
             if !p.exceptions && !p.folders {
                 let mut tabs = div().flex().flex_wrap().gap_1().text_sm();
                 for (id, label, filter) in [
-                    ("site-any", "Все", Filter::All),
-                    ("site-new", "Новые", Filter::New),
-                    ("site-changed", "Изменены", Filter::Changed),
-                    ("site-same", "Без изменений", Filter::Unchanged),
-                    ("site-removed", "Не войдут", Filter::Removed),
-                    ("site-selected", "Выбраны", Filter::Selected),
-                    ("site-blocked", "Недоступны", Filter::Blocked),
+                    ("site-any", lang.text("Все", "All"), Filter::All),
+                    ("site-new", lang.text("Новые", "New"), Filter::New),
+                    (
+                        "site-changed",
+                        lang.text("Изменены", "Changed"),
+                        Filter::Changed,
+                    ),
+                    (
+                        "site-same",
+                        lang.text("Без изменений", "Unchanged"),
+                        Filter::Unchanged,
+                    ),
+                    (
+                        "site-removed",
+                        lang.text("Не войдут", "Removed"),
+                        Filter::Removed,
+                    ),
+                    (
+                        "site-selected",
+                        lang.text("Выбраны", "Selected"),
+                        Filter::Selected,
+                    ),
+                    (
+                        "site-linked-filter",
+                        lang.text("Связанные", "Linked"),
+                        Filter::Linked,
+                    ),
+                    (
+                        "site-blocked",
+                        lang.text("Недоступны", "Unavailable"),
+                        Filter::Blocked,
+                    ),
                 ] {
                     tabs = tabs.child(
                         button(id, label)
@@ -782,15 +1088,27 @@ impl Desk {
                     );
                 }
                 header = header.child(tabs);
-                let mut batch = div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .text_sm()
-                    .child(format!("Найдено {}", rows.len()));
+                if p.filter == Filter::Linked {
+                    header = header.child(div().text_sm().child(
+                        lang.text("Здесь показаны прямые ссылки из выбранных заметок на файлы вне издания. Ищите по имени файла или источника. После выбора появятся ссылки добавленных заметок.", "These files are linked from selected notes but are outside the edition. Search by file or source. Selecting a note reveals its links.")
+                    ));
+                }
+                let mut batch = div().flex().gap_2().items_center().text_sm().child(format!(
+                    "{} {}",
+                    lang.text("Найдено", "Matches"),
+                    rows.len()
+                ));
                 for (id, label, value) in [
-                    ("site-check", "Выбрать на странице", true),
-                    ("site-uncheck", "Снять на странице", false),
+                    (
+                        "site-check",
+                        lang.text("Выбрать на странице", "Select page"),
+                        true,
+                    ),
+                    (
+                        "site-uncheck",
+                        lang.text("Снять на странице", "Deselect page"),
+                        false,
+                    ),
                 ] {
                     let paths: Vec<_> = rows
                         .iter()
@@ -836,15 +1154,31 @@ impl Desk {
                         .px_2()
                         .rounded_md()
                         .child(div().text_color(self.accent()).child(mark))
-                        .child(div().flex_1().min_w_0().child(name.clone()).when(
-                            p.exceptions,
-                            |d| {
-                                d.child(div().text_xs().child(format!(
-                                    "Исключена папка · {}",
-                                    plan.exception_folder(path).unwrap_or_default()
-                                )))
-                            },
-                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(name.clone())
+                                .when_some(sources.get(path), |d, paths| {
+                                    let mut label =
+                                        format!("{} {}", lang.text("Из", "From"), paths[0]);
+                                    if paths.len() > 1 {
+                                        label.push_str(&format!(
+                                            " {} {}",
+                                            lang.text("и ещё", "and others"),
+                                            paths.len() - 1
+                                        ));
+                                    }
+                                    d.child(div().text_xs().child(label))
+                                })
+                                .when(p.exceptions, |d| {
+                                    d.child(div().text_xs().child(format!(
+                                        "{} · {}",
+                                        lang.text("Исключена папка", "Excluded folder"),
+                                        plan.exception_folder(path).unwrap_or_default()
+                                    )))
+                                }),
+                        )
                         .child(div().text_sm().child(status.to_owned()))
                         .when(enabled, |d| {
                             d.cursor_pointer()
@@ -866,7 +1200,7 @@ impl Desk {
                 )
             }
             if rows.is_empty() {
-                body = body.child("Нет совпадений")
+                body = body.child(lang.text("Нет совпадений", "No matches"))
             }
             if rows.len() > 100 {
                 header = header.child(
@@ -883,9 +1217,10 @@ impl Desk {
                             },
                         )))
                         .child(format!(
-                            "{}–{} из {}",
+                            "{}–{} {} {}",
                             offset + 1,
                             (offset + 100).min(rows.len()),
+                            lang.text("из", "of"),
                             rows.len()
                         ))
                         .child(button("site-next", "›").on_click(cx.listener(
@@ -906,66 +1241,73 @@ impl Desk {
                     .filter(|(_, selected, approved)| *selected && !*approved)
                     .map(|(path, _, _)| path.to_string())
                     .collect();
-                actions = actions.child(button("site-all", "Все файлы").on_click(cx.listener(
-                    |s, _, _, cx| {
-                        if let Some(p) = &mut s.publish {
-                            p.exceptions = false;
-                            p.offset = 0;
-                        }
-                        cx.notify();
-                    },
-                )));
+                actions = actions.child(
+                    button("site-all", lang.text("Все файлы", "All files")).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            if let Some(p) = &mut s.publish {
+                                p.exceptions = false;
+                                p.offset = 0;
+                            }
+                            cx.notify();
+                        },
+                    )),
+                );
                 if count > 0 {
                     actions = actions.child(
-                        button("site-exceptions-none", "Снять все отметки").on_click(cx.listener(
-                            |s, _, _, cx| {
-                                if let Some(p) = &mut s.publish
-                                    && !p.busy
-                                    && let Some(plan) = p.plan.as_mut().and_then(Arc::get_mut)
-                                {
-                                    plan.dismiss_exceptions();
-                                    p.error.clear();
-                                    cx.notify();
-                                }
-                            },
-                        )),
+                        button(
+                            "site-exceptions-none",
+                            lang.text("Снять все отметки", "Deselect all"),
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Some(p) = &mut s.publish
+                                && !p.busy
+                                && let Some(plan) = p.plan.as_mut().and_then(Arc::get_mut)
+                            {
+                                plan.dismiss_exceptions();
+                                p.error.clear();
+                                cx.notify();
+                            }
+                        })),
                     );
                 }
                 if !paths.is_empty() {
-                    actions =
-                        actions.child(button("site-confirm", "Подтвердить на странице").on_click(
-                            cx.listener(move |s, _, _, cx| {
-                                if let Some(p) = &mut s.publish
-                                    && !p.busy
-                                    && let Some(plan) = p.plan.as_mut().and_then(Arc::get_mut)
-                                {
-                                    for path in &paths {
-                                        plan.approve_exception(path);
-                                    }
-                                    if let Some(i) = plan
-                                        .exceptions()
-                                        .position(|(_, selected, approved)| selected && !approved)
-                                    {
-                                        p.offset = i / 100 * 100;
-                                    }
-                                    cx.notify();
+                    actions = actions.child(
+                        button(
+                            "site-confirm",
+                            lang.text("Подтвердить на странице", "Approve page"),
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if let Some(p) = &mut s.publish
+                                && !p.busy
+                                && let Some(plan) = p.plan.as_mut().and_then(Arc::get_mut)
+                            {
+                                for path in &paths {
+                                    plan.approve_exception(path);
                                 }
-                            }),
-                        ));
+                                if let Some(i) = plan
+                                    .exceptions()
+                                    .position(|(_, selected, approved)| selected && !approved)
+                                {
+                                    p.offset = i / 100 * 100;
+                                }
+                                cx.notify();
+                            }
+                        })),
+                    );
                 }
             } else {
                 actions = actions
                     .child(
-                        button("site-configure", "Сайт")
+                        button("site-configure", lang.text("Сайт", "Site"))
                             .on_click(cx.listener(|s, _, w, cx| s.configure_site(false, w, cx))),
                     )
                     .child(
                         button(
                             "site-folder",
                             if p.folders {
-                                "Файлы"
+                                lang.text("Файлы", "Files")
                             } else {
-                                "Папки"
+                                lang.text("Папки", "Folders")
                             },
                         )
                         .on_click(cx.listener(|s, _, w, cx| {
@@ -978,25 +1320,27 @@ impl Desk {
                         })),
                     )
                     .child(
-                        button("site-linked", "Добавить связанные").on_click(cx.listener(
-                            |s, _, _, cx| {
-                                if let Some(p) = &mut s.publish
-                                    && let Some(plan) = p.plan.as_mut().and_then(Arc::get_mut)
-                                {
-                                    plan.linked();
-                                    cx.notify()
-                                }
-                            },
-                        )),
+                        button(
+                            "site-linked",
+                            lang.text("Добавить все связанные", "Add all linked notes"),
+                        )
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Some(p) = &mut s.publish
+                                && let Some(plan) = p.plan.as_mut().and_then(Arc::get_mut)
+                            {
+                                plan.linked();
+                                cx.notify()
+                            }
+                        })),
                     );
             }
             actions = actions.child(
                 button(
                     "site-preview",
                     if pending > 0 {
-                        "К проверке"
+                        lang.text("К проверке", "Review")
                     } else {
-                        "Предпросмотр"
+                        lang.text("Предпросмотр", "Preview")
                     },
                 )
                 .on_click(cx.listener(|s, _, _, cx| s.review_publish(cx))),
@@ -1028,9 +1372,13 @@ impl Desk {
                         div().text_xl().child(
                             p.note
                                 .as_ref()
-                                .map(|path| format!("Экспорт · {path}"))
+                                .map(|path| format!("{} · {path}", lang.text("Экспорт", "Export")))
                                 .unwrap_or_else(|| {
-                                    "Опубликовать изменения · Локальный сайт".into()
+                                    lang.text(
+                                        "Публикация · Просмотр сайта",
+                                        "Publish · Site preview",
+                                    )
+                                    .into()
                                 }),
                         ),
                     )
@@ -1039,7 +1387,7 @@ impl Desk {
                     .when(!p.error.is_empty(), |d| d.child(p.error.clone()))
                     .child(
                         actions.flex_wrap().child(
-                            button("site-dismiss", "Закрыть")
+                            button("site-dismiss", lang.text("Закрыть", "Close"))
                                 .on_click(cx.listener(|s, _, w, cx| s.close_publish(w, cx))),
                         ),
                     ),

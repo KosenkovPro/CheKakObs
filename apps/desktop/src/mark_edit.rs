@@ -17,7 +17,6 @@ pub(crate) enum Heading {
     Main(EntityId, Arc<()>),
     Window {
         window: AnyWindowHandle,
-        host: AnyWindowHandle,
         token: Arc<()>,
         revision: String,
     },
@@ -37,6 +36,54 @@ impl Heading {
             _ => None,
         }
     }
+    pub(crate) fn bookmark_item(
+        &self,
+        d: &Desk,
+        row: usize,
+        cx: &App,
+    ) -> Option<(vault::Bookmark, &'static str)> {
+        let t = self.source(d, cx)?;
+        if t.e.read(cx).is_composing() {
+            return None;
+        }
+        let mark = vault::Bookmark::heading(&t.n.path, &t.n.text, row).ok()?;
+        let label = if d.workspace.targets.contains(&mark) {
+            d.appearance
+                .language
+                .text("Изменить закладку…", "Edit bookmark…")
+        } else {
+            d.appearance
+                .language
+                .text("Добавить в закладки…", "Bookmark…")
+        };
+        Some((mark, label))
+    }
+
+    pub(crate) fn open_bookmark(
+        &self,
+        d: &mut Desk,
+        row: usize,
+        expected: &vault::Bookmark,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> bool {
+        if d.mark_edit.is_some()
+            || d.jump_busy(cx)
+            || matches!(self, Self::Window { window, .. } if *window != w.window_handle())
+            || !self
+                .bookmark_item(d, row, cx)
+                .is_some_and(|(mark, _)| &mark == expected)
+        {
+            return false;
+        }
+        d.place_marks(vec![MarkItem::Target(expected.clone())], w, cx);
+        let Some(edit) = &mut d.mark_edit else {
+            return false;
+        };
+        edit.outline = Some(self.clone());
+        true
+    }
+
     pub(crate) fn menu(
         &self,
         menu: gpui_component::menu::PopupMenu,
@@ -57,44 +104,22 @@ impl Heading {
             None => menu,
         };
         let d = entity.read(cx);
-        let Some(t) = self.source(d, cx) else {
+        let Some((mark, label)) = self.bookmark_item(d, row, cx) else {
             return menu;
-        };
-        let Ok(mark) = vault::Bookmark::heading(&t.n.path, &t.n.text, row) else {
-            return menu;
-        };
-        let label = if d.workspace.targets.contains(&mark) {
-            d.appearance.language.text("Изменить закладку…", "Edit bookmark…")
-        } else {
-            d.appearance.language.text("Добавить в закладки…", "Bookmark…")
         };
         let origin = self.clone();
         let desk = desk.clone();
         menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
-            let open = |w: &mut Window, cx: &mut App| {
-                let _ = desk.update(cx, |d, cx| {
-                    if d.mark_edit.is_some() || d.jump_busy(cx) || origin.source(d, cx).is_none() {
-                        return;
-                    }
-                    d.place_marks(vec![MarkItem::Target(mark.clone())], w, cx);
-                    if let Some(edit) = &mut d.mark_edit {
-                        edit.outline = Some(origin.clone());
-                        if matches!(origin, Self::Window { .. }) {
-                            w.activate_window();
-                        }
-                    }
-                });
-            };
-            if let Self::Window { host, .. } = &origin {
-                let _ = host.update(cx, |_, main, cx| open(main, cx));
-            } else {
-                open(w, cx)
-            }
+            let _ = desk.update(cx, |d, cx| {
+                origin.open_bookmark(d, row, &mark, w, cx);
+            });
         }))
     }
 }
 
 pub(super) struct Edit {
+    pub window: AnyWindowHandle,
+    focus: FocusHandle,
     outline: Option<Heading>,
     pub input: Entity<InputState>,
     pub key: Option<MarkItem>,
@@ -108,6 +133,21 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    pub(crate) fn in_window(&self, w: &Window) -> bool {
+        self.window == w.window_handle()
+    }
+
+    pub(super) fn pending(&self, cx: &App) -> bool {
+        let input = self.input.read(cx);
+        input.is_composing()
+            || input.value().as_ref() != self.title
+            || self.parent
+                != self
+                    .key
+                    .as_ref()
+                    .and_then(|k| vault::mark_parent(&self.rows, k))
+    }
+
     pub(super) fn can_choose_parent(&self) -> bool {
         !self.removing && (self.key.is_none() || !self.items.is_empty())
     }
@@ -168,6 +208,84 @@ impl Render for Drag {
     }
 }
 impl Desk {
+    pub(crate) fn guard_mark_close(
+        &mut self,
+        w: &Window,
+        all: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(edit) = self.mark_edit.as_mut() else {
+            return true;
+        };
+        if (!all && !edit.in_window(w)) || !edit.pending(cx) {
+            return true;
+        }
+        edit.error = self
+            .appearance
+            .language
+            .text(
+                "Сохраните изменения закладки или отмените редактирование перед закрытием",
+                "Save or cancel the bookmark changes before closing",
+            )
+            .into();
+        if !edit.in_window(w) {
+            let owner = edit.window;
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |_, w, _| w.activate_window());
+            });
+        }
+        cx.notify();
+        false
+    }
+
+    pub(crate) fn mark_form_key(
+        &mut self,
+        e: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(edit) = &mut self.mark_edit {
+            if !edit.in_window(w) {
+                return false;
+            }
+            if edit.can_choose_parent()
+                && !edit.input.read(cx).is_composing()
+                && matches!(e.keystroke.key.as_str(), "up" | "down")
+            {
+                cx.stop_propagation();
+                w.prevent_default();
+                edit.step(e.keystroke.key == "down");
+                cx.notify();
+                return true;
+            }
+            if !edit.input.read(cx).is_composing()
+                && (e.keystroke.key == "escape" || (!edit.removing && e.keystroke.key == "enter"))
+            {
+                cx.stop_propagation();
+                w.prevent_default();
+                if !e.is_held {
+                    let action = if e.keystroke.key == "escape" {
+                        mark_edit::Action::Cancel
+                    } else {
+                        mark_edit::Action::Apply
+                    };
+                    self.change_mark(action, w, cx);
+                    cx.notify();
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn finish_mark_focus(&self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.has_window(w.window_handle()) {
+            crate::popout::restore_bookmark_focus(w, cx);
+        } else {
+            self.focus_document(w, cx);
+        }
+    }
+
     pub(super) fn organize_marks(&mut self, change: MarkChange, cx: &mut Context<Self>) {
         self.save_mark_change(change, cx);
     }
@@ -197,7 +315,11 @@ impl Desk {
                     std::rc::Rc::new(drag)
                 });
                 self.mark_edit = None;
-                self.status = "Закладки обновлены".into();
+                self.status = self
+                    .appearance
+                    .language
+                    .text("Закладки обновлены", "Bookmarks updated")
+                    .into();
             }
             Err(e) => {
                 if let Some(edit) = self.mark_edit.as_mut() {
@@ -230,7 +352,11 @@ impl Desk {
             items.retain(|i| !existing.contains(i) && seen.insert(i.clone()));
         }
         if items.is_empty() {
-            self.status = "Нет новых закладок".into();
+            self.status = self
+                .appearance
+                .language
+                .text("Нет новых закладок", "No new bookmarks")
+                .into();
             return;
         }
         self.start_mark_edit(key, items, false, w, cx)
@@ -243,7 +369,10 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         let items = key.iter().filter(|k| !k.group()).cloned().collect();
-        if key.is_none() {
+        if self.mark_edit.is_some() {
+            return;
+        }
+        if key.is_none() && !self.has_window(w.window_handle()) {
             self.bookmarks = true;
             self.left = true;
         }
@@ -257,6 +386,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.mark_edit.is_some() {
+            return;
+        }
         let rows = self.workspace.mark_rows();
         let title = if let Some(item) = &key {
             let Some(r) = rows.iter().find(|r| r.item == *item) else {
@@ -268,9 +400,13 @@ impl Desk {
         };
         let parent = key.as_ref().and_then(|k| vault::mark_parent(&rows, k));
         let hint = if items.is_empty() {
-            "Название группы"
+            self.appearance
+                .language
+                .text("Название группы", "Group name")
         } else {
-            "Необязательная подпись"
+            self.appearance
+                .language
+                .text("Необязательная подпись", "Optional title")
         };
         let input = cx.new(|cx| {
             InputState::new(w, cx)
@@ -278,7 +414,10 @@ impl Desk {
                 .default_value(title.clone())
         });
         let focus = !removing && items.len() <= 1;
+        let modal_focus = cx.focus_handle();
         self.mark_edit = Some(Edit {
+            window: w.window_handle(),
+            focus: modal_focus.clone(),
             outline: None,
             input: input.clone(),
             key,
@@ -296,7 +435,7 @@ impl Desk {
                 q.select_all(w, cx);
             });
         } else {
-            self.view_focus.focus(w, cx);
+            modal_focus.focus(w, cx);
         }
         cx.notify()
     }
@@ -319,8 +458,12 @@ impl Desk {
                 self.workspace = next;
                 self.mark_transfer = None;
                 self.mark_edit = None;
-                self.status = "Закладка удалена".into();
-                self.focus_document(w, cx);
+                self.status = self
+                    .appearance
+                    .language
+                    .text("Закладка удалена", "Bookmark removed")
+                    .into();
+                self.finish_mark_focus(w, cx);
             }
             Err(e) => {
                 if let Some(edit) = &mut self.mark_edit {
@@ -331,6 +474,9 @@ impl Desk {
         }
     }
     pub(super) fn change_mark(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        if self.mark_edit.as_ref().is_some_and(|e| !e.in_window(w)) {
+            return;
+        }
         match action {
             Action::Rename(key) => self.edit_mark(Some(key), false, w, cx),
             Action::Fold(key) => self.organize_marks(MarkChange::Fold(key), cx),
@@ -348,8 +494,14 @@ impl Desk {
                     .and_then(|e| e.outline.as_ref())
                     .is_some_and(|origin| origin.source(self, cx).is_none())
                 {
-                    self.mark_edit.as_mut().unwrap().error =
-                        "Структура изменилась. Выберите заголовок снова".into();
+                    self.mark_edit.as_mut().unwrap().error = self
+                        .appearance
+                        .language
+                        .text(
+                            "Структура изменилась. Выберите заголовок снова",
+                            "Outline changed. Select the heading again",
+                        )
+                        .into();
                     cx.notify();
                     return;
                 }
@@ -360,7 +512,14 @@ impl Desk {
                     return;
                 }
                 if edit.rows != self.workspace.mark_rows() {
-                    edit.error = "Список изменился. Выберите закладку снова".into();
+                    edit.error = self
+                        .appearance
+                        .language
+                        .text(
+                            "Список изменился. Выберите закладку снова",
+                            "List changed. Select the bookmark again",
+                        )
+                        .into();
                     return;
                 }
                 let name = edit.input.read(cx).value().to_string();
@@ -388,28 +547,32 @@ impl Desk {
                 };
                 self.organize_marks(change, cx);
                 if self.mark_edit.is_none() {
-                    self.selection = Default::default();
-                    self.focus_document(w, cx);
+                    if !self.has_window(w.window_handle()) {
+                        self.selection = Default::default();
+                    }
+                    self.finish_mark_focus(w, cx);
                 }
             }
             Action::Cancel => {
                 self.mark_edit = None;
-                self.focus_document(w, cx);
+                self.finish_mark_focus(w, cx);
             }
         }
     }
     pub(super) fn mark_form(&self, edit: &Edit, cx: &Context<Self>) -> impl IntoElement {
+        let lang = self.appearance.language;
         let group = edit.items.is_empty();
         let heading = match (group, edit.key.is_some(), edit.removing) {
-            (_, _, true) => "Удалить группу?",
-            (true, true, _) => "Изменить название группы",
-            (true, false, _) => "Новая группа",
-            (_, true, _) => "Изменить закладку",
-            _ if edit.items.len() > 1 => "Добавить закладки",
-            _ => "Добавить закладку",
+            (_, _, true) => lang.text("Удалить группу?", "Remove group?"),
+            (true, true, _) => lang.text("Изменить название группы", "Rename group"),
+            (true, false, _) => lang.text("Новая группа", "New group"),
+            (_, true, _) => lang.text("Изменить закладку", "Edit bookmark"),
+            _ if edit.items.len() > 1 => lang.text("Добавить закладки", "Add bookmarks"),
+            _ => lang.text("Добавить закладку", "Add bookmark"),
         };
         let mut form = div()
             .id("edit-bookmark")
+            .track_focus(&edit.focus)
             .occlude()
             .flex()
             .flex_col()
@@ -426,16 +589,28 @@ impl Desk {
             .border_color(self.selected())
             .child(div().text_lg().child(heading));
         if edit.removing {
+            let count = edit.removal_count().unwrap_or_default();
             form = form.child(format!(
-                "Удалить группу «{}» и всё её содержимое? Всего элементов вместе с группой — {}. Файлы останутся на диске.",
-                edit.title,edit.removal_count().unwrap_or_default()
+                "{} «{}» {} {}. {}",
+                lang.text("Удалить группу", "Remove group"),
+                edit.title,
+                lang.text(
+                    "и всё её содержимое? Всего элементов вместе с группой —",
+                    "and all its contents? Total items including the group —"
+                ),
+                count,
+                lang.text("Файлы останутся на диске.", "Files will stay on disk.")
             ));
         } else {
             if !group {
                 let target = match edit.items.as_slice() {
                     [MarkItem::File(p)] => p.clone(),
-                    [MarkItem::Target(t)] => super::bookmarks::target_label(t),
-                    items => format!("Новых закладок · {}", items.len()),
+                    [MarkItem::Target(t)] => super::bookmarks::target_label(t, lang),
+                    items => format!(
+                        "{} · {}",
+                        lang.text("Новых закладок", "New bookmarks"),
+                        items.len()
+                    ),
                 };
                 form = form.child(div().truncate().text_color(self.accent()).child(target));
             }
@@ -485,7 +660,7 @@ impl Desk {
                     .track_scroll(&edit.scroll)
                     .max_h(px(146.))
                     .overflow_y_scroll()
-                    .child(option(None, "Без группы".into()));
+                    .child(option(None, lang.text("Без группы", "No group").into()));
                 for row in &edit.rows {
                     if let MarkItem::Group(id) = row.item {
                         options = options.child(option(
@@ -495,7 +670,11 @@ impl Desk {
                     }
                 }
                 form = form
-                    .child(div().text_xs().child("Группа · ↑ ↓"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .child(lang.text("Группа · ↑ ↓", "Group · ↑ ↓")),
+                    )
                     .child(options);
             }
         }
@@ -506,7 +685,7 @@ impl Desk {
         if let Some(key) = edit.key.clone().filter(|k| !k.group()) {
             buttons = buttons.child(self.btn(
                 80046,
-                "Удалить".into(),
+                lang.text("Удалить", "Remove").into(),
                 Cmd::ManageMark(Action::Remove(key)),
                 cx,
             ));
@@ -514,15 +693,20 @@ impl Desk {
         form = form.child(
             buttons
                 .child(div().flex_1())
-                .child(self.btn(80045, "Отмена".into(), Cmd::ManageMark(Action::Cancel), cx))
+                .child(self.btn(
+                    80045,
+                    lang.text("Отмена", "Cancel").into(),
+                    Cmd::ManageMark(Action::Cancel),
+                    cx,
+                ))
                 .child(
                     div().rounded_md().bg(self.selected()).child(
                         self.btn(
                             80044,
                             if edit.removing {
-                                "Удалить"
+                                lang.text("Удалить", "Remove")
                             } else {
-                                "Сохранить"
+                                lang.text("Сохранить", "Save")
                             }
                             .into(),
                             Cmd::ManageMark(Action::Apply),

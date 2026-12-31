@@ -152,11 +152,7 @@ pub(super) fn raster(figure: &Figure, light: bool) -> Option<image::RgbaImage> {
     #[cfg(not(test))]
     let exe = std::env::current_exe().ok()?;
     #[cfg(test)]
-    let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/release")
-        .join(format!("CheKakObs{}", std::env::consts::EXE_SUFFIX))
-        .canonicalize()
-        .ok()?;
+    let exe = crate::test_worker_executable().ok()?;
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
     {

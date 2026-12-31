@@ -10,6 +10,9 @@ pub struct TargetDraft {
     file: bool,
 }
 impl TargetDraft {
+    pub(super) fn source(&self) -> (&str, &str, usize) {
+        (&self.path, &self.rev, self.index)
+    }
     pub fn id(&self) -> &str {
         &self.id
     }

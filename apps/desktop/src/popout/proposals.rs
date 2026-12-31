@@ -59,16 +59,28 @@ impl Desk {
         };
         let writable = page.writable(self, t, cx);
         let hover = self.chrome_hover();
-        let mut view =
-            self.render_suggestions(r.suggestions.as_ref(), writable, |id, label, cmd| {
+        let mut view = self.render_suggestions(
+            &r.index[RightTab::Outgoing].scroll,
+            r.suggestions.as_ref(),
+            writable,
+            |id, label, cmd| {
                 let page = page.clone();
                 let button = div().id(id);
-                let button = if matches!(&cmd, Cmd::Suggest(Op::Search)) && r.suggestions.is_none() {
+                let button = if matches!(&cmd, Cmd::Suggest(Op::Search)) && r.suggestions.is_none()
+                {
                     crate::tree_style::Style::new(self).heading(button, label, true)
                 } else if let Cmd::LinkSource(_, hit) = &cmd {
-                    button.role(Role::Button).aria_label(label).min_w_0().cursor_pointer()
-                        .hover(move |d|d.bg(hover)).rounded_sm().px_2().py_1()
-                        .whitespace_normal().child(self.link_excerpt(hit))
+                    button
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .min_w_0()
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(hover))
+                        .rounded_sm()
+                        .px_2()
+                        .py_1()
+                        .whitespace_normal()
+                        .child(self.link_excerpt(hit))
                 } else if let Cmd::Suggest(Op::Fold(next)) = &cmd {
                     crate::tree_style::Style::new(self).heading(button, label, !*next)
                 } else {
@@ -95,7 +107,8 @@ impl Desk {
                         cx.notify();
                     }))
                     .into_any_element()
-            });
+            },
+        );
         if !writable && r.suggestions.as_ref().is_some_and(|p| !p.folded()) {
             view = view.child(div().text_color(self.accent()).child(
                 self.appearance.language.text(
@@ -105,6 +118,61 @@ impl Desk {
             ));
         }
         view
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
+    pub(super) fn window_suggestion_key(
+        &mut self,
+        host: AnyWindowHandle,
+        source: Arc<()>,
+        stamp: Arc<()>,
+        cmd: Cmd,
+        modifiers: Modifiers,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let window = w.window_handle();
+        let page = Page {
+            window,
+            source,
+            stamp: Some(stamp),
+        };
+        let desk = cx.weak_entity();
+        // The key handler holds Popout. Release it before reading or updating that view.
+        w.defer(cx, move |w, cx| {
+            let _ = desk.update(cx, |d, cx| {
+                let Some(r) = d.window_mentions.get(&window.window_id()) else {
+                    return;
+                };
+                if r.focused_reference(w, cx) != Some(RightTab::Outgoing)
+                    || !r.index[RightTab::Outgoing]
+                        .input
+                        .read(cx)
+                        .value()
+                        .is_empty()
+                    || d.jump_busy(cx)
+                    || cx.has_active_drag()
+                    || page.current(d, cx).is_none()
+                {
+                    return;
+                }
+                let result = d.window_suggestion_action(
+                    &page,
+                    host,
+                    cmd,
+                    modifiers.control || modifiers.platform,
+                    w,
+                    cx,
+                );
+                if let Some(r) = d.window_mentions.get_mut(&window.window_id()) {
+                    r.error = result.err();
+                }
+                cx.notify();
+            });
+        });
     }
 
     fn window_suggestion_action(
@@ -124,11 +192,19 @@ impl Desk {
         let t = page.current(self, cx).ok_or("Обновите список упоминаний")?;
         match cmd {
             Cmd::Suggest(Op::Close) => {
-                self.window_mentions.get_mut(&key).unwrap().suggestions = None
+                let rail = self.window_mentions.get_mut(&key).unwrap();
+                rail.index[RightTab::Outgoing].parked_suggestions = None;
+                rail.suggestions = None;
             }
             Cmd::Suggest(Op::Search) => {
-                let panel = self.start_suggestions(t, Some(key), cx)?;
-                self.window_mentions.get_mut(&key).unwrap().suggestions = Some(panel);
+                let anchor = self.window_mentions[&key]
+                    .suggestions
+                    .as_ref()
+                    .and_then(|p| p.anchor());
+                let panel = self.start_suggestions(t, Some(key), anchor, cx)?;
+                let rail = self.window_mentions.get_mut(&key).unwrap();
+                rail.index[RightTab::Outgoing].parked_suggestions = None;
+                rail.suggestions = Some(panel);
             }
             Cmd::Suggest(Op::Fold(folded)) => {
                 self.window_mentions
@@ -136,6 +212,13 @@ impl Desk {
                     .and_then(|r| r.suggestions.as_mut())
                     .ok_or("Обновите список упоминаний")?
                     .fold(folded);
+            }
+            Cmd::Suggest(Op::Select(index)) => {
+                self.window_mentions
+                    .get_mut(&key)
+                    .and_then(|r| r.suggestions.as_mut())
+                    .ok_or("Обновите список упоминаний")?
+                    .select(index)?;
             }
             Cmd::Suggest(Op::Page(offset)) => {
                 if let Some(panel) = self
@@ -186,7 +269,23 @@ impl Desk {
                     });
                 });
             }
-            Cmd::Suggest(Op::Link(i, stamp)) => {
+            Cmd::Suggest(
+                op @ (Op::Preview(..)
+                | Op::Review(..)
+                | Op::FocusBatch(..)
+                | Op::IncludeBatch(..)
+                | Op::ChooseBatch(..)),
+            ) => {
+                if matches!(op, Op::Preview(..)) && !page.writable(self, t, cx) {
+                    return Err("Сохраните заметку".into());
+                }
+                self.window_mentions
+                    .get_mut(&key)
+                    .and_then(|r| r.suggestions.as_mut())
+                    .ok_or("Обновите список упоминаний")?
+                    .batch_action(op, &self.v, self.workspace.links)?;
+            }
+            Cmd::Suggest(Op::Link(i, stamp, batch)) => {
                 if !page.writable(self, t, cx)
                     || self.jump_busy(cx)
                     || self.rename.is_some()
@@ -221,14 +320,20 @@ impl Desk {
                     return Err("Завершите ввод и дождитесь обновления страницы".into());
                 }
                 let source = t.n.path.clone();
-                let (target, hit) = self.window_mentions[&key]
+                let (target, hits) = self.window_mentions[&key]
                     .suggestions
                     .as_ref()
-                    .and_then(|p| p.pick(i, &stamp))
-                    .ok_or("Обновите список упоминаний")?;
-                self.apply_mention(&source, &target, &hit, w, cx)?;
-                self.window_mentions.get_mut(&key).unwrap().suggestions = None;
-                self.status = format!("Добавлена ссылка · {target}");
+                    .ok_or("Обновите список упоминаний")?
+                    .for_save(i, &stamp, batch, self.workspace.links)?;
+                let saved = self.apply_mentions(&source, &target, &hits, w, cx)?;
+                self.resume_suggestions(
+                    Some(h),
+                    &source,
+                    &target,
+                    hits[0].source_span().start,
+                    saved,
+                    cx,
+                );
                 view.update(cx, |p, cx| {
                     p.card_history = None;
                     if let Some(r) = p.readers.get_mut(&id) {
@@ -296,7 +401,14 @@ impl Desk {
                     rail.error = result.as_ref().err().cloned()
                 }
                 cx.notify();
-                suggestion_reply(result, writing, self.window_tab(h))
+                suggestion_reply(
+                    result,
+                    writing,
+                    self.window_tab(h),
+                    self.window_mentions
+                        .get(&h.window_id())
+                        .is_some_and(|r| r.suggestions.is_some()),
+                )
             }
         }
     }

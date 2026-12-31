@@ -179,6 +179,7 @@ impl Cache {
                     alias: None,
                     fragment: None,
                     anchor: None,
+                    target_rows: None,
                     rev: None,
                 })
             },

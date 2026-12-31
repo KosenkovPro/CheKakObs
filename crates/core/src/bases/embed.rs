@@ -241,6 +241,7 @@ pub fn live_blocks(text: &str) -> (Vec<LiveBase>, Vec<LiveQuery>) {
     let body = text.len() - crate::properties::body(text).len();
     let mut blocks = vec![];
     let mask = crate::references::scan_code(text, Some(&mut blocks));
+    let html = crate::references::block_html_comments(&mask, body);
     let mut blocks = blocks
         .into_iter()
         .filter(|b| matches!(b.language.as_str(), "base" | "query"))
@@ -311,8 +312,11 @@ pub fn live_blocks(text: &str) -> (Vec<LiveBase>, Vec<LiveQuery>) {
                 },
             });
         } else if result.len() < LiveBase::MAX_BLOCKS
-            && let Some(raw) = line.trim().strip_prefix('!')
+            && line.trim_start().starts_with('!')
             && &mask[header.clone()] == line
+            && let content_end = crate::references::block_suffix(line, line, start, &html)
+                .map_or(line.len(), |id| id.start)
+            && let Some(raw) = line[..content_end].trim().strip_prefix('!')
             && let Some((span, _, target)) = crate::graph::visible_links(raw, raw).next()
             && span == (0..raw.len())
             && let Some(definition) = Embed::file("", target)
@@ -320,8 +324,8 @@ pub fn live_blocks(text: &str) -> (Vec<LiveBase>, Vec<LiveQuery>) {
             result.push(LiveBase {
                 first,
                 last: first,
-                range: header.clone(),
-                header,
+                range: header,
+                header: start..start + content_end,
                 definition,
             });
         }

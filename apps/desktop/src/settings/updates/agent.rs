@@ -18,6 +18,10 @@ impl Panel {
     ) -> chekakobs_mcp::Reply {
         let phase = match self.phase {
             Phase::Idle => "idle",
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Phase::InspectingInstall => "inspectingInstall",
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Phase::InstallReport => "installReport",
             Phase::Checking => "checking",
             Phase::Ready => "ready",
             Phase::Failed => "failed",
@@ -40,6 +44,8 @@ impl Panel {
         let mut actions = vec![];
         if !self.busy {
             actions.extend(["checkStable", "checkPreview", "open"]);
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            actions.push("inspectInstall");
             if platform.is_some() {
                 actions.push("openPlatform");
             }
@@ -57,6 +63,10 @@ impl Panel {
             "platformUpdate":platform.map(|r|&r.tag),"recommended":recommended.map(|a|&a.name),
             "checkError":matches!(self.phase, Phase::Failed).then_some(&self.message),
             "verification":self.verification,"actions":actions,"total":total});
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(result) = &self.installation {
+            state["installation"] = result.state();
+        }
         let token = digest_hex(&format!("{:?}/{}/{state}", cx.entity_id(), self.revision));
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
         if offset > total
@@ -125,6 +135,8 @@ impl Panel {
             "copyName" => Task::CopyName,
             "copyDigest" => Task::CopyDigest,
             "verifyPicked" => Task::Verify,
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            "inspectInstall" => Task::InspectInstall,
             _ => return Err("Unknown update action"),
         };
         self.update_task(task, cx);

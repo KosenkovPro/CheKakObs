@@ -1,3 +1,5 @@
+type ActivationResult = (Value, Option<(Activation, Modifiers)>);
+
 use super::*;
 use crate::properties::reorder;
 use vault::properties::{Action as Op, Format, PropertyLink};
@@ -380,7 +382,7 @@ impl Panel<'_> {
         writable: bool,
         name: &str,
         a: &Value,
-    ) -> Result<(Value, Option<(Activation, Modifiers)>), &'static str> {
+    ) -> Result<ActivationResult, &'static str> {
         let (folded, page) = self.position();
         let mut actions = Vec::new();
         let mut web_links = Vec::new();
@@ -483,6 +485,11 @@ impl Panel<'_> {
                         "destination":click.target.destination()});
                     if let Target::Link(link) = &click.target {
                         row["kind"] = json!(link.kind);
+                        row["canOpenWindow"] = json!(d.can_window_document(link.kind, &link.path));
+                        row["canSplit"] = json!(
+                            crate::navigation::LinkOpen::supports_split(link.kind)
+                                && d.can_split_document(&link.path)
+                        );
                         row["daily"] = json!(link.daily);
                     }
                     if a["operation"] == click.target.operation()
@@ -543,23 +550,18 @@ impl Panel<'_> {
         let mut m = Modifiers::default();
         match &click.target {
             Target::Edit(..) | Target::Search(..)
-                if a.get("paneType").is_none() && a.get("toggle").is_none() =>
-            {
-                ()
-            }
+                if a.get("paneType").is_none() && a.get("toggle").is_none() => {}
             Target::Tag(_) if a.get("paneType").is_none() => m.shift = a["toggle"] == true,
-            Target::Link(l) if a.get("toggle").is_none() => match a["paneType"].as_str() {
-                None | Some("default") => (),
-                Some("tab") if l.kind == vault::FileKind::Note => m.control = true,
-                Some("window")
-                    if matches!(l.kind, vault::FileKind::Note | vault::FileKind::Pdf) =>
-                {
-                    m.control = true;
-                    m.alt = true;
-                    m.shift = true;
+            Target::Link(l) if a.get("toggle").is_none() => {
+                if a["paneType"] == "window" && !d.can_window_document(l.kind, &l.path) {
+                    return Err("Window destination unavailable");
                 }
-                _ => return Err("Unsupported property destination pane"),
-            },
+                if a["paneType"] == "split" && !d.can_split_document(&l.path) {
+                    return Err("Split destination unavailable");
+                }
+                m = crate::navigation::LinkOpen::property_modifiers(l.kind, a["paneType"].as_str())
+                    .ok_or("Unsupported property destination pane")?;
+            }
             _ => return Err("Use toggle for tags and paneType for links"),
         }
         Ok((json!({"dispatched":true,"saved":false}), Some((click, m))))

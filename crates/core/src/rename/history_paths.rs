@@ -19,11 +19,8 @@ impl Journal {
             let bytes = before.len().saturating_add(after.len());
             if bytes <= remaining
                 && before != after
-                && !vault.paths.contains(&before)
-                && vault.paths.contains(&after)
                 && !result.contains_key(&before)
-                && vault.validate_note_path(&before).is_ok()
-                && vault.validate_note_path(&after).is_ok()
+                && vault.valid_history_pair(&before, &after)
             {
                 remaining -= bytes;
                 result.insert(before, after);
@@ -80,7 +77,30 @@ impl Journal {
 }
 
 impl Vault {
+    fn valid_history_pair(&self, before: &str, after: &str) -> bool {
+        if self.paths.contains(after) {
+            return !self.paths.contains(before)
+                && self.validate_note_path(before).is_ok()
+                && self.validate_note_path(after).is_ok();
+        }
+        let same_kind = (self.is_board(after) && !self.is_board(before))
+            || (self.is_base(after) && !self.is_base(before));
+        same_kind
+            && self.validate_entry_path(before).is_ok()
+            && self.validate_entry_path(after).is_ok()
+            && Path::new(before)
+                .extension()
+                .zip(Path::new(after).extension())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    }
+
     pub(crate) fn history_path_hints(&self) -> Result<Hints> {
+        let mut hints = self.all_history_hints()?;
+        hints.retain(|_, path| self.paths.contains(path));
+        Ok(hints)
+    }
+
+    fn all_history_hints(&self) -> Result<Hints> {
         Ok(self
             .last_rename()?
             .map(|j| j.history_paths(self))
@@ -94,5 +114,81 @@ impl Vault {
             Some(j) => Ok(j.history_paths(self)),
             None => Ok(Hints::new()),
         }
+    }
+}
+
+// Hints authorize discovery of profile directories only. Never open a former
+// vault file for its contents or use its name as a restoration destination.
+impl Vault {
+    fn former_path_free(&self, old: &str, current: &str) -> bool {
+        let mut path = self.root.clone();
+        let mut parts = old.split('/').peekable();
+        while let Some(part) = parts.next() {
+            path.push(part);
+            let meta = match path.symlink_metadata() {
+                Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+                Ok(m) => m,
+            };
+            if meta.is_symlink() {
+                return false;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 {
+                    return false;
+                }
+            }
+            if parts.peek().is_none() {
+                // A case-only rename can leave both spellings addressable.
+                return cfg!(windows)
+                    && old.to_lowercase() == current.to_lowercase()
+                    && meta.is_file()
+                    && same_file::is_same_file(&path, self.root.join(current)).unwrap_or(false);
+            }
+            if !meta.is_dir() {
+                return false;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn document_archives(
+        &self,
+        path: &str,
+        section: &str,
+        current: PathBuf,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Vec<(String, PathBuf)>> {
+        let mut dirs = vec![(path.to_owned(), current)];
+        // Damage to an optional journal must not hide current-path snapshots.
+        for (old, target) in self.all_history_hints().unwrap_or_default() {
+            if cancel() {
+                return Err("Загрузка отменена".into());
+            }
+            if target == path && self.former_path_free(&old, path) {
+                let dir = self.state_dir(section, &self.root.join(&old))?;
+                dirs.push((old, dir));
+            }
+        }
+        Ok(dirs)
+    }
+
+    pub(crate) fn document_snapshot_dir(
+        &self,
+        path: &str,
+        section: &str,
+        current: PathBuf,
+        origin: &str,
+    ) -> Result<PathBuf> {
+        if path == origin {
+            return Ok(current);
+        }
+        if self.all_history_hints()?.get(origin).map(String::as_str) != Some(path)
+            || !self.former_path_free(origin, path)
+        {
+            return Err("Связь снимка с документом изменилась. Обновите историю".into());
+        }
+        self.state_dir(section, &self.root.join(origin))
     }
 }

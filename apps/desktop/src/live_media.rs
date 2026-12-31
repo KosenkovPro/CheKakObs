@@ -1,3 +1,7 @@
+type MediaLink = (Bounds<Pixels>, (String, String));
+
+type FooterTarget = (usize, WeakEntity<Desk>, EntityId, u16);
+
 use super::*;
 use gpui_component::input::{Spacer, SpacerProvider};
 use std::{
@@ -35,7 +39,8 @@ impl Sources {
                 return false;
             };
             if let Some(previous) = &self.notes
-                && (previous.sources.strict_line_breaks != notes.sources.strict_line_breaks || previous.sources.folding != notes.sources.folding)
+                && (previous.sources.strict_line_breaks != notes.sources.strict_line_breaks
+                    || previous.sources.folding != notes.sources.folding)
                 && let Some(old) = previous.cards.iter().find(|old| old.range == card.range)
                 && let Some(page) = card.reflow_page(old, *selected)
             {
@@ -69,9 +74,30 @@ impl Sources {
             .iter()
             .filter(|(_, r)| {
                 let before = text[..r.start].trim_end_matches([' ', '\t']);
+                if !before.is_empty() && !before.ends_with('\n') {
+                    return false;
+                }
                 let after = text[r.end..].trim_start_matches([' ', '\t', '\r']);
-                (before.is_empty() || before.ends_with('\n'))
-                    && (after.is_empty() || after.starts_with('\n'))
+                if after.is_empty() || after.starts_with('\n') {
+                    return true;
+                }
+                // A verified, inactive block ID does not turn a full-size
+                // embed into inline media. Keep its bytes outside the embed.
+                if !after.starts_with('^') {
+                    return false;
+                }
+                let start = text.len() - after.len();
+                let first = spans.partition_point(|(span, _)| span.start < start);
+                spans[first..]
+                    .iter()
+                    .take_while(|(span, _)| span.start == start)
+                    .any(|(span, style)| {
+                        matches!(style, vault::LiveStyle::Marker)
+                            && text[span.end..]
+                                .lines()
+                                .next()
+                                .is_none_or(|tail| tail.trim().is_empty())
+                    })
             })
             .map(|(_, r)| r.start)
             .collect();
@@ -84,11 +110,16 @@ impl Sources {
                 .into_iter()
                 .filter(|f| visible(&f.range))
                 .collect(),
-            caption_targets: spans.iter().filter_map(|(r,style)| {
-                let vault::LiveStyle::Link(target)=style else { return None };
-                let raw=text.get(r.clone())?;
-                (raw.starts_with('[') && raw.contains("![")).then(|| (r.start,target.clone()))
-            }).collect(),
+            caption_targets: spans
+                .iter()
+                .filter_map(|(r, style)| {
+                    let vault::LiveStyle::Link(target) = style else {
+                        return None;
+                    };
+                    let raw = text.get(r.clone())?;
+                    (raw.starts_with('[') && raw.contains("![")).then(|| (r.start, target.clone()))
+                })
+                .collect(),
             resolved_embeds: if embeds.is_empty() {
                 Default::default()
             } else {
@@ -137,27 +168,32 @@ impl Sources {
                     .ok()
                     .map(|i| &tables[i]);
                 if let Some(target) = self.caption_targets.get(&r.start) {
-                    return v.caption_pictures(from, raw, target, |at,_| self.resolved_embeds.get(&at).cloned(), r, row)
+                    return v
+                        .caption_pictures(
+                            from,
+                            raw,
+                            target,
+                            |at, _| self.resolved_embeds.get(&at).cloned(),
+                            r,
+                            row,
+                        )
                         .into_iter()
                         .map(|(span, pic)| {
                             // A lone picture replaces the whole link. Keep
                             // surrounding text for mixed captions.
                             let only = span.start == r.start + 1
                                 && raw[span.end - r.start..].starts_with(']');
-                            (*line, if only {r.clone()} else {span}, pic)
+                            (*line, if only { r.clone() } else { span }, pic)
                         })
                         .collect::<Vec<_>>();
                 }
-                v.picture_at(
-                    from,
-                    self.resolved_embeds.get(&r.start).unwrap_or(raw),
-                    r,
-                    row,
-                )
-                .and_then(Result::ok)
-                .map(|p| (*line, r.clone(), p))
-                .into_iter()
-                .collect()
+                let embed = self.resolved_embeds.get(&r.start).unwrap_or(raw);
+                v.picture_at(from, embed, r, row)
+                    .or_else(|| v.canvas_picture_at(from, embed, r, row))
+                    .and_then(Result::ok)
+                    .map(|p| (*line, r.clone(), p))
+                    .into_iter()
+                    .collect()
             })
             .take(256)
             .collect();
@@ -165,10 +201,17 @@ impl Sources {
 }
 
 #[derive(Clone)]
+pub(crate) enum CanvasAction {
+    Open,
+    Preview,
+    Reveal,
+}
+
+#[derive(Clone)]
 pub(super) struct Tile {
     pub(super) line: usize,
     pub path: Option<Arc<str>>,
-    pub(super) link: Option<(String,String)>,
+    pub(super) link: Option<(String, String)>,
     pub(super) image: Weak<RenderImage>,
     pub(super) width: f32,
     pub(super) height: f32,
@@ -230,23 +273,27 @@ pub(super) struct Block {
 #[derive(Default)]
 pub(super) struct PictureHits {
     pub areas: RefCell<Vec<(Bounds<Pixels>, Arc<str>)>>,
-    links: RefCell<Vec<(Bounds<Pixels>, (String,String))>>,
+    links: RefCell<Vec<MediaLink>>,
 }
 impl PictureHits {
     pub fn clear(&self) {
         self.areas.borrow_mut().clear();
         self.links.borrow_mut().clear();
     }
-    pub(super) fn link_at(&self, pos:Point<Pixels>) -> Option<(String,String)> {
-        self.links.borrow().iter().find(|(area,_)|area.contains(&pos)).map(|(_,link)|link.clone())
+    pub(super) fn link_at(&self, pos: Point<Pixels>) -> Option<(String, String)> {
+        self.links
+            .borrow()
+            .iter()
+            .find(|(area, _)| area.contains(&pos))
+            .map(|(_, link)| link.clone())
     }
     pub fn record(&self, tile: &Tile, dest: Bounds<Pixels>, w: &Window) {
         if let Some(path) = &tile.path {
             let area = dest.intersect(&w.content_mask().bounds);
             if area.size.width > px(0.) && area.size.height > px(0.) {
                 self.areas.borrow_mut().push((area, path.clone()));
-                if let Some(link)=&tile.link {
-                    self.links.borrow_mut().push((area,link.clone()));
+                if let Some(link) = &tile.link {
+                    self.links.borrow_mut().push((area, link.clone()));
                 }
             }
         }
@@ -260,7 +307,7 @@ impl PictureHits {
     }
 }
 struct PicturePress {
-    link: Option<(String,String)>,
+    link: Option<(String, String)>,
     modifiers: Modifiers,
     pos: Point<Pixels>,
     target: (Bounds<Pixels>, Arc<str>),
@@ -272,13 +319,14 @@ pub(super) enum PlayerHost {
 }
 #[derive(Default)]
 pub(super) struct Media {
+    pub(super) table_anchor: live_table::Anchor,
     pub pdfs: RefCell<Vec<std::rc::Rc<live::pdfs::Slot>>>,
     pub pdf_state: RefCell<live::pdfs::PageState>,
     pub media_press: RefCell<Option<live::video::Press>>,
     pub audio_row: Cell<Option<usize>>,
     pub video: Cell<Option<(usize, u32, u32)>>,
     pub player_owner: RefCell<Option<(WeakEntity<Desk>, PlayerHost)>>,
-    pub footer: RefCell<Option<(usize, WeakEntity<Desk>, EntityId)>>,
+    pub footer: RefCell<Option<FooterTarget>>,
     pub bases: RefCell<Vec<(usize, WeakEntity<Desk>, bases::Host)>>,
     pub pictures: PictureHits,
     picture_press: RefCell<Option<PicturePress>>,
@@ -340,10 +388,15 @@ impl Media {
         let Some(target) = self.picture_at(ev.position) else {
             return false;
         };
-        let link=self.pictures.link_at(ev.position);
+        let link = self.pictures.link_at(ev.position);
         if link.is_none() {
             let linked = self.cards.link_at(ev.position).is_some();
-            if ev.modifiers != (Modifiers { alt: linked, ..Default::default() }) {
+            if ev.modifiers
+                != (Modifiers {
+                    alt: linked,
+                    ..Default::default()
+                })
+            {
                 return false;
             }
         }
@@ -357,18 +410,24 @@ impl Media {
     }
     #[cfg(test)]
     pub fn release_picture(&self, ev: &MouseUpEvent) -> Option<String> {
-        self.release_image(ev).map(|(path,_)|path)
+        self.release_image(ev).map(|(path, _)| path)
     }
-    pub fn release_image(&self, ev: &MouseUpEvent) -> Option<(String,Option<Cmd>)> {
+    pub fn release_image(&self, ev: &MouseUpEvent) -> Option<(String, Option<Cmd>)> {
         let down = self.picture_press.borrow_mut().take()?;
         (ev.button == MouseButton::Left
             && ev.modifiers == down.modifiers
             && down.link == self.pictures.link_at(ev.position)
-            && (down.link.is_some() || down.modifiers.alt == self.cards.link_at(ev.position).is_some())
+            && (down.link.is_some()
+                || down.modifiers.alt == self.cards.link_at(ev.position).is_some())
             && (ev.position.x - down.pos.x).abs() <= px(3.)
             && (ev.position.y - down.pos.y).abs() <= px(3.)
             && self.picture_at(ev.position).as_ref() == Some(&down.target))
-        .then(|| (down.target.1.to_string(),reading::linked_picture_cmd(&down.link, ev.modifiers)))
+        .then(|| {
+            (
+                down.target.1.to_string(),
+                reading::linked_picture_cmd(&down.link, ev.modifiers),
+            )
+        })
     }
     pub fn hit(&self, pos: Point<Pixels>) -> Option<usize> {
         self.hits
@@ -378,7 +437,8 @@ impl Media {
             .map(|(_, at)| *at)
     }
     pub(super) fn has_task_boxes(&self) -> bool {
-        !self.tasks.borrow().is_empty() || self.cards.has_task_boxes()
+        !self.tasks.borrow().is_empty()
+            || self.cards.has_task_boxes()
             || self.markers.borrow().iter().any(|m| m.dot.is_some())
     }
 
@@ -451,11 +511,18 @@ impl Media {
     }
 }
 impl SpacerProvider for Media {
-    fn has_row_backgrounds(&self, source:&ropey::Rope)->bool {
+    fn has_row_backgrounds(&self, source: &ropey::Rope) -> bool {
         self.panels.current(source)
     }
-    fn paint_row_background(&self, line:usize, next:usize, area:Bounds<Pixels>, em:Pixels, w:&mut Window) {
-        self.panels.paint(line,next,area,em,w);
+    fn paint_row_background(
+        &self,
+        line: usize,
+        next: usize,
+        area: Bounds<Pixels>,
+        em: Pixels,
+        w: &mut Window,
+    ) {
+        self.panels.paint(line, next, area, em, w);
     }
     fn prepare(&self, width: Pixels, height: Pixels, w: &mut Window) -> bool {
         self.hits.borrow_mut().clear();
@@ -497,8 +564,8 @@ impl SpacerProvider for Media {
             let height = (available * h as f32 / w as f32).clamp(90., 720.);
             heights.insert(row, height + 60.);
         }
-        if let Some((line, _, _)) = self.footer.borrow().as_ref() {
-            *heights.entry(*line).or_default() += backlinks::FOOTER_HEIGHT + 10.;
+        if let Some((line, _, _, height)) = self.footer.borrow().as_ref() {
+            *heights.entry(*line).or_default() += f32::from(*height) + 10.;
         }
         heights
             .into_iter()
@@ -542,7 +609,11 @@ impl SpacerProvider for Media {
                             .flatten()
                     })
             });
-        if let Some((_, desk, owner)) = self.footer.borrow().as_ref().filter(|(r, _, _)| *r == line)
+        if let Some((_, desk, owner, _)) = self
+            .footer
+            .borrow()
+            .as_ref()
+            .filter(|(r, _, _, _)| *r == line)
             && let Some(panel) = desk
                 .update(cx, |s, cx| s.document_panel(*owner, cx))
                 .ok()
@@ -590,10 +661,14 @@ impl SpacerProvider for Media {
         let markers = self.markers.borrow();
         let first = markers.partition_point(|m| m.row < line);
         for m in markers[first..].iter().take_while(|m| m.row == line) {
-            if let Some(dot) = &m.dot && m.projected.get()
+            if let Some(dot) = &m.dot
+                && m.projected.get()
                 && let Some(start) = locate(m.range.start)
             {
-                let pos = point(start.left(), start.top() + (start.size.height - dot.side) * 0.5);
+                let pos = point(
+                    start.left(),
+                    start.top() + (start.size.height - dot.side) * 0.5,
+                );
                 let bounds = Bounds::new(pos, size(dot.side, dot.side));
                 let area = dot.ink_bounds(bounds);
                 let mut hit = crate::live::hover_regions::Rows::default();
@@ -602,13 +677,15 @@ impl SpacerProvider for Media {
                 let normal = reading::colors::list_marker(m.light, m.folded);
                 let color = if hover {
                     reading::colors::color(m.light, "--list-marker-color-hover", normal)
-                } else { normal };
+                } else {
+                    normal
+                };
                 dot.paint(bounds, color, w);
             }
         }
         let icons = self.callout_icons.borrow();
-        if let Ok(i) = icons.binary_search_by_key(&line, |icon|icon.row) {
-            icons[i].paint(locate,w);
+        if let Ok(i) = icons.binary_search_by_key(&line, |icon| icon.row) {
+            icons[i].paint(locate, w);
         }
         let rules = self.rules.borrow();
         if let Ok(i) = rules.binary_search_by_key(&line, |r| r.row)

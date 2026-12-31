@@ -1,12 +1,17 @@
 use crate::{properties, references};
 use std::{collections::BTreeMap, ops::Range, sync::LazyLock};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Footnote {
     pub row: u32,
     pub end_row: u32,
+    /// Navigation target. Missing definitions use the first reference.
     pub body: Range<usize>,
+    pub missing_definition: bool,
     pub inline: bool,
+    /// Definition or first unresolved reference label, without [^ and ].
+    pub label: Option<Range<usize>>,
+    pub duplicate_definition: bool,
     pub uses: Vec<(u32, Range<usize>)>,
 }
 
@@ -18,10 +23,24 @@ pub fn footnotes(text: &str) -> Vec<Footnote> {
     parse(&source, &references::mask_code(&source))
 }
 
+/// Keep unresolved references separate from the numbered reading projection.
+pub fn footnote_index(text: &str) -> Vec<Footnote> {
+    if !text.contains('^') {
+        return Vec::new();
+    }
+    let (source, _) = crate::delimiters::project(text);
+    let start = source.len() - properties::body(&source).len();
+    scan(&source, &references::mask_code(&source), start, true)
+}
+
 pub(super) fn parse(text: &str, visible: &str) -> Vec<Footnote> {
     parse_from(text, visible, text.len() - properties::body(text).len())
 }
 pub(super) fn parse_from(text: &str, visible: &str, start: usize) -> Vec<Footnote> {
+    scan(text, visible, start, false)
+}
+
+fn scan(text: &str, visible: &str, start: usize, include_missing: bool) -> Vec<Footnote> {
     if !text.contains('^') {
         return vec![];
     }
@@ -105,16 +124,20 @@ pub(super) fn parse_from(text: &str, visible: &str, start: usize) -> Vec<Footnot
                 if raw[..m.start()].trim().is_empty() && line[m.end()..].starts_with(':') {
                     let rest = &raw[m.end() + 1..];
                     let body = base + raw.len() - rest.trim_start().len()..base + raw.len();
-                    if let std::collections::btree_map::Entry::Vacant(slot) =
-                        defs.entry(label.as_str())
-                    {
-                        slot.insert(notes.len());
+                    if let Some(&i) = defs.get(label.as_str()) {
+                        let existing: &mut Footnote = &mut notes[i];
+                        existing.duplicate_definition = true;
+                    } else {
+                        defs.insert(label.as_str(), notes.len());
                         previous = Some(notes.len());
                         notes.push(Footnote {
                             row,
                             end_row: row,
                             body,
                             inline: false,
+                            missing_definition: false,
+                            label: Some(base + label.start()..base + label.end()),
+                            duplicate_definition: false,
                             uses: vec![],
                         });
                     }
@@ -128,6 +151,9 @@ pub(super) fn parse_from(text: &str, visible: &str, start: usize) -> Vec<Footnot
                     end_row: row,
                     body: base + m.end()..base + end,
                     inline: true,
+                    missing_definition: false,
+                    label: None,
+                    duplicate_definition: false,
                     uses: vec![(row, base + m.start()..base + skip)],
                 });
             }
@@ -136,12 +162,51 @@ pub(super) fn parse_from(text: &str, visible: &str, start: usize) -> Vec<Footnot
     for (label, row, r) in references {
         if let Some(&i) = defs.get(label) {
             notes[i].uses.push((row, r))
+        } else if include_missing {
+            defs.insert(label, notes.len());
+            notes.push(Footnote {
+                row,
+                end_row: row,
+                label: Some(r.start + 2..r.end - 1),
+                body: r.clone(),
+                inline: false,
+                missing_definition: true,
+                duplicate_definition: false,
+                uses: vec![(row, r)],
+            });
         }
     }
-    notes.sort_by_key(|n| n.uses.first().map_or(usize::MAX, |(_, r)| r.start));
+    notes.sort_by_key(|n| {
+        (
+            n.missing_definition,
+            n.uses.first().map_or(usize::MAX, |(_, r)| r.start),
+        )
+    });
     notes
 }
 
+mod convert;
+pub use convert::{convert_footnote, define_footnote, footnote_labels};
+
+fn fresh_label(text: &str) -> String {
+    // Reserve even unresolved mentions so a new definition never binds them.
+    let used = text
+        .match_indices("[^")
+        .filter_map(|(i, _)| {
+            let rest = &text[i + 2..];
+            let n = rest
+                .as_bytes()
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            (rest.as_bytes().get(n) == Some(&b']'))
+                .then(|| rest[..n].parse::<usize>().ok())
+                .flatten()
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let number = (1..).find(|n| !used.contains(n)).unwrap();
+    format!("[^{number}]")
+}
 mod reading;
 pub(super) use reading::Explanation;
 
@@ -198,23 +263,7 @@ pub fn insert_footnote(
             at + 2..at + 2 + selected.len(),
         )
     } else {
-        // Reserve even unresolved mentions so a new definition never binds them.
-        let used = text
-            .match_indices("[^")
-            .filter_map(|(i, _)| {
-                let rest = &text[i + 2..];
-                let n = rest
-                    .as_bytes()
-                    .iter()
-                    .take_while(|b| b.is_ascii_digit())
-                    .count();
-                (rest.as_bytes().get(n) == Some(&b']'))
-                    .then(|| rest[..n].parse::<usize>().ok())
-                    .flatten()
-            })
-            .collect::<std::collections::BTreeSet<_>>();
-        let number = (1..).find(|n| !used.contains(n)).unwrap();
-        let label = format!("[^{number}]");
+        let label = fresh_label(text);
         let marker = at..at + label.len();
         let mut insert = label.clone();
         insert.push_str(&text[at..]);

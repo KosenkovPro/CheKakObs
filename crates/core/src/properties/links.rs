@@ -123,14 +123,21 @@ impl Vault {
         Some((FileKind::MissingNote, path))
     }
 
-    fn daily_property_link(&self, journal: &crate::Journal, date: &str) -> Option<PropertyLink> {
+    pub(crate) fn daily_link_allowed(&self, path: &str) -> bool {
+        path.len() <= 4096
+            && !unsafe_text(path)
+            && self.validate_note_path(path).is_ok()
+            && !self.missing.contains(path)
+            && !self.folders.contains(&format!("{path}/"))
+    }
+
+    pub fn daily_property_link(
+        &self,
+        journal: &crate::Journal,
+        date: &str,
+    ) -> Option<PropertyLink> {
         let path = journal.property_day_path(date)?;
-        self.validate_note_path(&path).ok()?;
-        if path.len() > 4096
-            || unsafe_text(&path)
-            || self.missing.contains(&path)
-            || self.folders.contains(&format!("{path}/"))
-        {
+        if !self.daily_link_allowed(&path) {
             return None;
         }
         let kind = if self.contains_note(&path) {
@@ -153,10 +160,18 @@ impl Vault {
         from: &str,
         value: &Value,
     ) -> Option<PropertyLink> {
-        if value.kind == Kind::Date {
-            self.daily_property_link(journal, &value.text)
-        } else {
-            self.property_link(from, value)
+        match value.kind {
+            Kind::Date => self.daily_property_link(journal, &value.text),
+            Kind::DateTime => {
+                // Civil YAML timestamps refer to the written day. Never
+                // convert through UTC or substitute the current local date.
+                let (day, _) = value.text.split_once('T')?;
+                if super::kind(&value.text) != Kind::DateTime {
+                    return None;
+                }
+                self.daily_property_link(journal, day)
+            }
+            _ => self.property_link(from, value),
         }
     }
 

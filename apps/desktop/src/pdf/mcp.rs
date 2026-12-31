@@ -1,7 +1,48 @@
 use super::*;
+mod marks;
+mod sidebar;
 use crate::mcp_session::check_parameters;
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
+
+impl Desk {
+    fn pdf_export_text(
+        &self,
+        path: &str,
+        page: u32,
+        format: &str,
+    ) -> Result<(std::borrow::Cow<'_, str>, String), &'static str> {
+        if format == "page-text" {
+            let (text, token) = self
+                .pdf
+                .find
+                .as_ref()
+                .ok_or("Open textLayer first")?
+                .page_text(path, page)?;
+            return Ok((std::borrow::Cow::Borrowed(text), token));
+        }
+        if !matches!(
+            format,
+            "copy-text"
+                | "quote"
+                | "copy"
+                | "page-uri"
+                | "area"
+                | "annotation-link"
+                | "selection-link"
+                | "selection-embed"
+                | "region-link"
+                | "region-embed"
+        ) {
+            return Err("Unknown PDF text format");
+        }
+        let text = self
+            .pdf_copy(format)
+            .map_err(|_| "Selection or link unavailable")?;
+        let token = crate::mcp_session::digest_hex(&format!("{path}\0{page}\0{format}\0{text}"));
+        Ok((std::borrow::Cow::Owned(text), token))
+    }
+}
 
 impl Pdf {
     pub(crate) fn view_summary(&self, path: &str, pane: Option<&vault::PdfState>) -> Option<Value> {
@@ -9,7 +50,7 @@ impl Pdf {
             && let Some(t) = self.active.as_ref().filter(|t| t.path == path)
         {
             return Some(
-                json!({"page":t.page,"zoomLevel":self.zoom,"scroll":self.position(),
+                json!({"page":t.page,"fitWidth":self.zoom==vault::PdfState::FIT_WIDTH,"zoomLevel":(self.zoom<=5).then_some(self.zoom),"zoomPercent":vault::PdfState::zoom_percent(self.zoom),"scroll":self.position(),
                 "hasRegion":self.region.as_ref().and_then(|r|r.selected()).is_some(),
                 "textSelectionPage":self.find.as_ref().and_then(|f| f.manual.as_ref()).map(|s|s.page()),
                 "linkSelectionPage":t.selection.map(|s|s.0),"activeViewer":true}),
@@ -38,7 +79,7 @@ impl Pdf {
             None
         };
         Some(
-            json!({"page":tab.page,"zoomLevel":tab.zoom,"scroll":tab.scroll,
+            json!({"page":tab.page,"fitWidth":tab.zoom==vault::PdfState::FIT_WIDTH,"zoomLevel":(tab.zoom<=5).then_some(tab.zoom),"zoomPercent":vault::PdfState::zoom_percent(tab.zoom),"scroll":tab.scroll,
             "hasRegion":tab.region.as_ref().is_some_and(|r|cache.is_none()||r.restore(stamp).is_some()),
             "textSelectionPage":saved.map(|s|s.page()),"selectionPreviewAvailable":preview,
             "linkSelectionPage":tab.target(stamp).selection.map(|s|s.0),"activeViewer":false}),
@@ -47,21 +88,74 @@ impl Pdf {
 }
 
 impl Desk {
+    fn pdf_viewport(&self, t: &PdfTarget) -> Option<Value> {
+        let pdf = &self.pdf;
+        let cached = pdf.cache.get(&key(t))?;
+        let p = cached.result.as_ref().ok()?;
+        let (view, sheet) = pdf.measured_page(t)?;
+        let width_mode = pdf.zoom == vault::PdfState::FIT_WIDTH;
+        let max = pdf.scroll.max_offset();
+        let delta = pdf.scroll.offset();
+        // Fit mode contains the full page, including when letterboxed.
+        let visible = if pdf.zoom == 0 {
+            [0., 0., 1., 1.]
+        } else {
+            if sheet.width <= px(0.) || sheet.height <= px(0.) {
+                return None;
+            }
+            [
+                -delta.x / sheet.width,
+                -delta.y / sheet.height,
+                (view.width - delta.x) / sheet.width,
+                (view.height - delta.y) / sheet.height,
+            ]
+            .map(|v| v.clamp(0., 1.))
+        };
+        let mut data = json!({
+            "visiblePageRect":visible,
+            "size":[f32::from(view.width),f32::from(view.height)],
+            "offset":[-f32::from(delta.x),-f32::from(delta.y)],
+            "max":[f32::from(max.x),f32::from(max.y)],
+            "fit":pdf.zoom==0, "fitWidth":width_mode,
+            "rasterPercent":if width_mode { Some(f32::from(sheet.width)*100./p.width.max(1) as f32) }
+                else { vault::PdfState::zoom_percent(pdf.zoom).map(|p|p as f32) }
+        });
+        data["token"] = json!(crate::mcp_session::digest_hex(&format!(
+            "{:?}",
+            (&t.path, t.page, cached.stamp, pdf.zoom, &data)
+        )));
+        Some(data)
+    }
+
     fn mcp_pdf_state(&self, cx: &App) -> Reply {
         let pdf = &self.pdf;
         let t = pdf.active.as_ref().ok_or("PDF closed")?;
         let cache = pdf.cache.get(&key(t));
         let page = pdf.get(t);
+        let commands = hotkeys::COMMANDS
+            .iter()
+            .filter_map(|command| {
+                let cmd = command.action();
+                if !matches!(cmd, Cmd::Pdf(_) | Cmd::FindInNote(false)) || !self.enabled(&cmd) {
+                    return None;
+                }
+                Some(json!({"id":command.id,"clipboardFormat":cmd.pdf_clipboard_format()}))
+            })
+            .collect::<Vec<_>>();
         Ok(
-            json!({"path":t.path,"page":t.page,"pages":page.map(|p|p.count),
+            json!({"commands":commands,"path":t.path,"page":t.page,"pages":page.map(|p|p.count),
             "loading":cache.is_none(),"error":cache.and_then(|c|c.result.as_ref().err()),
-            "message":pdf.message,"zoomLevel":pdf.zoom,"scroll":pdf.position(),
+            "viewport":self.pdf_viewport(t),"revealingAnnotation":pdf.reveal_mark.get(),"editingPage":pdf.entry.as_ref().is_some_and(|e| !e.zoom),
+            "editingZoom":pdf.entry.as_ref().is_some_and(|e| e.zoom),
+            "message":pdf.message,"fitWidth":pdf.zoom==vault::PdfState::FIT_WIDTH,"zoomLevel":(pdf.zoom<=5).then_some(pdf.zoom),"zoomPercent":vault::PdfState::zoom_percent(pdf.zoom),"scroll":pdf.position(),
+            "sidebarState":self.pdf_sidebar_state(t),
             "sidebar":pdf.sidebar.is_some(),"annotations":pdf.browse_annotations,
+            "annotationState":self.pdf_marks_state(t),
             "annotationCount":page.map(|p|p.annotations.len()),"annotation":t.annotation(),
             "linkTarget":{"area":t.area,"selection":t.selection,"annotation":t.annotation,
                 "color":t.color,"width":t.width,"height":t.height},
             "region":pdf.region.is_some(),"rectangle":pdf.region.as_ref().and_then(|r|r.selected()),
-            "search":pdf.find.as_ref().map(|f|f.mcp_state(t.page,cx))}),
+            "search":pdf.find.as_ref().map(|f|f.mcp_state(t,cx))}),
         )
     }
 
@@ -79,7 +173,7 @@ impl Desk {
             .filter(|t| a["path"] == t.path)
             .ok_or("Open this PDF in its viewer first")?;
         let page = t.page;
-        if name == "desktop_pdf" {
+        if name == "desktop_pdf" && a.get("part").is_none() {
             return self.mcp_pdf_state(cx);
         }
         let stamp = self.v.pdf_stamp(&t.path);
@@ -89,24 +183,28 @@ impl Desk {
             .get(&key(t))
             .is_some_and(|c| c.stamp != stamp)
             || self.pdf.find.as_ref().is_some_and(|f| f.stale(stamp));
+        if name == "desktop_pdf" {
+            if stale || stamp.is_none() {
+                return Err("PDF changed. Refresh viewer first.");
+            }
+            return match a["part"].as_str() {
+                Some("sidebar") => self.pdf_sidebar_items(t, a, stamp),
+                Some("annotations") => self.pdf_marks_items(t, a),
+                Some("results") => self
+                    .pdf
+                    .find
+                    .as_ref()
+                    .ok_or("Open search first")?
+                    .result_items(t, a, cx),
+                _ => Err("Unknown PDF part"),
+            };
+        }
         if name == "desktop_pdf_text" {
             if a["page"] != page || stale || stamp.is_none() {
                 return Err("PDF page or document changed");
             }
             let format = a["format"].as_str().ok_or("Missing format")?;
-            let copied;
-            let (text, token) = if format == "page-text" {
-                self.pdf
-                    .find
-                    .as_ref()
-                    .ok_or("Open textLayer first")?
-                    .page_text(&t.path, page)?
-            } else {
-                copied = self
-                    .pdf_copy(format)
-                    .map_err(|_| "Selection or link unavailable")?;
-                (copied.as_str(), crate::mcp_session::digest_hex(&copied))
-            };
+            let (text, token) = self.pdf_export_text(&t.path, page, format)?;
             let start = a["offset"].as_u64().unwrap_or(0) as usize;
             if (start > 0 || a.get("token").is_some()) && a["token"] != token {
                 return Err("Selection changed or token missing. Read from offset zero.");
@@ -122,9 +220,37 @@ impl Desk {
         check_parameters(
             a,
             match op {
+                "copyClipboard" => &["page", "token", "format", "overwriteClipboard"],
+                "selectHit" | "showHits" => &["index", "token"],
+                "hideHits" => &["token"],
+                "selectMark" | "revealMark" => &["page", "index", "token"],
+                "scrollMarks" => &["page", "token", "y"],
+                "scrollSidebar" => &["token", "y"],
+                "setSidebar" => &["token", "mode"],
+                "foldAllSections" => &["token", "collapsed"],
+                "foldSection" => &["token", "collapsed", "index"],
+                "revealSidebarItem" | "openSidebarItem" | "sidebarLink" => &["token", "index"],
+                "lineUp" | "lineDown" | "screenUp" | "screenDown" => &["page", "token"],
+                "scroll" => &["page", "token", "x", "y"],
+                "setZoom" => &[
+                    "page",
+                    "token",
+                    "zoomLevel",
+                    "zoomPercent",
+                    "anchorX",
+                    "anchorY",
+                ],
                 "page" | "revealSelection" | "clearSelection" => &["page"],
                 "selectRegion" => &["page", "left", "top", "right", "bottom"],
                 "selectText" => &["page", "start", "end"],
+                "setSearchOptions" => &[
+                    "token",
+                    "caseSensitive",
+                    "wholeWords",
+                    "diacritics",
+                    "highlightAll",
+                    "expanded",
+                ],
                 "search" => &[
                     "query",
                     "caseSensitive",
@@ -140,7 +266,7 @@ impl Desk {
             .find
             .as_ref()
             .is_some_and(|f| f.input.read(cx).is_composing())
-            || !self.pdf.digits.is_empty()
+            || self.pdf.entry.is_some()
             || self.picker.is_some()
             || self.review.is_some()
             || self.move_progress.is_some()
@@ -155,15 +281,118 @@ impl Desk {
         if stale || stamp.is_none() {
             return Err("PDF changed. Refresh viewer first.");
         }
+        if op == "setSearchOptions" {
+            self.set_pdf_search_options(a, cx)?;
+            return self.mcp_pdf_state(cx);
+        }
+        if matches!(op, "selectHit" | "showHits" | "hideHits") {
+            self.pdf_result_action(op, a, w, cx)?;
+            return self.mcp_pdf_state(cx);
+        }
+        if op == "copyClipboard" {
+            if a["page"] != page || a["overwriteClipboard"] != true {
+                return Err("Confirm overwriteClipboard and the current PDF page");
+            }
+            let format = a["format"].as_str().ok_or("Missing format")?;
+            let (text, token) = self.pdf_export_text(&t.path, page, format)?;
+            if a["token"] != token || text.is_empty() || text.contains('\0') {
+                return Err("Read a fresh non-empty desktop_pdf_text result first");
+            }
+            let bytes = text.len();
+            cx.write_to_clipboard(ClipboardItem::new_string(text.into_owned()));
+            return Ok(json!({"copied":true,"bytes":bytes,"page":page,"format":format}));
+        }
+        if matches!(op, "selectMark" | "revealMark" | "scrollMarks") {
+            return self.pdf_mark_op(op, a, w, cx);
+        }
+        if matches!(
+            op,
+            "setSidebar"
+                | "scrollSidebar"
+                | "foldSection"
+                | "foldAllSections"
+                | "revealSidebarItem"
+                | "openSidebarItem"
+                | "sidebarLink"
+        ) {
+            return self.pdf_sidebar_op(op, a, stamp, w, cx);
+        }
         let count = self.pdf.page_count(t);
+        if matches!(
+            op,
+            "scroll" | "setZoom" | "lineUp" | "lineDown" | "screenUp" | "screenDown"
+        ) {
+            let view = self.pdf_viewport(t).ok_or("Wait for PDF layout")?;
+            if a["page"] != page || a["token"] != view["token"] {
+                return Err("PDF viewport changed. Read desktop_pdf again.");
+            }
+            let reading = match op {
+                "lineUp" => Some("up"),
+                "lineDown" => Some("down"),
+                "screenUp" => Some("pageup"),
+                "screenDown" => Some("pagedown"),
+                _ => None,
+            };
+            if let Some(key) = reading {
+                self.pdf_key(key, w, cx);
+                return self.mcp_pdf_state(cx);
+            }
+            if op == "setZoom" {
+                let code = match (a.get("zoomLevel"), a.get("zoomPercent")) {
+                    (Some(level), None) => level
+                        .as_u64()
+                        .filter(|n| *n <= 5)
+                        .ok_or("Invalid zoom level")?
+                        as i32,
+                    (None, Some(percent)) => percent
+                        .as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .and_then(vault::PdfState::zoom_code)
+                        .ok_or("Expected integer zoomPercent from 25 to 400")?,
+                    _ => return Err("Supply exactly one of zoomLevel or zoomPercent"),
+                };
+                match (a.get("anchorX"), a.get("anchorY")) {
+                    (None, None) => self.pdf.set_zoom(code),
+                    (Some(x), Some(y)) => {
+                        let coordinate = |n: &Value| {
+                            n.as_f64()
+                                .filter(|v| v.is_finite() && *v >= 0.)
+                                .map(|v| px(v as f32))
+                                .ok_or("Invalid zoom anchor")
+                        };
+                        self.pdf
+                            .zoom_at(code, point(coordinate(x)?, coordinate(y)?))?;
+                        self.pdf.zoom_remainder = 0.;
+                    }
+                    _ => return Err("Supply both anchorX and anchorY"),
+                }
+            } else {
+                let max = self.pdf.scroll.max_offset();
+                let axis = |key: &str, limit: Pixels| {
+                    a[key]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v >= 0.)
+                        .map(|v| -px(v as f32).min(limit.max(px(0.))))
+                        .ok_or("Supply nonnegative x and y")
+                };
+                self.pdf
+                    .scroll
+                    .set_offset(point(axis("x", max.x)?, axis("y", max.y)?));
+            }
+            cx.notify();
+            return self.mcp_pdf_state(cx);
+        }
         let action = match op {
             "page" => {
-                let number = a["page"].as_u64().ok_or("Specify page")? as u32;
-                if !count.is_some_and(|n| number <= n) {
+                let number = a["page"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("Specify page")?;
+                if !count.is_some_and(|n| (1..=n).contains(&number)) {
                     return Err("Page unavailable. Wait for rendering or check page number.");
                 }
-                self.pdf.digits = number.to_string();
-                "enter"
+                self.goto_pdf_page(number, w, cx);
+                return self.mcp_pdf_state(cx);
             }
             "previous" => "left",
             "next" if count.is_some() => "right",
@@ -172,6 +401,7 @@ impl Desk {
             "zoomIn" => "+",
             "zoomOut" => "-",
             "fit" => "0",
+            "fitWidth" => "fit-width",
             "sidebar" => "sidebar",
             "annotations" => "annotations",
             "previousMark" | "nextMark" => {

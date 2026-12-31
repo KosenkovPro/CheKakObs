@@ -26,26 +26,59 @@ pub struct FormulaCatalog {
     pub entries: BTreeMap<String, FormulaInfo>,
     pub incomplete: bool,
     view_count: usize,
+    pub(in crate::bases) referenced_properties: BTreeSet<String>,
 }
 
-fn names(value: &Value) -> Result<BTreeSet<String>> {
-    fn visit(expr: &Expr, result: &mut BTreeSet<String>) {
+fn names(value: &Value, properties: &mut BTreeSet<String>) -> Result<BTreeSet<String>> {
+    fn record(properties: &mut BTreeSet<String>, name: &str) {
+        if !name.is_empty() && !name.chars().any(char::is_control) {
+            properties.insert(format!("note.{name}"));
+        }
+    }
+
+    fn visit(expr: &Expr, result: &mut BTreeSet<String>, properties: &mut BTreeSet<String>) {
         match expr {
             Expr::Key(key) => {
                 if let Some(name) = key.strip_prefix("formula.") {
                     result.insert(name.to_owned());
+                } else {
+                    let field = key.strip_prefix("this.").unwrap_or(key);
+                    if !matches!(field, "file" | "note" | "this" | "value" | "index" | "acc")
+                        && let Some(name) = crate::bases::property_name(field)
+                    {
+                        record(properties, name);
+                    }
                 }
             }
-            Expr::Call(_, args) => {
+            Expr::Call(op, args) => {
+                // Only exact keys from parsed syntax, never a string that
+                // merely looks like an expression or a dynamic argument.
+                match (op.as_str(), args.as_slice()) {
+                    (
+                        "file.hasProperty" | "this.file.hasProperty",
+                        [Expr::Const(Value::String(name))],
+                    )
+                    | ("hasProperty", [_, Expr::Const(Value::String(name))]) => {
+                        record(properties, name)
+                    }
+                    ("field" | "index" | "contains", [owner, Expr::Const(Value::String(name))])
+                        if matches!(owner, Expr::Key(k) if matches!(k.as_str(), "file.properties" | "this.file.properties"))
+                            || matches!(owner, Expr::Call(op, args) if matches!(op.as_str(), "field" | "index")
+                                && matches!(args.as_slice(), [_, Expr::Const(Value::String(k))] if k == "properties")) =>
+                    {
+                        record(properties, name);
+                    }
+                    _ => {}
+                }
                 for a in args {
-                    visit(a, result)
+                    visit(a, result, properties)
                 }
             }
             _ => {}
         }
     }
     let mut result = BTreeSet::new();
-    visit(&Expr::filter(value, 0)?, &mut result);
+    visit(&Expr::filter(value, 0)?, &mut result, properties);
     Ok(result)
 }
 
@@ -109,6 +142,7 @@ impl FormulaCatalog {
             entries: BTreeMap::new(),
             incomplete: false,
             view_count: views.len(),
+            referenced_properties: BTreeSet::new(),
         };
         if let Some(definitions) = root.get("formulas") {
             let defs = definitions.as_object().ok_or("Неизвестный формат формул")?;
@@ -117,7 +151,7 @@ impl FormulaCatalog {
                     expression: value.as_str().ok_or("Ожидалось выражение формулы")?.into(),
                     ..Default::default()
                 };
-                match names(value) {
+                match names(value, &mut catalog.referenced_properties) {
                     Ok(found) => {
                         info.missing = found
                             .iter()
@@ -197,7 +231,7 @@ impl FormulaCatalog {
         Ok(catalog)
     }
     fn filter(&mut self, filter: &Value, view: Option<usize>) {
-        let Ok(found) = names(filter) else {
+        let Ok(found) = names(filter, &mut self.referenced_properties) else {
             self.incomplete = true;
             return;
         };
@@ -265,6 +299,51 @@ mod tests {
         assert_eq!(catalog.matching("цЕНА").count(), 2);
         assert!(catalog.entries["literal"].dependencies.is_empty());
     }
+    #[test]
+    fn property_suggestions_include_static_references_outside_columns() {
+        let catalog = FormulaCatalog::read(&json!({
+            "formulas": {"calc": "note.amount * this.note.rate", "text": "\"note.hidden\""},
+            "filters": {"and": ["file.hasProperty(\"tax\")", "file.properties[\"Unit cost\"] > 0"]},
+            "views": [{"filters": "note.status == \"done\""}]
+        }))
+        .unwrap();
+        let columns = crate::bases::Columns {
+            order: vec![],
+            titles: Default::default(),
+            custom_titles: Default::default(),
+        };
+        let choices = catalog.suggestions(&columns, "note.", 5, None).unwrap();
+        let names: Vec<_> = choices.iter().map(|s| s.insert.as_str()).collect();
+        assert_eq!(
+            names,
+            ["[\"Unit cost\"]", "amount", "rate", "status", "tax"]
+        );
+    }
+
+    #[test]
+    fn suggestions_skip_reverse_dependencies_even_for_new_names() {
+        let catalog = FormulaCatalog::read(&json!({
+            "formulas": {"tax": "formula.price", "total": "formula.tax + 1", "other": "1"},
+            "views": [{}]
+        }))
+        .unwrap();
+        let columns = crate::bases::Columns {
+            order: vec![],
+            titles: ["price", "tax", "total", "other", "absent"]
+                .into_iter()
+                .map(|name| (format!("formula.{name}"), String::new()))
+                .collect(),
+            custom_titles: Default::default(),
+        };
+        for name in ["price", "tax"] {
+            let choices = catalog
+                .suggestions(&columns, "formula.", 8, Some(name))
+                .unwrap();
+            assert_eq!(choices.len(), 1);
+            assert_eq!(choices[0].insert, "other");
+        }
+    }
+
     #[test]
     fn cycle_members_exclude_consumers_and_unknown_references() {
         let mut data = json!({"formulas":{"a":"formula.b","b":"formula.a","self_ref":"formula.self_ref","consumer":"formula.a + formula.unknown","first":"1","other":"formula.first"},

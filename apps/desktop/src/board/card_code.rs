@@ -11,6 +11,19 @@ pub(super) struct LineScroll {
     handle: ScrollHandle,
 }
 
+impl Clone for LineScroll {
+    fn clone(&self) -> Self {
+        // Bounds, font metrics and the scroll handle belong to one window.
+        let handle = ScrollHandle::default();
+        handle.set_offset(self.handle.offset());
+        Self {
+            contents: self.contents.clone(),
+            width: Default::default(),
+            handle,
+        }
+    }
+}
+
 impl View {
     pub(crate) fn request_card_syntax(&self, cx: &mut Context<Desk>) {
         let pending = self.code_queue.take();
@@ -69,8 +82,10 @@ impl View {
             width
         } else {
             let system = gpui::WindowTextSystem::new(cx.text_system().clone());
-            let mut style = TextStyle::default();
-            style.font_family = face.into();
+            let style = TextStyle {
+                font_family: face.into(),
+                ..TextStyle::default()
+            };
             let width = text
                 .lines()
                 .filter(|s| !s.is_empty())
@@ -97,6 +112,10 @@ impl View {
             .into_any_element()
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     fn code_action(
         &mut self,
         id: &str,
@@ -109,7 +128,7 @@ impl View {
     ) -> Reply {
         if !self.mcp_idle()
             || (op.starts_with("copy")
-                && (self.cards.changed(vault)
+                && (self.stale_sources(vault)
                     || !matches!(
                         vault.board_if_changed(&self.path, self.data.file_revision()),
                         Ok(None)
@@ -128,7 +147,7 @@ impl View {
         if !Arc::ptr_eq(identity, &code.info.identity) {
             return Err("Code changed");
         }
-        let partial = code.at_end && card.truncated;
+        let partial = code.partial;
         match op {
             "copy" if !partial => {
                 cx.write_to_clipboard(ClipboardItem::new_string(code.info.contents.to_string()));
@@ -215,7 +234,7 @@ impl View {
             records.push(json!({"wrap":scroll.is_none(),"left":scroll.map_or(0.,|s|-f32::from(s.offset().x)),
                 "maxLeft":scroll.map_or(0.,|s|f32::from(s.max_offset().x)),"index":index,"previewLine":info.start+1,"language":info.language.as_ref(),
                 "grammar":syntax::grammar(info),"contents":info.contents.as_ref(),"fenced":info.fenced,"diagram":info.diagram,
-                "partial":card.truncated && code.at_end,"foldable":code.foldable(),"folded":code.folded}));
+                "partial":code.partial,"foldable":code.foldable(),"folded":code.folded}));
         }
         let token = mcp_session::digest_hex(
             &json!([self.path, self.data.file_revision(), id, card.text, records]).to_string(),
@@ -261,12 +280,11 @@ impl Desk {
         node: &Node,
         index: usize,
         code: &CardCode,
-        truncated: bool,
         cx: &Context<Self>,
     ) -> Div {
         let scale = view.scale().min(4.);
         let lang = self.appearance.language;
-        let partial = truncated && code.at_end;
+        let partial = code.partial;
         let action = |op: &'static str, label: &'static str, icon: AnyElement| {
             let bounds = view.bounds.clone();
             let id = node.id.clone();

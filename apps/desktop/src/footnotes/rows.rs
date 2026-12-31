@@ -1,28 +1,68 @@
 use super::*;
 use crate::sidebar::link_cursor::{Cursor, EXCERPTS, Step};
+mod menu;
+pub(crate) use menu::{describe_menu, part_range};
+
+#[derive(Clone)]
 pub(crate) enum Action {
+    Copy(std::ops::Range<usize>),
     Jump(u32, std::ops::Range<usize>, bool),
     Duplicate(u32, std::ops::Range<usize>),
     Page(usize, usize),
 }
 pub(crate) struct Entry {
     pub(crate) note: vault::Footnote,
-    label: String,
+    pub(crate) label: String,
     preview: String,
     search: String,
 }
 impl Entry {
     pub(crate) fn title(&self, index: usize, lang: vault::UiLanguage) -> String {
-        let label = if self.note.inline { lang.text("Встроенная", "Inline") } else { &self.label };
-        format!("{}. {}  {}", index + 1, label, self.preview)
+        let label = if self.note.inline {
+            lang.text("Встроенная", "Inline").to_owned()
+        } else {
+            format!("[^{}]", self.label)
+        };
+        if self.note.missing_definition {
+            return format!(
+                "⚠ {} · {label} · {} {}",
+                lang.text("Нет определения", "Missing definition"),
+                lang.text("Ссылок", "References"),
+                self.note.uses.len()
+            );
+        }
+        let warning = if self.note.duplicate_definition {
+            lang.text("⚠ Повторное определение · ", "⚠ Duplicate definition · ")
+        } else {
+            ""
+        };
+        format!("{}. {warning}{label}  {}", index + 1, self.preview)
     }
     pub(crate) fn matches(&self, query: &str) -> bool {
-        query.is_empty() || self.search.contains(query)
+        let (mode, rest) = filter_parts(query);
+        match mode {
+            "is:missing" if !self.note.missing_definition => return false,
+            "is:duplicate" if !self.note.duplicate_definition => return false,
+            "is:unused" if !self.note.uses.is_empty() => return false,
+            _ => {}
+        }
+        rest.is_empty() || self.search.contains(rest)
+    }
+}
+
+fn filter_parts(query: &str) -> (&str, &str) {
+    let (word, rest) = query.split_once(char::is_whitespace).unwrap_or((query, ""));
+    match word {
+        "is:missing" | "is:duplicate" | "is:unused" => (word, rest.trim_start()),
+        _ => ("", query),
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Entries {
+    pub(crate) missing: usize,
+    pub(crate) duplicates: usize,
+    pub(crate) unused: usize,
     pub(crate) data: Arc<Vec<Entry>>,
     filter: std::cell::RefCell<(String, Vec<usize>)>,
 }
@@ -74,6 +114,10 @@ impl Entries {
             Action::Jump(n.row, n.body.clone(), true)
         })
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep cursor position, filter and navigation scope explicit"
+    )]
     pub(crate) fn step(
         &self,
         query: &str,
@@ -99,23 +143,20 @@ impl Entries {
 }
 
 pub(crate) fn parse(text: &str) -> Entries {
-    let data = vault::footnotes(text)
+    let data: Vec<Entry> = vault::footnote_index(text)
         .into_iter()
         .map(|note| {
-            let label = if note.inline {
-                "Встроенная"
-            } else {
-                text[..note.body.start]
-                    .rsplit_once('\n')
-                    .map_or(&text[..note.body.start], |(_, last)| last)
-                    .trim()
-                    .trim_end_matches(':')
-            };
+            let label = note
+                .label
+                .as_ref()
+                .map_or("Встроенная", |r| &text[r.clone()]);
             let body = &text[note.body.clone()];
-            let search = if note.inline {
+            let search = if note.missing_definition {
+                format!("[^{label}] нет определения missing definition").to_lowercase()
+            } else if note.inline {
                 format!("{label} inline {body}").to_lowercase()
             } else {
-                format!("{label} {body}").to_lowercase()
+                format!("[^{label}] {body}").to_lowercase()
             };
             let mut preview: String = body.chars().take(500).collect();
             if preview.len() < body.len() {
@@ -130,12 +171,94 @@ pub(crate) fn parse(text: &str) -> Entries {
         })
         .collect();
     Entries {
+        missing: data.iter().filter(|e| e.note.missing_definition).count(),
+        duplicates: data.iter().filter(|e| e.note.duplicate_definition).count(),
+        unused: data.iter().filter(|e| e.note.uses.is_empty()).count(),
         data: Arc::new(data),
         filter: Default::default(),
     }
 }
 
 impl Desk {
+    pub(crate) fn footnote_filters(
+        &self,
+        mut bar: Div,
+        entries: &Entries,
+        input: &Entity<InputState>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let lang = self.appearance.language;
+        let raw = input.read(cx).value();
+        let lower = raw.trim().to_lowercase();
+        let (active, _) = filter_parts(&lower);
+        for (key, title, count) in [
+            (
+                "is:missing",
+                lang.text("Без определения", "Missing"),
+                entries.missing,
+            ),
+            (
+                "is:duplicate",
+                lang.text("Повторные", "Duplicates"),
+                entries.duplicates,
+            ),
+            (
+                "is:unused",
+                lang.text("Без ссылок", "Unused"),
+                entries.unused,
+            ),
+        ] {
+            let on = active == key;
+            if count == 0 && !on {
+                continue;
+            }
+            let input = input.clone();
+            let label = format!("{title} · {count}");
+            let hover = self.chrome_hover();
+            bar = bar.child(
+                div()
+                    .id(key)
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .cursor_pointer()
+                    .text_xs()
+                    .rounded_md()
+                    .px_1()
+                    .py_0p5()
+                    .hover(move |d| d.bg(hover))
+                    .when(on, |d| d.bg(self.selected()).text_color(self.accent()))
+                    .child(label)
+                    .on_click(cx.listener(move |_, _, w, cx| {
+                        input.update(cx, |field, cx| {
+                            if field.is_composing() {
+                                return;
+                            }
+                            let raw = field.value();
+                            let query = raw.trim();
+                            let lower = query.to_lowercase();
+                            let (mode, _) = filter_parts(&lower);
+                            let rest = query[mode.len()..].trim_start();
+                            let next = if mode == key {
+                                rest.to_owned()
+                            } else if rest.is_empty() {
+                                key.to_owned()
+                            } else {
+                                format!("{key} {rest}")
+                            };
+                            if vault::WindowPanel::filter_valid(&next) {
+                                field.replace_all(next, w, cx);
+                            }
+                        })
+                    })),
+            );
+        }
+        bar
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn render_footnotes(
         &self,
         notes: &Entries,
@@ -187,7 +310,10 @@ impl Desk {
                                 .rounded_md()
                                 .hover(move |d| d.bg(hover))
                                 .child(title)
-                                .on_click(jump(n.row, n.body.clone(), true)),
+                                .on_click(jump(n.row, n.body.clone(), true))
+                                .map(|button| {
+                                    menu::bind(button, n, None, lang, action.clone(), cx)
+                                }),
                         ),
                         (i, None),
                         scroll,
@@ -206,9 +332,23 @@ impl Desk {
                                 .px_1()
                                 .cursor_pointer()
                                 .hover(move |d| d.bg(hover))
-                                .aria_label(format!("{} {} {} {}", lang.text("Упоминание", "Reference"), j + 1, lang.text("на строке", "on line"), row + 1))
-                                .child(format!("↩ {} · {} {}", j + 1, lang.text("стр.", "line"), row + 1))
-                                .on_click(jump(*row, range.clone(), false)),
+                                .aria_label(format!(
+                                    "{} {} {} {}",
+                                    lang.text("Упоминание", "Reference"),
+                                    j + 1,
+                                    lang.text("на строке", "on line"),
+                                    row + 1
+                                ))
+                                .child(format!(
+                                    "↩ {} · {} {}",
+                                    j + 1,
+                                    lang.text("стр.", "line"),
+                                    row + 1
+                                ))
+                                .on_click(jump(*row, range.clone(), false))
+                                .map(|button| {
+                                    menu::bind(button, n, Some(j), lang, action.clone(), cx)
+                                }),
                         ),
                         (i, Some(j)),
                         scroll,
@@ -217,7 +357,11 @@ impl Desk {
                 );
             }
             if n.uses.is_empty() {
-                item = item.child(div().text_xs().child(lang.text("Нет упоминаний", "No references")));
+                item = item.child(
+                    div()
+                        .text_xs()
+                        .child(lang.text("Нет упоминаний", "No references")),
+                );
             }
             for (key, label, to) in [
                 ("prev", "←", start.checked_sub(EXCERPTS)),

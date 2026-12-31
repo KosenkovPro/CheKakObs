@@ -7,6 +7,88 @@ use std::{cell::RefCell, rc::Rc};
 
 type Position = (usize, u32);
 
+// A detached reader can finish rendering after the editor has left the tree.
+// Capture the display map now and reject the result if the source or caret moved.
+pub(crate) struct EditorTop {
+    source: Rope,
+    selections: Vec<(std::ops::Range<usize>, bool)>,
+    line: usize,
+    fraction: u16,
+    start: bool,
+}
+
+impl EditorTop {
+    pub(crate) fn capture(editor: &EditorState) -> Option<Self> {
+        if editor.is_composing() || editor.search_session().open {
+            return None;
+        }
+        let start = editor.scroll_y_f64() >= 0.;
+        let (byte, fraction) = if start {
+            (0, 0)
+        } else {
+            editor.viewport_block_anchor()?
+        };
+        let source = editor.text().clone();
+        Some(Self {
+            line: source.byte_to_line_idx(byte, LineType::LF),
+            selections: editor.selections(),
+            source,
+            fraction,
+            start,
+        })
+    }
+
+    pub(crate) fn enter(
+        self,
+        editor: &EditorState,
+        rows: &[vault::ReadingLine],
+        hidden: &[bool],
+        scroll: &Viewport,
+    ) -> bool {
+        if !ropes_are_instances(&self.source, editor.committed_text())
+            || editor.is_composing()
+            || editor.search_session().open
+            || editor.selections() != self.selections
+        {
+            return false;
+        }
+        // Never use an embedded note's own row numbers or reopen folded sections.
+        let visible = rows.iter().enumerate().rev().find(|(i, row)| {
+            row.depth == 0
+                && row.source_row as usize <= self.line
+                && !hidden.get(*i).copied().unwrap_or(true)
+        });
+        if !self.start
+            && let Some((item, row)) = visible
+        {
+            let first = row.source_row as usize;
+            let last = row.layout.last_source_row.unwrap_or(row.source_row) as usize;
+            let fraction = block_fraction(first, last, self.line, self.fraction);
+            if fraction > 0. {
+                scroll.reveal_first.set(false);
+                *scroll.state.borrow_mut() = State::Entering {
+                    byte: self.source.line_to_byte_idx(first, LineType::LF),
+                    source: self.source,
+                    item,
+                    fraction,
+                };
+            } else {
+                scroll.scroll_to_top_of_item(item);
+            }
+        } else {
+            scroll.scroll_to_start();
+        }
+        true
+    }
+}
+
+fn block_fraction(first: usize, last: usize, line: usize, part: u16) -> f32 {
+    if !(first..=last).contains(&line) {
+        return 0.;
+    }
+    ((line - first) as f32 + part.min(9999) as f32 / 10000.) / (last - first + 1) as f32
+}
+
 // A rendered child may belong to a nested note. Only the enclosing root
 // row is addressable in the owner's editor and survives reloading the layout.
 pub(crate) struct Page {
@@ -84,6 +166,12 @@ enum State {
     Empty,
     Painted(Rc<Page>),
     Restored(Rope, Position),
+    Entering {
+        source: Rope,
+        byte: usize,
+        item: usize,
+        fraction: f32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +185,8 @@ struct TextAnchor {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Typography {
     size: u8,
+    line_height_bits: Option<u32>,
+    heading_metrics: [(Option<u32>, Option<u32>, Option<bool>); 6],
     body: &'static str,
     code: &'static str,
     interface: &'static str,
@@ -106,6 +196,17 @@ impl Typography {
     fn current(appearance: &vault::Appearance) -> Self {
         Self {
             size: appearance.font,
+            line_height_bits: appearance.note_line_height().map(f32::to_bits),
+            heading_metrics: std::array::from_fn(|i| {
+                let style = appearance.theme_colors.tasks(appearance.light);
+                (
+                    style
+                        .heading_size(i + 1, f32::from(appearance.font))
+                        .map(f32::to_bits),
+                    style.heading_weight(i + 1).map(f32::to_bits),
+                    style.heading_italic(i + 1),
+                )
+            }),
             body: crate::fonts::note(appearance.mono),
             code: crate::fonts::mono(),
             interface: crate::fonts::ui(),
@@ -172,6 +273,7 @@ impl Viewport {
         let state = self.state.borrow();
         let page = match &*state {
             State::Empty => return None,
+            State::Entering { source, byte, .. } => return remap(Some((*byte, 0)), source, text),
             State::Restored(rope, pos) => return remap(Some(*pos), rope, text),
             State::Painted(page) => page,
         };
@@ -206,12 +308,32 @@ impl Viewport {
         if self.offset().y >= px(0.) {
             return Some((0, 0));
         }
-        let (byte, clipped) = self.capture(&page.source)?;
-        let height = f32::from(self.bounds_for_item(page.item(byte)?)?.size.height);
-        if height <= 0. {
-            return None;
+        let (item, _) = self.rendered_top(page)?;
+        let end = page.roots.partition_point(|(index, _, _)| *index <= item);
+        let (root, first, last) = page.roots[end.checked_sub(1)?];
+        let byte = page.source.line_to_byte_idx(first, LineType::LF);
+        if root != item {
+            // Children belong to a different file. Keep the enclosing embed.
+            return Some((byte, 0));
         }
-        Some((byte, ((clipped as f32 / height) * 10000.).min(9999.) as u16))
+        let (top, height) = self.body_bounds(root)?;
+        let clipped = f32::from(self.bounds().top() - self.offset().y - top);
+        if clipped < 0. {
+            return Some((0, 0));
+        }
+        let last = last
+            .min(
+                page.source
+                    .byte_to_line_idx(page.source.len(), LineType::LF),
+            )
+            .max(first);
+        let scaled = (clipped / f32::from(height)) * (last - first + 1) as f32;
+        let delta = (scaled.floor() as usize).min(last - first);
+        let fraction = ((scaled - delta as f32) * 10000.).round().clamp(0., 9999.) as u16;
+        Some((
+            page.source.line_to_byte_idx(first + delta, LineType::LF),
+            fraction,
+        ))
     }
 
     pub(crate) fn follow_anchor(&self, (byte, fraction): (usize, u16)) -> bool {
@@ -233,17 +355,9 @@ impl Viewport {
                 .iter()
                 .rev()
                 .find_map(|&(item, source, last)| {
-                    let b = self.bounds_for_item(item)?;
-                    (b.size.height > px(0.)).then_some((source..=last, b))
+                    self.body_y(item, block_fraction(source, last, row, fraction))
                 });
-            visible.map_or(px(0.), |(source, bounds)| {
-                let part = if source.contains(&row) {
-                    fraction as f32 / 10000.
-                } else {
-                    0.
-                };
-                self.bounds().top() - bounds.top() - bounds.size.height * part
-            })
+            visible.unwrap_or(px(0.))
         };
         let mut offset = self.offset();
         let y = y.clamp(-self.max_offset().y, px(0.));
@@ -272,6 +386,21 @@ impl Viewport {
             row += 1;
         }
         None
+    }
+
+    fn body_bounds(&self, row: usize) -> Option<(Pixels, Pixels)> {
+        let item = self.bounds_for_item(row)?;
+        let header = if row == 0 {
+            self.header_height.get()
+        } else {
+            px(0.)
+        };
+        (item.size.height > header).then_some((item.top() + header, item.size.height - header))
+    }
+
+    fn body_y(&self, row: usize, fraction: f32) -> Option<Pixels> {
+        let (top, height) = self.body_bounds(row)?;
+        Some((self.bounds().top() - top - height * fraction).clamp(-self.max_offset().y, px(0.)))
     }
 
     fn rendered_y(&self, row: usize, fraction: f32) -> Option<Pixels> {
@@ -337,7 +466,7 @@ impl Viewport {
         let State::Painted(page) = &*state else {
             return Err("Wait for reading layout");
         };
-        if position["page"] != page.serial.to_string() {
+        if position["page"] != page.serial {
             return Err("Reading page changed. Refresh desktop_reading_selection");
         }
         let row = position["row"]
@@ -438,7 +567,24 @@ impl Viewport {
             viewport.typography.set(Some(typography));
             viewport.painted_offset.set(viewport.offset().y);
             viewport.stable.set(None);
-            *viewport.state.borrow_mut() = State::Painted(map.clone());
+            let previous_state = viewport.state.replace(State::Painted(map.clone()));
+            if let State::Entering {
+                source,
+                item,
+                fraction,
+                ..
+            } = previous_state
+            {
+                let min = -viewport.max_offset().y;
+                if (map.matches_source(&source) || map.source == source)
+                    && viewport.offset().y == previous.clamp(min, px(0.))
+                    && let Some(y) = viewport.body_y(item, fraction)
+                {
+                    viewport.set_offset(point(viewport.offset().x, y));
+                    window.on_next_frame(|w, _| w.refresh());
+                }
+                return;
+            }
             // The first measured child contains the properties header and the
             // first document row. Explicit row jumps should reveal the latter.
             if viewport.reveal_first.replace(false) {

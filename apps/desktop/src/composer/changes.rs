@@ -244,6 +244,7 @@ impl Desk {
         changes: &Changes,
         button: impl Fn(&'static str, String, ReviewAction) -> Stateful<Div>,
     ) -> Div {
+        let lang = self.appearance.language;
         let file = changes.file;
         let mut view = div()
             .flex()
@@ -259,23 +260,27 @@ impl Desk {
             .text_sm()
             .child(button(
                 "summary",
-                "Все изменения".into(),
+                lang.text("Все изменения", "All changes").into(),
                 ReviewAction::Summary,
             ));
 
         if files > 1 {
-            bar = bar.child(format!("Файл {} / {files}", file + 1));
+            bar = bar.child(format!(
+                "{} {} / {files}",
+                lang.text("Файл", "File"),
+                file + 1
+            ));
             if file > 0 {
                 bar = bar.child(button(
                     "file-prev",
-                    "← Файл".into(),
+                    lang.text("← Файл", "← File").into(),
                     ReviewAction::Open(file - 1),
                 ));
             }
             if file + 1 < files {
                 bar = bar.child(button(
                     "file-next",
-                    "Файл →".into(),
+                    lang.text("Файл →", "File →").into(),
                     ReviewAction::Open(file + 1),
                 ));
             }
@@ -295,53 +300,64 @@ impl Desk {
             });
             bar = bar.child(button(
                 "compose-full",
-                "Весь файл".into(),
+                lang.text("Весь файл", "Whole file").into(),
                 ReviewAction::Part(file, full_page),
             ));
         }
         let Some(regions) = &changes.regions else {
-            return view.child(bar).child("Сравнение версий…");
+            return view
+                .child(bar)
+                .child(lang.text("Сравнение версий…", "Comparing versions…"));
         };
         let Some(r) = region else {
             return view.child(bar).child(if before.is_none() {
-                "Создание пустой заметки"
+                lang.text("Создание пустой заметки", "Creating an empty note")
             } else if after.is_none() {
-                "Удаление пустой заметки"
+                lang.text("Удаление пустой заметки", "Deleting an empty note")
             } else {
-                "Текст совпадает"
+                lang.text("Текст совпадает", "Identical text")
             });
         };
         let index = changes.index;
         let page = changes.part;
         let pages = parts(r);
-        bar = bar.child(format!("Правка {} / {}", index + 1, regions.len()));
+        bar = bar.child(format!(
+            "{} {} / {}",
+            lang.text("Правка", "Change"),
+            index + 1,
+            regions.len()
+        ));
         if index > 0 {
             bar = bar.child(button(
                 "change-prev",
-                "Предыдущая".into(),
+                lang.text("Предыдущая", "Previous").into(),
                 ReviewAction::Region(file, index - 1, 0),
             ))
         }
         if index + 1 < regions.len() {
             bar = bar.child(button(
                 "change-next",
-                "Следующая".into(),
+                lang.text("Следующая", "Next").into(),
                 ReviewAction::Region(file, index + 1, 0),
             ))
         }
         if pages > 1 {
-            bar = bar.child(format!("Часть {} / {pages}", page + 1));
+            bar = bar.child(format!(
+                "{} {} / {pages}",
+                lang.text("Часть", "Part"),
+                page + 1
+            ));
             if page > 0 {
                 bar = bar.child(button(
                     "change-back",
-                    "Назад".into(),
+                    lang.text("Назад", "Previous").into(),
                     ReviewAction::Region(file, index, page - 1),
                 ))
             }
             if page + 1 < pages {
                 bar = bar.child(button(
                     "change-more",
-                    "Далее".into(),
+                    lang.text("Далее", "Next").into(),
                     ReviewAction::Region(file, index, page + 1),
                 ))
             }
@@ -350,7 +366,7 @@ impl Desk {
         for (id, title, source, span, line, color) in [
             (
                 "compose-minus",
-                "− До",
+                lang.text("− До", "− Before"),
                 before,
                 &r.before,
                 r.before_line,
@@ -358,7 +374,7 @@ impl Desk {
             ),
             (
                 "compose-plus",
-                "+ После",
+                lang.text("+ После", "+ After"),
                 after,
                 &r.after,
                 r.after_line,
@@ -378,12 +394,12 @@ impl Desk {
                 .child(
                     div()
                         .text_color(self.accent())
-                        .child(format!("{title} · Стр. {line}")),
+                        .child(format!("{title} · {} {line}", lang.text("Стр.", "Line"))),
                 );
             if let Some(text) = source {
                 let part = chunk(text, span, page);
                 if part.is_empty() && !span.is_empty() {
-                    column = column.child("Конец фрагмента");
+                    column = column.child(lang.text("Конец фрагмента", "End of fragment"));
                 } else {
                     let start = text[..part.start]
                         .char_indices()
@@ -443,7 +459,7 @@ impl Desk {
                     )]));
                 }
             } else {
-                column = column.child("Файла нет")
+                column = column.child(lang.text("Файла нет", "File does not exist"))
             }
             columns = columns.child(column);
         }

@@ -1,6 +1,24 @@
+type CardPreview = (CardPlan, Weak<()>, Option<Vec<u8>>);
+
 use super::*;
 use chekakobs_mcp::Reply;
 mod cables;
+
+pub(crate) fn target_detail(plan: &CardPlan, i: usize, target: &vault::CanvasMatch) -> Value {
+    match target {
+        vault::CanvasMatch::Node(id) => match plan.file_placements().get(i) {
+            Some((file, g)) => {
+                let columns = plan.file_columns();
+                json!({"node":id,"file":file,"impact":plan.file_impacts().get(i),
+                    "index":i,"row":i/columns+1,"column":i%columns+1,
+                    "x":g.x,"y":g.y,"width":g.width,"height":g.height})
+            }
+            None => json!({"node":id}),
+        },
+        vault::CanvasMatch::Edge(id) => json!({"edge":id}),
+    }
+}
+
 mod pointer;
 use serde_json::{Value, json};
 
@@ -80,7 +98,7 @@ fn card(n: &Node, selected: bool) -> Value {
     json!({"id":n.id,"x":n.x,"y":n.y,"width":n.width,"height":n.height,"color":n.color,"selected":selected,"content":details})
 }
 
-fn traversal_token(v: &View) -> String {
+pub(super) fn traversal_token(v: &View) -> String {
     let size = v.bounds.get().size;
     mcp_session::digest_hex(
         &json!([
@@ -88,6 +106,7 @@ fn traversal_token(v: &View) -> String {
             v.data.file_revision(),
             format!("{:p}", Arc::as_ptr(&v.generation)),
             v.selected_node,
+            v.chosen_layer(),
             v.selected_edge,
             v.multi,
             v.marked.as_ref().map(|m| match m {
@@ -156,6 +175,67 @@ fn option_snapshot(v: &View, o: Options) -> Value {
 
 impl Desk {
     fn mcp_canvas_options(&mut self, a: &Value, cx: &mut Context<Self>) -> Reply {
+        if a["operation"] == "copySelection" {
+            mcp_session::check_parameters(a, &[])?;
+            let v = self.board.as_ref().ok_or("Focus the canvas")?;
+            if !v.mcp_idle()
+                || v.diagram_pending()
+                || v.selected_node.is_none()
+                || a["path"] != v.path
+                || a["revision"] != v.data.file_revision()
+                || a["token"] != traversal_token(v)
+            {
+                return Err("Selection changed or busy. Refresh desktop_canvas");
+            }
+            let count = self
+                .copy_selected_cards(cx)
+                .map_err(|_| "Cannot copy this selection. Refresh desktop_canvas")?;
+            return Ok(json!({"copied":true,"nodes":count,"fileChanged":false}));
+        }
+        if let Some((action, _, _)) = diagram::Diagram::choices(self.appearance.language)
+            .into_iter()
+            .find(|(_, key, _)| a["operation"] == *key)
+        {
+            mcp_session::check_parameters(a, &[])?;
+            let v = self.board.as_ref().ok_or("Focus the canvas")?;
+            let expected = if action.images {
+                let scope = diagram::ImageScope::new(v, &self.pictures);
+                if !scope.allows(action) {
+                    return Err("Refresh desktop_canvas diagramActions");
+                }
+                scope.token
+            } else {
+                traversal_token(v)
+            };
+            if a["path"] != v.path
+                || a["revision"] != v.data.file_revision()
+                || a["token"] != expected
+            {
+                return Err("Selection changed. Refresh desktop_canvas");
+            }
+            return self.copy_diagram(action, cx);
+        }
+        if a["operation"]
+            .as_str()
+            .is_some_and(|op| op.starts_with("arrange"))
+        {
+            let v = self
+                .board
+                .as_mut()
+                .filter(|v| a["path"] == v.path && a["revision"] == v.data.file_revision())
+                .ok_or("Refresh desktop_canvas")?;
+            if a["operation"] != "arrangeClose"
+                && !matches!(
+                    self.v.board_if_changed(&v.path, v.data.file_revision()),
+                    Ok(None)
+                )
+            {
+                return Err("Canvas changed on disk");
+            }
+            v.control_arrangement(a)?;
+            cx.notify();
+            return Ok(json!({"arrangement":v.arrangement_snapshot(self.appearance.language)}));
+        }
         let v = self
             .board
             .as_mut()
@@ -216,7 +296,13 @@ impl Desk {
         Ok(json!({"options":option_snapshot(v,self.workspace.canvas_options)}))
     }
 
-    pub(crate) fn mcp_canvas(&mut self, name: &str, a: &Value, cx: &mut Context<Self>) -> Reply {
+    pub(crate) fn mcp_canvas(
+        &mut self,
+        name: &str,
+        a: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Reply {
         let navigate = name == "desktop_canvas_navigate";
         if name == "desktop_canvas" && (a.get("filter").is_some() || a.get("snapshot").is_some()) {
             return Err("Use filter and snapshot with section=history");
@@ -227,7 +313,16 @@ impl Desk {
         {
             return Err("Canvas disabled or workspace busy");
         }
+        if name == "desktop_canvas_draft" {
+            return self.control_card_draft(a, w, cx);
+        }
         if name == "desktop_canvas_options" {
+            if a["operation"]
+                .as_str()
+                .is_some_and(|op| op.starts_with("history"))
+            {
+                return self.control_canvas_history(a, w, cx);
+            }
             return self.mcp_canvas_options(a, cx);
         }
         let v = self
@@ -245,6 +340,40 @@ impl Desk {
         {
             return Err("Canvas changed. Restart desktop_canvas at offset zero");
         }
+        if name == "desktop_canvas" && a.get("historyToken").is_some() {
+            return v.history_report_page(a, self.workspace.recovery_enabled, cx);
+        }
+        // The JSON revision does not identify a linked note. During a
+        // forced refresh the old stamp can still match the new file.
+        if v.cards_pending()
+            && (name == "desktop_canvas_code_control"
+                || [
+                    "previewFor",
+                    "previewToken",
+                    "tasksFor",
+                    "actionsFor",
+                    "codeFor",
+                    "codeToken",
+                    "figuresFor",
+                    "figureToken",
+                    "findToken",
+                    "findObjects",
+                ]
+                .iter()
+                .any(|key| a.get(*key).is_some()))
+        {
+            return Err("Canvas sources are refreshing. Refresh desktop_canvas");
+        }
+        if name == "desktop_canvas" && a.get("draftField").is_some() {
+            return v.read_card_draft(a, &self.v, w, cx);
+        }
+        if name == "desktop_canvas"
+            && ["layerX", "layerY", "stepToken"]
+                .iter()
+                .any(|k| a.get(*k).is_some())
+        {
+            return pointer::layers(v, a, offset, self.appearance.language);
+        }
         if name == "desktop_canvas"
             && (a.get("findToken").is_some() || a.get("findObjects").is_some())
         {
@@ -252,64 +381,137 @@ impl Desk {
                 a,
                 &["findToken", "findObjects", "offset", "limit", "itemOffset"],
             )?;
-            if a["revision"] != revision || a["findToken"] != v.find_state()["token"] {
+            if a["revision"] != revision || a["findToken"] != v.find_state(w, cx)["token"] {
                 return Err("Refresh desktop_canvas find state");
             }
-            return v.find_page(a, offset);
+            return v.find_page(a, offset, w, cx);
         }
-        if name=="desktop_canvas_code_control" || (name=="desktop_canvas" && (a.get("codeFor").is_some() || a.get("codeToken").is_some())) {
-            return v.card_code_report(a,name=="desktop_canvas_code_control",&self.v,cx)
+        if name == "desktop_canvas_code_control"
+            || (name == "desktop_canvas"
+                && (a.get("codeFor").is_some() || a.get("codeToken").is_some()))
+        {
+            return v.card_code_report(a, name == "desktop_canvas_code_control", &self.v, cx);
         }
-        if name == "desktop_canvas" && (a.get("figuresFor").is_some() || a.get("figureToken").is_some()) {
-            mcp_session::check_parameters(a,&["figuresFor","figureToken","offset","limit","itemOffset"])?;
-            if a["revision"]!=revision || a.get("token").is_some() {return Err("Supply current Canvas revision")}
-            return v.card_figure_report(a,offset,&self.figures,false);
+        if name == "desktop_canvas"
+            && (a.get("figuresFor").is_some() || a.get("figureToken").is_some())
+        {
+            mcp_session::check_parameters(
+                a,
+                &["figuresFor", "figureToken", "offset", "limit", "itemOffset"],
+            )?;
+            if a["revision"] != revision || a.get("token").is_some() {
+                return Err("Supply current Canvas revision");
+            }
+            return v.card_figure_report(a, offset, &self.figures, false);
         }
-        if name == "desktop_canvas" && (a.get("previewFor").is_some() || a.get("previewToken").is_some()) {
-            mcp_session::check_parameters(a,&["previewFor","previewToken","itemOffset"])?;
-            if a["revision"]!=revision || a.get("token").is_some() {return Err("Supply current Canvas revision")}
-            return v.card_preview_report(a,false);
+        if name == "desktop_canvas"
+            && (a.get("previewFor").is_some()
+                || (a.get("previewToken").is_some()
+                    && a.get("tasksFor").is_none()
+                    && a.get("actionsFor").is_none()))
+        {
+            mcp_session::check_parameters(a, &["previewFor", "previewToken", "itemOffset"])?;
+            if a["revision"] != revision || a.get("token").is_some() {
+                return Err("Supply current Canvas revision");
+            }
+            if v.stale_sources(&self.v) {
+                return Err("Refresh Canvas preview");
+            }
+            return v.card_preview_report(a, false);
         }
         if name == "desktop_canvas" && a.get("tasksFor").is_some() {
-            mcp_session::check_parameters(a, &["tasksFor", "offset", "limit", "itemOffset", "noteRevision"])?;
+            mcp_session::check_parameters(
+                a,
+                &[
+                    "tasksFor",
+                    "offset",
+                    "limit",
+                    "itemOffset",
+                    "noteRevision",
+                    "previewToken",
+                ],
+            )?;
             if a["revision"] != revision || a.get("token").is_some() {
                 return Err("Supply current Canvas revision");
             }
             let id = a["tasksFor"].as_str().ok_or("Missing node ID")?;
-            let node = v.data.index.get(id).and_then(|i| v.data.nodes.get(*i)).ok_or("Unknown node")?;
-            if let Kind::File{file,..} = &node.kind {
-                let card = v.previews.get(id).ok_or("Missing preview")?;
+            let node = v
+                .data
+                .index
+                .get(id)
+                .and_then(|i| v.data.nodes.get(*i))
+                .ok_or("Unknown node")?;
+            let card = v.previews.get(id).ok_or("Missing preview")?;
+            let display = v.displayed_card(id, card);
+            if a.get("previewToken").is_some() && a["previewToken"] != display.token {
+                return Err("Canvas preview changed. Refresh tasksFor at offset zero");
+            }
+            if let Kind::File { file, .. } = &node.kind {
                 let rows = &card.note_tasks;
-                let rev = rows.first().map(|(_,task)|task.file_revision());
-                if (offset>0 || a.get("noteRevision").is_some() || a.get("itemOffset").is_some()) && (rev.is_none() || a["noteRevision"].as_str()!=rev) {
+                if offset > rows.len() {
+                    return Err("Offset exceeds task count");
+                }
+                let rev = rows.first().map(|(_, task)| task.file_revision());
+                if (offset > 0 || a.get("noteRevision").is_some() || a.get("itemOffset").is_some())
+                    && (rev.is_none() || a["noteRevision"].as_str() != rev)
+                {
                     return Err("Refresh linked note tasks at offset zero");
                 }
-                if rev.is_some_and(|rev| self.v.changed(file,rev)) {return Err("Note changed. Wait for Canvas refresh")}
+                if rev.is_some_and(|rev| self.v.changed(file, rev)) {
+                    return Err("Note changed. Wait for Canvas refresh");
+                }
                 let limit = a["limit"].as_u64().unwrap_or(25) as usize;
                 let records = rows.iter().skip(offset).take(limit).map(|(index,task)| {
                     let block=&card.blocks[*index];
                     let label=&card.text[block.text.start+block.marker..block.text.end];
                     let mut chars = label.chars();
                     let caption:String = chars.by_ref().take(240).collect();
-                    json!({"line":task.row+1,"checked":task.done,"caption":caption,"truncated":chars.next().is_some()})
+                    json!({"line":task.row+1,"checked":task.done,"caption":caption,"truncated":chars.next().is_some(),
+                        "display":display.task(card,task.row as usize+1,Some(*index))})
                 });
-                let (items,next)=mcp_session::record_page(a,offset,rows.len(),records)?;
-                return Ok(json!({"path":v.path,"revision":revision,"tasksFor":id,"notePath":file,"noteRevision":rev,"collection":"tasks","previewOnly":true,"total":rows.len(),"items":items,"nextOffset":next,"readOnly":v.read_only}));
+                let (items, next) = mcp_session::record_page(a, offset, rows.len(), records)?;
+                return Ok(
+                    json!({"path":v.path,"revision":revision,"tasksFor":id,"previewToken":display.token,"previewTruncated":card.truncated,"notePath":file,"noteRevision":rev,"collection":"tasks","previewOnly":true,"total":rows.len(),"items":items,"nextOffset":next,"readOnly":v.read_only}),
+                );
             }
-            if a.get("noteRevision").is_some(){ return Err("Unexpected note revision"); }
-            let Kind::Text { text } = &node.kind else { return Err("Expected a text card") };
-            let rows = v.previews.get(id).ok_or("Missing preview")?.tasks.rows();
+            if a.get("noteRevision").is_some() {
+                return Err("Unexpected note revision");
+            }
+            let Kind::Text { text } = &node.kind else {
+                return Err("Expected a text card");
+            };
+            let rows = card.tasks.rows();
+            if offset > rows.len() {
+                return Err("Offset exceeds task count");
+            }
             let limit = a["limit"].as_u64().unwrap_or(25) as usize;
             let records = rows.iter().skip(offset).take(limit).map(|row| {
                 let mut chars = row.caption(text).chars();
                 let caption: String = chars.by_ref().take(240).collect();
-                json!({"line":row.line,"checked":row.done,"caption":caption,"truncated":chars.next().is_some()})
+                json!({"line":row.line,"checked":row.done,"caption":caption,"truncated":chars.next().is_some(),
+                    "display":display.task(card,row.line,None)})
             });
             let (items, next) = mcp_session::record_page(a, offset, rows.len(), records)?;
-            return Ok(json!({"path":v.path,"revision":revision,"tasksFor":id,"collection":"tasks","total":rows.len(),"items":items,"nextOffset":next,"readOnly":v.read_only}));
+            return Ok(
+                json!({"path":v.path,"revision":revision,"tasksFor":id,"previewToken":display.token,"previewTruncated":card.truncated,"collection":"tasks","total":rows.len(),"items":items,"nextOffset":next,"readOnly":v.read_only}),
+            );
         }
         if name == "desktop_canvas" && a.get("actionsFor").is_some() {
-            mcp_session::check_parameters(a, &["actionsFor", "offset", "limit", "itemOffset"])?;
+            let v = self
+                .board
+                .as_ref()
+                .ok_or("Focus the requested canvas first")?;
+            let revision = v.data.file_revision();
+            mcp_session::check_parameters(
+                a,
+                &[
+                    "actionsFor",
+                    "offset",
+                    "limit",
+                    "itemOffset",
+                    "previewToken",
+                ],
+            )?;
             if a["revision"] != revision || a.get("token").is_some() {
                 return Err("Supply current Canvas revision");
             }
@@ -320,17 +522,34 @@ impl Desk {
                 .get(id)
                 .and_then(|i| v.data.nodes.get(*i))
                 .ok_or("Unknown node")?;
+            if v.stale_card(node, &self.v) {
+                return Err("Refresh Canvas preview");
+            }
             let limit = a["limit"].as_u64().unwrap_or(25) as usize;
-            let total =
-                usize::from(v.card_destination(node, &self.v).is_some()) + v.inline_actions(node);
+            let total = usize::from(v.card_destination(node, &self.v).is_some())
+                + v.inline_actions(node, &self.v, &self.workspace);
+            let preview = v
+                .previews
+                .get(id)
+                .map(|card| (card, v.displayed_card(id, card)));
+            let preview_token = preview.as_ref().map(|(_, d)| d.token.as_str());
+            if (a.get("previewToken").is_some()
+                || offset > 0
+                || a["itemOffset"].as_u64().unwrap_or(0) > 0)
+                && a["previewToken"].as_str() != preview_token
+            {
+                return Err("Canvas preview changed. Refresh actionsFor at offset zero");
+            }
+            if offset > total {
+                return Err("Offset exceeds action count");
+            }
             let records = v
-                .card_actions(node, &self.v)
-                .skip(offset)
+                .card_actions(node, self, cx, offset, preview.as_ref().map(|(_, d)| d))
                 .take(limit)
                 .map(|(_, item)| item);
             let (items, next) = mcp_session::record_page(a, offset, total, records)?;
             return Ok(
-                json!({"path":v.path,"revision":revision,"actionsFor":id,"collection":"actions","total":total,"items":items,"nextOffset":next}),
+                json!({"path":v.path,"revision":revision,"actionsFor":id,"previewToken":preview_token,"collection":"actions","total":total,"items":items,"nextOffset":next}),
             );
         }
         if name == "desktop_canvas" && a.get("copyIds").is_some() {
@@ -406,25 +625,37 @@ impl Desk {
             };
             let limit = a["limit"].as_u64().unwrap_or(25) as usize;
             let selected = v.selection();
+            let groups = v.group_choices();
+            let connections = v.connection_choices();
+            let describe = |c: &connections::Choice| {
+                json!({"step":c.key,"selectedCount":c.nodes.len(),
+                    "label":self.appearance.language.text(c.ru,c.en)})
+            };
             let records=(offset..total.min(offset+limit)).map(|i|{
                 if edges {
                     let e = &v.data.edges[i];
-                    let (curve, label) = pointer::curve(v, i);
-                    json!({"viewportCurve":curve,"viewportLabel":label,"id":e.id,"fromNode":e.from_node,"toNode":e.to_node,"fromSide":e.from_side,"toSide":e.to_side,
+                    let (curve, label, from, to) = pointer::curve(v, i);
+                    json!({"viewportCurve":curve,"viewportLabel":label,"resolvedFromSide":from,"resolvedToSide":to,"id":e.id,"fromNode":e.from_node,"toNode":e.to_node,"fromSide":e.from_side,"toSide":e.to_side,
                         "fromEnd":if e.from_end==End::Arrow {"arrow"} else {"none"},"toEnd":if e.to_end==End::Arrow {"arrow"} else {"none"},
                         "label":e.label,"color":e.color,"selected":v.selected_edge==Some(i),"findMatch":v.find_hit(true,i)})
                 } else {
                     let mut item=card(&v.data.nodes[i], selected.contains(&i));
                     item["layer"]=json!(i+1);
+                    item["selectedBySteps"] = json!(groups.iter().chain(&connections)
+                        .filter(|c| c.nodes.contains(&i)).map(|c| c.key).collect::<Vec<_>>());
                     item["viewportRect"]=pointer::rectangle(v,&v.data.nodes[i]);
                     item["resizeHandle"]=pointer::resize_handle(v,&v.data.nodes[i]);
                     item["ports"]=cables::ports(v,i);
                     item["findMatch"]=json!(v.find_hit(false,i));
                     item["findEndpoint"]=json!(v.find_endpoint(i));
                     item["canOpen"]=json!(v.card_destination(&v.data.nodes[i],&self.v).is_some());
-                    item["inlineActions"]=json!(v.inline_actions(&v.data.nodes[i]));
+                    item["inlineActions"]=json!(v.inline_actions(&v.data.nodes[i], &self.v, &self.workspace));
                     if let Some(p) = v.previews.get(&v.data.nodes[i].id) {
                         item["taskCount"]=json!(p.tasks.rows().len()+p.note_tasks.len());
+                        item["excerptCount"] = json!(p.excerpts.len());
+                        if let Some(path) = &p.embedded_note {
+                            item["embeddedNote"] = json!(path);
+                        }
                         if !p.text.is_empty() || !p.blocks.is_empty(){
                             item["previewTruncated"]=json!(p.truncated);
                             item["figureCount"]=json!(p.visible_figures().count());
@@ -449,39 +680,76 @@ impl Desk {
                     "matched":matched,"truncated":matched.len() < source.len()}))
             });
             let source_card_range = source_range.as_ref().filter(|r| r["field"] == "text");
+            let image_scope = diagram::ImageScope::new(v, &self.pictures);
+            let diagrams = diagram::Diagram::choices(self.appearance.language)
+                .into_iter()
+                .filter(|(action, _, _)| {
+                    v.viewport_ready()
+                        && v.external.is_none()
+                        && !v.options_open
+                        && action.available(v)
+                        && image_scope.allows(*action)
+                })
+                .map(|(_, key, _)| key)
+                .collect::<Vec<_>>();
             return Ok(
                 json!({"path":v.path,"revision":revision,"sourceRange":source_range,"sourceCardRange":source_card_range,"nodes":v.data.nodes.len(),"edges":v.data.edges.len(),
-                "historyEnabled":self.workspace.recovery_enabled,"undoSteps":v.steps.len(false),"redoSteps":v.steps.len(true),
-                "stepToken":traversal_token(v),"externalChange":v.external.is_some(),"zoomPercent":v.zoom*100.0,
+                "checkingSources":v.source_check != SourceCheck::Idle,"cardsQueued":v.refresh_cards,"cardsPending":v.cards_pending(),"baseRowsPending":v.base_rows_pending(),
+                "historyDialog":v.live_history(self.workspace.recovery_enabled,cx),"historyEnabled":self.workspace.recovery_enabled,"undoSteps":v.steps.len(false),"redoSteps":v.steps.len(true),
+                "canCopySelection":v.mcp_idle() && !v.diagram_pending() && v.selected_node.is_some(),
+                "draftOpenings":v.draft_openings(self.workspace.canvas_options),"draft":v.card_draft_snapshot(w,cx),
+                "arrangement":v.arrangement_snapshot(self.appearance.language),
+                "groupChoices":groups.iter().map(&describe).collect::<Vec<_>>(),
+                "connectionChoices":connections.iter().map(&describe).collect::<Vec<_>>(),
+                "primaryNodeId":v.selected_node.and_then(|i|v.data.nodes.get(i)).map(|n|&n.id),
+                "selectedEdgeId":v.selected_edge.and_then(|i|v.data.edges.get(i)).map(|e|&e.id),
+                "selectedNodeCount":v.selection().len(),
+                "activeLayer":v.chosen_layer().map(|i|i+1),
+                "diagramActions":diagrams,"diagramImageToken":image_scope.token,"diagramJob":v.diagram_status(),"stepToken":traversal_token(v),"externalChange":v.external.is_some(),"zoomPercent":v.zoom*100.0,
                 "actualPercent":v.scale()*100.0,"center":[f32::from(center.x),f32::from(center.y)],
                 "viewport":[f32::from(bounds.width),f32::from(bounds.height-px(48.)).max(0.)],
-                "find":v.find_state(),"movement":movement(v,self.workspace.canvas_options),"options":option_snapshot(v,self.workspace.canvas_options),"pan":[f32::from(v.pan.x),f32::from(v.pan.y)],
+                "find":v.find_state(w, cx),"movement":movement(v,self.workspace.canvas_options),"options":option_snapshot(v,self.workspace.canvas_options),"pan":[f32::from(v.pan.x),f32::from(v.pan.y)],
                 "collection":if edges {"edges"} else {"nodes"},"items":items,"nextOffset":next}),
             );
         }
         if !v.mcp_idle() || !matches!(self.v.board_if_changed(&v.path, revision), Ok(None)) {
             return Err("Canvas busy or changed on disk");
         }
-        if navigate && ["figuresFor","figureIndex","showSource","figureToken"].iter().any(|k|a.get(*k).is_some()) {
-            mcp_session::check_parameters(a,&["figuresFor","figureIndex","showSource","figureToken"])?;
-            if a.get("token").is_some() || v.cards.changed(&self.v){return Err("Refresh Canvas preview")}
-            let result=v.card_figure_report(a,0,&self.figures,true)?;
+        if navigate
+            && ["figuresFor", "figureIndex", "showSource", "figureToken"]
+                .iter()
+                .any(|k| a.get(*k).is_some())
+        {
+            mcp_session::check_parameters(
+                a,
+                &["figuresFor", "figureIndex", "showSource", "figureToken"],
+            )?;
+            if a.get("token").is_some() || v.stale_sources(&self.v) {
+                return Err("Refresh Canvas preview");
+            }
+            let result = v.card_figure_report(a, 0, &self.figures, true)?;
             cx.notify();
-            return Ok(result)
+            return Ok(result);
         }
-        if navigate && (a.get("scrollNode").is_some() || a.get("scrollY").is_some() || a.get("previewToken").is_some()) {
-            mcp_session::check_parameters(a,&["scrollNode","scrollY","previewToken"])?;
-            if a.get("token").is_some() || v.cards.changed(&self.v){return Err("Refresh Canvas preview")}
-            let result=v.card_preview_report(a,true)?;
+        if navigate
+            && (a.get("scrollNode").is_some()
+                || a.get("scrollY").is_some()
+                || a.get("previewToken").is_some())
+        {
+            mcp_session::check_parameters(a, &["scrollNode", "scrollY", "previewToken"])?;
+            if a.get("token").is_some() || v.stale_sources(&self.v) {
+                return Err("Refresh Canvas preview");
+            }
+            let result = v.card_preview_report(a, true)?;
             cx.notify();
-            return Ok(result)
+            return Ok(result);
         }
         if a.get("gesture").is_some() {
             let result = pointer::apply(v, a)?;
             cx.notify();
             return Ok(result);
         }
-        if ["x", "y", "endX", "endY"]
+        if ["x", "y", "endX", "endY", "layer"]
             .iter()
             .any(|key| a.get(*key).is_some())
         {
@@ -495,8 +763,29 @@ impl Desk {
             if a["stepToken"] != traversal_token(v) {
                 return Err("Selection or viewport changed. Refresh desktop_canvas");
             }
+            let step = step.as_str().ok_or("Expected step")?;
+            if matches!(
+                step,
+                "fromNode"
+                    | "toNode"
+                    | "endpoints"
+                    | "neighbors"
+                    | "incoming"
+                    | "outgoing"
+                    | "component"
+                    | "groupContents"
+                    | "withContents"
+                    | "parentGroup"
+            ) {
+                let count = v.select_related(step)
+                    .ok_or("Selection action unavailable. Refresh desktop_canvas groupChoices and connectionChoices")?;
+                cx.notify();
+                return Ok(
+                    json!({"dispatched":true,"selectedCount":count,"stepToken":traversal_token(v)}),
+                );
+            }
             let (edge, id) = v
-                .traverse(step.as_str().ok_or("Expected step")?)
+                .traverse(step)
                 .ok_or("No target in this direction or canvas not visible")?;
             cx.notify();
             return Ok(
@@ -604,6 +893,39 @@ impl View {
             && !self.data.file_revision().is_empty()
             && *rev == self.data.file_revision()
     }
+    pub(super) fn draft_point(
+        &self,
+        a: &Value,
+        options: Options,
+    ) -> Result<Option<Point<Pixels>>, &'static str> {
+        if a["token"] != movement(self, options)["token"] {
+            return Err("Canvas viewport or snapping changed. Refresh desktop_canvas");
+        }
+        if a.get("x").is_none() && a.get("y").is_none() {
+            return Ok(None);
+        }
+        pointer::position(self.bounds.get(), a, "x", "y").map(Some)
+    }
+
+    pub(super) fn wire_draft(
+        &self,
+        a: &Value,
+        options: Options,
+    ) -> Result<super::wire::WireDrop, &'static str> {
+        let (report, drop) = cables::probe(self, a, options)?;
+        let expected = if a["operation"] == "wireCard" {
+            "createConnected"
+        } else {
+            a["wireAction"]
+                .as_str()
+                .ok_or("Confirm the expected wireAction")?
+        };
+        if a["token"] != report["token"] || report["wireAction"] != expected {
+            return Err("Wire action or viewport changed. Repeat desktop_canvas_wire");
+        }
+        Ok(drop)
+    }
+
     pub(super) fn mcp_idle(&self) -> bool {
         self.external.is_none() && self.viewport_ready() && !self.options_open
     }
@@ -613,6 +935,11 @@ impl Desk {
     pub(crate) fn canvas_geometry_selection(&self, a: &Value) -> Vec<String> {
         let Some(v) = &self.board else { return vec![] };
         match a["operation"].as_str() {
+            Some("arrangeSelection") => v
+                .selection()
+                .into_iter()
+                .map(|i| v.data.nodes[i].id.clone())
+                .collect(),
             Some("movePreview") => {
                 let Some((draft, _)) = v.nudge_preview() else {
                     return vec![];
@@ -648,7 +975,35 @@ impl Desk {
         a: &Value,
         session_cut: Option<&str>,
         cx: &mut Context<Self>,
-    ) -> Result<(CardPlan, Weak<()>, Option<Vec<u8>>), &'static str> {
+    ) -> Result<CardPreview, &'static str> {
+        if a["operation"] == "arrangeSelection" {
+            mcp_session::check_parameters(a, &[])?;
+            let v = self
+                .board
+                .as_mut()
+                .filter(|v| {
+                    self.workspace.canvas
+                        && a["path"] == v.path
+                        && a["revision"] == v.data.file_revision()
+                })
+                .ok_or("Refresh desktop_canvas")?;
+            if cx.has_active_drag()
+                || !matches!(
+                    self.v.board_if_changed(&v.path, v.data.file_revision()),
+                    Ok(None)
+                )
+            {
+                return Err("Canvas busy or changed on disk");
+            }
+            let draft = v.menu_arrangement(a, cx)?;
+            let plan = self
+                .v
+                .plan_arrangement(&draft)
+                .map_err(|_| "Cannot prepare arrangement. Refresh desktop_canvas")?;
+            v.arrange = None;
+            cx.notify();
+            return Ok((plan, Arc::downgrade(&v.write_scope), None));
+        }
         if a["operation"] == "movePreview" {
             mcp_session::check_parameters(a, &[])?;
             let v = self
@@ -752,23 +1107,11 @@ impl Desk {
                     .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
                 match operation {
                     "arrange" => {
-                        use vault::board::Arrangement::*;
                         parameters(&["ids", "mode"])?;
-                        let mode = match string("mode")? {
-                            "left" => Left,
-                            "right" => Right,
-                            "top" => Top,
-                            "bottom" => Bottom,
-                            "centerX" => CenterX,
-                            "centerY" => CenterY,
-                            "spaceX" => SpaceX,
-                            "spaceY" => SpaceY,
-                            "front" => Front,
-                            "forward" => Forward,
-                            "backward" => Backward,
-                            "back" => Back,
-                            _ => return Err("Invalid arrangement"),
-                        };
+                        if selected.len() != ids.len() {
+                            return Err("Duplicate node IDs");
+                        }
+                        let mode = arrange::mode(string("mode")?).ok_or("Invalid arrangement")?;
                         let draft = board
                             .arrange_selection(path, &selected, mode)
                             .map_err(|_| "Cannot arrange this selection")?;
@@ -784,7 +1127,7 @@ impl Desk {
                     "colorNodes" => {
                         parameters(&["ids", "value"])?;
                         if selected.len() != ids.len() {
-                            return Err("Duplicate node IDs".into());
+                            return Err("Duplicate node IDs");
                         }
                         let d = board
                             .style_selection(path, &selected)
@@ -810,7 +1153,9 @@ impl Desk {
                         let dx = a["dx"].as_i64().ok_or("Missing dx")? as i32;
                         let dy = a["dy"].as_i64().ok_or("Missing dy")? as i32;
                         let next = d.moved(dx, dy);
-                        if next.x - d.geometry().x != dx || next.y - d.geometry().y != dy {
+                        if i64::from(next.x) - i64::from(d.geometry().x) != i64::from(dx)
+                            || i64::from(next.y) - i64::from(d.geometry().y) != i64::from(dy)
+                        {
                             return Err("Movement exceeds Canvas bounds");
                         }
                         if operation == "duplicateNodes" {
@@ -835,13 +1180,22 @@ impl Desk {
                 self.v.plan_connection(&c)
             }
             "setTask" => {
-                parameters(&["id","line","checked"])?;
+                parameters(&["id", "line", "checked"])?;
                 let id = string("id")?;
-                let line = a["line"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("Expected task line")?;
-                let checked = a["checked"].as_bool().ok_or("Expected desired checked state")?;
+                let line = a["line"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or("Expected task line")?;
+                let checked = a["checked"]
+                    .as_bool()
+                    .ok_or("Expected desired checked state")?;
                 let index = &view.previews.get(id).ok_or("Missing preview")?.tasks;
-                let task = index.get(line).ok_or("Refresh tasksFor and choose a standard task on a text card")?;
-                if task.done == checked { return Err("Task already has this state"); }
+                let task = index
+                    .get(line)
+                    .ok_or("Refresh tasksFor and choose a standard task on a text card")?;
+                if task.done == checked {
+                    return Err("Task already has this state");
+                }
                 let draft = board.card_draft(path, id).ok_or("Expected text card")?;
                 self.v.plan_card_task(&draft, index, line, checked)
             }
@@ -851,16 +1205,29 @@ impl Desk {
                 let id = match target {
                     vault::CanvasMatch::Node(id) | vault::CanvasMatch::Edge(id) => id,
                 };
-                let (field, source) = target.editable_field(board).ok_or("Unsupported Canvas field")?;
-                let requested = if a.get("field").is_some() { string("field")? } else { "text" };
-                if id != string("id")? || requested != field || a["stepToken"] != traversal_token(view) {
+                let (field, source) = target
+                    .editable_field(board)
+                    .ok_or("Unsupported Canvas field")?;
+                let requested = if a.get("field").is_some() {
+                    string("field")?
+                } else {
+                    "text"
+                };
+                if id != string("id")?
+                    || requested != field
+                    || a["stepToken"] != traversal_token(view)
+                {
                     return Err("Canvas source changed. Refresh desktop_canvas");
                 }
-                source.get(span.clone()).ok_or("Invalid Canvas source range")?;
+                source
+                    .get(span.clone())
+                    .ok_or("Invalid Canvas source range")?;
                 let mut text = source.to_owned();
                 text.replace_range(span, string("value")?);
                 if field != "text" && text.trim() != text {
-                    return Err("Replacement would trim the label. Review the entire label instead");
+                    return Err(
+                        "Replacement would trim the label. Review the entire label instead",
+                    );
                 }
                 match target {
                     vault::CanvasMatch::Node(_) => {
@@ -1027,6 +1394,18 @@ impl Desk {
                 .map_err(|_| "Invalid geometry, unknown source or Canvas limit reached")?;
                 new_card_plan(&self.v, &draft, a)?
             }
+            "resetFromSide" | "resetToSide" | "resetSides" => {
+                parameters(&["id"])?;
+                let c = board
+                    .automatic_sides(
+                        path,
+                        string("id")?,
+                        operation != "resetToSide",
+                        operation != "resetFromSide",
+                    )
+                    .map_err(|_| "Unknown edge or requested attachment already automatic")?;
+                self.v.plan_connection(&c)
+            }
             "reverse" => {
                 parameters(&["id"])?;
                 let c = board
@@ -1116,14 +1495,23 @@ impl Desk {
 use super::open::Destination;
 
 impl View {
-    fn card_folds<'a>(line: &'a vault::board::CardPreview) -> impl Iterator<Item=(usize, &'a vault::board::CardBlock, &'a str, bool)> {
-        line.blocks.iter().enumerate().filter_map(|(i,b)| {
-            let vault::board::CardStyle::Callout(c) = &b.style else { return None };
+    fn card_folds(
+        line: &vault::board::CardPreview,
+    ) -> impl Iterator<Item = (usize, &vault::board::CardBlock, &str, bool)> {
+        line.blocks.iter().enumerate().filter_map(|(i, b)| {
+            let vault::board::CardStyle::Callout(c) = &b.style else {
+                return None;
+            };
             Some((i, b, c.identifier.as_ref(), c.fold?))
         })
     }
 
-    fn inline_actions(&self, node: &Node) -> usize {
+    fn inline_actions(
+        &self,
+        node: &Node,
+        vault: &Arc<Vault>,
+        workspace: &vault::Workspace,
+    ) -> usize {
         self.previews.get(&node.id).map_or(0, |line| {
             line.spans
                 .iter()
@@ -1131,18 +1519,28 @@ impl View {
                     matches!(action, vault::Inline::Link { .. } | vault::Inline::Tag(_))
                         && line.text.get(range.clone()).is_some()
                 })
-                .count() + Self::card_folds(line).count()
-                + line.spans.iter().map(|(_,a)|match a{
-                    vault::Inline::Picture(pic)=>1+usize::from(pic.link.is_some()),
-                    _=>0
-                }).sum::<usize>()
+                .count()
+                + Self::card_folds(line).count()
+                + self.base_actions(line, vault, workspace).count()
+                + line
+                    .spans
+                    .iter()
+                    .map(|(_, a)| match a {
+                        vault::Inline::Picture(pic) => 1 + usize::from(pic.link.is_some()),
+                        _ => 0,
+                    })
+                    .sum::<usize>()
         })
     }
     fn card_actions<'a>(
         &'a self,
         node: &'a Node,
-        vault: &'a vault::Vault,
+        desk: &'a Desk,
+        cx: &'a App,
+        offset: usize,
+        display: Option<&'a card_scroll::Displayed>,
     ) -> impl Iterator<Item = (Destination, Value)> + 'a {
+        let vault = &*desk.v;
         let preview = self.previews.get(&node.id);
         let primary = self.card_destination(node, vault).map(|dest| (dest, None));
         let links = preview.into_iter().flat_map(move |line| {
@@ -1154,15 +1552,18 @@ impl View {
         });
         let folds = preview.into_iter().flat_map(move |line| {
             Self::card_folds(line).map(move |(i, b, identifier, collapsed)| {
-                let target = Destination::Fold(node.id.clone(), i, identifier.to_owned(), collapsed);
+                let target =
+                    Destination::Fold(node.id.clone(), i, identifier.to_owned(), collapsed);
                 (target, Some((&b.text, &line.text[b.text.clone()])))
             })
         });
         let image_links = preview.into_iter().flat_map(move |line| {
-            line.spans.iter().filter_map(move |(range,action)|{
-                let vault::Inline::Picture(pic)=action else {return None};
-                let target=Destination::picture_link(self,node,vault,pic)?;
-                Some((target,Some((range,line.text.get(range.clone())?))))
+            line.spans.iter().filter_map(move |(range, action)| {
+                let vault::Inline::Picture(pic) = action else {
+                    return None;
+                };
+                let target = Destination::picture_link(self, node, vault, pic)?;
+                Some((target, Some((range, line.text.get(range.clone())?))))
             })
         });
         let digest = preview.map(|line| mcp_session::digest_hex(&line.text));
@@ -1171,28 +1572,100 @@ impl View {
             .chain(links)
             .chain(folds)
             .chain(image_links)
+            .map(|(target, span)| (target, span, None))
+            .chain(
+                preview
+                    .into_iter()
+                    .flat_map(move |card| self.base_actions(card, &desk.v, &desk.workspace))
+                    .map(|(target, row)| (target, None, Some(row))),
+            )
             .enumerate()
-            .map(move |(index, (target, span))| {
+            .skip(offset)
+            .map(move |(index, (target, span, base_row))| {
                 let mut item = target.describe();
-                item["modes"] = json!(target.modes());
+                if let Destination::Link(from, address) = &target
+                    && let Some(Ok(file)) = vault.file_target(from, address)
+                {
+                    let media = match file {
+                        vault::FileTarget::Audio(path, time) => Some(Destination::Audio(
+                            path,
+                            vault::MediaTime::has_fragment(address).then_some(time),
+                        )),
+                        vault::FileTarget::Video(path, time) => {
+                            Some(Destination::Video(path, time))
+                        }
+                        vault::FileTarget::Pdf(pdf) => Some(Destination::Pdf(pdf)),
+                        vault::FileTarget::Base(path) => {
+                            if let Ok(view) = vault::bases::view_fragment(address) {
+                                item["resolvedBase"] = json!({"path": path, "view": view});
+                            }
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some(media) = media {
+                        item["resolvedMedia"] = media.describe();
+                    }
+                }
+                let places = target.places(desk, cx);
+                let mut modes = target.modes().to_vec();
+                modes.retain(|mode| match *mode {
+                    "window" => places.window,
+                    "beside" => places.beside,
+                    _ => true,
+                });
+                if places.split {
+                    modes.push("split");
+                }
+                item["modes"] = json!(modes);
                 item["index"] = json!(index);
-                item["primary"] = json!(span.is_none());
+                item["primary"] = json!(span.is_none() && base_row.is_none());
+                if let Some(row) = base_row {
+                    item["baseRow"] = row.describe();
+                }
                 if let Some((r, label)) = span {
-                    if let Some(line)=preview
-                        && let Some((span,vault::Inline::Picture(pic)))=line.spans.get(line.spans.partition_point(|(q,_)|q.start<r.start))
-                        && span==r
+                    if let (Some(line), Some(layout)) = (preview, display) {
+                        item["display"] = layout.action(line, r.clone());
+                        if let Some(e) = line.excerpt_at(r) {
+                            item["embeddedNote"] = json!(e.path);
+                            item["embedDepth"] = json!(e.depth);
+                            item["embedStartByte"] = json!(e.start_byte);
+                        }
+                        if item["display"]["hiddenByBlock"].is_number() {
+                            item["modes"] = json!([]);
+                        }
+                    }
+                    if let Some(line) = preview
+                        && let Some((span, vault::Inline::Picture(pic))) = line
+                            .spans
+                            .get(line.spans.partition_point(|(q, _)| q.start < r.start))
+                        && span == r
                     {
-                        item["imagePath"]=json!(pic.path);
-                        item["imageSize"]=json!(pic.size);
-                        item["imageAction"]=json!(if matches!(target,Destination::Picture(_)) {"open"}else{"follow"});
+                        item["imagePath"] = json!(pic.path);
+                        item["imageSize"] = json!(pic.size);
+                        item["imageAction"] = json!(if matches!(
+                            target,
+                            Destination::Picture(_) | Destination::Canvas(_)
+                        ) {
+                            "open"
+                        } else {
+                            "follow"
+                        });
                     }
                     item["label"] = json!(label);
                     item["startByte"] = json!(r.start);
                     item["endByte"] = json!(r.end);
                 }
                 item["token"] = json!(mcp_session::digest_hex(
-                    &json!([self.path, self.data.file_revision(), node.id, digest, item])
-                        .to_string()
+                    &json!([
+                        self.path,
+                        self.data.file_revision(),
+                        node.id,
+                        digest,
+                        display.map(|d| &d.token),
+                        item
+                    ])
+                    .to_string()
                 ));
                 (target, item)
             })
@@ -1233,23 +1706,36 @@ impl Desk {
             .and_then(|i| v.data.nodes.get(*i))
             .ok_or("Unknown node")?;
         let index = a["index"].as_u64().ok_or("Missing action index")? as usize;
+        let display = v.previews.get(id).map(|card| v.displayed_card(id, card));
         let (target, item) = v
-            .card_actions(node, &self.v)
-            .nth(index)
+            .card_actions(node, self, cx, index, display.as_ref())
+            .next()
             .filter(|(_, item)| item["token"] == a["token"])
             .ok_or("Action changed. Refresh actionsFor")?;
-        if !item["primary"].as_bool().unwrap_or_default()
-            && matches!(node.kind, Kind::File { .. })
-            && v.cards.changed(&self.v)
-        {
+        if item["display"]["hiddenByBlock"].is_number() {
+            return Err("Expand the enclosing callout and refresh actionsFor");
+        }
+        if !item["primary"].as_bool().unwrap_or_default() && v.stale_card(node, &self.v) {
             return Err("File preview changed. Refresh Canvas before opening this link");
         }
+        if let Some(row) = item.get("baseRow") {
+            v.checked_row(
+                &self.v,
+                row["sampleId"].as_u64().ok_or("Missing sample")?,
+                row["row"].as_u64().ok_or("Missing row")? as usize,
+            )
+            .ok_or("Bases row changed. Refresh Canvas preview")?;
+        }
         let mode = a["mode"].as_str().unwrap_or("default");
-        if !target.modes().contains(&mode) {
+        if !item["modes"]
+            .as_array()
+            .is_some_and(|modes| modes.iter().any(|m| m == mode))
+        {
             return Err("Unsupported mode for this action");
         }
         let mode = match mode {
             "beside" => open::OpenMode::Beside,
+            "split" => open::OpenMode::Split,
             "window" => open::OpenMode::Window,
             "toggle" => open::OpenMode::Toggle,
             _ => open::OpenMode::Default,

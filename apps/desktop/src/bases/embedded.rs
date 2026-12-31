@@ -26,7 +26,8 @@ struct Slot {
     selected: Option<usize>,
     view: View,
     pending: bool,
-    saved_folds: Option<(String, usize, String, vault::bases::FoldSnapshot)>,
+    saved_position: Option<(String, usize, String, vault::bases::Position)>,
+    display_revision: Option<String>,
 }
 impl Slot {
     fn new(def: Embed) -> Self {
@@ -39,7 +40,8 @@ impl Slot {
             after_save: None,
             selected: None,
             pending: false,
-            saved_folds: None,
+            saved_position: None,
+            display_revision: None,
             view: View {
                 path,
                 index: 0,
@@ -53,6 +55,8 @@ impl Slot {
                 sort: None,
                 offset: 0,
                 found: None,
+                table_font: Default::default(),
+                revealing_row: Default::default(),
                 folds: Default::default(),
                 interrupted_range: false,
                 history_focus: None,
@@ -69,7 +73,13 @@ impl Slot {
                 generation: Arc::new(()),
                 tree: Weak::new(),
                 checking: false,
+                row_writes: Arc::default(),
                 external: None,
+                csv: Default::default(),
+                csv_separator: Default::default(),
+                formatted_csv: Default::default(),
+                formats: Default::default(),
+                embedded_separators: Default::default(),
             },
         }
     }
@@ -94,27 +104,34 @@ impl Slot {
 
     fn reset(&mut self, selected: Option<usize>) {
         if let Some(data) = &self.view.data {
-            self.saved_folds = data.as_ref().ok().and_then(|doc| {
+            self.display_revision = data.as_ref().ok().map(|d| d.display_revision().to_owned());
+            self.view
+                .embedded_separators
+                .insert(self.view.index, self.view.csv_separator);
+            self.saved_position = data.as_ref().ok().and_then(|doc| {
                 Some((
                     self.view.path.clone(),
                     self.view.index,
                     doc.views.get(self.view.index)?.clone(),
-                    self.view.folds.capture(doc)?,
+                    self.view.capture_position(doc)?,
                 ))
             });
         }
         if selected.is_some_and(|i| i != self.view.index) {
-            self.saved_folds = None;
+            self.saved_position = None;
         }
         self.selected = selected;
         self.pending = false;
         self.view.edit = None;
         self.view.generation = Arc::new(());
         self.view.checking = false;
+        self.view.row_writes = Arc::default();
+        self.view.external = None;
         self.view.data = None;
         self.view.offset = 0;
         self.view.folds = Default::default();
         self.view.found = None;
+        self.view.revealing_row = Default::default();
         self.view.selection = None;
         self.view.link_page = None;
         self.view.sort = None;
@@ -229,6 +246,17 @@ impl InlineBases {
             }
         }
     }
+    pub(crate) fn unfinished_input(&self) -> bool {
+        self.pending_owners().next().is_some()
+    }
+
+    fn pending_owners(&self) -> impl Iterator<Item = &str> {
+        self.slots
+            .values()
+            .filter(|slot| slot.view.unfinished_input())
+            .map(|_| self.owner.as_str())
+    }
+
     pub(super) fn watches(&mut self) -> impl Iterator<Item = (&mut View, Option<&Embed>)> {
         self.slots
             .values_mut()
@@ -259,6 +287,11 @@ pub(crate) enum WindowAction {
     QueryBookmark(String, std::sync::Weak<()>),
     Base(Option<usize>),
     Computed(String),
+    BasePlace(String, crate::search_panel::SearchOpen),
+    BaseWeb {
+        agent: bool,
+        opening: crate::search_panel::SearchOpen,
+    },
     Search(
         Option<u32>,
         Option<vault::SearchHit>,
@@ -285,9 +318,22 @@ pub(crate) struct WindowBlocks {
 
 mod agent;
 mod anchor;
-pub(crate) use anchor::AnchorEdit;
+pub(crate) use anchor::AnchorTransfer;
 mod window;
 impl Desk {
+    /// One entry per editing surface, including inactive tabs in other windows.
+    pub(crate) fn pending_embedded_bases(&self) -> impl Iterator<Item = (&str, bool)> {
+        std::iter::once(&self.embeds.bases)
+            .chain(self.split.iter().map(|p| &p.embeds.bases))
+            .chain(self.grid.branches.iter().map(|(_, p)| &p.embeds.bases))
+            .flat_map(|blocks| blocks.pending_owners().map(|path| (path, false)))
+            .chain(
+                self.window_blocks
+                    .values()
+                    .flat_map(|v| v.blocks.pending_owners().map(|path| (path, true))),
+            )
+    }
+
     pub(crate) fn reader_bases_mut(&mut self, pane: PaneTarget) -> Option<&mut InlineBases> {
         if pane == PaneTarget::Active {
             Some(&mut self.embeds.bases)
@@ -340,16 +386,35 @@ impl Desk {
             return;
         };
         slot.pending = true;
+        slot.view.row_writes = Arc::default();
         slot.view.tree = Arc::downgrade(&vault);
         let token = Arc::downgrade(&slot.view.generation);
         let def = slot.def.clone();
         let selected = slot.selected;
+        let saved = slot.saved_position.clone();
+        let initial_path = slot.view.path.clone();
         let task = cx.background_executor().spawn(async move {
-            let result = def.load(&vault, selected, || token.strong_count() == 0);
-            (token, result, vault.pending_base_range().unwrap_or(true))
+            let mut result = def.load(&vault, selected, || token.strong_count() == 0);
+            // Reapply sorting off the UI thread, before resolving a range.
+            let restored = result.as_mut().ok().and_then(|(path, index, doc)| {
+                let (old_path, old_index, name, pos) = saved?;
+                if path.as_ref().unwrap_or(&initial_path) != &old_path
+                    || *index != old_index
+                    || doc.views.get(*index) != Some(&name)
+                {
+                    return None;
+                }
+                doc.restore_position(Some(pos))
+            });
+            (
+                token,
+                result,
+                restored,
+                vault.pending_base_range().unwrap_or(true),
+            )
         });
         cx.spawn(async move |this, cx| {
-            let (token, result, interrupted) = task.await;
+            let (token, result, restored, interrupted) = task.await;
             if token.strong_count() == 0 {
                 return;
             }
@@ -368,22 +433,43 @@ impl Desk {
                     .find(|b| token.ptr_eq(&Arc::downgrade(&b.view.generation)))
                 {
                     slot.pending = false;
+                    if slot.view.row_writes.pending() {
+                        cx.notify();
+                        return;
+                    }
                     slot.view.interrupted_range = interrupted;
+                    let mut range = None;
                     slot.view.data = Some(result.map(|(path, i, doc)| {
+                        if slot.display_revision.take().as_deref() != Some(doc.display_revision())
+                            || path.as_ref().is_some_and(|p| p != &slot.view.path)
+                        {
+                            slot.view.formats.clear();
+                            slot.view.formatted_csv.clear();
+                            slot.view.embedded_separators.clear();
+                        }
+                        slot.view.csv_separator = slot
+                            .view
+                            .embedded_separators
+                            .get(&i)
+                            .copied()
+                            .unwrap_or_default();
                         slot.view.index = i;
                         if let Some(path) = path {
                             slot.view.path = path
                         }
-                        if let Some((path, index, name, saved)) = slot.saved_folds.take()
+                        let previous = slot.saved_position.take();
+                        if let Some(pos) = restored {
+                            range = slot.view.install_position(pos, &doc);
+                        } else if let Some((path, index, name, saved)) = previous
                             && slot.view.path == path
                             && i == index
                             && doc.views.get(i) == Some(&name)
                         {
-                            slot.view.folds = folds::Folds::restore(&doc, Some(&saved));
+                            slot.view.folds = folds::Folds::restore(&doc, saved.folds.as_ref());
                         }
                         doc
                     }));
-                    slot.view.refresh_images();
+                    slot.view.refresh_images_with_range(range, cx);
                     cx.notify()
                 }
             });
@@ -498,6 +584,7 @@ impl Desk {
                         index,
                     ));
                     slot.view.generation = Arc::new(());
+                    slot.view.checking = false;
                     slot.view.refresh_images();
                 }
             }
@@ -515,8 +602,12 @@ impl Desk {
         match host {
             Host::Pane(pane) if self.pane_link(pane).is_some() => {}
             Host::Pane(PaneTarget::Active) if !self.preview() => {}
-            Host::Pane(p) if p.pane(self).is_some_and(|p| !p.state.reading && p.file.is_none() && !p.state.empty_tabs.contains(&true)) => {}
-            Host::Window(id) if matches!(self.window_blocks.get(&id)?.page, window::Page::Live(_)) => {}
+            Host::Pane(p)
+                if p.pane(self).is_some_and(|p| {
+                    !p.state.reading && p.file.is_none() && !p.state.empty_tabs.contains(&true)
+                }) => {}
+            Host::Window(id)
+                if matches!(self.window_blocks.get(&id)?.page, window::Page::Live(_)) => {}
             _ => return None,
         }
         self.range_blocks(host)?.slots.get(&row)
@@ -544,7 +635,18 @@ impl Desk {
         if let Some(slot) = self.host_blocks(pane).and_then(|b| b.slots.get_mut(&row))
             && token.ptr_eq(&Arc::downgrade(&slot.view.generation))
         {
-            slot.reset(selected);
+            if slot.view.can_reload() {
+                slot.reset(selected);
+            } else {
+                self.status = self
+                    .appearance
+                    .language
+                    .text(
+                        "Завершите правку встроенной базы перед обновлением",
+                        "Finish editing the embedded Base before refreshing",
+                    )
+                    .into();
+            }
             cx.notify()
         }
     }
@@ -557,7 +659,9 @@ impl Desk {
             let v = &mut self.host_blocks(pane)?.slots.get_mut(&row)?.view;
             token.ptr_eq(&Arc::downgrade(&v.generation)).then_some(v)
         } else {
-            self.base.as_mut()
+            self.base
+                .as_mut()
+                .filter(|v| token.ptr_eq(&Arc::downgrade(&v.generation)))
         }
     }
 }
@@ -565,7 +669,10 @@ impl Desk {
 impl Desk {
     pub(super) fn range_blocks(&self, host: Host) -> Option<&InlineBases> {
         match host {
-            Host::Pane(PaneTarget::Active) if (!self.special_view() || self.selected_link(false).is_some()) && self.graph.is_none() => {
+            Host::Pane(PaneTarget::Active)
+                if (!self.special_view() || self.selected_link(false).is_some())
+                    && self.graph.is_none() =>
+            {
                 Some(&self.embeds.bases)
             }
             Host::Pane(p) => Some(&p.pane(self)?.embeds.bases),
@@ -593,13 +700,23 @@ impl Desk {
         let blocks = self.range_blocks(host).ok_or(stale)?;
         let slot = blocks.slots.get(&row).filter(|s| !s.pending).ok_or(stale)?;
         let linked = self.linked_block_host(host, cx);
-        let tab = if let Some((tab, _)) = &linked { Some(*tab) } else { match host {
-            Host::Pane(PaneTarget::Active) if self.selected_link(false).is_none() => self.tabs.get(self.active),
-            Host::Pane(pane) => self.tabs.iter().find(|t| self.pane_link(pane).is_none() && t.n.path == blocks.owner),
-            Host::Window(id) => self.tabs.iter().find(|t| {
-                t.e.entity_id() == id && t.popout == self.window_blocks.get(&id).map(|v| v.window)
-            }),
-        }}
+        let tab = if let Some((tab, _)) = &linked {
+            Some(*tab)
+        } else {
+            match host {
+                Host::Pane(PaneTarget::Active) if self.selected_link(false).is_none() => {
+                    self.tabs.get(self.active)
+                }
+                Host::Pane(pane) => self
+                    .tabs
+                    .iter()
+                    .find(|t| self.pane_link(pane).is_none() && t.n.path == blocks.owner),
+                Host::Window(id) => self.tabs.iter().find(|t| {
+                    t.e.entity_id() == id
+                        && t.popout == self.window_blocks.get(&id).map(|v| v.window)
+                }),
+            }
+        }
         .ok_or(stale)?;
         let editor = tab.e.read(cx);
         if !blocks.belongs_to(&tab.n.path, &self.window_epoch)
@@ -640,7 +757,7 @@ impl Desk {
                 }
             }
             Host::Pane(PaneTarget::Active) => {
-                if !self.workspace.live
+                if !self.note_live(tab)
                     || tab.visible_base_defs(LIMIT, cx)?.get(&row) != Some(&slot.def)
                 {
                     return Err(stale.into());
@@ -664,8 +781,13 @@ impl Desk {
                         return Err(stale.into());
                     }
                 }
-                if pane.file.is_some() || pane.state.empty_tabs.contains(&true) || pane.state.selected != tab.n.path
-                    || (!pane.state.reading && (!self.workspace.live || self.current_base_defs(host, LIMIT, cx)?.get(&row) != Some(&slot.def)))
+                if pane.file.is_some()
+                    || pane.state.empty_tabs.contains(&true)
+                    || pane.state.selected != tab.n.path
+                    || (!pane.state.reading
+                        && (!self.live_in_host(host)
+                            || self.current_base_defs(host, LIMIT, cx)?.get(&row)
+                                != Some(&slot.def)))
                     || pane.mirror.read(cx).value().as_ref() != tab.n.text
                     || pane.mirror.read(cx).is_composing()
                 {

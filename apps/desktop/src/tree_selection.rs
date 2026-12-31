@@ -1,10 +1,32 @@
 use super::*;
 use std::collections::BTreeSet;
+pub(crate) mod layout;
+mod navigation;
+pub(crate) use self::navigation::Navigation;
 
 // Shared by the two virtualized explorers. Keep one row in common between pages.
 pub(crate) fn page_step(scroll: &UniformListScrollHandle, row_height: f32) -> usize {
     let height = scroll.0.borrow().base_handle.bounds().size.height;
-    ((f32::from(height) / row_height).floor() as usize).saturating_sub(1).max(1)
+    ((f32::from(height) / row_height).floor() as usize)
+        .saturating_sub(1)
+        .max(1)
+}
+
+pub(crate) fn viewport_range(
+    scroll: &UniformListScrollHandle,
+    row_height: f32,
+    count: usize,
+) -> Option<[usize; 2]> {
+    let scroll = scroll.0.borrow();
+    let handle = &scroll.base_handle;
+    let viewport = f32::from(handle.bounds().size.height);
+    if viewport <= 0. || row_height <= 0. || count == 0 {
+        return None;
+    }
+    let y = f32::from(-handle.offset().y);
+    let start = (y / row_height).floor() as usize;
+    let end = (((y + viewport) / row_height).ceil() as usize).min(count);
+    (start < end).then(|| [start, end - 1])
 }
 
 pub(crate) fn vertical_key(key: &str) -> bool {
@@ -39,11 +61,18 @@ pub(crate) fn drop_destination<'a>(
     folder: &str,
 ) -> Result<String, &'static str> {
     let folder = if folder == "/" { "" } else { folder };
-    if paths.into_iter().any(|p| p.ends_with('/') && folder.starts_with(p)) {
+    if paths
+        .into_iter()
+        .any(|p| p.ends_with('/') && folder.starts_with(p))
+    {
         return Err("Cannot move a folder into itself");
     }
     if group {
-        return Ok(if folder.is_empty() { "/".into() } else { folder.to_owned() });
+        return Ok(if folder.is_empty() {
+            "/".into()
+        } else {
+            folder.to_owned()
+        });
     }
     let trimmed = source.trim_end_matches('/');
     let name = trimmed.rsplit('/').next().ok_or("Missing source name")?;
@@ -54,13 +83,13 @@ pub(crate) fn drop_destination<'a>(
     Ok(format!("./{new}"))
 }
 
-
 // Arc::make_mut dissociates weak references even when this is the last
 // strong owner. A rescanned vault or an in-place index edit invalidates rows.
 pub(super) struct Snapshot {
     pub source: std::sync::Weak<Vault>,
     pub dates: Option<Arc<vault::TreeDates>>,
     pub order: vault::TreeOrder,
+    pub show_other_files: bool,
     pub collapsed: BTreeSet<String>,
     pub paths: std::rc::Rc<Vec<String>>,
 }
@@ -70,11 +99,64 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct FolderAction {
+    pub op: &'static str,
+    scope: vault::FolderScope,
+    notes_only: bool,
+}
+
+impl FolderAction {
+    pub const ALL: [Self; 4] = [
+        Self {
+            op: "selectFolderNotes",
+            scope: vault::FolderScope::Children,
+            notes_only: true,
+        },
+        Self {
+            op: "selectFolderFiles",
+            scope: vault::FolderScope::Children,
+            notes_only: false,
+        },
+        Self {
+            op: "selectBranchNotes",
+            scope: vault::FolderScope::Subtree,
+            notes_only: true,
+        },
+        Self {
+            op: "selectBranchFiles",
+            scope: vault::FolderScope::Subtree,
+            notes_only: false,
+        },
+    ];
+
+    pub fn parse(op: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.op == op)
+    }
+
+    pub fn title(self, lang: vault::UiLanguage) -> &'static str {
+        use vault::FolderScope::*;
+        match (self.scope, self.notes_only) {
+            (Children, true) => lang.text("Выделить заметки в папке", "Select notes in folder"),
+            (Children, false) => lang.text("Выделить файлы в папке", "Select files in folder"),
+            (Subtree, true) => lang.text(
+                "Выделить заметки с подпапками",
+                "Select notes including subfolders",
+            ),
+            (Subtree, false) => lang.text(
+                "Выделить файлы с подпапками",
+                "Select files including subfolders",
+            ),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Selection {
     pub files: BTreeSet<String>,
     pub revealed_folder: Option<String>,
     pub(super) anchor: Option<String>,
+    pending_first_row: bool,
 }
 pub(super) fn selectable(v: &Vault, path: &str, collapsed: &BTreeSet<String>) -> bool {
     if let Some(dir) = path.strip_suffix('/') {
@@ -84,21 +166,42 @@ pub(super) fn selectable(v: &Vault, path: &str, collapsed: &BTreeSet<String>) ->
                 .any(|(i, _)| collapsed.contains(&dir[..=i]))
     } else {
         v.visible_file(path, collapsed)
+            || (v.is_other_file(path)
+                && !path
+                    .match_indices('/')
+                    .any(|(i, _)| collapsed.contains(&path[..=i])))
     }
 }
 impl Selection {
-    pub(crate) fn group_target<'a>(&self, rows: &'a [String], cursor: Option<&str>) -> Option<&'a str> {
+    pub(crate) fn group_target<'a>(
+        &self,
+        rows: &'a [String],
+        cursor: Option<&str>,
+    ) -> Option<&'a str> {
         if self.files.len() < 2 {
             return None;
         }
         if let Some(cursor) = cursor {
-            return rows.iter().find(|p| *p == cursor && self.files.contains(*p)).map(String::as_str);
+            return rows
+                .iter()
+                .find(|p| *p == cursor && self.files.contains(*p))
+                .map(String::as_str);
         }
-        rows.iter().find(|p| self.files.contains(*p)).map(String::as_str)
+        rows.iter()
+            .find(|p| self.files.contains(*p))
+            .map(String::as_str)
     }
 
     pub(super) fn set_anchor_if_missing(&mut self, path: String) {
+        self.pending_first_row = false;
         self.anchor.get_or_insert(path);
+    }
+    pub(super) fn hide_other_files(&mut self, v: &Vault) {
+        if self.files.iter().any(|p| v.is_other_file(p)) {
+            *self = Self::default();
+        } else {
+            self.anchor.take_if(|p| v.is_other_file(p));
+        }
     }
     pub fn refresh(&mut self, v: &Vault, collapsed: &BTreeSet<String>, searching: bool) {
         if searching {
@@ -133,9 +236,71 @@ impl Selection {
         let rows: Vec<_> = v.visible_paths(collapsed).cloned().collect();
         self.select_rows(&rows, v, collapsed, path, m)
     }
+    pub(crate) fn in_folder(
+        v: &Vault,
+        folder: &str,
+        folds: &mut BTreeSet<String>,
+        rows: &[String],
+        action: FolderAction,
+        show_other_files: bool,
+    ) -> Result<Self, &'static str> {
+        if !folder.ends_with('/')
+            || !selectable(v, folder, folds)
+            || !rows.iter().any(|row| row == folder)
+        {
+            return Err("Choose a visible folder");
+        }
+        let files = v.files_in_scope(folder, action.scope, action.notes_only, show_other_files);
+        if files.is_empty() {
+            return Err("No matching files in this scope");
+        }
+        // Only open ancestors of actual matches. Do not disturb unrelated folds.
+        let before = folds.len();
+        folds.remove(folder);
+        if action.scope == vault::FolderScope::Subtree && !folds.is_empty() {
+            // Look up each collapsed descendant once, even for thousands of sibling files.
+            use std::ops::Bound::{Included, Unbounded};
+            let open: Vec<_> = folds
+                .range(folder.to_owned()..)
+                .take_while(|dir| dir.starts_with(folder))
+                .filter(|dir| {
+                    files
+                        .range::<str, _>((Included(dir.as_str()), Unbounded))
+                        .next()
+                        .is_some_and(|path| path.starts_with(dir.as_str()))
+                })
+                .cloned()
+                .collect();
+            for dir in open {
+                folds.remove(&dir);
+            }
+        }
+        let mut selection = Self {
+            files,
+            pending_first_row: true,
+            ..Default::default()
+        };
+        if folds.len() == before {
+            selection.resolve_first_row(rows);
+        }
+        Ok(selection)
+    }
+
+    // Only the completed sorted rows know which child comes first after expansion.
+    pub(crate) fn resolve_first_row(&mut self, rows: &[String]) -> Option<String> {
+        if !std::mem::take(&mut self.pending_first_row) {
+            return None;
+        }
+        self.anchor = rows.iter().find(|path| self.files.contains(*path)).cloned();
+        self.anchor.clone()
+    }
+
     pub(super) fn all_files(&mut self, rows: &[String], v: &Vault, folds: &BTreeSet<String>) {
         *self = Self::default();
-        for path in rows.iter().filter(|p| v.visible_file(p, folds)) {
+        for path in rows
+            .iter()
+            .filter(|p| !p.ends_with('/') && selectable(v, p, folds))
+        {
             self.anchor.get_or_insert_with(|| path.clone());
             self.files.insert(path.clone());
         }
@@ -148,6 +313,7 @@ impl Selection {
         path: &str,
         m: Modifiers,
     ) -> bool {
+        self.pending_first_row = false;
         self.revealed_folder = None;
         let toggle = m.alt || m.control || m.platform;
         if !toggle && !m.shift {
@@ -189,7 +355,7 @@ impl Selection {
                     self.files.extend(
                         range
                             .iter()
-                            .filter(|p| v.visible_file(p, collapsed))
+                            .filter(|p| !p.ends_with('/') && selectable(v, p, collapsed))
                             .cloned(),
                     );
                     for p in [anchor.as_str(), path] {
@@ -215,6 +381,7 @@ pub(super) struct FileDrag {
     count: usize,
 }
 struct Session {
+    rows: std::rc::Weak<Vec<String>>,
     owner: AnyWindowHandle,
     desk: WeakEntity<Desk>,
     preview: WeakEntity<FileDrag>,
@@ -231,7 +398,12 @@ impl FileDrag {
         } else {
             BTreeSet::from([self.source.clone()])
         };
+        let rows = desk
+            .upgrade()
+            .map(|d| std::rc::Rc::downgrade(&d.read(cx).paths))
+            .unwrap_or_default();
         cx.set_global(Session {
+            rows,
             owner: w.window_handle(),
             desk,
             preview: preview.downgrade(),
@@ -245,6 +417,59 @@ pub(super) fn dragging(w: &Window, cx: &App) -> bool {
         s.owner.window_id() == w.window_handle().window_id() && s.preview.upgrade().is_some()
     })
 }
+// Keep explorer ordering independent of whether existing writers may move.
+pub(crate) enum NoteOrder<'a> {
+    Direct,
+    Local(&'a [String]),
+    Transfer(&'a [String]),
+}
+
+// Use the visual sequence even for descending, date or natural sorts.
+// Refuse a stale selection instead of silently dropping missing entries.
+pub(crate) fn ordered_paths<'a>(
+    rows: &[String],
+    paths: &'a BTreeSet<String>,
+) -> Option<Vec<&'a String>> {
+    let mut missing = paths.iter().collect::<BTreeSet<_>>();
+    let mut ordered = Vec::with_capacity(paths.len());
+    for row in rows {
+        if let Some(path) = missing.take(row) {
+            ordered.push(path);
+            if missing.is_empty() {
+                break;
+            }
+        }
+    }
+    missing.is_empty().then_some(ordered)
+}
+
+pub(crate) fn selected_canvas_files(
+    rows: &[String],
+    paths: &BTreeSet<String>,
+    anchor: &str,
+    canvas: &str,
+) -> Result<Vec<String>, &'static str> {
+    if paths.is_empty() || paths.len() > 3000 || !paths.contains(anchor) {
+        return Err("Select 1-3000 files including treeAnchor");
+    }
+    if paths.contains(canvas) || paths.iter().any(|p| p.ends_with('/')) {
+        return Err("Exclude folders and the destination Canvas from the selection");
+    }
+    canvas_paths(rows, paths, anchor).ok_or("Selection changed. Refresh desktop_tree")
+}
+
+pub(crate) fn canvas_paths(
+    rows: &[String],
+    paths: &BTreeSet<String>,
+    anchor: &str,
+) -> Option<Vec<String>> {
+    // The card under the pointer stays first. Keep the remaining rows stable.
+    let mut ordered = ordered_paths(rows, paths)?;
+    let index = ordered.iter().position(|path| path.as_str() == anchor)?;
+    ordered[..=index].rotate_right(1);
+    Some(ordered.into_iter().cloned().collect())
+}
+
 #[derive(Clone)]
 pub(crate) enum TreeAim {
     Pointer(Point<Pixels>),
@@ -268,6 +493,7 @@ pub(super) fn outside(event: &MouseUpEvent, w: &mut Window, cx: &mut App) {
     let drag = preview.read(cx).clone();
     let desk = session.desk.clone();
     let paths = session.paths.clone();
+    let rows = session.rows.clone();
     let Some((target, screen)) = tabs::tree_hit(w, event.position, cx) else {
         return;
     };
@@ -280,7 +506,12 @@ pub(super) fn outside(event: &MouseUpEvent, w: &mut Window, cx: &mut App) {
                     && paths.contains(&drag.source)
                     && (drag.count == 1 || paths == s.selection.files)
                 {
+                    let Some(rows) = rows.upgrade().filter(|r| std::rc::Rc::ptr_eq(r, &s.paths))
+                    else {
+                        return;
+                    };
                     if s.receive_tree_drop(
+                        &rows,
                         &paths,
                         &drag.source,
                         target,
@@ -342,9 +573,21 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(e) = self.v.expand_tree_path(&path, &mut self.collapsed) {
+        self.try_reveal_tree_path(path, w, cx);
+    }
+
+    pub(super) fn try_reveal_tree_path(
+        &mut self,
+        path: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Err(e) =
+            self.v
+                .expand_explorer_path(&path, &mut self.collapsed, self.workspace.show_other_files)
+        {
             self.status = e;
-            return;
+            return false;
         }
         self.bookmarks = false;
         self.left = true;
@@ -357,6 +600,7 @@ impl Desk {
         self.focus_document(w, cx);
         self.tree_cursor = Some(path.clone());
         self.refresh_at(self.v.clone(), Some(path), cx);
+        true
     }
     pub(super) fn tree_drag(&self, path: &str) -> FileDrag {
         FileDrag {
@@ -387,11 +631,11 @@ impl Desk {
         {
             return None;
         }
-        Some(
-            std::iter::once(drag.source.clone())
-                .chain(session.paths.iter().filter(|p| **p != drag.source).cloned())
-                .collect(),
-        )
+        let rows = session.rows.upgrade()?;
+        if !std::rc::Rc::ptr_eq(&rows, &self.paths) {
+            return None;
+        }
+        canvas_paths(&rows, &session.paths, &drag.source)
     }
     fn accept_tree_transfer(&self, drag: &FileDrag) -> bool {
         self.workspace.files_enabled
@@ -409,7 +653,8 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.special_view() || !self.accept_tree_transfer(drag)
+        if !self.can_move_tree()
+            || !self.accept_tree_transfer(drag)
             || (drag.count > 1
                 && cx
                     .try_global::<Session>()
@@ -418,7 +663,12 @@ impl Desk {
             return;
         }
         let group = drag.count > 1;
-        let sources = self.selection.files.iter().filter(|_| group).map(String::as_str)
+        let sources = self
+            .selection
+            .files
+            .iter()
+            .filter(|_| group)
+            .map(String::as_str)
             .chain(std::iter::once(drag.source.as_str()));
         let Ok(value) = drop_destination(&drag.source, group, sources, folder) else {
             return;
@@ -484,6 +734,7 @@ mod tests {
         let mut v = Arc::new(Vault::open(root).unwrap());
         let folds = BTreeSet::new();
         let old = Snapshot {
+            show_other_files: false,
             dates: None,
             order: Default::default(),
             source: Arc::downgrade(&v),

@@ -15,11 +15,14 @@ pub(super) enum Closed {
         Option<tabs::QuickTab>,
     ),
     Note(Box<View>, Place),
-    File(FileView, Place),
+    File(Box<FileView>, Place),
     Graph(Box<GraphState>, Option<Place>),
-    Suspended(vault::PageState, bool),
-    Web(String, bool),
-    Video(String, vault::MediaTime, bool),
+    Page {
+        state: vault::PageState,
+        suspended: bool,
+        remember: bool,
+        place: Place,
+    },
 }
 impl Closed {
     pub(super) fn relocate(&mut self, old: &str, new: &str) {
@@ -49,11 +52,11 @@ impl Closed {
             Self::Graph(g, _) => {
                 g.options.relocate(old, new);
             }
-            Self::Video(p, ..) => relocate(p),
-            Self::Suspended(page, _) => {
-                if page.video_time.is_some() { relocate(&mut page.target); }
+            Self::Page { state, .. } => {
+                if state.video_time.is_some() {
+                    relocate(&mut state.target);
+                }
             }
-            Self::Web(..) => {}
         }
     }
 }
@@ -79,7 +82,8 @@ impl Desk {
     }
     pub(super) fn close_group_page(&self, i: usize) -> bool {
         !self.web.items[i].pinned
-            && self.web.items[i].host.is_none()
+            && !self.web.items[i].transferring()
+            && Arc::ptr_eq(self.page_owner(i), &self.main_links[0].group)
             && !self.parked_pages().any(|page| page == i)
     }
     pub(super) fn remember_others(&mut self, keep: &str, cx: &App) {
@@ -98,20 +102,35 @@ impl Desk {
             self.board_states()
                 .into_iter()
                 .filter(|v| closing(&v.path))
-                .map(|v| Closed::File(FileView::Board(v.clone()), Place::file(self, &v.path))),
+                .map(|v| {
+                    Closed::File(
+                        Box::new(FileView::Board(v.clone())),
+                        Place::file(self, &v.path),
+                    )
+                }),
         );
         entries.extend(
             self.base_states()
                 .into_iter()
                 .filter(|v| closing(&v.path))
-                .map(|v| Closed::File(FileView::Base(v.clone()), Place::file(self, &v.path))),
+                .map(|v| {
+                    Closed::File(
+                        Box::new(FileView::Base(v.clone())),
+                        Place::file(self, &v.path),
+                    )
+                }),
         );
         entries.extend(
             self.pdf
                 .states()
                 .into_iter()
                 .filter(|v| closing(&v.path))
-                .map(|v| Closed::File(FileView::Pdf(v.clone()), Place::file(self, &v.path))),
+                .map(|v| {
+                    Closed::File(
+                        Box::new(FileView::Pdf(v.clone())),
+                        Place::file(self, &v.path),
+                    )
+                }),
         );
         entries.extend(
             self.web
@@ -119,11 +138,14 @@ impl Desk {
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| self.close_group_page(*i))
-                .map(|(_, p)| p.closed()),
+                .map(|(i, p)| p.closed(Place::page(self, i))),
         );
         for id in self.graphs_to_close() {
             if let Some(g) = self.graph_by_id(id) {
-                entries.push(Closed::Graph(Box::new(g.state(true, cx)), Some(Place::graph(self, g))));
+                entries.push(Closed::Graph(
+                    Box::new(g.state(true, cx)),
+                    Some(Place::graph(self, g)),
+                ));
             }
         }
         for entry in entries.into_iter().rev() {
@@ -159,27 +181,12 @@ impl Desk {
             }
             Closed::Note(view, place) => self.reopen_note(view, place, w, cx),
             Closed::File(view, place) => self.reopen_file(view, place, w, cx),
-            Closed::Suspended(page, remember) => self.reopen_suspended(page, *remember, w, cx),
-            Closed::Video(path, time, pinned) => {
-                let count = self.web.items.len();
-                self.open_video(path.clone(), *time, w, cx);
-                if let Some(i) = self.video_index(path, *time) {
-                    if i >= count {
-                        self.web.items[i].pinned = *pinned;
-                    }
-                    Ok(())
-                } else {
-                    Err(self.status.clone())
-                }
-            }
-            Closed::Web(url, pinned) => {
-                let count = self.web.items.len();
-                self.try_open_web(url, w, cx).map(|()| {
-                    if let Some(page) = self.web.items.get_mut(count) {
-                        page.pinned = *pinned;
-                    }
-                })
-            }
+            Closed::Page {
+                state,
+                suspended,
+                remember,
+                place,
+            } => self.reopen_page(state, *suspended, *remember, place, w, cx),
             Closed::Graph(state, place)
                 if self.workspace.graph
                     && state
@@ -212,13 +219,65 @@ impl Desk {
         cx.notify();
         accepted
     }
+    fn reopen_page(
+        &mut self,
+        state: &vault::PageState,
+        suspended: bool,
+        remember: bool,
+        place: &Place,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if !state.valid(1) {
+            return Err("Недопустимый адрес вкладки".into());
+        }
+        let video = if let Some(fragment) = &state.video_time {
+            if self.v.local_media(&state.target) != Some(vault::LocalMedia::Video) {
+                return Err("Видео недоступно".into());
+            }
+            Some(vault::MediaTime::parse(&format!("video{fragment}"))?)
+        } else {
+            if !self.workspace.web {
+                return Err("Веб-просмотр выключен".into());
+            }
+            None
+        };
+        place.focus(self, w, cx)?;
+        let index = self.web.items.len();
+        if suspended {
+            self.reopen_suspended(state, remember, w, cx)?;
+        } else if let Some(time) = video {
+            // Reopening a closed instance must not steal an identical video
+            // from another group, even when both use the same time range.
+            self.open_view(String::new(), Some(state.target.clone()), time, w, cx);
+        } else {
+            self.try_open_web(&state.target, w, cx)?;
+            // The user may have explicitly chosen the system browser.
+            if self.web.items.len() == index {
+                return Ok(());
+            }
+        }
+        if self.web.items.len() != index + 1 || self.web.active != Some(index) {
+            return Err("Не удалось восстановить вкладку".into());
+        }
+        if !suspended {
+            self.web.items[index].pinned = state.pinned;
+            if remember && let Err(message) = self.remember_page(index, true, cx) {
+                self.status = message.into();
+            }
+        }
+        let target = place.page_slot(self, index);
+        self.web.move_page(index, target);
+        Ok(())
+    }
+
     pub(super) fn remember_file(&mut self) -> Option<usize> {
         let path = self.active_file_path()?;
         let view = FileView::get(self, &path)?;
         let place = Place::file(self, &path);
         self.main_links[0].file_pins.remove(&path);
         let visual = place.visual;
-        self.remember_closed(Closed::File(view, place));
+        self.remember_closed(Closed::File(Box::new(view), place));
         Some(visual)
     }
 
@@ -250,7 +309,9 @@ impl Desk {
                 p.state.shared.push(other);
             }
             place.insert_file(self, path);
-            if place.file_pinned {self.main_links[0].file_pins.insert(path.to_owned());}
+            if place.file_pinned {
+                self.main_links[0].file_pins.insert(path.to_owned());
+            }
             view.clone()
                 .put(&mut self.boards, &mut self.bases, &mut self.pdf.tabs);
         }
@@ -278,16 +339,20 @@ impl Desk {
             .insert_visual(rank, notes, 0, self.empty_tabs.len());
         self.empty_tabs.insert(i, false);
         self.main_links[0].insert_link(i, link.clone());
-        if let Some(q) = quick {
-            self.main_links[0].quick_tabs.insert(i, q);
+        if let Some(q) = &quick {
+            self.main_links[0].quick_tabs.insert(i, q.clone());
         }
         self.show_empty(Some(i), w, cx);
+        if self.empty_index() == Some(i) && link.is_none() {
+            self.resume_quick_tab(quick, w, cx);
+        }
         if let Some(link) = link
             && let Some(input) = link.prepare(self, cx)
         {
             let editor = link.sync_editor(input, w, cx);
             editor.update(cx, |e, cx| e.focus(w, cx));
-            self.visit_document(&link.path(self).to_owned());
+            let path = link.path(self).to_owned();
+            self.visit_document(&path);
         }
         Ok(())
     }
@@ -323,9 +388,14 @@ impl Desk {
         let index =
             self.empty_slots
                 .place_note(None, rank, current.len(), 0, self.empty_tabs.len());
+        let new_writer = incoming.is_some();
         self.open_prepared(path.clone(), incoming, w, cx);
         let t = &mut self.tabs[self.active];
         t.pinned = view.pinned;
+        if new_writer && t.n.path == *path {
+            t.live_override = view.live_override;
+            t.e.update(cx, |_, cx| cx.notify());
+        }
         let exact = view.revision == t.n.rev;
         if t.popout.is_none() {
             t.restore_view(view, cx);

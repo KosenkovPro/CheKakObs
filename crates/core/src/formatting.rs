@@ -326,7 +326,15 @@ mod tests {
         );
         let source = "==**жирный**== и `==код==` и \\==x==\n===\n";
         let output = markup::Markup::parse(source, 0).render(source, 0, String::new(), vec![]);
-        assert_eq!(output.text, "жирный и ==код== и \\==x==\n===\n");
+        assert_eq!(output.text, "жирный и ==код== и ==x==\n===\n");
+        assert_eq!(
+            output
+                .formats
+                .iter()
+                .filter(|(_, style)| *style == Format::Highlight)
+                .count(),
+            1
+        );
         assert!(
             output
                 .formats

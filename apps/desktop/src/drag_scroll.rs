@@ -4,9 +4,12 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 #[derive(Clone, Copy)]
 pub(super) enum Axis {
     Tree,
+    Ribbon,
+    PanelTabs(f32),
+    PanelColumn(f32),
     Outline(EntityId),
     GraphGroups(EntityId),
-    Tabs,
+    Tabs(f32),
 }
 
 #[derive(Default, Clone)]
@@ -33,23 +36,45 @@ fn advance(scroll: ScrollHandle, moving: Motion, axis: Axis, previous: Instant, 
     w.on_next_frame(move |w, cx| {
         moving.0.set(false);
         let bounds = scroll.bounds();
-        let pointer = w.mouse_position();
+        let mut pointer = w.mouse_position();
+        if let Axis::PanelTabs(gutter) | Axis::Tabs(gutter) = axis {
+            // Reserve the arrow buttons as drag-scroll targets too.
+            if gutter > 0.
+                && bounds.size.width > px(1.)
+                && pointer.x >= bounds.left() - px(gutter)
+                && pointer.x <= bounds.right() + px(gutter)
+            {
+                pointer.x = pointer.x.clamp(bounds.left(), bounds.right() - px(0.1));
+            }
+        }
+        if let Axis::PanelColumn(gutter) = axis
+            && gutter > 0.
+            && bounds.size.height > px(1.)
+            && pointer.y >= bounds.top() - px(gutter)
+            && pointer.y <= bounds.bottom() + px(gutter)
+        {
+            pointer.y = pointer.y.clamp(bounds.top(), bounds.bottom() - px(0.1));
+        }
         if !cx.has_active_drag()
             || !bounds.contains(&pointer)
             || !match axis {
+                Axis::PanelTabs(_) | Axis::PanelColumn(_) => panel_order::dragging(w, cx),
+                Axis::Ribbon => ribbon::dragging(w, cx),
                 Axis::Tree => tree_selection::dragging(w, cx) || popout::files_dragging(w, cx),
                 Axis::Outline(owner) => outline::dragging(owner, w, cx),
                 Axis::GraphGroups(owner) => graph::dragging_group(owner, w, cx),
-                Axis::Tabs => tabs::dragging(w, cx),
+                Axis::Tabs(_) => tabs::dragging(w, cx),
             }
         {
             return;
         }
         let (distance, extent) = match axis {
-            Axis::Tree | Axis::Outline(_) | Axis::GraphGroups(_) => {
-                (pointer.y - bounds.top(), bounds.size.height)
-            }
-            Axis::Tabs => (pointer.x - bounds.left(), bounds.size.width),
+            Axis::PanelColumn(_)
+            | Axis::Tree
+            | Axis::Ribbon
+            | Axis::Outline(_)
+            | Axis::GraphGroups(_) => (pointer.y - bounds.top(), bounds.size.height),
+            Axis::Tabs(_) | Axis::PanelTabs(_) => (pointer.x - bounds.left(), bounds.size.width),
         };
         let speed = edge_speed(distance.into(), extent.into());
         let now = Instant::now();
@@ -58,10 +83,14 @@ fn advance(scroll: ScrollHandle, moving: Motion, axis: Axis, previous: Instant, 
         let mut next = offset;
         let max = scroll.max_offset();
         match axis {
-            Axis::Tree | Axis::Outline(_) | Axis::GraphGroups(_) => {
-                next.y = (offset.y + px(delta)).clamp(-max.y, px(0.))
+            Axis::PanelColumn(_)
+            | Axis::Tree
+            | Axis::Ribbon
+            | Axis::Outline(_)
+            | Axis::GraphGroups(_) => next.y = (offset.y + px(delta)).clamp(-max.y, px(0.)),
+            Axis::Tabs(_) | Axis::PanelTabs(_) => {
+                next.x = (offset.x + px(delta)).clamp(-max.x, px(0.))
             }
-            Axis::Tabs => next.x = (offset.x + px(delta)).clamp(-max.x, px(0.)),
         }
         if next != offset {
             scroll.set_offset(next);

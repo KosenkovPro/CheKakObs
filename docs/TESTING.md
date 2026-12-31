@@ -5,8 +5,12 @@
 На готовом кандидате выполнить один полный прогон из корня проекта в PowerShell 7 на каждой системе. Команда для каждого из четырёх компьютеров одна и та же.
 
 ~~~powershell
-./scripts/check.ps1 -NativeRuns 1
+./scripts/check.ps1 -NativeRuns 1 -Archive $archive -Candidate $unpacked
 ~~~
+
+В PowerShell 7 указать в $archive путь к доверенному архиву этой платформы из собственной сборки, в $unpacked — к распакованному каталогу с CANDIDATE.json. Нужны чистая ревизия исходников и нативный Python 3.11+. Закрыть каталог для посторонней записи. Проверка сверяет имена и содержимое всех файлов, поэтому распаковывать в пустой каталог без дополнительных файлов. Контрольные суммы внутри архива не удостоверяют его происхождение.
+
+Сначала проверяются три программы из поставки на временных данных. candidate.json подтверждает только этот шаг. После успешного завершения локальных проверок и нативного сценария сохранить весь каталог журналов с native-regression.json для этой платформы. Сопоставить package.archiveSha256 с SHA-256 публикуемого архива. Раздел localBuild относится к сборке Cargo. Графический маршрут из установленного пакета, визуальное сравнение и физический ввод на втором экране фиксировать отдельно. Запуск без обоих параметров не создаёт свидетельства проверки поставки.
 
 | Система | Нативная цель Rust | Подтверждение в native-1.log |
 | --- | --- | --- |
@@ -655,3 +659,49 @@ P3 · Проверить preview::tests::image_preview_matches_index_and_link_re
 P3 · Выполнить cargo build --locked --release и дождаться успешного завершения до node scripts/check-pdf.mjs. Проверяются миниатюры карточек при четырёх поворотах, повреждённый PDF и выход за пределы документа. Проверить pdf_preview_resolves_literal_paths_and_one_based_pages в ядре. В полной серии обязателен маркер `PDF preview cancelled after worker spawn OK`. Затем в smoke/pdf_preview.rs проверить проводник, ссылки wiki и Markdown, страницу 3 при наличии двух, повреждённый и отсутствующий PDF, смену цели, отключение модуля и совпадение исходных байтов. Нужен маркер `PDF preview tree, page links, invalid page, missing, corrupt, cancellation and bytes OK`.
 
 P3 · В preview::tests проверить rich_section_is_bounded_and_does_not_expand_embeds и preview_prefers_committed_changes_but_refreshes_clean_buffers. В smoke/group_preview.rs обязательны маркеры `Markdown preview heading, task, alias, code, callout and BOM CRLF OK` и `Markdown preview stale target rejected and draft read without saving OK`. Проверить Ctrl над ссылкой на раздел в группе и отдельном окне, смену текста цели без записи и сохранность байтов обоих файлов.
+
+После alpha.8 · P4 · На Linux запускать проверку доверенного кандидата обычным пользователем с ldd. Перед запуском программ check-candidate.py вызывает linux-desktop.py doctor. На macOS он проверяет подписи распакованных программ и .app, при режиме notarized также stapler и Gatekeeper. В candidate.json проверить probes для каждой платформы. На обеих архитектурах отдельно проверить первый запуск после загрузки архива с атрибутом карантина, разрешение микрофона и запись в синтетическую заметку на втором экране.
+
+После alpha.8 · P4 · Для подписанного кандидата добавьте к scripts/check.ps1 с -Archive и -Candidate параметр -WindowsSigner с ожидаемым отпечатком на Windows или -NotarizedTeam с ожидаемым Team ID на Mac. В candidate.json и package в native-regression.json проверьте publisher и publisherPinned. Без независимого параметра publisherPinned равен false. Для Windows ожидается authenticode-timestamp или windows-unsigned в probes. Проверка выполняется до запуска распакованных программ.
+
+После alpha.8 · P4 · Для сверки собранного комплекта и журналов используйте --regression-logs по инструкции в DISTRIBUTION.md. Проверьте отказ при отсутствии результата одной архитектуры Mac, подмене журнала, потере native-1.log, другом архиве, другом commit и отсутствии независимой проверки издателя при запросе --windows-signer либо --notarized-team. Используйте копии журналов. Повторять регрессию для проверки сверки не требуется.
+
+
+Win19 · Windows x64. При запуске scripts/check.ps1 с -Archive и -Candidate встроенная проверка ckobs install:check входит в этап candidate. Проверить installation в candidate.json и запись windows-install-check. Ожидаются consistent=true, contents.complete=true, отсутствие лишних записей и пропусков системных DLL. Состояние WebView2 и список ручной проверки лицензий рассмотреть отдельно. Повторный запуск диагностики для сверки журналов не нужен.
+
+
+## Win19 из рабочей копии Windows x64
+
+Для доверенного архива из режима --local-windows выполнить один общий прогон с параметрами -LocalWindows, -LocalArchiveSha256, -Archive и -Candidate. В $sha256 передать полное значение из вывода упаковщика. Переменная $archive указывает на собственный ZIP, $installed — на новую распакованную папку с тремя EXE. Предварительно сравнить SHA-256 архива с полным значением, сохранённым при упаковке. На машине разработчика нужен MSVC x64 с dumpbin. Для пользовательской установки он не требуется.
+
+    $env:CK_SECOND = '1'
+    .\scripts\check.ps1 -LocalWindows -LocalArchiveSha256 $sha256 -Archive $archive -Candidate $installed
+
+Проверка сопоставляет файлы в ZIP и на диске, запрашивает список DLL каждого EXE через dumpbin и сверяет его с windows-runtime.json до запуска. Отпечаток исходников сверяется перед запуском и после прогона. Изменения в исходниках делают результат непригодным для этого комплекта. Для локального режима в target/checks сохраняются local-windows.json и local-windows-regression.json. Официальный режим по-прежнему требует чистого дерева, соответствующего коммита и отдельного подтверждения выпуска. Сценарии C09, CKObsLab и чистой Windows по-прежнему фиксируются отдельно.
+
+
+### Подготовка распакованной рабочей копии для Win19
+
+По завершении разработки на Windows x64 в корне проекта выполнить один раз
+
+~~~powershell
+python -B scripts/package-desktop.py --local-windows --unpack-local
+~~~
+
+Упаковщик выводит путь к package.json рядом с новой папкой app в target/candidates и контрольную сумму ZIP. Сохраните этот путь в $receiptPath. Используйте только собственную квитанцию из защищённой папки сборки. Файл содержит локальные абсолютные пути и остаётся вне ZIP. При переносе комплекта на другую машину используйте фактические пути к копиям и исходную сумму ZIP.
+
+Вместо ручного ввода параметров единственного общего прогона выше можно выполнить
+
+~~~powershell
+$package = Get-Content -Raw -LiteralPath $receiptPath | ConvertFrom-Json
+.\scripts\check.ps1 -LocalWindows -LocalArchiveSha256 $package.archiveSha256 -Archive $package.archive -Candidate $package.candidate
+~~~
+
+Упаковка не запускает приложения и регрессию. Наличие package.json само по себе не подтверждает работоспособность. Результат прогона записывается отдельно в local-windows-regression.json.
+
+
+### Общий кэш локального Windows-кандидата
+
+В режиме -LocalWindows команды Cargo в check.ps1 используют те же --target x86_64-pc-windows-msvc и --target-dir target/candidate-build, что и упаковщик. Вызовы сборки и восстановления общей конфигурации остаются в прогоне. Cargo может повторно использовать готовые зависимости. Рабочие процессы PDF и диаграмм для release-тестов берутся из каталога release рядом с deps выполняемого теста. Предварительная отдельная сборка в target/release для этого режима не нужна. Распакованная папка app остаётся отдельной от кэша.
+
+В рамках одного прогона check-candidate.py проверяет свойства EXE, состав папки и DLL. Результат install:check должен содержать ту же localBuild.sourceSha256, что и sourceSha256 в квитанции упаковки. Не подменяйте этот отпечаток контрольной суммой ZIP.

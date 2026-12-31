@@ -1,5 +1,5 @@
 mod history;
-pub(crate) use history::Loaded as HistoryPreview;
+pub(crate) use history::{CopyText, Cursor as HistoryCursor, Loaded as HistoryPreview};
 mod pages;
 use super::*;
 use pages::{Start, fragments, text_page};
@@ -15,6 +15,7 @@ pub(super) enum Mode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HistoryPage {
     Diff,
+    Blocks,
     Left,
     Right,
 }
@@ -24,8 +25,11 @@ pub(super) enum Action {
     Show(EntityId),
     Switch(EntityId),
     PickAlternate,
+    CompareCasePath,
     CancelAlternate,
     HistoryText(HistoryPage),
+    HistoryBlock(usize),
+    CopyText(CopyText),
     RestoreHistory,
     OpenRestored,
     Compare(Mode),
@@ -35,6 +39,10 @@ pub(super) enum Action {
     Toggle(usize),
     KeepLocal(usize),
     NextConflict,
+    PreviousConflict,
+    NextBlock,
+    PreviousBlock,
+    ResetBlock(usize),
     ResetChoices,
     Preview,
     PreviewLinks,
@@ -46,20 +54,44 @@ pub(super) struct Snapshot {
     local: SharedString,
     pub(super) disk: vault::Result<String>,
     disk_format: vault::Result<&'static str>,
+    original_absent: bool,
+    copy_in_root: bool,
     candidates: Vec<(String, String)>,
     candidate_start: usize,
     more_candidates: bool,
     exact_alternate: bool,
     searching: Option<Arc<()>>,
     reconnect_choice: Option<usize>,
+    reconnect_generation: u64,
+    reviewed_layouts: Option<Box<vault::Layouts>>,
     layout_impact: crate::rename::LayoutImpact,
     update_layouts: bool,
     links: Option<(std::sync::Weak<Vault>, vault::RecoveryLinks)>,
     pub diff: Comparison,
-    identity: Option<[u8;32]>,
-    decisions: std::collections::BTreeMap<usize,bool>,
+    identity: Option<[u8; 32]>,
+    decisions: std::collections::BTreeMap<usize, bool>,
     pages: Vec<Start>,
+    anchors: Vec<pages::Anchor>,
 }
+impl Snapshot {
+    fn disk_state(&self) -> &'static str {
+        match (&self.disk, &self.disk_format) {
+            (Ok(_), Ok(_)) => "readable",
+            (Ok(_), Err(_)) => "unsupported",
+            (Err(_), _) if self.original_absent => "missing",
+            _ => "unavailable",
+        }
+    }
+
+    fn copy_allowed(&self, alternate: bool) -> bool {
+        if alternate {
+            self.disk_format.is_ok()
+        } else {
+            self.disk.is_ok() || self.original_absent
+        }
+    }
+}
+
 pub(super) struct Review {
     choices: choices::Choices,
     pub id: EntityId,
@@ -70,6 +102,8 @@ pub(super) struct Review {
     pub data: Option<Snapshot>,
     pub(super) request: Arc<()>,
     pub page: usize,
+    selected_block: Option<usize>,
+    comparison_scroll: ScrollHandle,
     pub preview: Option<SharedString>,
     pub(super) saving: bool,
     written: bool,
@@ -77,16 +111,17 @@ pub(super) struct Review {
     previous_page: usize,
     preview_pages: Vec<Start>,
     pub notice: String,
+    draft_at_open: Option<bool>,
 }
 const PAGE: usize = 80;
 
-mod mcp;
-mod chooser;
 mod choices;
+mod chooser;
+mod mcp;
 pub(crate) use chooser::ConflictTarget;
+mod alternate;
 mod merge;
 mod reconnect;
-mod alternate;
 
 impl Snapshot {
     fn writable_preview(&self, v: &Arc<Vault>) -> bool {
@@ -99,6 +134,26 @@ impl Snapshot {
 
 impl Desk {
     pub(super) fn review_action(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, Action::CompareCasePath) {
+            let Some(review) = self.review.as_ref() else {
+                return;
+            };
+            let Some(data) = &review.data else { return };
+            if review.alternate.is_some()
+                || review.picker.is_some()
+                || review.written
+                || review.preparing
+                || review.preview.is_some()
+                || data.disk.is_ok()
+                || data.original_absent
+            {
+                return;
+            }
+            if let Some(path) = self.v.case_replacement_hint(&data.base.path) {
+                self.review_with_alternate(Action::Show(review.id), Some(path), w, cx);
+            }
+            return;
+        }
         self.review_with_alternate(action, None, w, cx);
     }
 
@@ -120,16 +175,28 @@ impl Desk {
             return;
         }
         let switching = if let Action::Switch(id) = action {
-            let Some(r) = self.review.as_ref() else { return };
-            if r.id == id || !self.tabs.iter().any(|t| t.e.entity_id() == id && !t.opening && t.conflict.is_some())
+            let Some(r) = self.review.as_ref() else {
+                return;
+            };
+            if r.id == id
+                || !self
+                    .tabs
+                    .iter()
+                    .any(|t| t.e.entity_id() == id && !t.opening && t.conflict.is_some())
                 || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
-                || r.picker.as_ref().is_some_and(|p| p.input.read(cx).is_composing()) {
+                || r.picker
+                    .as_ref()
+                    .is_some_and(|p| p.input.read(cx).is_composing())
+            {
                 return;
             }
-            r.last_comparison(id).filter(|(_,path)|path.as_ref().is_none_or(|p|self.v.contains_note(p)))
-        } else { None };
+            r.last_comparison(id)
+                .filter(|(_, path)| path.as_ref().is_none_or(|p| self.v.contains_note(p)))
+        } else {
+            None
+        };
         let alternate = match action {
-            Action::Switch(_) => switching.as_ref().and_then(|(_,path)|path.clone()),
+            Action::Switch(_) => switching.as_ref().and_then(|(_, path)| path.clone()),
             Action::Show(_) => selected,
             _ => self.review.as_ref().and_then(|r| r.alternate.clone()),
         };
@@ -156,36 +223,43 @@ impl Desk {
                 self.focus_document(w, cx);
                 return;
             }
-            Action::Switch(id) => (id, switching.map_or(Mode::DiskLocal, |(mode,_)|mode)),
-            Action::Show(id) => (id, if alternate.is_some() { Mode::ThreeWay } else { Mode::DiskLocal }),
+            Action::Switch(id) => (id, switching.map_or(Mode::DiskLocal, |(mode, _)| mode)),
+            Action::Show(id) => (
+                id,
+                if alternate.is_some() {
+                    Mode::ThreeWay
+                } else {
+                    Mode::DiskLocal
+                },
+            ),
             _ => {
                 let Some(r) = &mut self.review else { return };
                 match action {
-                    Action::NextConflict => {
-                        if r.preview.is_none()
-                            && let Some(data) = &r.data
-                        {
-                            let count = data.pages.len();
-                            if let Some(page) = (1..=count)
-                                .map(|step| (r.page + step) % count)
-                                .find(|&page| {
-                                    fragments(&data.diff, &data.pages, page).any(|(line, _, _)| {
-                                        line.block.is_some_and(|i| data.diff.pending(i))
-                                    })
-                                })
-                            {
-                                r.page = page;
-                            }
-                        }
+                    Action::NextConflict
+                    | Action::PreviousConflict
+                    | Action::NextBlock
+                    | Action::PreviousBlock => {
+                        r.jump_block(
+                            matches!(action, Action::NextConflict | Action::NextBlock),
+                            matches!(action, Action::NextConflict | Action::PreviousConflict),
+                        );
                         return;
                     }
-                    Action::Toggle(i) | Action::KeepLocal(i) => {
+                    Action::Toggle(i) | Action::KeepLocal(i) | Action::ResetBlock(i) => {
                         if matches!(r.mode, Mode::DiskLocal | Mode::ThreeWay)
                             && r.preview.is_none()
                             && let Some(data) = &mut r.data
+                            && fragments(&data.diff, &data.pages, r.page)
+                                .any(|(line, _, _)| line.block == Some(i))
                         {
+                            r.selected_block = Some(i);
                             r.preparing = false;
                             r.request = Arc::new(());
+                            if matches!(action, Action::ResetBlock(_)) {
+                                data.diff.reset_block(i);
+                                data.decisions.remove(&i);
+                                return;
+                            }
                             if matches!(action, Action::KeepLocal(_)) {
                                 data.diff.keep_local(i)
                             } else {
@@ -204,13 +278,17 @@ impl Desk {
                             return;
                         }
                         let Some(data) = &r.data else { return };
-                        if data.diff.remaining() > 0 || data.disk_format.is_err()
+                        if data.diff.remaining() > 0
+                            || data.disk_format.is_err()
                             || (!adjust && data.diff.chosen() == 0)
                             || (adjust && r.alternate.is_none())
                         {
                             return;
                         }
-                        let correction = r.alternate.as_ref().filter(|_| adjust)
+                        let correction = r
+                            .alternate
+                            .as_ref()
+                            .filter(|_| adjust)
                             .map(|path| (self.v.clone(), data.base.clone(), path.clone()));
                         let plan = data.diff.preview_plan();
                         let local = data.local.clone();
@@ -221,9 +299,8 @@ impl Desk {
                         let task = cx.background_executor().spawn(async move {
                             let cancelled = || cancel.strong_count() == 0;
                             let (text, links) = if let Some((v, base, path)) = correction {
-                                let (text, report) = v.preview_moved_links(
-                                    &base, &path, &local, &plan, cancelled,
-                                )?;
+                                let (text, report) =
+                                    v.preview_moved_links(&base, &path, &local, &plan, cancelled)?;
                                 (text, Some((Arc::downgrade(&v), report)))
                             } else {
                                 (plan.render(&local, cancelled)?, None)
@@ -293,6 +370,10 @@ impl Desk {
                             r.data.as_ref().map_or(0, |d| d.pages.len())
                         };
                         if page < count {
+                            if r.preview.is_none() && r.page != page {
+                                r.selected_block = None;
+                                r.comparison_scroll = ScrollHandle::new();
+                            }
                             r.page = page;
                         }
                         return;
@@ -322,18 +403,33 @@ impl Desk {
         let mut notice = String::new();
         // Keep comparison and saving a separate copy available even if the
         // recovery directory is full. Merging still requires a verified draft.
-        if (local.as_ref() != base.text || tab.draft.is_some())
-            && let Err(e) = self.v.preserve_buffer(&base, &local, &mut tab.draft)
-        {
-            notice = format!(
-                "Не удалось подтвердить черновик · {e}. Сохраните локальную версию отдельной копией."
-            );
-        }
+        // An unchanged editor can be the last surviving copy when a source
+        // was removed, moved or replaced while only linked views remained.
+        let needs_draft = local.as_ref() != base.text
+            || tab.draft.is_some()
+            || self.v.changed(&base.path, &base.rev);
+        let draft_at_open = needs_draft.then(|| {
+            match self.v.preserve_buffer(&base, &local, &mut tab.draft) {
+                Ok(()) => true,
+                Err(e) => {
+                    let lang = self.appearance.language;
+                    notice = format!("{} · {e}", lang.text(
+                        "Не удалось подтвердить черновик. Сохраните локальную версию отдельной копией",
+                        "Could not verify the draft. Save the local version as a separate copy",
+                    ));
+                    false
+                }
+            }
+        });
         let v = self.v.clone();
         let owner = Arc::new(());
         let request = Arc::downgrade(&owner);
         let cancel = request.clone();
-        let choices = self.review.as_mut().map(|r| r.take_choices(matches!(action,Action::ResetChoices))).unwrap_or_default();
+        let choices = self
+            .review
+            .as_mut()
+            .map(|r| r.take_choices(matches!(action, Action::ResetChoices)))
+            .unwrap_or_default();
         self.review = Some(Review {
             choices,
             id,
@@ -344,6 +440,8 @@ impl Desk {
             data: None,
             request: owner,
             page: 0,
+            selected_block: None,
+            comparison_scroll: ScrollHandle::new(),
             preview: None,
             preparing: false,
             saving: false,
@@ -351,6 +449,7 @@ impl Desk {
             previous_page: 0,
             preview_pages: Vec::new(),
             notice,
+            draft_at_open,
         });
         self.view_focus.focus(w, cx);
         let task = cx.background_executor().spawn(async move {
@@ -358,14 +457,21 @@ impl Desk {
             if cancelled() {
                 return None;
             }
+            let original = alternate.is_none();
             let (revision, disk) = match alternate {
                 Some(path) if v.contains_note(&path) => v.review_source(&path),
-                Some(_) => (Err("Файл перемещён".into()), Err("Выбранный файл недоступен".into())),
+                Some(_) => (
+                    Err("Файл перемещён".into()),
+                    Err("Выбранный файл недоступен".into()),
+                ),
                 None => v.review_source(&base.path),
             };
             if cancelled() {
                 return None;
             }
+            let original_absent =
+                original && revision.is_err() && v.review_is_current(&base.path, None, &revision);
+            let copy_in_root = original_absent && v.missing_copy_folder(&base.path);
             if disk.is_err() {
                 mode = Mode::BaseLocal
             }
@@ -379,9 +485,21 @@ impl Desk {
             };
             let exact_alternate = disk.as_ref().is_ok_and(|n| v.reconnect_match(&base, n));
             let disk_format = disk.map(|n| n.format_label());
-            let identity = revision.as_ref().ok()
-                .filter(|_| matches!(mode,Mode::DiskLocal|Mode::ThreeWay))
+            let identity = revision
+                .as_ref()
+                .ok()
+                .filter(|_| matches!(mode, Mode::DiskLocal | Mode::ThreeWay))
                 .map(|rev| changes.selection_identity(&base.rev, rev, &local));
+            let pages = pages::index_pages(
+                changes.lines.iter().map(|l| l.text.as_str()),
+                false,
+                cancelled,
+            )?;
+            let anchors = if matches!(mode, Mode::DiskLocal | Mode::ThreeWay) {
+                pages::block_anchors(&changes, &pages, cancelled)?
+            } else {
+                Vec::new()
+            };
             let data = Snapshot {
                 decisions: Default::default(),
                 identity,
@@ -391,18 +509,19 @@ impl Desk {
                 exact_alternate,
                 searching: None,
                 reconnect_choice: None,
+                reconnect_generation: 0,
+                reviewed_layouts: None,
                 layout_impact: Default::default(),
                 update_layouts: false,
                 links: None,
                 base: Arc::new(base),
                 local,
+                original_absent,
+                copy_in_root,
                 disk: revision,
                 disk_format,
-                pages: pages::index_pages(
-                    changes.lines.iter().map(|l| l.text.as_str()),
-                    false,
-                    cancelled,
-                )?,
+                pages,
+                anchors,
                 diff: changes,
             };
             Some((mode, data))
@@ -416,7 +535,7 @@ impl Desk {
                     && request.ptr_eq(&Arc::downgrade(&r.request))
                 {
                     r.mode = mode;
-                    r.restore_choices(&mut data,s.appearance.language);
+                    r.restore_choices(&mut data, s.appearance.language);
                     r.data = Some(data);
                     s.search_reconnect(cx);
                     cx.notify()
@@ -449,12 +568,14 @@ impl Desk {
 
     fn refresh_stale_review(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = &self.review else { return };
-        let refresh = if r.alternate.is_some() && self.tabs.iter()
-            .any(|t| t.e.entity_id() == r.id && self.v.contains_note(&t.n.path))
-            || r
-            .data
-            .as_ref()
-            .is_some_and(|data| data.disk_format.is_err())
+        let refresh = if r.alternate.is_some()
+            && self
+                .tabs
+                .iter()
+                .any(|t| t.e.entity_id() == r.id && self.v.contains_note(&t.n.path))
+            || r.data
+                .as_ref()
+                .is_some_and(|data| data.disk_format.is_err())
         {
             Action::Show(r.id)
         } else {
@@ -470,27 +591,31 @@ impl Desk {
     }
 
     pub(super) fn conflict_bar(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let issues = self
-            .tabs
-            .iter()
-            .filter(|t| t.conflict.is_some())
-            .collect::<Vec<_>>();
-        let first = issues.first()?;
-        let t = self
-            .tabs
-            .get(self.active)
-            .filter(|t| t.conflict.is_some())
-            .unwrap_or(first);
+        let mut issues: Vec<_> = self.tabs.iter().filter(|t| t.conflict.is_some()).collect();
+        let writers = issues.len();
+        issues.extend(
+            self.linked_sources
+                .values()
+                .filter(|t| t.conflict.is_some()),
+        );
+        issues[writers..].sort_unstable_by(|a, b| a.n.path.cmp(&b.n.path));
+        let first = *issues.first()?;
+        let current = if let Some(link) = self.selected_link(false) {
+            self.link_source(link.source)
+        } else {
+            self.tabs.get(self.active)
+        };
+        let t = current.filter(|t| t.conflict.is_some()).unwrap_or(first);
         let target = self.conflict_target(t);
         let lang = self.appearance.language;
-        let compare = lang.text("Сравнить версии", "Compare versions");
+        let compare = target.label(lang);
         let desk = cx.weak_entity();
-        let chooser = self.conflict_chooser(issues.iter().copied(), move |target,w,cx| {
-            let _ = desk.update(cx, |s,cx| s.inspect_conflict(target,w,cx));
+        let chooser = self.conflict_chooser(issues.iter().copied(), move |target, w, cx| {
+            let _ = desk.update(cx, |s, cx| s.inspect_conflict(target, w, cx));
         });
         let label = format!(
             "{} · {}   {}   ·   {}",
-            lang.text("Не сохранено", "Unsaved"),
+            lang.text("Конфликты", "Conflicts"),
             issues.len(),
             t.n.path,
             t.conflict.as_ref()?
@@ -513,7 +638,9 @@ impl Desk {
             .px_3()
             .py_1()
             .child(compare)
-            .on_click(cx.listener(move |s, _, w, cx| { s.inspect_conflict(&target, w, cx); }));
+            .on_click(cx.listener(move |s, _, w, cx| {
+                s.inspect_conflict(&target, w, cx);
+            }));
         #[cfg(test)]
         let button = button.child(
             canvas(
@@ -535,9 +662,20 @@ impl Desk {
                 .py_1()
                 .child(button)
                 .children(chooser)
-                .child(div().id("conflict-details").min_w_0().flex_1().truncate()
-                    .tooltip({ let text = label.clone(); move |w,cx| gpui_component::tooltip::Tooltip::new(text.clone()).build(w,cx) })
-                    .child(label))
+                .child(
+                    div()
+                        .id("conflict-details")
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .tooltip({
+                            let text = label.clone();
+                            move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
+                            }
+                        })
+                        .child(label),
+                )
                 .into_any_element(),
         )
     }
@@ -551,7 +689,10 @@ impl Desk {
         let close = if choices == 0 {
             lang.text("Закрыть  Esc", "Close  Esc")
         } else {
-            lang.text("Закрыть и сбросить весь выбор  Esc", "Close and clear all choices  Esc")
+            lang.text(
+                "Закрыть и сбросить весь выбор  Esc",
+                "Close and clear all choices  Esc",
+            )
         };
         let button = |id, label: &str, action| self.btn(id, label.into(), Cmd::Review(action), cx);
         let mut files = div()
@@ -602,25 +743,52 @@ impl Desk {
                             .child(lang.text("Сравнение версий", "Compare versions")),
                     )
                     .when(!r.saving, |d| {
-                        d.child(button(155031, lang.text("Обновить сравнение", "Refresh comparison"), Action::Refresh))
+                        d.child(button(
+                            155031,
+                            lang.text("Обновить сравнение", "Refresh comparison"),
+                            Action::Refresh,
+                        ))
                     })
                     .child(button(155000, close, Action::Close)),
             )
             .child(files)
+            .when_some(r.draft_at_open, |d, verified| {
+                let message = if verified {
+                    lang.text(
+                        "При открытии сравнения черновик совпадал с текстом редактора",
+                        "Draft matched the editor when comparison opened",
+                    )
+                } else {
+                    lang.text(
+                        "При открытии сравнения черновик не подтверждён",
+                        "Draft was not verified when comparison opened",
+                    )
+                };
+                d.child(div().flex_none().text_xs().child(message))
+            })
             .when(!r.notice.is_empty(), |d| d.child(r.notice.clone()));
         if let Some(path) = &r.alternate {
-            panel = panel.child(format!("Версия с диска · {path}"))
-                .child("Копия появится рядом с выбранным файлом в формате исходной заметки.");
+            panel = panel.child(format!("{} · {path}", lang.text("Версия с диска", "Disk version")))
+                .child(lang.text("Копия появится рядом с выбранным файлом в формате исходной заметки.", "The copy will be saved next to the selected file in the original note’s format."));
         }
         if let Some(picker) = &r.picker {
             panel = panel.child(self.alternate_choices(picker, cx));
         } else if let (Some(t), Some(data)) = (tab, r.data.as_ref()) {
             let mut modes = div().flex().flex_none().flex_wrap().gap_1();
             for (i, (mode, label)) in [
-                (Mode::DiskLocal, lang.text("Диск → Редактор", "Disk → Editor")),
-                (Mode::BaseLocal, lang.text("Исходная → Редактор", "Base → Editor")),
+                (
+                    Mode::DiskLocal,
+                    lang.text("Диск → Редактор", "Disk → Editor"),
+                ),
+                (
+                    Mode::BaseLocal,
+                    lang.text("Исходная → Редактор", "Base → Editor"),
+                ),
                 (Mode::BaseDisk, lang.text("Исходная → Диск", "Base → Disk")),
-                (Mode::ThreeWay, lang.text("Объединить по исходной версии", "Three-way merge")),
+                (
+                    Mode::ThreeWay,
+                    lang.text("Объединить по исходной версии", "Three-way merge"),
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -636,35 +804,57 @@ impl Desk {
                 )
             }
             if !data.decisions.is_empty() {
-                modes = modes.child(button(155049, self.appearance.language.text("Сбросить выбор блоков","Reset block choices"), Action::ResetChoices));
+                modes = modes.child(button(
+                    155049,
+                    self.appearance
+                        .language
+                        .text("Сбросить выбор блоков", "Reset block choices"),
+                    Action::ResetChoices,
+                ));
             }
             let diff = &data.diff;
             let disk = match &data.disk_format {
                 Ok(label) => (*label).into(),
-                Err(e) => format!("недоступен · {e}"),
+                Err(_) if data.original_absent => {
+                    lang.text("файл отсутствует", "file missing").into()
+                }
+                Err(e) if data.disk.is_ok() => format!(
+                    "{} · {e}",
+                    lang.text("неподдерживаемый формат", "unsupported format")
+                ),
+                Err(e) => format!(
+                    "{} · {e}",
+                    lang.text("нет доступа к содержимому", "content unavailable")
+                ),
             };
             if r.saving {
-                panel = panel
-                    .child("Сохраняем копию… Если закрыть сравнение, копия сохранится отдельно.");
+                panel = panel.child(lang.text(
+                    "Сохраняем копию… Если закрыть сравнение, копия сохранится отдельно.",
+                    "Saving a copy… Closing this comparison will let the save finish separately.",
+                ));
             } else if r.written {
-                panel =
-                    panel.child("Чтобы продолжить работу с текущей версией, обновите сравнение.");
+                panel = panel.child(lang.text(
+                    "Чтобы продолжить работу с текущей версией, обновите сравнение.",
+                    "Refresh the comparison to continue with the current version.",
+                ));
             } else if let Some(text) = &r.preview {
                 if let Some((index, report)) = &data.links {
                     let current = index.ptr_eq(&Arc::downgrade(&self.v));
                     let mut details = div().id("moved-links").max_h(px(100.)).overflow_scroll();
                     for warning in report.warnings.iter().take(24) {
-                        details = details.child(format!("Проверить · {warning}"));
+                        details = details
+                            .child(format!("{} · {warning}", lang.text("Проверить", "Review")));
                     }
                     for change in report.changes.iter().take(24) {
                         details = details.child(change.clone());
                     }
-                    panel = panel.child(format!("Изменено ссылок · {}    Предупреждений · {}",
-                        report.changes.len(), report.warnings.len()))
-                        .when(current && !data.writable_preview(&self.v), |d| d.child("Ссылок для пересчёта нет. Вернитесь к выбору блоков и нажмите «Сохранить обе версии»."))
-                        .when(!current, |d| d.child("Дерево изменилось. Вернитесь к выбору блоков и повторите предпросмотр."))
+                    panel = panel.child(format!("{} · {}    {} · {}",
+                        lang.text("Изменено ссылок", "Updated links"), report.changes.len(),
+                        lang.text("Предупреждений", "Warnings"), report.warnings.len()))
+                        .when(current && !data.writable_preview(&self.v), |d| d.child(lang.text("Ссылок для пересчёта нет. Вернитесь к выбору блоков и нажмите «Сохранить обе версии».", "No links need updating. Return to block selection and choose Keep both versions.")))
+                        .when(!current, |d| d.child(lang.text("Дерево изменилось. Вернитесь к выбору блоков и повторите предпросмотр.", "The file tree changed. Return to block selection and preview again.")))
                         .when(report.changes.len() > 24 || report.warnings.len() > 24,
-                            |d| d.child("Показаны первые 24 записи каждой группы. Проверьте текст копии."))
+                            |d| d.child(lang.text("Показаны первые 24 записи каждой группы. Проверьте текст копии.", "Showing the first 24 entries per group. Review the copy.")))
                         .child(details);
                 }
                 let mut rows = div()
@@ -675,56 +865,113 @@ impl Desk {
                     .font_family(crate::fonts::mono());
                 rows = text_page(rows, text, &r.preview_pages, r.page);
                 if text.is_empty() {
-                    rows = rows.child("Пустой файл");
+                    rows = rows.child(lang.text("Пустой файл", "Empty file"));
                 }
-                panel=panel.child(format!("Предпросмотр копии · {} · блоков с диска {}",t.n.format_label(),diff.chosen()))
+                panel=panel.child(format!("{} · {} · {} {}",
+                    lang.text("Предпросмотр копии", "Copy preview"), t.n.format_label(),
+                    lang.text("Блоков с диска", "Disk blocks"), diff.chosen()))
                     .child(rows)
                     .child(div().flex().gap_2()
                         .when(r.page>0,|d|d.child(button(155020,"←",Action::Page(r.page-1))))
                         .child(format!("{} / {}", r.page + 1, r.preview_pages.len()))
                         .when(r.page + 1 < r.preview_pages.len(),|d|d.child(button(155021,"→",Action::Page(r.page+1)))))
-                    .child("Откроется новая копия. Полный текст редактора останется в черновиках исходной заметки. Файл на диске не изменится.")
+                    .child(lang.text("Откроется новая копия. Полный текст редактора останется в черновиках исходной заметки. Файл на диске не изменится.", "A new copy will open. The original note’s drafts will keep the full editor text. The file on disk will stay unchanged."))
                     .child(div().flex().flex_wrap().gap_2()
-                        .child(button(155033,"К выбору блоков",Action::Back))
-                        .when(data.writable_preview(&self.v), |d| d.child(div().rounded_md().bg(self.selected()).child(button(155034,"Сохранить объединённую копию",Action::Merge)))));
+                        .child(button(155033,lang.text("К выбору блоков", "Back to block selection"),Action::Back))
+                        .when(data.writable_preview(&self.v), |d| d.child(div().rounded_md().bg(self.selected()).child(button(155034,lang.text("Сохранить объединённую копию", "Save merged copy"),Action::Merge)))));
             } else {
                 panel = panel
                     .child(modes)
                     .child(format!(
-                        "Редактор · {}     Диск · {disk}",
-                        t.n.format_label()
+                        "{} · {}     {} · {disk}",
+                        lang.text("Редактор", "Editor"),
+                        t.n.format_label(),
+                        lang.text("Диск", "Disk")
                     ))
                     .child(format!(
-                        "− {} строк слева      + {} строк справа",
-                        diff.removed, diff.added
+                        "− {} {}      + {} {}",
+                        diff.removed,
+                        lang.text("строк слева", "lines on the left"),
+                        diff.added,
+                        lang.text("строк справа", "lines on the right")
                     ));
                 if r.alternate.is_some() {
-                    panel = panel.child(div().flex()
-                        .when(!self.v.contains_note(&data.base.path), |d| d.child(button(155041, "Другой файл", Action::PickAlternate)))
-                        .child(button(155042, "К исходному пути", Action::Show(r.id))));
-                } else if data.disk.is_err() && !self.v.contains_note(&data.base.path) {
-                    panel = panel.child(button(155040, "Найти перемещённую заметку по имени или пути…", Action::PickAlternate));
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .when(!self.v.contains_note(&data.base.path), |d| {
+                                d.child(button(
+                                    155041,
+                                    lang.text("Другой файл", "Another file"),
+                                    Action::PickAlternate,
+                                ))
+                            })
+                            .child(button(
+                                155042,
+                                lang.text("К исходному пути", "Original path"),
+                                Action::Show(r.id),
+                            )),
+                    );
+                } else if data.original_absent && !self.v.contains_note(&data.base.path) {
+                    panel = panel.child(button(
+                        155040,
+                        lang.text(
+                            "Найти перемещённую заметку по имени или пути…",
+                            "Find a moved note by name or path…",
+                        ),
+                        Action::PickAlternate,
+                    ));
                 }
                 if r.alternate.is_some() && data.disk.is_err() {
-                    panel = panel.child("Выберите доступную заметку или вернитесь к исходному пути.");
+                    panel = panel.child(lang.text(
+                        "Выберите доступную заметку или вернитесь к исходному пути.",
+                        "Choose an available note or return to the original path.",
+                    ));
+                } else if data.disk.is_err()
+                    && !data.original_absent
+                    && let Some(path) = self.v.case_replacement_hint(&data.base.path)
+                {
+                    panel = panel.child(path).child(button(
+                        155043,
+                        lang.text(
+                            "Сравнить с файлом в другом регистре",
+                            "Compare with differently cased path",
+                        ),
+                        Action::CompareCasePath,
+                    ));
+                } else if data.disk.is_err() && !data.original_absent {
+                    panel = panel.child(lang.text(
+                        "Не удалось подтвердить, что файл отсутствует. Проверьте доступ и обновите сравнение.",
+                        "Could not confirm the file is missing. Check access and refresh the comparison.",
+                    ));
                 } else if data.searching.is_some() {
-                    panel = panel.child("Ищем файлы с исходным содержимым…");
+                    panel = panel.child(lang.text(
+                        "Ищем файлы с исходным содержимым…",
+                        "Looking for files matching the original contents…",
+                    ));
                 } else if !data.candidates.is_empty() {
                     panel = panel.child(self.reconnect_choices(r, data, cx));
                 } else if data.disk.is_err() && !self.v.contains_note(&data.base.path) {
-                    panel = panel.child("Побайтных совпадений среди доступных заметок не найдено.");
+                    panel = panel.child(lang.text(
+                        "Побайтных совпадений среди доступных заметок не найдено.",
+                        "No byte-for-byte matches found among the available notes.",
+                    ));
                 }
                 if r.mode == Mode::ThreeWay {
-                    panel=panel.child("Независимые изменения выбраны автоматически. Проверьте блоки с диска и из редактора.");
+                    panel=panel.child(lang.text("Независимые изменения выбраны автоматически. Проверьте блоки с диска и из редактора.", "Independent changes were selected automatically. Review the disk and editor blocks."));
                 }
                 let mut rows = div()
                     .id(("comparison", r.page))
+                    .track_scroll(&r.comparison_scroll)
                     .overflow_scroll()
                     .flex_1()
                     .min_h_0()
                     .font_family(crate::fonts::mono())
                     .when(diff.lines.is_empty(), |d| {
-                        d.child("Текст совпадает. Проверьте формат файла и состояние записи.")
+                        d.child(lang.text(
+                            "Текст совпадает. Проверьте формат файла и состояние записи.",
+                            "The text matches. Check the file format and save status.",
+                        ))
                     });
                 let mut last = None;
                 for (line, from, to) in fragments(diff, &data.pages, r.page) {
@@ -734,31 +981,41 @@ impl Desk {
                     {
                         let disk = diff.from_disk(i);
                         let label = if disk {
-                            "Взять из редактора"
+                            lang.text("Взять из редактора", "Use editor")
                         } else {
-                            "Взять с диска"
+                            lang.text("Взять с диска", "Use disk")
+                        };
+                        let selected = r.selected_block == Some(i);
+                        let status = if diff.pending(i) {
+                            lang.text("Конфликт", "Unresolved")
+                        } else if disk {
+                            lang.text("Диск", "Disk")
+                        } else {
+                            lang.text("Редактор", "Editor")
                         };
                         rows = rows.child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
+                                .px_1()
+                                .py_1()
                                 .bg(self.panel())
+                                .when(selected, |d| {
+                                    d.bg(self.selected())
+                                        .border_l_2()
+                                        .border_color(self.accent())
+                                })
                                 .child(format!(
-                                    "Блок {} · {}",
-                                    i + 1,
-                                    if diff.pending(i) {
-                                        "Конфликт"
-                                    } else if disk {
-                                        "Диск"
-                                    } else {
-                                        "Редактор"
-                                    }
+                                    "{} {} · {status}",
+                                    lang.text("Блок", "Block"),
+                                    i + 1
                                 ))
                                 .when(diff.pending(i), |d| {
                                     d.child(div().rounded_md().bg(self.selected()).child(button(
                                         800000 + i,
-                                        "Оставить из редактора",
+                                        lang.text("Оставить из редактора", "Keep editor"),
                                         Action::KeepLocal(i),
                                     )))
                                 })
@@ -766,13 +1023,47 @@ impl Desk {
                                     500000 + i,
                                     label,
                                     Action::Toggle(i),
-                                ))),
+                                )))
+                                .when(data.decisions.contains_key(&i), |d| {
+                                    d.child(button(
+                                        1100000 + i,
+                                        lang.text("Сбросить выбор", "Reset choice"),
+                                        Action::ResetBlock(i),
+                                    ))
+                                }),
                         );
                         last = Some(i);
                     }
                     rows = rows.child(diff_fragment(line, from, to))
                 }
                 panel = panel.child(rows);
+                if !data.anchors.is_empty() && !r.preparing {
+                    let position = r
+                        .selected_block
+                        .map_or_else(|| "–".to_owned(), |i| (i + 1).to_string());
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(format!(
+                                "{} {position} / {}",
+                                lang.text("Блок", "Block"),
+                                data.anchors.len()
+                            ))
+                            .child(button(
+                                155047,
+                                lang.text("↑ Блок", "↑ Block"),
+                                Action::PreviousBlock,
+                            ))
+                            .child(button(
+                                155048,
+                                lang.text("↓ Блок", "↓ Block"),
+                                Action::NextBlock,
+                            )),
+                    );
+                }
                 if data.pages.len() > 1 {
                     panel = panel.child(
                         div()
@@ -788,24 +1079,38 @@ impl Desk {
                             }),
                     )
                 }
-                if r.alternate.is_some() && data.disk_format.is_ok() && !r.preparing
-                    && diff.remaining() == 0 && matches!(r.mode, Mode::ThreeWay | Mode::DiskLocal)
+                if r.alternate.is_some()
+                    && data.disk_format.is_ok()
+                    && !r.preparing
+                    && diff.remaining() == 0
+                    && matches!(r.mode, Mode::ThreeWay | Mode::DiskLocal)
                 {
                     panel = panel.child(div().flex().flex_wrap().gap_2()
-                        .child(button(155044, "Предпросмотр с пересчётом ссылок", Action::PreviewLinks))
-                        .child("От исходной папки для общих и локальных строк. Строки с диска останутся как есть."));
+                        .child(button(155044, lang.text("Предпросмотр с пересчётом ссылок", "Preview with updated links"), Action::PreviewLinks))
+                        .child(lang.text("От исходной папки для общих и локальных строк. Строки с диска останутся как есть.", "Shared and local lines use the original folder as the base for links. Lines from disk stay unchanged.")));
                 }
                 if diff.remaining() > 0 {
                     panel = panel.child(
                         div()
                             .flex()
                             .gap_2()
+                            .flex_wrap()
                             .items_center()
                             .child(format!(
-                                "Нужно выбрать версию для блоков — {}",
+                                "{} · {}",
+                                lang.text("Осталось решить", "Unresolved"),
                                 diff.remaining()
                             ))
-                            .child(button(155035, "К конфликту", Action::NextConflict)),
+                            .child(button(
+                                155061,
+                                lang.text("↑ Конфликт", "↑ Conflict"),
+                                Action::PreviousConflict,
+                            ))
+                            .child(button(
+                                155035,
+                                lang.text("↓ Конфликт", "↓ Conflict"),
+                                Action::NextConflict,
+                            )),
                     );
                 } else if r.preparing {
                     panel = panel.child(
@@ -813,21 +1118,51 @@ impl Desk {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child("Готовим предпросмотр объединения…")
-                            .child(button(155036, "Отменить", Action::Back)),
+                            .child(lang.text(
+                                "Готовим предпросмотр объединения…",
+                                "Preparing merge preview…",
+                            ))
+                            .child(button(
+                                155036,
+                                lang.text("Отменить", "Cancel"),
+                                Action::Back,
+                            )),
                     );
                 } else if diff.chosen() > 0 {
-                    panel=panel.child(format!("Блоков с диска — {}. Остальной текст из редактора. Обновление или смена сравнения сбросит выбор.",diff.chosen()))
-                    .child(div().flex().child(button(155032,"Предпросмотр объединения",Action::Preview)));
-                } else if r.alternate.is_none() || data.disk_format.is_ok() {
-                    panel=panel.child("Копия сохранит содержимое редактора в новом файле. Исходный файл останется без изменений.")
-                    .child(div().flex().child(div().rounded_md().bg(self.selected()).child(
-                        self.btn(155030, "Сохранить обе версии".into(), Cmd::KeepBoth, cx)
-                    )));
+                    panel=panel.child(format!("{} · {}. {}",
+                        lang.text("Блоков с диска", "Disk blocks"), diff.chosen(),
+                        lang.text("Остальной текст из редактора. Обновление или смена сравнения сбросит выбор.",
+                                  "The remaining text comes from the editor. Refreshing or switching comparisons clears your choices.")))
+                    .child(div().flex().child(button(155032,lang.text("Предпросмотр объединения", "Preview merge"),Action::Preview)));
+                } else if data.copy_allowed(r.alternate.is_some()) {
+                    let (hint, label) = if data.copy_in_root {
+                        (lang.text(
+                            "Исходная папка отсутствует. Копия появится в корне хранилища под свободным именем. Проверьте относительные ссылки.",
+                            "The original folder is missing. A new copy will be saved in the vault root under an unused name. Check relative links.",
+                        ), lang.text("Сохранить копию в корне", "Save copy in vault root"))
+                    } else if data.original_absent {
+                        (lang.text(
+                            "Исходный файл отсутствует. Текст редактора сохранится под свободным именем в той же папке.",
+                            "The original file is missing. The editor text will be saved under an unused name in the same folder.",
+                        ), lang.text("Сохранить копию", "Save a copy"))
+                    } else {
+                        (lang.text(
+                            "Копия сохранит содержимое редактора в новом файле. Исходный файл останется без изменений.",
+                            "A new file will contain the editor text. The original file will remain unchanged.",
+                        ), lang.text("Сохранить обе версии", "Keep both versions"))
+                    };
+                    panel = panel.child(hint).child(div().flex().child(
+                        div().rounded_md().bg(self.selected()).child(self.btn(
+                            155030,
+                            label.into(),
+                            Cmd::KeepBoth,
+                            cx,
+                        )),
+                    ));
                 }
             }
         } else {
-            panel = panel.child("Чтение версий…")
+            panel = panel.child(lang.text("Чтение версий…", "Reading versions…"))
         }
         div()
             .absolute()
@@ -840,7 +1175,7 @@ impl Desk {
     }
 }
 
-fn diff_fragment(line: &vault::comparison::Line, from: usize, to: usize) -> impl IntoElement {
+fn diff_fragment(line: &vault::comparison::Line, from: usize, to: usize) -> Div {
     let (prefix, color) = match (line.left, line.right) {
         (Some(_), None) => ("−", 0xe0526238),
         (None, Some(_)) => ("+", 0x35b87d36),

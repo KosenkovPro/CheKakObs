@@ -1,8 +1,9 @@
+use super::fields::{Property, PropertyCache};
 use super::{
     Hit,
     parser::{Expr, Scope},
 };
-use crate::{outline, properties, reading, tags};
+use crate::{outline, reading, tags};
 use std::ops::Range;
 
 #[derive(Default)]
@@ -48,14 +49,23 @@ impl Found {
         });
     }
 
-    pub fn lines(&self, text: &str, extended: bool) -> Vec<Hit> {
+    pub fn lines(&self, text: &str, extended: bool, revision: Option<blake3::Hash>) -> Vec<Hit> {
         if self.marks.is_empty() {
             return vec![];
         }
-        let revision = blake3::hash(text.as_bytes());
+        let revision = revision.unwrap_or_else(|| blake3::hash(text.as_bytes()));
+        let mut cursor = 0;
+        let mut row = 0u32;
         self.marks
             .iter()
             .map(|r| {
+                // Merged terms can overlap. Count only up to the start of each hit.
+                if r.start < cursor {
+                    cursor = 0;
+                    row = 0;
+                }
+                row += text[cursor..r.start].matches('\n').count() as u32;
+                cursor = r.start;
                 let prefix = &text[..r.start];
                 let line = if extended {
                     prefix
@@ -77,7 +87,7 @@ impl Found {
                     revision,
                     canvas_raw_span: None,
                     canvas: None,
-                    row: prefix.bytes().filter(|&b| b == b'\n').count() as u32,
+                    row,
                     before: line[start..].into(),
                     matched: matched
                         .split('\n')
@@ -112,6 +122,24 @@ impl Found {
     }
 }
 
+fn wiki_matches(target: &str, raw: &str, case: bool) -> bool {
+    use crate::references::{address, logical, path_part};
+    let same = |a: &str, b: &str| a == b || (!case && a.to_lowercase() == b.to_lowercase());
+    let wanted = address(target);
+    let actual = if wanted.contains('#') {
+        address(raw)
+    } else {
+        path_part(raw)
+    };
+    same(wanted, actual)
+        && target.split_once('|').is_none_or(|(_, label)| {
+            raw.split_once('|')
+                .is_some_and(|(_, s)| same(label, &logical(s)))
+        })
+}
+
+use super::temporal::compare;
+
 impl Expr {
     // Compare the predicate on the key alone. The field value is unchanged,
     // but no assumption can be made about the other clauses of the query.
@@ -143,24 +171,40 @@ impl Expr {
             Self::Any(v) => v.iter().any(|e| e.scalar(val, tag)),
             Self::Not(e) => !e.scalar(val, tag),
             Self::Pattern {
-                literal: Some(lit), ..
+                literal: Some(lit),
+                case,
+                ..
             } if tag => val.is_some_and(|v| {
-                tags::matches(
-                    &v.to_lowercase(),
-                    &lit.trim_start_matches('#').to_lowercase(),
-                )
+                let term = lit.trim_start_matches('#');
+                if *case {
+                    tags::matches(v, term)
+                } else {
+                    tags::matches(&v.to_lowercase(), &term.to_lowercase())
+                }
             }),
             Self::Pattern { re, .. } => val.is_some_and(|v| re.is_match(v)),
+            Self::Wiki {
+                target,
+                embed,
+                case,
+            } => val.is_some_and(|v| {
+                let v = v.trim();
+                if *embed && !v.starts_with('!') {
+                    return false;
+                }
+                let v = v.strip_prefix('!').unwrap_or(v);
+                v.strip_prefix("[[")
+                    .and_then(|s| s.strip_suffix("]]"))
+                    .is_some_and(|raw| {
+                        !raw.contains(['[', ']', '\r', '\n']) && wiki_matches(target, raw, *case)
+                    })
+            }),
             Self::Null => val.is_none(),
+            Self::Calendar(op, bound, _) => val.is_some_and(|v| bound.accepts(op, v)),
             Self::Compare(op, n) => val
                 .and_then(|s| s.parse::<f64>().ok())
                 .filter(|v| v.is_finite())
-                .is_some_and(|v| match *op {
-                    ">" => v > *n,
-                    "<" => v < *n,
-                    ">=" => v >= *n,
-                    _ => v <= *n,
-                }),
+                .is_some_and(|v| compare(op, v, *n)),
             _ => false,
         }
     }
@@ -190,7 +234,6 @@ impl Expr {
         }
     }
 
-    /// Return None only when this query still needs the file contents.
     pub(crate) fn graph_needs_tags(&self) -> bool {
         match self {
             Self::In(Scope::Tag, _) => true,
@@ -200,10 +243,12 @@ impl Expr {
         }
     }
 
-    pub(crate) fn graph_match(&self, path: &str, tags: &[&str]) -> Option<bool> {
+    // A missing tag index is unknown, even for a negative predicate.
+    pub(crate) fn graph_match(&self, path: &str, tags: Option<&[&str]>) -> Option<bool> {
         match self {
             Self::In(Scope::Tag, e) => Some(
-                tags.iter()
+                tags?
+                    .iter()
                     .any(|tag| e.scalar(Some(tag.trim_start_matches('#')), true)),
             ),
             Self::Not(e) => e.graph_match(path, tags).map(|v| !v),
@@ -244,22 +289,162 @@ impl Expr {
             _ => None,
         }
     }
-    pub fn evaluate(&self, path: &str, text: &str, base: usize, page: bool) -> Option<Found> {
-        self.collect_hits(path, text, base, if page { 8 } else { 0 })
-    }
     pub fn collect_hits(&self, path: &str, text: &str, base: usize, page: usize) -> Option<Found> {
+        self.collect_fields(path, text, base, page, &[], &mut PropertyCache::default())
+    }
+
+    fn field_scoped(&self) -> bool {
+        matches!(
+            self,
+            Self::Wiki { .. }
+                | Self::Field(..)
+                | Self::In(
+                    Scope::Line | Scope::Section | Scope::Block | Scope::Tag | Scope::Task(_),
+                    _
+                )
+        )
+    }
+
+    pub(super) fn needs_fields(&self) -> bool {
+        match self {
+            Self::Any(items) | Self::All(items) => items.iter().any(Self::needs_fields),
+            Self::Not(child) | Self::In(Scope::Content, child) => child.needs_fields(),
+            _ => self.field_scoped(),
+        }
+    }
+
+    pub(super) fn collect_document(
+        &self,
+        path: &str,
+        doc: &super::SearchDocument,
+        body: &str,
+        page: usize,
+    ) -> Option<Found> {
+        if doc.canvas_revision.is_some() && self.needs_fields() {
+            self.collect_fields(
+                path,
+                body,
+                0,
+                page,
+                &doc.normalized_fields(),
+                &mut PropertyCache::default(),
+            )
+        } else {
+            self.collect_hits(path, body, 0, page)
+        }
+    }
+
+    fn property_hits<'a>(
+        &'a self,
+        value: Option<&'a Self>,
+        fields: &'a [Property],
+    ) -> impl Iterator<Item = &'a Range<usize>> {
+        fields
+            .iter()
+            .filter(|field| self.scalar(Some(&field.key), false))
+            .flat_map(move |field| {
+                let mut last = None;
+                let items = if value.is_some() {
+                    field.values.as_slice()
+                } else {
+                    &[]
+                };
+                let values = items.iter().filter_map(move |(text, span)| {
+                    if last == Some(span) || !value?.scalar(text.as_deref(), false) {
+                        return None;
+                    }
+                    last = Some(span);
+                    Some(span)
+                });
+                value
+                    .is_none()
+                    .then_some(&field.anchor)
+                    .into_iter()
+                    .chain(values)
+            })
+    }
+
+    // Graph groups, backlink filters and negative clauses only need a yes/no
+    // answer. Never truncate the ordinary search path that reports hit counts.
+    pub(super) fn matches_filter(
+        &self,
+        path: &str,
+        text: &str,
+        base: usize,
+        fields: &[Range<usize>],
+        properties: &mut PropertyCache,
+    ) -> bool {
+        if !fields.is_empty() && self.field_scoped() {
+            return fields.iter().any(|r| {
+                text.get(r.clone()).is_some_and(|part| {
+                    self.matches_filter(path, part, base + r.start, &[], properties)
+                })
+            });
+        }
+        let child = |item: &Self| item.matches_filter(path, text, base, fields, properties);
+        match self {
+            Self::All(items) => items.iter().all(child),
+            Self::Any(items) => items.iter().any(child),
+            Self::Not(item) => !item.matches_filter(path, text, base, fields, properties),
+            Self::In(Scope::Content, item) => {
+                item.matches_filter(path, text, base, fields, properties)
+            }
+            Self::Pattern { re, .. } => re.is_match(text),
+            Self::Field(key, value) => properties
+                .fields(text, base)
+                .is_some_and(|rows| key.property_hits(value.as_deref(), rows).next().is_some()),
+            _ => self
+                .collect_fields(path, text, base, 0, fields, properties)
+                .is_some(),
+        }
+    }
+
+    fn collect_fields(
+        &self,
+        path: &str,
+        text: &str,
+        base: usize,
+        page: usize,
+        fields: &[Range<usize>],
+        properties: &mut PropertyCache,
+    ) -> Option<Found> {
         let mut out = Found::default();
+        // Keep document-level AND, OR, negation, file predicates and plain
+        // text queries global. Markdown syntax ends at each Canvas boundary.
+        if !fields.is_empty() && self.field_scoped() {
+            let mut matched = false;
+            for r in fields {
+                let remaining = page.saturating_sub(out.marks.len());
+                if let Some(found) = self.collect_fields(
+                    path,
+                    text.get(r.clone())?,
+                    base + r.start,
+                    remaining,
+                    &[],
+                    properties,
+                ) {
+                    matched = true;
+                    out.add(found, page);
+                }
+            }
+            return matched.then_some(out);
+        }
         match self {
             Self::All(items) => {
                 for item in items {
-                    out.add(item.collect_hits(path, text, base, page)?, page)
+                    out.add(
+                        item.collect_fields(path, text, base, page, fields, properties)?,
+                        page,
+                    )
                 }
                 return Some(out);
             }
             Self::Any(items) => {
                 let mut hit = false;
                 for item in items {
-                    if let Some(result) = item.collect_hits(path, text, base, page) {
+                    if let Some(result) =
+                        item.collect_fields(path, text, base, page, fields, properties)
+                    {
                         out.add(result, page);
                         hit = true;
                     }
@@ -267,10 +452,7 @@ impl Expr {
                 return hit.then_some(out);
             }
             Self::Not(item) => {
-                return item
-                    .collect_hits(path, text, base, 0)
-                    .is_none()
-                    .then_some(out);
+                return (!item.matches_filter(path, text, base, fields, properties)).then_some(out);
             }
             Self::Wiki {
                 target,
@@ -280,10 +462,6 @@ impl Expr {
                 if !text.contains("[[") {
                     return None;
                 }
-                let address = crate::references::address(target);
-                let caption = target.split_once('|').map(|(_, label)| label);
-                let same =
-                    |a: &str, b: &str| a == b || (!case && a.to_lowercase() == b.to_lowercase());
                 for (span, _, raw) in crate::defined_links::occurrences(text) {
                     if !text[span.clone()].starts_with("[[") {
                         continue;
@@ -294,19 +472,7 @@ impl Expr {
                     if *embed && !image {
                         continue;
                     }
-                    let actual = if address.contains('#') {
-                        crate::references::address(raw)
-                    } else {
-                        crate::references::path_part(raw)
-                    };
-                    if !same(address, actual) {
-                        continue;
-                    }
-                    if let Some(label) = caption
-                        && !raw
-                            .split_once('|')
-                            .is_some_and(|(_, s)| same(label, &crate::references::logical(s)))
-                    {
+                    if !wiki_matches(target, raw, *case) {
                         continue;
                     }
                     out.mark(
@@ -334,7 +500,9 @@ impl Expr {
                         }
                     }
                 }
-                Scope::Content => return e.collect_hits(path, text, base, page),
+                Scope::Content => {
+                    return e.collect_fields(path, text, base, page, fields, properties);
+                }
                 Scope::Tag => {
                     for tag in tags::occurrences(text) {
                         if e.scalar(Some(&tag.name), true) {
@@ -414,59 +582,12 @@ impl Expr {
                 }
             },
             Self::Field(key, value) => {
-                let Ok(fields) = properties::fields(text) else {
-                    for field in properties::located_fields(text)? {
-                        if !key.scalar(Some(&field.name), false) {
-                            continue;
-                        }
-                        if let Some(expr) = value {
-                            let mut last = None;
-                            for scalar in field.scalars {
-                                if expr.scalar(scalar.text.as_deref(), false)
-                                    && last.as_ref() != Some(&scalar.span)
-                                {
-                                    out.mark(
-                                        base + scalar.span.start..base + scalar.span.end,
-                                        page,
-                                    );
-                                    last = Some(scalar.span);
-                                }
-                            }
-                        } else {
-                            out.mark(base + field.anchor.start..base + field.anchor.end, page);
-                        }
-                    }
-                    return (out.count != 0).then_some(out);
-                };
-                let mut lines = text.split_inclusive('\n');
-                let mut offset = 0;
-                let mut row = 0;
-                for field in fields {
-                    if !key.scalar(Some(&field.key), false) {
-                        continue;
-                    }
-                    if let Some(expr) = value {
-                        if !field.values.is_empty() {
-                            for item in field.values {
-                                if expr.scalar(Some(&item.text), false) {
-                                    out.mark(base + item.span.start..base + item.span.end, page)
-                                }
-                            }
-                            continue;
-                        }
-                        if field.list || !expr.scalar(None, false) {
-                            continue;
-                        }
-                    }
-                    while row < field.row {
-                        offset += lines.next()?.len();
-                        row += 1;
-                    }
-                    out.mark(base + offset..base + offset + field.key.len(), page);
+                for span in key.property_hits(value.as_deref(), properties.fields(text, base)?) {
+                    out.mark(base + span.start..base + span.end, page);
                 }
             }
             Self::Exists => return Some(out),
-            Self::Null | Self::Compare(..) => return None,
+            Self::Null | Self::Compare(..) | Self::Calendar(..) => return None,
         }
         (out.count != 0).then_some(out)
     }

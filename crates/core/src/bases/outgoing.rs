@@ -12,6 +12,16 @@ pub(super) struct Links {
 }
 
 impl Links {
+    pub(super) fn has_target(&self, file: &File<'_>, query: &str) -> bool {
+        if self.ordered.is_empty() {
+            return false;
+        }
+        if self.paths.contains(query) || self.addresses.contains(query) {
+            return true;
+        }
+        file.target(query)
+            .is_some_and(|(_, full)| self.paths.contains(&full) || self.addresses.contains(&full))
+    }
     pub(super) fn targets(&self) -> impl Iterator<Item = &str> {
         self.paths.iter().map(String::as_str)
     }
@@ -73,15 +83,7 @@ impl File<'_> {
     }
 
     pub(super) fn has_link(&self, query: &str) -> bool {
-        if self.links.ordered.is_empty() {
-            return false;
-        }
-        if self.links.paths.contains(query) || self.links.addresses.contains(query) {
-            return true;
-        }
-        self.target(query).is_some_and(|(_, full)| {
-            self.links.paths.contains(&full) || self.links.addresses.contains(&full)
-        })
+        self.links.has_target(self, query)
     }
 
     pub(super) fn add_link(&mut self, raw: &str) -> Result<()> {

@@ -74,11 +74,20 @@ pub(crate) fn learned(d: &Desk, cx: &mut App) {
 }
 
 pub(crate) fn correct(
-    desk: &Desk, editor: &Entity<EditorState>, range: Range<usize>, original: &str,
-    replacement: &str, w: &mut Window, cx: &mut App,
+    desk: &Desk,
+    editor: &Entity<EditorState>,
+    range: Range<usize>,
+    original: &str,
+    replacement: &str,
+    w: &mut Window,
+    cx: &mut App,
 ) -> Result<(), &'static str> {
-    if desk.v.spelling_dictionary().map_err(|_| "Cannot read the personal dictionary")?
-        .contains(&original.to_lowercase()) {
+    if desk
+        .v
+        .spelling_dictionary()
+        .map_err(|_| "Cannot read the personal dictionary")?
+        .contains(&original.to_lowercase())
+    {
         learned(desk, cx);
         return Err("Word already learned. Refresh desktop_spelling");
     }

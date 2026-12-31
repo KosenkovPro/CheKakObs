@@ -32,35 +32,56 @@ impl Owner {
         }
         if let Some(pane) = hit.and_then(|h| h.visible_split_note(d)) {
             let id = hit.and_then(|h| h.linked_panel_source()).ok_or(STALE)?;
-            return Ok(Self { id, window: None, pane: Some(pane) });
+            return Ok(Self {
+                id,
+                window: None,
+                pane: Some(pane),
+            });
         }
         let id = d.tabs.get(d.active).ok_or(UNAVAILABLE)?.e.entity_id();
         if hit.is_some_and(|h| !h.main_editor(id)) {
             return Err(UNAVAILABLE);
         }
-        Ok(Self { id, window: None, pane: None })
+        Ok(Self {
+            id,
+            window: None,
+            pane: None,
+        })
     }
 
     // A prepared edit belongs to one visible pane. Switching groups can
     // autosave or fail, so validate the writer again before dispatch.
     fn activate(
-        self, d: &mut Desk, w: &mut Window, cx: &mut Context<Desk>,
+        self,
+        d: &mut Desk,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
     ) -> Result<Self, &'static str> {
-        let Some(pane) = self.pane else { return Ok(self) };
+        let Some(pane) = self.pane else {
+            return Ok(self);
+        };
         let before = self.current(d, cx)?;
         let path = before.tab.n.path.clone();
         let revision = before.tab.n.rev.clone();
         let text = before.text;
         let writable = before.writable;
         let reading = pane.pane(d).ok_or(STALE)?.state.reading;
-        if d.v.changed(&path, &revision) || !pane.focus(d, w, cx)
-            || d.selected_link(false).is_some() || d.preview() != reading {
+        if d.v.changed(&path, &revision)
+            || !pane.focus(d, w, cx)
+            || d.selected_link(false).is_some()
+            || d.preview() != reading
+        {
             return Err(STALE);
         }
         let focused = Self { pane: None, ..self };
         let now = focused.current(d, cx)?;
-        if now.tab.n.path != path || now.tab.n.rev != revision || now.text != text
-            || now.writable != writable || now.tab.conflict.is_some() || d.v.changed(&path, &revision) {
+        if now.tab.n.path != path
+            || now.tab.n.rev != revision
+            || now.text != text
+            || now.writable != writable
+            || now.tab.conflict.is_some()
+            || d.v.changed(&path, &revision)
+        {
             return Err(STALE);
         }
         Ok(focused)
@@ -70,14 +91,21 @@ impl Owner {
         if !d.workspace.properties || d.mcp_dialog_open() || cx.has_active_drag() {
             return Err(UNAVAILABLE);
         }
-        let split = self.pane.map(|target| {
-            let (tab, pane) = d.split_note(target, cx)?;
-            let row = if target == PaneTarget::Secondary { &d.main_links[1] } else { &pane.branch_links };
-            if d.row_web(row).is_some() || d.row_graph(row).is_some() {
-                return Err(STALE);
-            }
-            Ok((tab, pane))
-        }).transpose()?;
+        let split = self
+            .pane
+            .map(|target| {
+                let (tab, pane) = d.split_note(target, cx)?;
+                let row = if target == PaneTarget::Secondary {
+                    &d.main_links[1]
+                } else {
+                    &pane.branch_links
+                };
+                if d.row_web(row).is_some() || d.row_graph(row).is_some() {
+                    return Err(STALE);
+                }
+                Ok((tab, pane))
+            })
+            .transpose()?;
         let tab = match self.window {
             Some(h) => d.window_tab(h),
             None if split.is_some() => split.map(|(t, _)| t),
@@ -173,25 +201,35 @@ fn destination(
     }
     let link = match a["kind"].as_str() {
         Some("internal") if a.get("toggle").is_none() => {
-            let link = d.v.journal_property_link(&d.workspace.journal, path, value).ok_or(STALE)?;
+            let link =
+                d.v.journal_property_link(&d.workspace.journal, path, value)
+                    .ok_or(STALE)?;
             let expected = match link.kind {
                 vault::FileKind::Note => "noteLink",
                 vault::FileKind::MissingNote => "missingLink",
                 _ => "attachmentLink",
             };
-            if target != link.target || a["resolvedPath"] != link.path || a["linkType"] != expected {
+            if target != link.target || a["resolvedPath"] != link.path || a["linkType"] != expected
+            {
                 return Err(STALE);
             }
             match a.get("destination").map(Value::as_str) {
                 None | Some(Some("current")) => (),
-                Some(Some("tab")) => m.control = true,
-                Some(Some("window")) => { m.control = true; m.alt = true; m.shift = true; }
+                Some(Some("tab")) if link.kind == vault::FileKind::Note => m.control = true,
+                Some(Some("split")) if d.can_split_document(&link.path) => {
+                    m = crate::navigation::LinkOpen::property_modifiers(link.kind, Some("split"))
+                        .ok_or("Unsupported split destination")?;
+                }
+                Some(Some("window")) if d.can_window_document(link.kind, &link.path) => {
+                    m = crate::navigation::LinkOpen::property_modifiers(link.kind, Some("window"))
+                        .ok_or("Unsupported window destination")?;
+                }
                 _ => return Err("Unknown destination"),
             }
             Destination::Internal(link)
         }
         Some("tag") if a.get("destination").is_none() && a.get("resolvedPath").is_none() => {
-            if vault::tags::property_tag(key, &value.text).as_deref() != Some(target) {
+            if vault::tags::property_tag(key, &value.text) != Some(target) {
                 return Err(STALE);
             }
             m.shift = match a.get("toggle") {
@@ -200,8 +238,11 @@ fn destination(
             };
             Destination::Tag(target.to_owned())
         }
-        Some("web") if a.get("destination").is_none() && a.get("toggle").is_none()
-            && a.get("resolvedPath").is_none() => {
+        Some("web")
+            if a.get("destination").is_none()
+                && a.get("toggle").is_none()
+                && a.get("resolvedPath").is_none() =>
+        {
             let url = value.web_link().filter(|url| url == target).ok_or(STALE)?;
             Destination::Web(url)
         }
@@ -215,6 +256,7 @@ pub(super) fn inspect(
     views: &mut tab_search::Views,
     a: &Value,
     follow: bool,
+    window_action: &mut Option<(AnyWindowHandle, crate::properties::mirror::Jump)>,
     w: &mut Window,
     cx: &mut Context<Desk>,
 ) -> Reply {
@@ -223,12 +265,19 @@ pub(super) fn inspect(
     let split = hit.as_ref().and_then(|h| h.visible_split_link(d));
     let mirror = match selected {
         Some((Some(handle), index, id)) => {
-            if !handle.update(cx, |_, w, cx| popout::selected_link_editor(d, w, cx, index))
-                .map_err(|_| STALE)? {
+            if !handle
+                .update(cx, |_, w, cx| popout::selected_link_editor(d, w, cx, index))
+                .map_err(|_| STALE)?
+            {
                 return Err(UNAVAILABLE);
             }
-            Some(d.window_rows.get(&handle.window_id()).and_then(|row| row.links.get(&index))
-                .filter(|link| link.source == id).ok_or(STALE)?)
+            Some(
+                d.window_rows
+                    .get(&handle.window_id())
+                    .and_then(|row| row.links.get(&index))
+                    .filter(|link| link.source == id)
+                    .ok_or(STALE)?,
+            )
         }
         Some((None, _, _)) => Some(d.selected_link(false).ok_or(STALE)?),
         None if split.is_some() => Some(d.pane_link(split.ok_or(STALE)?).ok_or(STALE)?),
@@ -243,11 +292,24 @@ pub(super) fn inspect(
         let tab = d.link_source(link.source).ok_or(STALE)?;
         let text = editor.read(cx).value();
         let token = digest(&[
-            &format!("mirror/{:?}/{:?}/{}", link.source, editor.entity_id(), link.visit_id),
-            &tab.n.path, &tab.n.rev, &text,
+            &format!(
+                "mirror/{:?}/{:?}/{}",
+                link.source,
+                editor.entity_id(),
+                link.visit_id
+            ),
+            &tab.n.path,
+            &tab.n.rev,
+            &text,
         ]);
         let dirty = text.as_ref() != tab.n.text;
-        Snapshot { tab, text, writable: false, token, dirty }
+        Snapshot {
+            tab,
+            text,
+            writable: false,
+            token,
+            dirty,
+        }
     } else {
         Owner::from_hit(d, hit.as_ref())?.current(d, cx)?
     };
@@ -271,43 +333,103 @@ pub(super) fn inspect(
     };
     if follow {
         use crate::properties::mirror::Jump;
+        if d.v.changed(&snap.tab.n.path, &snap.tab.n.rev) {
+            return Err(STALE);
+        }
         let kind = a["kind"].as_str().ok_or(INVALID)?;
-        let index = a.get("item").map(|v| v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or("Expected item")).transpose()?;
-        let edit = matches!(kind, "addHere" | "editHere" | "appendHere" | "convertHere" | "moveHere");
-        if kind != "moveHere" && a.get("to").is_some() { return Err(INVALID); }
-        if edit && ((mirror.is_none() && !snap.writable) ||
-            ["linkType","resolvedPath","toggle","destination","target"].iter().any(|k| a.get(*k).is_some())) {
+        let index = a
+            .get("item")
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or("Expected item")
+            })
+            .transpose()?;
+        let edit = matches!(
+            kind,
+            "addHere" | "editHere" | "appendHere" | "convertHere" | "moveHere"
+        );
+        if kind != "moveHere" && a.get("to").is_some() {
+            return Err(INVALID);
+        }
+        if edit
+            && ((mirror.is_none() && !snap.writable)
+                || [
+                    "linkType",
+                    "resolvedPath",
+                    "toggle",
+                    "destination",
+                    "target",
+                ]
+                .iter()
+                .any(|k| a.get(*k).is_some()))
+        {
             return Err(UNAVAILABLE);
         }
         let (destination, modifiers) = if kind == "addHere" {
-            if index.is_some() || a.get("property").is_some() { return Err(INVALID); }
-            (crate::properties::mirror::Destination::Edit(String::new(), Action::Add(Format::Text)), Modifiers::default())
+            if index.is_some() || a.get("property").is_some() {
+                return Err(INVALID);
+            }
+            (
+                crate::properties::mirror::Destination::Edit(
+                    String::new(),
+                    Action::Add(Format::Text),
+                ),
+                Modifiers::default(),
+            )
         } else {
             let key = a["property"].as_str().ok_or("Expected property")?;
             let position = fields.iter().position(|f| f.key == key).ok_or(STALE)?;
             let property = &fields[position];
             if edit {
-                if property.read_only { return Err(UNAVAILABLE); }
-                let op = match (kind,index) {
-                    ("editHere",None) => Action::Rename,
-                    ("editHere",Some(i)) if i < property.values.len() => Action::Value(i),
-                    ("appendHere",None) if property.list || property.values.is_empty() => Action::Append,
-                    ("convertHere",None) => Action::Convert(property.conversion_target(&d.workspace).ok_or(UNAVAILABLE)?),
-                    ("moveHere",item) => {
-                        let to = a["to"].as_u64().and_then(|v|usize::try_from(v).ok()).ok_or(INVALID)?;
-                        crate::properties::reorder::movement(&fields,position,item,to).ok_or(INVALID)?
+                if property.read_only {
+                    return Err(UNAVAILABLE);
+                }
+                let op = match (kind, index) {
+                    ("editHere", None) => Action::Rename,
+                    ("editHere", Some(i)) if i < property.values.len() => Action::Value(i),
+                    ("appendHere", None) if property.list || property.values.is_empty() => {
+                        Action::Append
+                    }
+                    ("convertHere", None) => Action::Convert(
+                        property
+                            .conversion_target(&d.workspace)
+                            .ok_or(UNAVAILABLE)?,
+                    ),
+                    ("moveHere", item) => {
+                        let to = a["to"]
+                            .as_u64()
+                            .and_then(|v| usize::try_from(v).ok())
+                            .ok_or(INVALID)?;
+                        crate::properties::reorder::movement(&fields, position, item, to)
+                            .ok_or(INVALID)?
                     }
                     _ => return Err(INVALID),
                 };
-                (crate::properties::mirror::Destination::Edit(key.to_owned(), op), Modifiers::default())
+                (
+                    crate::properties::mirror::Destination::Edit(key.to_owned(), op),
+                    Modifiers::default(),
+                )
             } else if kind == "search" {
-                if ["linkType","resolvedPath","toggle","destination"].iter().any(|k| a.get(*k).is_some()) {
+                if ["linkType", "resolvedPath", "toggle", "destination"]
+                    .iter()
+                    .any(|k| a.get(*k).is_some())
+                {
                     return Err("Unexpected option for property search");
                 }
-                let query = property.search_query(index).filter(|q| a["target"] == *q).ok_or(STALE)?;
-                (crate::properties::mirror::Destination::Search(query), Modifiers::default())
+                let query = property
+                    .search_query(index)
+                    .filter(|q| a["target"] == *q)
+                    .ok_or(STALE)?;
+                (
+                    crate::properties::mirror::Destination::Search(query),
+                    Modifiers::default(),
+                )
             } else {
-                let value = property.values.get(index.ok_or("Expected item")?).ok_or(STALE)?;
+                let value = property
+                    .values
+                    .get(index.ok_or("Expected item")?)
+                    .ok_or(STALE)?;
                 destination(d, &snap.tab.n.path, key, value, a)?
             }
         };
@@ -315,36 +437,44 @@ pub(super) fn inspect(
             Some(link) => link.editor().ok_or(STALE)?,
             None => snap.tab.e.clone(),
         };
-        let jump = Jump::new(snap.tab, field.entity_id(), field.read(cx).committed_text().clone(), destination, modifiers);
+        let jump = Jump::new(
+            snap.tab,
+            field.entity_id(),
+            field.read(cx).committed_text().clone(),
+            destination,
+            modifiers,
+        );
         let cmd = jump.command(d, snap.tab, &field, cx).ok_or(UNAVAILABLE)?;
-        let window = selected.and_then(|(window, _, _)| window)
+        let window = selected
+            .and_then(|(window, _, _)| window)
             .or_else(|| hit.as_ref()?.popout_editor().map(|(h, _)| h));
         if let Some(handle) = window {
             jump.check_movement().map_err(|_| INVALID)?;
-            // Popout routing reads its owner Desk. Release this borrow first,
-            // then check the selected view and the original source again.
-            let pop = handle.update(cx, |_, other, cx| {
-                Root::read(other, cx).view().clone().downcast::<popout::Popout>().ok()
-            }).ok().flatten().ok_or(STALE)?;
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |_, other, cx| {
-                    pop.update(cx, |p, cx| p.follow_property(&jump, other, cx))
-                });
-            });
-            return Ok(json!({"state":"queued"}));
+            // The popout reads Desk and can re-enter the main window. Release
+            // both borrows before dispatch, but keep the MCP request open.
+            *window_action = Some((handle, jump));
+            return Ok(Value::Null);
         }
         if mirror.is_none() {
             jump.check_movement().map_err(|_| INVALID)?;
             let owner = Owner::from_hit(d, hit.as_ref())?;
             let active = owner.activate(d, w, cx)?.current(d, cx)?;
-            let cmd = jump.command(d, active.tab, &active.tab.e, cx).ok_or(STALE)?;
+            let cmd = jump
+                .command(d, active.tab, &active.tab.e, cx)
+                .ok_or(STALE)?;
             if edit {
-                if !d.open_writer_property(&jump, w, cx) { return Err(STALE); }
+                if !d.open_writer_property(&jump, w, cx) {
+                    return Err(STALE);
+                }
             } else {
                 d.action(cmd, w, cx);
             }
-        } else if let Some(target) = split.or_else(|| (mirror.is_some() && edit).then_some(PaneTarget::Active)) {
-            if !d.follow_mirror_property(target, &jump, w, cx) { return Err(STALE); }
+        } else if let Some(target) =
+            split.or_else(|| (mirror.is_some() && edit).then_some(PaneTarget::Active))
+        {
+            if !d.follow_mirror_property(target, &jump, w, cx) {
+                return Err(STALE);
+            }
         } else {
             d.action(cmd, w, cx);
         }
@@ -369,6 +499,9 @@ pub(super) fn inspect(
                     "searchQuery":field.search_query(Some(i)),
                     "tagName":vault::tags::property_tag(key, &v.text),
                     "webLink":v.web_link(),
+                    "canOpenWindow":link.as_ref().is_some_and(|l| d.can_window_document(l.kind, &l.path)),
+                    "canSplit":link.as_ref().is_some_and(|l| crate::navigation::LinkOpen::supports_split(l.kind)
+                        && d.can_split_document(&l.path)),
                     "noteLink":link.as_ref().filter(|l| l.kind == vault::FileKind::Note),
                     "missingLink":link.as_ref().filter(|l| l.kind == vault::FileKind::MissingNote),
                     "attachmentLink":link.as_ref().filter(|l| !matches!(l.kind, vault::FileKind::Note | vault::FileKind::MissingNote))})
@@ -490,7 +623,9 @@ impl Plan {
         snap.verify(d, &self.token, path, &self.revision)?;
         let snap = if self.owner.pane.is_some() {
             self.owner.activate(d, w, cx)?.current(d, cx)?
-        } else { snap };
+        } else {
+            snap
+        };
         let dirty = snap.dirty;
         d.in_note_window(snap.tab, w, cx, |other, cx| {
             replace_property_token(&snap.tab.e, self.span, self.replacement, other, cx)

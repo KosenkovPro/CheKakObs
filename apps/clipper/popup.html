@@ -12,6 +12,7 @@
 <label>Что сохранить
 <select id="kind">
 <option value="selection">Выделенный фрагмент</option>
+<option value="fragment">Выделение с разметкой Markdown</option>
 <option value="structured">Статья с разметкой Markdown</option>
 <option value="article">Статья без разметки</option>
 <option value="bookmark">Закладка с описанием</option>
@@ -21,10 +22,38 @@
 <label>Источник<input type="url" id="url" required spellcheck="false"></label>
 <label class="check"><input type="checkbox" id="clean"> Убрать параметры и фрагмент адреса</label>
 <label id="choose" hidden>Блок статьи<select id="block"></select></label>
-<label>Текст <output id="size"></output><textarea id="body" rows="9"></textarea></label>
+<label class="check" id="includeBlock" hidden><input type="checkbox" id="include"> Включить блок в вырезку</label>
+<label id="taskLabel" hidden>Состояние пункта
+<select id="task">
+<option value="plain">Обычный пункт</option>
+<option value="todo">Задача</option>
+<option value="done">Выполненная задача</option>
+</select></label>
+<label id="textLabel">Текст <output id="size"></output><textarea id="body" rows="9"></textarea></label>
+<section id="grid" hidden aria-label="Редактирование таблицы">
+<div class="pager">
+<button type="button" id="prev" aria-label="Предыдущая строка">↑</button>
+<label>Строка <input id="row" type="number" min="1" value="1"></label>
+<span id="rows"></span>
+<button type="button" id="next" aria-label="Следующая строка">↓</button>
+</div>
+<label class="check"><input type="checkbox" id="csvTable"> Сохранить также как CSV рядом с заметкой</label>
+<label class="check"><input type="checkbox" id="headerRow"> Первая строка содержит заголовки</label>
+<div id="cells"></div>
+</section>
 <button type="button" id="restore" hidden>Вернуть исходный блок</button>
 <div id="links" hidden></div>
+<button type="button" id="pictures">Выбрать картинки со страницы…</button>
+<div id="gallery" hidden></div>
+<button type="button" id="diagrams">Выбрать рисунки и графики Canvas…</button>
+<div id="charts" hidden></div>
 <button id="copy">Скопировать для CheKakObs</button>
 </fieldset>
+<dialog id="picturePreview" aria-labelledby="pictureTitle">
+<strong id="pictureTitle"></strong>
+<div><canvas></canvas></div>
+<button type="button" id="pictureZoom" aria-pressed="false">Исходный размер снимка</button>
+<button type="button" id="pictureClose" autofocus>Закрыть просмотр</button>
+</dialog>
 <p role="status" aria-live="polite">Подготовка вырезки…</p>
 </body></html>

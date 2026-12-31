@@ -90,11 +90,62 @@ impl RenamePlan {
         }
     }
 
+    fn migrate_display(&self, state: &mut crate::BaseState) {
+        let Some(mut saved) = state.display.take() else {
+            return;
+        };
+        // A whole-file restore can replace every column with unrelated data.
+        if matches!(self.remap, Some(PositionChange::Restore(..)))
+            || saved.revision != blake3::hash(self.original.as_bytes()).to_hex().as_str()
+        {
+            return;
+        }
+        saved.views.retain_mut(|view| {
+            let mapping = match &self.remap {
+                Some(PositionChange::Views { from, to }) => {
+                    view.index = reorder::new_index(view.index, *from, *to);
+                    None
+                }
+                Some(PositionChange::Remove { index, .. }) => {
+                    if view.index == *index {
+                        return false;
+                    }
+                    if view.index > *index {
+                        view.index -= 1;
+                    }
+                    None
+                }
+                Some(PositionChange::Columns(index, mapping)) if *index == view.index => {
+                    Some(mapping)
+                }
+                Some(PositionChange::FormulaColumns(mappings)) => mappings.get(&view.index),
+                _ => None,
+            };
+            if let Some(mapping) = mapping {
+                view.columns = view
+                    .columns
+                    .iter()
+                    .filter_map(|&(old, mode)| Some((mapping.get(old).copied().flatten()?, mode)))
+                    .collect();
+                view.columns.sort_unstable_by_key(|&(col, _)| col);
+            }
+            view.changed()
+        });
+        saved.views.sort_unstable_by_key(|view| view.index);
+        if saved.valid() {
+            saved.revision = blake3::hash(self.replacement.as_bytes())
+                .to_hex()
+                .to_string();
+            state.display = Some(saved);
+        }
+    }
+
     /// Column edits follow the property key even when headings coincide.
     pub fn migrate_position(&self, state: &mut crate::BaseState) {
         if state.path != self.path {
             return;
         }
+        self.migrate_display(state);
         if matches!(&self.remap, Some(PositionChange::Rename))
             && state.view_name.as_ref() == Some(&self.old)
         {
@@ -111,11 +162,18 @@ impl RenamePlan {
             state.view = reorder::new_index(old_index, *from, *to);
         }
         if let Some(PositionChange::Remove {
-            name, index, fallback, ..
+            name,
+            index,
+            fallback,
+            ..
         }) = &self.remap
         {
             // A closed tab may have missed an external reorder.
-            if state.view_name.as_ref().map_or(old_index == *index, |n| n == name) {
+            if state
+                .view_name
+                .as_ref()
+                .map_or(old_index == *index, |n| n == name)
+            {
                 state.view_name = None;
                 state.view = *fallback;
                 state.position = None;
@@ -495,31 +553,34 @@ impl Vault {
             return Ok(None);
         }
         let dir = self.state_dir("base-history", &self.checked_entry(path)?)?;
-        if !dir.try_exists().map_err(err)? {
-            return Ok(None);
-        }
-        let dir = dir.canonicalize().map_err(err)?;
         let Some((before, name, after)) = title_parts(current, index) else {
             return Ok(None);
         };
-        let mut files = fs::read_dir(&dir)
-            .map_err(err)?
-            .take_while(|_| !cancelled())
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                if p.extension()? != "base" || !e.file_type().ok()?.is_file() {
-                    return None;
-                }
-                Some((e.metadata().ok()?.modified().ok()?, p))
-            })
-            .collect::<Vec<_>>();
+        let mut files = Vec::new();
+        for (origin, dir) in self.document_archives(path, "base-history", dir, &cancelled)? {
+            if !dir.try_exists().map_err(err)? {
+                continue;
+            }
+            files.extend(
+                fs::read_dir(&dir)
+                    .map_err(err)?
+                    .take_while(|_| !cancelled())
+                    .flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        if p.extension()? != "base" || !e.file_type().ok()?.is_file() {
+                            return None;
+                        }
+                        Some((e.metadata().ok()?.modified().ok()?, p, origin.clone()))
+                    }),
+            );
+        }
         if cancelled() {
             return Err("Поиск отменён".into());
         }
         files.sort_unstable_by(|a, b| b.cmp(a));
         let mut budget = 16 * 1024 * 1024;
-        for (_, file) in files.into_iter().take(64) {
+        for (_, file, origin) in files.into_iter().take(64) {
             if cancelled() {
                 return Err("Поиск отменён".into());
             }
@@ -540,7 +601,7 @@ impl Vault {
                 || !file
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&format!("{}-", self.revision(path, &raw))))
+                    .is_some_and(|n| n.starts_with(&format!("{}-", self.revision(&origin, &raw))))
             {
                 continue;
             }
@@ -845,12 +906,11 @@ impl Vault {
                 crate::DocumentKind::Base
             },
             |current| {
-                if let Some(PositionChange::Restore(snapshot, _)) = &plan.remap {
-                    if current != plan.original
-                        || self.read_base_snapshot(&plan.path, snapshot)? != plan.replacement
-                    {
-                        return Err("Версия изменилась. Откройте историю заново".into());
-                    }
+                if let Some(PositionChange::Restore(snapshot, _)) = &plan.remap
+                    && (current != plan.original
+                        || self.read_base_snapshot(&plan.path, snapshot)? != plan.replacement)
+                {
+                    return Err("Версия изменилась. Откройте историю заново".into());
                 }
                 Ok(plan.replacement.clone())
             },

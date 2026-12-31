@@ -63,10 +63,16 @@ impl WindowAnchor {
         self.window == window
     }
     pub(super) fn player_row(
-        &self, editor: EntityId, reader: Option<&Arc<vault::ReadingSources>>, d: &Desk, cx: &App,
+        &self,
+        editor: EntityId,
+        reader: Option<&Arc<vault::ReadingSources>>,
+        d: &Desk,
+        cx: &App,
     ) -> Option<usize> {
         let same = match (&self.source, reader) {
-            (WindowSource::Reader { generation, .. }, Some(page)) => generation.ptr_eq(&Arc::downgrade(page)),
+            (WindowSource::Reader { generation, .. }, Some(page)) => {
+                generation.ptr_eq(&Arc::downgrade(page))
+            }
             (WindowSource::Live { .. }, None) => true,
             _ => false,
         };
@@ -81,7 +87,8 @@ impl WindowAnchor {
         if let WindowSource::Live { attachment, .. } = &self.source
             && let Some(editor) = attachment.mirror_id()
         {
-            return editor == self.editor && d.has_window(self.window)
+            return editor == self.editor
+                && d.has_window(self.window)
                 && attachment.valid_window(d, self.window, cx);
         }
         let current = match &self.source {

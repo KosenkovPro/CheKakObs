@@ -1,6 +1,11 @@
+type RecoveryTask<T> = Task<Option<(vault::Result<(String, Option<Note>)>, T)>>;
+
 use super::*;
+mod find;
 mod mcp;
+mod notice;
 pub(crate) use mcp::RecoverySession;
+pub(super) use notice::DraftNotice;
 use std::ops::Deref;
 
 pub(super) trait Entry:
@@ -8,6 +13,13 @@ pub(super) trait Entry:
 {
     const TRASH: bool;
     fn scan(v: &Vault, cancel: impl Fn() -> bool) -> vault::Result<vault::RecoveryListing<Self>>;
+    fn disk_states(
+        _: &Vault,
+        _: &[Self],
+        _: impl Fn() -> bool,
+    ) -> vault::Result<Vec<vault::DraftDiskState>> {
+        Ok(Vec::new())
+    }
     fn path(&self) -> &str;
     fn same(&self, other: &Self) -> bool;
     fn list(d: &mut Desk) -> Option<&mut List<Self>>;
@@ -15,6 +27,7 @@ pub(super) trait Entry:
         &self,
         v: &mut Vault,
         preview: &vault::RecoveryPreview,
+        cleanup: &std::sync::OnceLock<bool>,
     ) -> vault::Result<(String, Option<Note>)>;
 }
 impl Entry for Snapshot {
@@ -24,6 +37,13 @@ impl Entry for Snapshot {
     }
     fn scan(v: &Vault, cancel: impl Fn() -> bool) -> vault::Result<vault::RecoveryListing<Self>> {
         v.draft_listing(cancel)
+    }
+    fn disk_states(
+        v: &Vault,
+        rows: &[Self],
+        cancel: impl Fn() -> bool,
+    ) -> vault::Result<Vec<vault::DraftDiskState>> {
+        v.draft_disk_states(rows, cancel)
     }
     fn path(&self) -> &str {
         &self.path
@@ -35,6 +55,7 @@ impl Entry for Snapshot {
         &self,
         v: &mut Vault,
         preview: &vault::RecoveryPreview,
+        _cleanup: &std::sync::OnceLock<bool>,
     ) -> vault::Result<(String, Option<Note>)> {
         v.recover_note_copy_prepared(preview)
     }
@@ -57,12 +78,32 @@ impl Entry for vault::Deleted {
         &self,
         v: &mut Vault,
         preview: &vault::RecoveryPreview,
+        cleanup: &std::sync::OnceLock<bool>,
     ) -> vault::Result<(String, Option<Note>)> {
         if !preview.original_folder() {
             return Err("Исходная папка недоступна".into());
         }
-        v.undelete_prepared(self)
+        let (note, removed) = v.undelete_preview_report(self, preview)?;
+        let _ = cleanup.set(removed);
+        Ok(note)
     }
+}
+
+fn version_label(
+    version: &vault::RecoveryVersion,
+    state: Option<&vault::DraftDiskState>,
+    lang: vault::UiLanguage,
+) -> String {
+    use vault::DraftDiskState::*;
+    let label = version.label_in(lang);
+    let status = match state {
+        Some(Same) => lang.text("Совпадает", "Same as disk"),
+        Some(Different) => lang.text("Отличается", "Different"),
+        Some(NotIndexed) => lang.text("Нет в индексе", "Not indexed"),
+        Some(Unavailable) => lang.text("Файл недоступен", "File unavailable"),
+        None => return label,
+    };
+    format!("{status} · {label}")
 }
 
 const PAGE_BYTES: usize = 8192;
@@ -70,10 +111,14 @@ const PAGE_BYTES: usize = 8192;
 pub(super) struct List<T> {
     cursor: usize,
     preview_focus: FocusHandle,
+    find: Option<find::Find>,
     text_scroll: ScrollHandle,
     items: Arc<Vec<T>>,
     paths: Arc<Vec<String>>,
     all: Arc<Vec<usize>>,
+    disk: Arc<Vec<vault::DraftDiskState>>,
+    review: Arc<Vec<usize>>,
+    review_only: bool,
     query: Option<String>,
     filtering: Option<Arc<()>>,
     anchor: Option<T>,
@@ -81,14 +126,23 @@ pub(super) struct List<T> {
     matches: Arc<Vec<usize>>,
     input: Entity<InputState>,
     _subscription: Subscription,
+    destination: Entity<InputState>,
+    _destination_events: Subscription,
+    copy_error: Option<String>,
     loading: Option<Arc<()>>,
     error: Option<String>,
     skipped: usize,
+    replacement_scan: Option<Arc<()>>,
+    replacement_dirs: Vec<String>,
+    replacement_skipped: usize,
+    replacement_index: usize,
     selected: Option<usize>,
     stamp: Arc<()>,
     loaded: Option<vault::Result<Arc<vault::RecoveryPreview>>>,
+    reveal_change: std::cell::Cell<bool>,
     writing: bool,
     saved: Option<String>,
+    trash_removed: Option<bool>,
     page: usize,
     scroll: UniformListScrollHandle,
 }
@@ -98,14 +152,99 @@ impl<T> Deref for List<T> {
         &self.items
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviewCopy {
+    Match(usize, usize),
+    Version,
+    Page(usize),
+}
+
+impl PreviewCopy {
+    fn source(self) -> &'static str {
+        match self {
+            Self::Match(..) => "match",
+            Self::Version => "version",
+            Self::Page(_) => "page",
+        }
+    }
+
+    fn label(self, lang: vault::UiLanguage) -> &'static str {
+        match self {
+            Self::Match(..) => lang.text("Копировать совпадение", "Copy match"),
+            Self::Version => lang.text("Копировать весь текст", "Copy full text"),
+            Self::Page(_) => lang.text("Копировать страницу", "Copy page"),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Action {
+    ReviewOnly(bool),
+    FirstDifference,
+    Replacement(usize),
+    RevealReplacement(usize),
+    Find,
+    CloseFind,
+    Case,
+    Match(bool),
+    Clipboard(PreviewCopy),
     Show(Option<usize>),
     Page(usize),
     Restore,
     Copy,
+    CopyAs,
+    RestoreAs,
 }
-pub(super) type Receipt = std::rc::Rc<std::cell::OnceCell<vault::Result<String>>>;
+
+impl Action {
+    fn custom_path(self) -> bool {
+        matches!(self, Self::CopyAs | Self::RestoreAs)
+    }
+
+    fn writes(self) -> bool {
+        matches!(self, Self::Copy | Self::Restore) || self.custom_path()
+    }
+}
+#[derive(Clone, Default)]
+pub(super) struct Receipt {
+    pub(super) result: std::rc::Rc<std::cell::OnceCell<vault::Result<String>>>,
+    trash_removed: Arc<std::sync::OnceLock<bool>>,
+    archived: bool,
+}
+
+fn cleanup_warning(lang: vault::UiLanguage) -> &'static str {
+    lang.text(
+        "Файл восстановлен. Удаление записи корзины не подтверждено. Обновите список.",
+        "File restored. Trash cleanup could not be confirmed. Refresh the list.",
+    )
+}
+pub(crate) enum ArchiveTarget {
+    Numbered,
+    OriginalAttachment,
+    Exact(String),
+}
+
+impl ArchiveTarget {
+    pub(crate) fn restore(
+        self,
+        v: &mut Vault,
+        preview: &vault::RecoveryPreview,
+    ) -> vault::Result<(String, Option<Note>)> {
+        let saved = match self {
+            Self::Numbered => v.recover_preview_copy(preview),
+            Self::OriginalAttachment => v.restore_attachment(preview),
+            Self::Exact(path) => v.recover_preview_copy_as(preview, &path),
+        };
+        saved.map(|name| (name, None))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WriteKind {
+    Recovery,
+    Duplicate,
+    Archive,
+}
 type RecoveryJob = Task<Option<vault::Result<(String, Option<Note>)>>>;
 
 impl Desk {
@@ -138,13 +277,49 @@ impl Desk {
         + Send
         + 'static,
         cx: &mut Context<Self>,
-    ) -> vault::Result<Task<Option<(vault::Result<(String, Option<Note>)>, T)>>> {
+    ) -> vault::Result<RecoveryTask<T>> {
+        self.start_file_write(WriteKind::Recovery, operation, cx)
+    }
+
+    pub(super) fn start_attachment_write(
+        &mut self,
+        duplicate: bool,
+        operation: impl FnOnce(&mut Vault) -> vault::Result<String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<RecoveryJob> {
+        let kind = if duplicate {
+            WriteKind::Duplicate
+        } else {
+            WriteKind::Archive
+        };
+        let job =
+            self.start_file_write(kind, move |v| (operation(v).map(|p| (p, None)), ()), cx)?;
+        Ok(cx.spawn(async move |_, _| job.await.map(|(result, ())| result)))
+    }
+
+    fn start_file_write<T: Send + 'static>(
+        &mut self,
+        kind: WriteKind,
+        operation: impl FnOnce(&mut Vault) -> (vault::Result<(String, Option<Note>)>, T)
+        + Send
+        + 'static,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<RecoveryTask<T>> {
         self.check_recovery_write()?;
         let base = self.v.clone();
         let session = self.vault_session.clone();
         let receipt = self.recovery_receipt.take();
         self.pending_recoveries.push(base.clone());
-        self.status = "Проверяем и восстанавливаем файл…".into();
+        let lang = self.appearance.language;
+        self.status = match kind {
+            WriteKind::Recovery => lang.text(
+                "Проверяем и восстанавливаем файл…",
+                "Checking and restoring file…",
+            ),
+            WriteKind::Duplicate => lang.text("Создаём копию…", "Creating a copy…"),
+            WriteKind::Archive => lang.text("Сохраняем вложение в архив…", "Archiving attachment…"),
+        }
+        .into();
         cx.notify();
         let job = cx.background_executor().spawn(async move {
             let mut next = (*base).clone();
@@ -158,18 +333,41 @@ impl Desk {
                 if !Arc::ptr_eq(&session, &d.vault_session) {
                     return false;
                 }
-                if let Ok((_, note)) = &mut result {
+                if let Ok((path, note)) = &mut result {
                     if Arc::ptr_eq(&base, &d.v) {
                         d.v = Arc::new(next);
                         d.refresh_visible_graphs(cx);
-                        d.refresh(cx);
+                        if matches!(kind, WriteKind::Duplicate)
+                            && path.ends_with('/')
+                            && d.left
+                            && d.term.is_empty()
+                            && !d.bookmarks
+                            && d.selection.files.is_empty()
+                            && d.v
+                                .expand_explorer_path(
+                                    path,
+                                    &mut d.collapsed,
+                                    d.workspace.show_other_files,
+                                )
+                                .is_ok()
+                        {
+                            d.selection.revealed_folder = Some(path.clone());
+                            d.tree_cursor = Some(path.clone());
+                            d.keep_manual_tree_position();
+                            d.refresh_at(d.v.clone(), Some(path.clone()), cx);
+                        } else {
+                            d.refresh(cx);
+                        }
                     } else {
                         // Let the watcher merge the copy into the newer index.
                         *note = None;
                     }
                 }
+                let cleanup_pending = receipt
+                    .as_ref()
+                    .is_some_and(|r| r.trash_removed.get() == Some(&false));
                 if let Some(receipt) = receipt {
-                    let _ = receipt.set(
+                    let _ = receipt.result.set(
                         result
                             .as_ref()
                             .map(|(path, _)| path.clone())
@@ -177,7 +375,19 @@ impl Desk {
                     );
                 }
                 d.status = match &result {
-                    Ok((path, _)) => format!("Восстановлено · {path}"),
+                    Ok((path, _)) => {
+                        let lang = d.appearance.language;
+                        let label = match kind {
+                            WriteKind::Recovery if cleanup_pending => cleanup_warning(lang),
+                            WriteKind::Recovery => lang.text("Восстановлено", "Recovered"),
+                            WriteKind::Duplicate => lang.text("Создана копия", "Duplicate created"),
+                            WriteKind::Archive => lang.text(
+                                "Вложение в архиве восстановления",
+                                "Attachment in File recovery",
+                            ),
+                        };
+                        format!("{label} · {path}")
+                    }
                     Err(e) => e.clone(),
                 };
                 cx.notify();
@@ -191,17 +401,22 @@ impl Desk {
 impl<T: Entry> List<T> {
     pub(super) fn load(
         previous: Option<Self>,
+        lang: vault::UiLanguage,
         v: Arc<Vault>,
         w: &mut Window,
         cx: &mut Context<Desk>,
     ) -> Self {
         // Reuse the field only on a refresh of this panel in the same vault.
         // Keep its selection and undo history, but never carry over preview bytes.
+        let review_only = previous.as_ref().is_some_and(|l| l.review_only);
         let (input, subscription, anchor) = if let Some(old) = previous {
             let anchor = old.current().cloned().or(old.anchor);
             (old.input, old._subscription, anchor)
         } else {
-            let input = cx.new(|cx| InputState::new(w, cx).placeholder("Фильтр по имени или пути"));
+            let input = cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder(lang.text("Фильтр по имени или пути", "Filter by name or path"))
+            });
             let subscription = cx.subscribe(
                 &input,
                 |d, field, event: &gpui_component::input::InputEvent, cx| {
@@ -216,7 +431,52 @@ impl<T: Entry> List<T> {
             );
             (input, subscription, None)
         };
+        let destination = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder(lang.text("Папка/Заметка.md", "Folder/Note.md"))
+                .validate(|value, _| {
+                    value.chars().count() <= 4096 && !value.chars().any(char::is_control)
+                })
+        });
+        let destination_events = cx.subscribe(
+            &destination,
+            |d, field, event: &gpui_component::input::InputEvent, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change)
+                    && let Some(list) = T::list(d)
+                        .filter(|l| l.destination == field && !l.writing && l.saved.is_none())
+                {
+                    list.copy_error = None;
+                    cx.notify();
+                }
+            },
+        );
         input.update(cx, |field, cx| field.focus(w, cx));
+        let replacement_scan = (!T::TRASH).then(|| Arc::new(()));
+        if let Some(owner) = &replacement_scan {
+            let weak = Arc::downgrade(owner);
+            let cancel = weak.clone();
+            let vault = v.clone();
+            let job = cx
+                .background_executor()
+                .spawn(async move { vault.replacement_directories(|| cancel.strong_count() == 0) });
+            cx.spawn(async move |this, cx| {
+                let (dirs, skipped) = job.await;
+                let _ = this.update(cx, |d, cx| {
+                    let Some(list) = T::list(d).filter(|l| {
+                        l.replacement_scan
+                            .as_ref()
+                            .is_some_and(|id| weak.ptr_eq(&Arc::downgrade(id)))
+                    }) else {
+                        return;
+                    };
+                    list.replacement_scan = None;
+                    list.replacement_dirs = dirs;
+                    list.replacement_skipped = skipped;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         let target = anchor.clone();
         // Only the list owns this token. Rendered controls and worker tasks
         // cannot keep a scan alive after the panel is replaced.
@@ -232,8 +492,14 @@ impl<T: Entry> List<T> {
             if cancelled() {
                 return None;
             }
-            Some(rows.map(|listing| {
+            Some(rows.and_then(|listing| {
                 let items = listing.entries;
+                let disk = T::disk_states(&v, &items, cancelled)?;
+                let review = disk
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, state)| (*state != vault::DraftDiskState::Same).then_some(i))
+                    .collect::<Vec<_>>();
                 let paths = items
                     .iter()
                     .take_while(|_| !cancelled())
@@ -246,7 +512,7 @@ impl<T: Entry> List<T> {
                         .position(|row| row.same(old))
                 });
                 let all = (0..paths.len()).collect::<Vec<_>>();
-                (items, paths, all, index, listing.skipped)
+                Ok((items, paths, all, index, listing.skipped, disk, review))
             }))
         });
         cx.spawn(async move |this, cx| {
@@ -261,7 +527,9 @@ impl<T: Entry> List<T> {
                 };
                 list.loading = None;
                 match result {
-                    Ok((rows, paths, all, index, skipped)) => {
+                    Ok((rows, paths, all, index, skipped, disk, review)) => {
+                        list.disk = Arc::new(disk);
+                        list.review = Arc::new(review);
                         list.skipped = skipped;
                         list.items = Arc::new(rows);
                         list.paths = Arc::new(paths);
@@ -278,10 +546,14 @@ impl<T: Entry> List<T> {
         Self {
             cursor: 0,
             preview_focus: cx.focus_handle(),
+            find: None,
             text_scroll: Default::default(),
             items: Default::default(),
             paths: Default::default(),
             all: Default::default(),
+            disk: Default::default(),
+            review: Default::default(),
+            review_only,
             query: None,
             filtering: None,
             anchor,
@@ -289,14 +561,23 @@ impl<T: Entry> List<T> {
             matches: Default::default(),
             input,
             _subscription: subscription,
+            destination,
+            _destination_events: destination_events,
+            copy_error: None,
             loading: Some(owner),
             error: None,
             skipped: 0,
+            replacement_scan,
+            replacement_dirs: Vec::new(),
+            replacement_skipped: 0,
+            replacement_index: 0,
             selected: None,
             stamp: Arc::new(()),
             loaded: None,
+            reveal_change: Default::default(),
             writing: false,
             saved: None,
+            trash_removed: None,
             page: 0,
             scroll: Default::default(),
         }
@@ -340,8 +621,13 @@ impl<T: Entry> List<T> {
         self.scroll = Default::default();
         self.matches = Default::default();
         self.query = Some(query.clone());
-        if query.is_empty() || self.paths.is_empty() {
-            self.set_matches(self.all.clone());
+        let candidates = if self.review_only {
+            self.review.clone()
+        } else {
+            self.all.clone()
+        };
+        if query.is_empty() || candidates.is_empty() {
+            self.set_matches(candidates);
             return;
         }
 
@@ -353,8 +639,9 @@ impl<T: Entry> List<T> {
         let paths = self.paths.clone();
         let job = cx.background_executor().spawn(async move {
             let mut rows = Vec::new();
-            for (i, path) in paths.iter().enumerate() {
-                if i % 128 == 0 && cancel.strong_count() == 0 {
+            for (position, &i) in candidates.iter().enumerate() {
+                let path = &paths[i];
+                if position % 128 == 0 && cancel.strong_count() == 0 {
                     return None;
                 }
                 if path.contains(&query) {
@@ -380,8 +667,54 @@ impl<T: Entry> List<T> {
         .detach();
     }
 
+    fn clipboard_choices(&self, cx: &App) -> Vec<(PreviewCopy, &str)> {
+        if self.selected.is_none()
+            || self.writing
+            || self.saved.is_some()
+            || self.finding_ime(cx)
+            || self.destination.read(cx).is_composing()
+            || self.input.read(cx).is_composing()
+        {
+            return vec![];
+        }
+        let Some(Ok(preview)) = &self.loaded else {
+            return vec![];
+        };
+        let text = preview.text.as_str();
+        if text.is_empty() {
+            return vec![];
+        }
+        let mut choices = vec![(PreviewCopy::Version, text)];
+        if text.len() > PAGE_BYTES && self.page < text.len().div_ceil(PAGE_BYTES) {
+            choices.push((PreviewCopy::Page(self.page), preview_page(text, self.page)));
+        }
+        if let Some(range) = self
+            .find
+            .as_ref()
+            .and_then(|f| f.visible_match(text, self.page))
+        {
+            choices.push((PreviewCopy::Match(range.start, range.end), &text[range]));
+        }
+        choices
+    }
+
+    fn copy_preview_text(&self, target: PreviewCopy, cx: &mut Context<Desk>) -> Option<usize> {
+        let (_, text) = self
+            .clipboard_choices(cx)
+            .into_iter()
+            .find(|(t, _)| *t == target)?;
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        Some(text.len())
+    }
+
     pub(super) fn focused(&self, w: &Window, cx: &App) -> bool {
-        self.input.read(cx).focus_handle(cx).is_focused(w) || self.preview_focus.is_focused(w)
+        self.input.read(cx).focus_handle(cx).is_focused(w)
+            || self.destination.read(cx).focus_handle(cx).is_focused(w)
+            || self.preview_focus.is_focused(w)
+            || self
+                .find
+                .as_ref()
+                .is_some_and(|f| f.input.read(cx).focus_handle(cx).is_focused(w))
     }
 
     pub(super) fn key(
@@ -393,9 +726,91 @@ impl<T: Entry> List<T> {
         let Some(list) = T::list(d).filter(|l| l.focused(w, cx)) else {
             return false;
         };
+        let m = e.keystroke.modifiers;
+        let copy_modifier = if cfg!(target_os = "macos") {
+            m.platform && !m.control
+        } else {
+            m.control && !m.platform
+        };
+        let finding = list
+            .find
+            .as_ref()
+            .is_some_and(|f| f.input.read(cx).focus_handle(cx).is_focused(w));
+        if list.finding_ime(cx) {
+            return true;
+        }
+        if list.loaded.as_ref().is_some_and(Result::is_ok)
+            && !list.writing
+            && list.saved.is_none()
+            && !list.destination.read(cx).is_composing()
+        {
+            let action = match e.keystroke.key.as_str() {
+                "f" if copy_modifier && !m.alt && !m.shift => Some(Action::Find),
+                "escape"
+                    if list.find.is_some()
+                        && (finding || list.preview_focus.is_focused(w))
+                        && m == Modifiers::default() =>
+                {
+                    Some(Action::CloseFind)
+                }
+                "enter" | "f3"
+                    if list.find.is_some()
+                        && (finding || list.preview_focus.is_focused(w))
+                        && !m.alt
+                        && !m.control
+                        && !m.platform =>
+                {
+                    Some(Action::Match(m.shift))
+                }
+                _ => None,
+            };
+            if let Some(action) = action {
+                cx.stop_propagation();
+                w.prevent_default();
+                if !e.is_held {
+                    let stamp = list.stamp.clone();
+                    Self::act(d, &stamp, action, w, cx);
+                }
+                return true;
+            }
+        }
+        if finding {
+            return true;
+        }
+        if list.preview_focus.is_focused(w)
+            && list.selected.is_some()
+            && e.keystroke.key == "c"
+            && !m.alt
+            && copy_modifier
+            && !list.input.read(cx).focus_handle(cx).is_focused(w)
+            && !list.destination.read(cx).focus_handle(cx).is_focused(w)
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            if !e.is_held {
+                let stamp = list.stamp.clone();
+                let target = if m.shift {
+                    PreviewCopy::Page(list.page)
+                } else {
+                    PreviewCopy::Version
+                };
+                Self::act(d, &stamp, Action::Clipboard(target), w, cx);
+            }
+            return true;
+        }
         // Leave text editing shortcuts and IME preedit to the input. Never
         // dispatch them to the note underneath the recovery panel.
         if list.input.read(cx).is_composing() || e.keystroke.modifiers != Modifiers::default() {
+            return true;
+        }
+        if list.destination.read(cx).focus_handle(cx).is_focused(w) {
+            if e.keystroke.key == "escape" && !list.destination.read(cx).is_composing() {
+                cx.stop_propagation();
+                w.prevent_default();
+                if !e.is_held {
+                    list.preview_focus.focus(w, cx);
+                }
+            }
             return true;
         }
         let key = e.keystroke.key.as_str();
@@ -530,24 +945,82 @@ impl<T: Entry> List<T> {
         if d.move_progress.is_some() || d.review.is_some() || !d.sidebar_visible() {
             return;
         }
-        if matches!(action, Action::Restore | Action::Copy) && d.wait_for_recovery(cx) {
+        if action.writes() && d.wait_for_recovery(cx) {
             return;
         }
+        let lang = d.appearance.language;
         let Some(list) = T::list(d).filter(|l| Arc::ptr_eq(stamp, &l.stamp)) else {
             return;
         };
         cx.notify();
+        if list.finding_ime(cx) {
+            return;
+        }
         match action {
+            Action::ReviewOnly(enabled) => {
+                if T::TRASH
+                    || list.selected.is_some()
+                    || list.input.read(cx).is_composing()
+                    || list.loading.is_some()
+                    || list.error.is_some()
+                    || enabled == list.review_only
+                {
+                    return;
+                }
+                list.review_only = enabled;
+                list.query = None;
+                list.filter(cx);
+            }
+            Action::Replacement(index) => {
+                if list.selected.is_none() && index < list.replacement_dirs.len() {
+                    list.replacement_index = index;
+                }
+            }
+            Action::RevealReplacement(index) => {
+                if list.selected.is_some() || index != list.replacement_index {
+                    return;
+                }
+                let Some(dir) = list.replacement_dirs.get(index).cloned() else {
+                    return;
+                };
+                match d.v.replacement_directory(&dir) {
+                    Ok(path) => cx.reveal_path(&path),
+                    Err(error) => d.status = error,
+                }
+            }
+            Action::Find | Action::Case | Action::Match(_) | Action::CloseFind => {
+                if list.writing
+                    || list.saved.is_some()
+                    || list.destination.read(cx).is_composing()
+                    || !list.loaded.as_ref().is_some_and(Result::is_ok)
+                {
+                    return;
+                }
+                match action {
+                    Action::Find => list.open_find(lang, w, cx),
+                    Action::Case => list.toggle_case(cx),
+                    Action::Match(back) => list.step_match(back),
+                    _ => {
+                        list.find = None;
+                        list.preview_focus.focus(w, cx);
+                    }
+                }
+            }
             Action::Show(index) => {
+                list.find = None;
                 if index.is_none() && T::TRASH && list.saved.is_some() {
                     d.action(Cmd::Trash, w, cx);
                     return;
                 }
                 list.stamp = Arc::new(());
                 list.selected = index;
+                list.copy_error = None;
+                list.destination.update(cx, |q, cx| q.set_value("", w, cx));
                 list.loaded = None;
+                list.reveal_change.set(false);
                 list.writing = false;
                 list.saved = None;
+                list.trash_removed = None;
                 list.page = 0;
                 list.text_scroll = Default::default();
                 let Some(i) = index else {
@@ -562,7 +1035,7 @@ impl<T: Entry> List<T> {
                 let version = item.into();
                 let job = cx
                     .background_executor()
-                    .spawn(async move { v.preview_recovery(&version) });
+                    .spawn(async move { v.preview_recovery_with_disk(&version) });
                 cx.spawn(async move |this, cx| {
                     let loaded = job.await;
                     let _ = this.update(cx, |d, cx| {
@@ -576,6 +1049,34 @@ impl<T: Entry> List<T> {
                 })
                 .detach();
             }
+            Action::Clipboard(target) => {
+                if list.copy_preview_text(target, cx).is_some() {
+                    d.status = d
+                        .appearance
+                        .language
+                        .text("Текст скопирован", "Text copied")
+                        .into();
+                }
+            }
+            Action::FirstDifference => {
+                if list.writing || list.saved.is_some() || list.destination.read(cx).is_composing()
+                {
+                    return;
+                }
+                let Some(Ok(p)) = &list.loaded else { return };
+                let Some(at) = p.comparison.as_ref().and_then(|c| c.first_byte) else {
+                    return;
+                };
+                list.find = None;
+                list.page = if at == p.text.len() {
+                    at.saturating_sub(1) / PAGE_BYTES
+                } else {
+                    (p.text.ceil_char_boundary(at + 1) - 1) / PAGE_BYTES
+                };
+                list.text_scroll = Default::default();
+                list.reveal_change.set(true);
+                list.preview_focus.focus(w, cx);
+            }
             Action::Page(page) => {
                 if page != list.page {
                     list.text_scroll = Default::default();
@@ -583,7 +1084,7 @@ impl<T: Entry> List<T> {
                 }
                 list.preview_focus.focus(w, cx);
             }
-            Action::Restore | Action::Copy => {
+            Action::Restore | Action::Copy | Action::CopyAs | Action::RestoreAs => {
                 if list.writing || list.saved.is_some() {
                     return;
                 }
@@ -593,19 +1094,54 @@ impl<T: Entry> List<T> {
                 let Some(entry) = list.selected.and_then(|i| list.get(i)).cloned() else {
                     return;
                 };
+                let destination = list.destination.read(cx).value().to_string();
+                let custom = action.custom_path();
+                if matches!(action, Action::RestoreAs) && !T::TRASH {
+                    return;
+                }
+                if list.destination.read(cx).is_composing()
+                    || (custom && destination.is_empty())
+                    || (!custom && !destination.is_empty())
+                {
+                    return;
+                }
                 list.preview_focus.focus(w, cx);
+                list.find = None;
                 list.stamp = Arc::new(());
                 let token = Arc::downgrade(&list.stamp);
+                // Keep cleanup visible in the global write result even if the
+                // user leaves the panel before the background operation ends.
+                let local_receipt = T::TRASH
+                    && matches!(action, Action::Restore | Action::RestoreAs)
+                    && d.recovery_receipt.is_none();
+                if local_receipt {
+                    d.recovery_receipt = Some(Receipt::default());
+                }
+                let cleanup = d
+                    .recovery_receipt
+                    .as_ref()
+                    .map(|r| r.trash_removed.clone())
+                    .unwrap_or_default();
+                let worker_cleanup = cleanup.clone();
                 let job = d.start_recovery(
                     move |v| match action {
                         Action::Copy => v.recover_note_copy_prepared(&preview),
-                        _ => entry.restore(v, &preview),
+                        Action::CopyAs => v.recover_note_copy_as(&preview, &destination),
+                        Action::RestoreAs => {
+                            let (note, removed) = v.undelete_preview_as(&preview, &destination)?;
+                            let _ = worker_cleanup.set(removed);
+                            Ok(note)
+                        }
+                        _ => entry.restore(v, &preview, &worker_cleanup),
                     },
                     cx,
                 );
                 let job = match job {
                     Ok(job) => job,
                     Err(e) => {
+                        if local_receipt {
+                            d.recovery_receipt = None;
+                        }
                         d.status = e;
                         return;
                     }
@@ -629,9 +1165,18 @@ impl<T: Entry> List<T> {
                             list.writing = false;
                             cx.notify();
                             match result {
+                                Err(e) if action.custom_path() => list.copy_error = Some(e),
                                 Err(e) => list.loaded = Some(Err(e)),
                                 Ok((path, note)) => {
                                     list.saved = Some(path.clone());
+                                    list.trash_removed = cleanup.get().copied();
+                                    if list.trash_removed == Some(false) {
+                                        d.status = format!(
+                                            "{} · {path}",
+                                            cleanup_warning(d.appearance.language)
+                                        );
+                                        return;
+                                    }
                                     if visible && list.preview_focus.is_focused(w) && note.is_some()
                                     {
                                         d.offset = 0;
@@ -648,12 +1193,15 @@ impl<T: Entry> List<T> {
     }
 
     pub(super) fn view(&self, d: &Desk, width: Pixels, cx: &Context<Desk>) -> Stateful<Div> {
+        let lang = d.appearance.language;
+        let destination = self.destination.read(cx).value().to_string();
         let hover = d.chrome_hover();
         let active = d.panel_active();
         let muted = d.muted_text();
         let accent = d.accent();
         let button = |id: usize, label: String, action: Action| {
             let stamp = self.stamp.clone();
+            let expected = action.custom_path().then(|| destination.clone());
             div()
                 .id(("recovery-action", id))
                 .role(Role::Button)
@@ -665,7 +1213,16 @@ impl<T: Entry> List<T> {
                 .py_1()
                 .hover(move |b| b.bg(hover))
                 .child(label)
-                .on_click(cx.listener(move |d, _, w, cx| Self::act(d, &stamp, action, w, cx)))
+                .on_click(cx.listener(move |d, _, w, cx| {
+                    if let Some(path) = &expected
+                        && !T::list(d).is_some_and(|l| {
+                            l.destination.read(cx).value().as_ref() == path.as_str()
+                        })
+                    {
+                        return;
+                    }
+                    Self::act(d, &stamp, action, w, cx)
+                }))
         };
         let mut panel = div()
             .id(if T::TRASH { "trash" } else { "drafts" })
@@ -682,29 +1239,92 @@ impl<T: Entry> List<T> {
             .text_sm();
         let Some(i) = self.selected else {
             let (title, empty, reload) = if T::TRASH {
-                ("Корзина", "Корзина пуста", Cmd::Trash)
+                (
+                    lang.text("Корзина", "Trash"),
+                    lang.text("Корзина пуста", "Trash is empty"),
+                    Cmd::Trash,
+                )
             } else {
-                ("Черновики", "Нет черновиков", Cmd::Drafts)
+                (
+                    lang.text("Черновики", "Drafts"),
+                    lang.text("Нет черновиков", "No drafts"),
+                    Cmd::Drafts,
+                )
             };
             panel = panel.child(
                 div()
                     .flex()
                     .items_center()
                     .child(div().flex_1().min_w_0().truncate().child(title))
-                    .child(d.btn(61001, "Обновить".into(), reload, cx))
+                    .child(d.btn(61001, lang.text("Обновить", "Refresh").into(), reload, cx))
                     .child(d.btn(61002, "×".into(), Cmd::Cancel, cx)),
             );
+            if let Some(dir) = self.replacement_dirs.get(self.replacement_index) {
+                let i = self.replacement_index;
+                let count = self.replacement_dirs.len();
+                let mut nav = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(format!("{} / {}", i + 1, count));
+                if i > 0 {
+                    nav = nav.child(button(62010, "‹".into(), Action::Replacement(i - 1)));
+                }
+                if i + 1 < count {
+                    nav = nav.child(button(62011, "›".into(), Action::Replacement(i + 1)));
+                }
+                let hint = match vault::StagingKind::from_path(dir) {
+                    Some(vault::StagingKind::Replace) => lang.text(
+                        "Возможная замена файла. У старой версии исходное имя, у новой .prepared.",
+                        "Possible file replacement. The old version keeps its name, the new one uses .prepared."),
+                    Some(vault::StagingKind::Trash) => lang.text(
+                        "Возможно, удаление прервалось. Сверьте файл с корзиной и архивом вложений.",
+                        "Removal may have stopped. Compare the file with Trash and the attachment archive."),
+                    Some(vault::StagingKind::Copy) => lang.text(
+                        "Возможная неполная копия папки. Сверьте состав и содержимое с оригиналами.",
+                        "Possible incomplete folder copy. Compare the contents with the originals."),
+                    None => lang.text("Неизвестная папка", "Unknown folder"),
+                };
+                panel = panel
+                    .child(div().text_sm().child(hint))
+                    .child(div().text_xs().text_color(muted).child(lang.text(
+                        "Содержимое не проверено. Дождитесь окончания операций с файлами.",
+                        "Contents unverified. Wait for file operations to finish.",
+                    )))
+                    .child(div().text_xs().text_color(muted).child(dir.clone()))
+                    .child(nav.child(button(
+                        62012,
+                        lang.text("Показать папку", "Reveal folder").into(),
+                        Action::RevealReplacement(i),
+                    )));
+            }
+            if self.replacement_skipped > 0 {
+                panel = panel.child(div().text_xs().child(format!(
+                    "{} · {}",
+                    lang.text(
+                        "Не проверено папок при поиске копий",
+                        "Folders skipped in backup search"
+                    ),
+                    self.replacement_skipped
+                )));
+            }
             panel = panel.child(Input::new(&self.input));
             if let Some(e) = &self.error {
                 return panel.child(e.clone());
             }
             if self.loading.is_some() {
-                return panel.child("Загрузка версий…");
+                return panel.child(lang.text("Загрузка версий…", "Loading versions…"));
             }
             if self.skipped > 0 {
                 panel = panel.child(div().text_sm().child(format!(
-                    "Пропущено записей · {}. Не удалось прочитать или проверить данные. Файлы оставлены на месте.",
-                    self.skipped
+                    "{} · {}. {}",
+                    lang.text("Пропущено записей", "Skipped entries"),
+                    self.skipped,
+                    lang.text(
+                        "Не удалось прочитать или проверить данные. Файлы оставлены на месте.",
+                        "Could not read or verify these entries. Files were left in place."
+                    )
                 )));
                 if self.is_empty() {
                     return panel;
@@ -713,17 +1333,35 @@ impl<T: Entry> List<T> {
             if self.is_empty() {
                 return panel.child(empty);
             }
+            if !T::TRASH {
+                let label = if self.review_only {
+                    format!(
+                        "{} · {}",
+                        lang.text("Показать все", "Show all"),
+                        self.all.len()
+                    )
+                } else {
+                    format!(
+                        "{} · {}",
+                        lang.text("Только для проверки", "Only drafts to review"),
+                        self.review.len()
+                    )
+                };
+                panel = panel.child(button(62013, label, Action::ReviewOnly(!self.review_only)));
+            }
             if self.filtering.is_some() {
-                return panel.child("Поиск по пути…");
+                return panel.child(lang.text("Поиск по пути…", "Filtering paths…"));
             }
             if self.matches.is_empty() {
-                return panel.child("Нет совпадений");
+                return panel.child(lang.text("Нет совпадений", "No matches"));
             }
             let items = self.items.clone();
             let indices = self.matches.clone();
+            let disk = self.disk.clone();
             let stamp = self.stamp.clone();
             panel = panel.child(div().text_xs().text_color(muted).child(format!(
-                "Версий {} из {} · ↑ ↓ · Enter",
+                "{} {} / {} · ↑ ↓ · Enter",
+                lang.text("Версий", "Versions"),
                 indices.len(),
                 items.len()
             )));
@@ -738,11 +1376,12 @@ impl<T: Entry> List<T> {
                             let v: vault::RecoveryVersion = items.get(i)?.clone().into();
                             let stamp = stamp.clone();
                             let path = v.path().to_owned();
+                            let label = version_label(&v, disk.get(i), lang);
                             Some(
                                 div()
                                     .id(("recovery-entry", i))
                                     .role(Role::Button)
-                                    .aria_label(format!("{} · {}", path, v.label()))
+                                    .aria_label(format!("{} · {}", path, label))
                                     .cursor_pointer()
                                     .h(px(52.))
                                     .w_full()
@@ -754,11 +1393,7 @@ impl<T: Entry> List<T> {
                                     .when(row != cursor, |b| b.hover(move |b| b.bg(hover)))
                                     .child(div().truncate().child(path.clone()))
                                     .child(
-                                        div()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(v.label()),
+                                        div().truncate().text_xs().text_color(muted).child(label),
                                     )
                                     .tooltip(move |w, cx| {
                                         gpui_component::tooltip::Tooltip::new(path.clone())
@@ -780,48 +1415,107 @@ impl<T: Entry> List<T> {
         };
         let version: vault::RecoveryVersion = self.items[i].clone().into();
         panel = panel
-            .child(button(0, "← К списку · Esc".into(), Action::Show(None)))
+            .child(button(
+                0,
+                lang.text("← К списку · Esc", "← Back to list · Esc").into(),
+                Action::Show(None),
+            ))
             .child(div().text_color(accent).child(version.path().to_owned()))
-            .child(div().text_xs().child(version.label()));
+            .child(
+                div()
+                    .text_xs()
+                    .child(version_label(&version, self.disk.get(i), lang)),
+            );
         if self.writing {
-            return panel.child("Восстановление файла…");
+            return panel.child(lang.text("Восстановление файла…", "Recovering file…"));
         }
         if let Some(path) = &self.saved {
-            panel = panel.child(format!("Восстановлено · {path}"));
+            panel = panel.child(format!(
+                "{} · {path}",
+                lang.text("Восстановлено", "Recovered")
+            ));
+            if self.trash_removed == Some(false) {
+                panel = panel.child(cleanup_warning(lang));
+            }
             if d.v.contains_note(path) {
-                panel =
-                    panel.child(d.btn(61004, "Открыть файл".into(), Cmd::Open(path.clone()), cx));
+                panel = panel.child(d.btn(
+                    61004,
+                    lang.text("Открыть файл", "Open file").into(),
+                    Cmd::Open(path.clone()),
+                    cx,
+                ));
             }
             return panel;
         }
         let preview = match &self.loaded {
-            None => return panel.child("Открываем версию…"),
+            None => return panel.child(lang.text("Открываем версию…", "Opening version…")),
             Some(Err(e)) => {
                 return panel.child(e.clone()).child(d.btn(
                     61003,
-                    "Обновить список".into(),
+                    lang.text("Обновить список", "Refresh list").into(),
                     if T::TRASH { Cmd::Trash } else { Cmd::Drafts },
                     cx,
                 ));
             }
             Some(Ok(p)) => p,
         };
-        panel = panel.child(
-            div()
-                .text_xs()
-                .child(format!("Папка для копии · {}", preview.folder())),
-        );
+        if destination.is_empty() {
+            panel = panel.child(div().text_xs().child(format!(
+                "{} · {}", lang.text("Папка для копии", "Copy folder"),
+                preview.folder_path().unwrap_or(lang.text("Корень хранилища", "Vault root"))
+            )));
+        }
+        if let Some(c) = &preview.comparison {
+            if c.draft_format != c.disk_format {
+                panel = panel.child(div().text_xs().child(format!(
+                    "{} {} · {} {}",
+                    lang.text("Диск", "Disk"),
+                    c.disk_format,
+                    lang.text("Черновик", "Draft"),
+                    c.draft_format
+                )));
+            }
+            if let Some(line) = c.first_line {
+                panel = panel.child(button(
+                    62014,
+                    format!(
+                        "{} · {line}",
+                        lang.text("Первое отличие, строка", "First difference, line")
+                    ),
+                    Action::FirstDifference,
+                ));
+            } else {
+                panel = panel.child(div().text_xs().child(if c.same_bytes {
+                    lang.text("Сейчас совпадает с диском", "Now identical to disk")
+                } else {
+                    lang.text("Различается только формат", "Only formatting differs")
+                }));
+            }
+        }
         let size = PAGE_BYTES;
         let pages = preview.text.len().div_ceil(size).max(1);
         let page = self.page.min(pages - 1);
+        panel = panel.child(self.find_bar(d, cx));
         let text = if preview.text.is_empty() {
-            "Пустая заметка".into()
+            div().child(lang.text("Пустая заметка", "Empty note"))
         } else {
-            preview_page(&preview.text, page).to_owned()
+            self.highlighted_preview(&preview.text, page, accent)
         };
+        let stamp = self.stamp.clone();
         panel = panel.child(
             div()
                 .id(("recovery-text", page))
+                .on_click(cx.listener(move |d, _, w, cx| {
+                    if let Some(list) = T::list(d)
+                        && Arc::ptr_eq(&list.stamp, &stamp)
+                        && list.page == page
+                        && !list.destination.read(cx).is_composing()
+                        && !list.finding_ime(cx)
+                    {
+                        list.preview_focus.focus(w, cx);
+                        cx.notify();
+                    }
+                }))
                 .min_h_0()
                 .flex_1()
                 .overflow_y_scroll()
@@ -847,29 +1541,141 @@ impl<T: Entry> List<T> {
                     }),
             );
         }
+
+        let choices = self.clipboard_choices(cx);
+        if !choices.is_empty() {
+            let mut tools = div().flex().flex_wrap().items_center().gap_1();
+            for (i, (target, _)) in choices.into_iter().enumerate() {
+                let shortcut = match target {
+                    PreviewCopy::Match(..) => "",
+                    PreviewCopy::Version => {
+                        if cfg!(target_os = "macos") {
+                            "⌘C"
+                        } else {
+                            "Ctrl+C"
+                        }
+                    }
+                    PreviewCopy::Page(_) => {
+                        if cfg!(target_os = "macos") {
+                            "⇧⌘C"
+                        } else {
+                            "Ctrl+Shift+C"
+                        }
+                    }
+                };
+                let label = target.label(lang);
+                let tip = if shortcut.is_empty() {
+                    label.to_owned()
+                } else {
+                    format!("{label} · {shortcut}")
+                };
+                tools = tools.child(
+                    button(6 + i, label.into(), Action::Clipboard(target)).tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                    }),
+                );
+            }
+            panel = panel.child(tools);
+        }
+        panel = panel
+            .child(div().text_xs().child(lang.text(
+                "Новый путь .md в хранилище (необязательно)",
+                "New .md path in vault (optional)",
+            )))
+            .child(Input::new(&self.destination));
+        if !destination.is_empty() {
+            if let Some(error) = &self.copy_error {
+                panel = panel.child(div().text_xs().child(error.clone()));
+            }
+            if let Err(message) = d.v.validate_recovery_copy(&destination) {
+                return panel.child(div().text_xs().child(message));
+            }
+            panel = panel.child(div().text_xs().child(lang.text(
+                "Укажите существующую папку и свободное имя файла.",
+                "Use an existing folder and an unused file name.",
+            )));
+            if T::TRASH {
+                return panel
+                    .child(
+                        button(
+                            5,
+                            lang.text(
+                                "Создать копию и оставить в корзине",
+                                "Copy and keep in trash",
+                            )
+                            .into(),
+                            Action::CopyAs,
+                        )
+                        .bg(hover),
+                    )
+                    .child(div().text_xs().child(lang.text(
+                        "При восстановлении запись будет удалена из корзины после проверки файла.",
+                        "Restoring removes the trash entry after the file is verified.",
+                    )))
+                    .child(button(
+                        6,
+                        lang.text("Восстановить по указанному пути", "Restore to this path")
+                            .into(),
+                        Action::RestoreAs,
+                    ));
+            }
+            return panel.child(
+                button(
+                    5,
+                    lang.text("Сохранить копию как…", "Save copy as…").into(),
+                    Action::CopyAs,
+                )
+                .bg(hover),
+            );
+        }
         if T::TRASH {
             if preview.original_folder() {
                 panel = panel
+                    .child(div().text_xs().child(if preview.trash_copy_required() {
+                        lang.text(
+                            "Исходное имя недоступно. Будет создана копия с номером.",
+                            "Original name unavailable. A numbered copy will be created.",
+                        )
+                    } else {
+                        lang.text(
+                            "Если путь занят, восстановление создаст копию.",
+                            "If the path is taken, a copy will be created.",
+                        )
+                    }))
                     .child(
-                        div()
-                            .text_xs()
-                            .child("Если путь занят, восстановление создаст копию."),
-                    )
-                    .child(button(3, "Восстановить из корзины".into(), Action::Restore).bg(hover));
+                        button(
+                            3,
+                            lang.text("Восстановить из корзины", "Restore from trash")
+                                .into(),
+                            Action::Restore,
+                        )
+                        .bg(hover),
+                    );
             } else {
                 panel =
                     panel.child(div().text_xs().child(
-                        "Исходная папка недоступна. Копия будет создана в корне хранилища.",
+                        lang.text("Исходная папка недоступна. Укажите новый путь выше или создайте копию в корне хранилища.", "Original folder unavailable. Enter a new path above or create a copy in the vault root."),
                     ));
             }
             panel = panel.child(button(
                 4,
-                "Создать копию и оставить в корзине".into(),
+                lang.text(
+                    "Создать копию и оставить в корзине",
+                    "Copy and keep in trash",
+                )
+                .into(),
                 Action::Copy,
             ));
         } else {
-            panel =
-                panel.child(button(3, "Восстановить в копию".into(), Action::Restore).bg(hover));
+            panel = panel.child(
+                button(
+                    3,
+                    lang.text("Восстановить в копию", "Restore as a copy")
+                        .into(),
+                    Action::Restore,
+                )
+                .bg(hover),
+            );
         }
         panel
     }

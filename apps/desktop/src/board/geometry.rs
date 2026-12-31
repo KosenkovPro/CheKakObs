@@ -126,7 +126,7 @@ impl View {
             self.draw_marquee(e.position, e.position);
             return;
         }
-        if self.read_only || e.modifiers.shift {
+        if self.read_only || e.modifiers.shift || open::placement_chord(e.modifiers) {
             return;
         }
         self.gesture = self.drag_at(local, e.modifiers.alt, options);
@@ -142,7 +142,7 @@ impl View {
     }
 
     fn drag_at(&self, local: Point<Pixels>, duplicate: bool, options: Options) -> Option<Gesture> {
-        let n = &self.data.nodes[self.layer_at(local, false)?];
+        let n = &self.data.nodes[self.action_layer(local)?];
         let resize = !duplicate
             && Self::resize_handle(self.screen(n)).is_some_and(|handle| handle.contains(&local));
         let original = Geometry::from(n);

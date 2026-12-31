@@ -290,6 +290,67 @@ impl Browser {
             }
         }
     }
+    pub(super) fn pdf_stream(
+        &self,
+        tx: async_channel::Sender<vault::Result<Vec<u8>>>,
+        pdf: crate::publish::PdfSettings,
+    ) -> Result<()> {
+        // Keep the COM stream on the controller's STA. Only owned bytes cross
+        // the channel, and the renderer never receives the destination path.
+        let handler = PrintToPdfStreamCompletedHandler::create(Box::new(move |hr, stream| {
+            let result = (|| {
+                hr.map_err(|e| format!("Ошибка печати WebView2 · {e}"))?;
+                let stream = stream.ok_or("WebView2 не вернул PDF")?;
+                let mut pdf = Vec::new();
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let mut n = 0;
+                    // SAFETY: both out parameters remain live throughout Read.
+                    unsafe { stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut n)) }
+                        .ok()
+                        .map_err(|e| format!("Ошибка чтения PDF · {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    if pdf.len() + n as usize > vault::publish::PDF_LIMIT {
+                        return Err("PDF больше 64 МиБ".to_string());
+                    }
+                    pdf.extend_from_slice(&buf[..n as usize]);
+                }
+                Ok(pdf)
+            })();
+            let _ = tx.try_send(result);
+            Ok(())
+        }));
+        // SAFETY: called from the owning window after the local document loaded.
+        unsafe {
+            let web = self.0.CoreWebView2()?;
+            let settings = web
+                .cast::<ICoreWebView2_2>()?
+                .Environment()?
+                .cast::<ICoreWebView2Environment6>()?
+                .CreatePrintSettings()?;
+            let (width, height) = pdf.page_mm();
+            let margin = pdf.margin_mm() / 25.4;
+            settings.SetPageWidth(width / 25.4)?;
+            settings.SetPageHeight(height / 25.4)?;
+            settings.SetOrientation(if pdf.landscape {
+                COREWEBVIEW2_PRINT_ORIENTATION_LANDSCAPE
+            } else {
+                COREWEBVIEW2_PRINT_ORIENTATION_PORTRAIT
+            })?;
+            settings.SetMarginTop(margin)?;
+            settings.SetMarginBottom(margin)?;
+            settings.SetMarginLeft(margin)?;
+            settings.SetMarginRight(margin)?;
+            settings.SetScaleFactor(pdf.scale())?;
+            settings.SetShouldPrintBackgrounds(pdf.backgrounds)?;
+            settings.SetShouldPrintHeaderAndFooter(false)?;
+            web.cast::<ICoreWebView2_16>()?
+                .PrintToPdfStream(&settings, &handler)
+        }
+    }
+
     pub(super) fn print_preview(&self) -> Result<()> {
         // SAFETY: invoked on the controller's STA after the offline page loaded.
         unsafe {
@@ -513,10 +574,7 @@ impl Browser {
 // Media endpoints are exclusive. A stopped player can report exactly the
 // endpoint even though the last frame is still displayed.
 fn video_timestamp(state: &serde_json::Value, time: vault::MediaTime) -> Option<u64> {
-    if state["seeking"] != false
-        || state["readyState"].as_u64()? < 2
-        || !state["error"].is_null()
-    {
+    if state["seeking"] != false || state["readyState"].as_u64()? < 2 || !state["error"].is_null() {
         return None;
     }
     let (start, end) = time.milliseconds();

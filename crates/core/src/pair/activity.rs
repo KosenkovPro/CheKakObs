@@ -32,6 +32,7 @@ pub struct Entry {
 enum Action {
     Copy(bool),
     Trash(bool),
+    ArchiveAttachment(bool),
     KeepBoth(bool),
     Merge,
 }
@@ -98,6 +99,10 @@ impl History {
             Action::Merge => "Объединено в обеих папках",
             Action::Copy(src) if src == self.reversed => "Местная → вторая",
             Action::Copy(_) => "Вторая → местная",
+            Action::ArchiveAttachment(dest) if dest == self.reversed => {
+                "Вложение удалено в местной · копия в истории"
+            }
+            Action::ArchiveAttachment(_) => "Вложение удалено во второй · копия в истории",
             Action::Trash(dest) if dest == self.reversed => "В местную корзину",
             Action::Trash(_) => "В корзину второй папки",
             Action::KeepBoth(src) if src == self.reversed => "Обе · местная основная",
@@ -170,6 +175,8 @@ impl Pair {
                     Action::Merge
                 } else if row.kept().is_some() {
                     Action::KeepBoth(src)
+                } else if row.deleting() && row.attachment() {
+                    Action::ArchiveAttachment(!src)
                 } else if row.deleting() {
                     Action::Trash(!src)
                 } else {

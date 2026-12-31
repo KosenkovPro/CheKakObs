@@ -134,6 +134,84 @@ pub fn source_code_blocks(source: &str) -> Vec<EditorCode> {
     collector.blocks
 }
 
+/// Find the exact fence occurrence. Never extend a selection across synthetic
+/// whitespace, quote prefixes or list indentation omitted by Markdown.
+pub fn query_source_range(
+    source: &str,
+    row: usize,
+    query: &str,
+    span: Range<usize>,
+) -> Option<Range<usize>> {
+    query.get(span.clone())?;
+    let at = if row == 0 {
+        0
+    } else {
+        source.match_indices('\n').nth(row - 1)?.0 + 1
+    };
+    let end = at + source[at..].find('\n').unwrap_or(source.len() - at);
+    let mut active = false;
+    let mut opening = None;
+    let mut body = String::new();
+    let mut segments = Vec::new();
+    scan(source, |base, event, range| match event {
+        Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info)))
+            if base + range.start <= end
+                && at < base + range.end
+                && info.split_whitespace().next() == Some("query") =>
+        {
+            active = true;
+            opening = Some(base + range.start);
+        }
+        Event::Text(text) if active => {
+            let start = base + range.start;
+            let literal = text.trim_end_matches(['\r', '\n']);
+            if !literal.is_empty()
+                && range.len() >= literal.len()
+                && source.get(start..start + literal.len()) == Some(literal)
+            {
+                segments.push((body.len()..body.len() + literal.len(), start));
+            }
+            body.push_str(&text);
+        }
+        Event::End(TagEnd::CodeBlock) => active = false,
+        _ => {}
+    });
+    let opening = opening?;
+    if body.trim() != query {
+        return None;
+    }
+    if query.is_empty() {
+        // With adjacent fences, Enter at the end of the opening line safely
+        // creates a body line. With a blank body, retain any Markdown prefix.
+        let line = source[opening..].split_once('\n');
+        let start = if !body.is_empty() {
+            opening + line?.0.len() + 1
+        } else {
+            opening
+        };
+        let pos = start
+            + source[start..]
+                .split('\n')
+                .next()?
+                .trim_end_matches('\r')
+                .len();
+        return Some(pos..pos);
+    }
+    let offset = body.len() - body.trim_start().len();
+    let start = offset + span.start;
+    let (run, raw) = segments
+        .iter()
+        .find(|(r, _)| r.contains(&start))
+        .or_else(|| segments.iter().find(|(r, _)| r.end == start))?;
+    let pos = raw + (start - run.start);
+    let target = pos..pos + span.len();
+    Some(if source.get(target.clone()) == query.get(span) {
+        target
+    } else {
+        pos..pos
+    })
+}
+
 /// Source offsets are bytes in the original draft. The extracted code is
 /// Markdown text and may omit blockquote markers or normalize newlines.
 pub struct CodeSection {

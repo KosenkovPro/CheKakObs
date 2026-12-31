@@ -25,9 +25,24 @@ struct Stamp {
     revision: vault::Result<String>,
 }
 
-fn read_image(vault: &vault::Vault, path: &str) -> (vault::Result<String>, vault::Result<Vec<u8>>) {
+enum Source {
+    Image(Vec<u8>),
+    Canvas(vault::board::Board),
+}
+
+fn read_image(vault: &vault::Vault, path: &str) -> (vault::Result<String>, vault::Result<Source>) {
+    if vault.is_board(path) {
+        let board = vault.board(path);
+        return (
+            board
+                .as_ref()
+                .map(|b| b.file_revision().to_owned())
+                .map_err(Clone::clone),
+            board.map(Source::Canvas),
+        );
+    }
     match vault.image_snapshot(path) {
-        Ok((revision, data)) => (Ok(revision), Ok(data)),
+        Ok((revision, data)) => (Ok(revision), Ok(Source::Image(data))),
         Err(error) => (Err(error.clone()), Err(error)),
     }
 }
@@ -39,6 +54,7 @@ pub(super) struct Cache {
     zoom: Option<String>,
     pub(super) window_zoom: std::collections::HashMap<WindowId, String>,
     enlarged: BTreeSet<String>,
+    canvas_theme: Option<bool>,
     request: u64,
     batch: Arc<()>,
     vault: Weak<vault::Vault>,
@@ -83,19 +99,37 @@ fn image_queue<'a>(groups: impl IntoIterator<Item = &'a [String]>) -> Vec<String
 }
 
 pub(super) fn reading_images(rows: &[vault::ReadingLine]) -> Vec<String> {
+    // Keep an independent candidate limit so disabled canvases do not evict images.
     let mut seen = BTreeSet::new();
+    let mut pictures = 0;
+    let mut canvases = 0;
     rows.iter()
         .flat_map(|line| {
             line.picture
                 .iter()
+                .chain(line.canvas.iter())
                 .chain(line.spans.iter().filter_map(|(_, span)| match span {
                     vault::Inline::Picture(pic) => Some(pic),
                     _ => None,
                 }))
         })
         .map(|p| &p.path)
-        .filter(|p| seen.insert(*p))
-        .take(32)
+        .filter(|p| {
+            let count = if p
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("canvas"))
+            {
+                &mut canvases
+            } else {
+                &mut pictures
+            };
+            if *count >= 32 || !seen.insert(*p) {
+                return false;
+            }
+            *count += 1;
+            true
+        })
+        .take(64)
         .cloned()
         .collect()
 }
@@ -331,12 +365,20 @@ impl Desk {
             div()
                 .id("detach-picture")
                 .role(Role::Button)
-                .aria_label(self.appearance.language.text("Открыть в отдельном окне","Open in separate window"))
+                .aria_label(
+                    self.appearance
+                        .language
+                        .text("Открыть в отдельном окне", "Open in separate window"),
+                )
                 .cursor_pointer()
                 .rounded_md()
                 .px_2()
                 .hover(|d| d.bg(rgba(0xffffff25)))
-                .child(self.appearance.language.text("Отдельное окно ↗","Separate window ↗"))
+                .child(
+                    self.appearance
+                        .language
+                        .text("Отдельное окно ↗", "Separate window ↗"),
+                )
                 .on_click(cx.listener(move |s, _, w, cx| {
                     cx.stop_propagation();
                     detach(s, w, cx);
@@ -345,11 +387,13 @@ impl Desk {
         })
     }
     pub(super) fn picture_overlay(&self, path: &str, cx: &Context<Self>) -> impl IntoElement {
-        let detach = if self.can_detach_cover(path,cx) {
+        let detach = if self.can_detach_cover(path, cx) {
             self.picture_detach_button(path, cx, |s, w, cx| {
                 s.detach_picture(w, cx);
             })
-        } else {None};
+        } else {
+            None
+        };
         self.picture_layer(path, &self.pictures.viewport, detach)
             .on_click(cx.listener(|s, _, w, cx| s.show_picture(None, w, cx)))
     }
@@ -399,10 +443,15 @@ impl Desk {
                 && !self.pictures.paths.iter().any(|p| p == path) =>
             {
                 div()
-                    .child(self.appearance.language.text("Достигнут лимит изображений. Закройте другой просмотр","Image limit reached. Close another viewer"))
+                    .child(self.appearance.language.text(
+                        "Достигнут лимит изображений. Закройте другой просмотр",
+                        "Image limit reached. Close another viewer",
+                    ))
                     .into_any_element()
             }
-            None => div().child(self.appearance.language.text("Загрузка…","Loading…")).into_any_element(),
+            None => div()
+                .child(self.appearance.language.text("Загрузка…", "Loading…"))
+                .into_any_element(),
         };
         div()
             .id("picture-overlay")
@@ -422,27 +471,37 @@ impl Desk {
                     .items_center()
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .children(
-                        [("-", "−"), ("+", "+"), ("1", "100%"), ("0", self.appearance.language.text("Вписать","Fit"))].map(
-                            |(key, title)| {
-                                let view = viewport.clone();
-                                div()
-                                    .id(("picture-scale", key.as_bytes()[0] as usize))
-                                    .role(Role::Button)
-                                    .cursor_pointer()
-                                    .px_2()
-                                    .rounded_md()
-                                    .hover(|d| d.bg(rgba(0xffffff25)))
-                                    .child(title)
-                                    .on_click(move |_, w, cx| {
-                                        cx.stop_propagation();
-                                        view.key(key);
-                                        w.refresh();
-                                    })
-                            },
-                        ),
+                        [
+                            ("-", "−"),
+                            ("+", "+"),
+                            ("1", "100%"),
+                            ("0", self.appearance.language.text("Вписать", "Fit")),
+                        ]
+                        .map(|(key, title)| {
+                            let view = viewport.clone();
+                            div()
+                                .id(("picture-scale", key.as_bytes()[0] as usize))
+                                .role(Role::Button)
+                                .cursor_pointer()
+                                .px_2()
+                                .rounded_md()
+                                .hover(|d| d.bg(rgba(0xffffff25)))
+                                .child(title)
+                                .on_click(move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    view.key(key);
+                                    w.refresh();
+                                })
+                        }),
                     )
                     .children(detach)
-                    .child(div().cursor_pointer().child(self.appearance.language.text("Закрыть  ×  Esc","Close  ×  Esc"))),
+                    .child(
+                        div().cursor_pointer().child(
+                            self.appearance
+                                .language
+                                .text("Закрыть  ×  Esc", "Close  ×  Esc"),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -473,32 +532,38 @@ impl Desk {
             .map(|p| Arc::downgrade(&p.embeds.sources))
             .unwrap_or_default();
         let preview = self.preview() && !self.special_view();
-        let mut live_paths = if self.workspace.live {
-            self.media_views()
-                .filter(|(h, view)| {
-                    !view.reading && (h.is_some() || (self.zoom.is_none() && self.slides.is_none()))
-                })
-                .map(|(_, view)| view.live_paths(&self.v, true))
-                .collect()
-        } else {
-            vec![]
-        };
-        if self.workspace.live {
-            for link in self.visible_mirrors() {
-                if let Some(cards) = link.cards() {
-                    let mut paths = self.link_source(link.source)
-                        .map(|t| t.surface().live_paths(&self.v, false)).unwrap_or_default();
-                    cards.assets(|asset| {
-                        if let vault::LiveAsset::Picture(p) = asset && paths.len() < 256 {
-                            paths.push(p.path.clone());
-                        }
-                    });
-                    live_paths.push(paths);
-                }
+        let mut live_paths: Vec<_> = self
+            .media_views()
+            .filter(|(h, view)| {
+                self.live_for(view.e.entity_id())
+                    && !view.reading
+                    && (h.is_some() || (self.zoom.is_none() && self.slides.is_none()))
+            })
+            .map(|(_, view)| view.live_paths(&self.v, true))
+            .collect();
+        for link in self.visible_mirrors().filter(|l| self.live_for(l.source)) {
+            if let Some(cards) = link.cards() {
+                let mut paths = self
+                    .link_source(link.source)
+                    .map(|t| t.surface().live_paths(&self.v, false))
+                    .unwrap_or_default();
+                cards.assets(|asset| {
+                    if let vault::LiveAsset::Picture(p) = asset
+                        && paths.len() < 256
+                    {
+                        paths.push(p.path.clone());
+                    }
+                });
+                live_paths.push(paths);
             }
         }
         live_paths.extend(self.pictures.window_paths.values().cloned());
-        if let Some(paths)=self.board.as_ref().and_then(|b|b.selected_card_images()){
+        if !self.workspace.canvas {
+            for paths in &mut live_paths {
+                paths.retain(|p| !self.v.is_board(p));
+            }
+        }
+        if let Some(paths) = self.board.as_ref().and_then(|b| b.selected_card_images()) {
             live_paths.push(paths);
         }
         let images = self
@@ -515,6 +580,20 @@ impl Desk {
             .branches
             .iter()
             .filter_map(|(_, p)| p.file.as_ref()?.images())
+            .chain(
+                self.board
+                    .iter()
+                    .chain(
+                        self.split
+                            .iter()
+                            .chain(self.grid.branches.iter().map(|(_, p)| p))
+                            .filter_map(|p| match p.file.as_ref()? {
+                                pane_file::Preview::Board(view) => Some(view.as_ref()),
+                                _ => None,
+                            }),
+                    )
+                    .flat_map(|board| board.base_cover_images()),
+            )
             .chain(shows.iter().copied())
             .chain(
                 self.window_blocks
@@ -540,7 +619,11 @@ impl Desk {
         let enlarged: BTreeSet<_> = cache.window_zoom.values().cloned().collect();
         let source = Arc::downgrade(&self.v);
         let vault_changed = !cache.vault.ptr_eq(&source);
-        let new = vault_changed || enlarged != cache.enlarged
+        let canvas_theme = self.workspace.canvas.then_some(self.appearance.light);
+        let lang = self.appearance.language;
+        let new = vault_changed
+            || canvas_theme != cache.canvas_theme
+            || enlarged != cache.enlarged
             || preview != cache.preview
             || live_paths != cache.live_paths
             || !board.ptr_eq(&cache.board)
@@ -562,6 +645,18 @@ impl Desk {
             cache.request = cache.request.wrapping_add(1);
             cache.batch = Arc::new(());
             cache.vault = source;
+            if cache.canvas_theme != canvas_theme {
+                cache.canvas_theme = canvas_theme;
+                cache.entries.retain(|p, (_, data)| {
+                    if !self.v.is_board(p) {
+                        return true;
+                    }
+                    if let Ok(d) = data {
+                        cx.drop_image(d.image.clone(), None)
+                    }
+                    false
+                });
+            }
             if vault_changed || cache.zoom != self.zoom || cache.enlarged != enlarged {
                 cache.clear(cx);
             }
@@ -599,7 +694,13 @@ impl Desk {
                     .then_some(self.page.as_slice())
                     .into_iter()
                     .chain(other.into_iter().chain(readers).map(|p| p.page.as_slice()))
-                    .map(reading_images)
+                    .map(|rows| {
+                        let mut paths = reading_images(rows);
+                        if canvas_theme.is_none() {
+                            paths.retain(|p| !self.v.is_board(p));
+                        }
+                        paths
+                    })
                     .collect::<Vec<_>>();
                 cache.paths = image_queue(
                     active
@@ -609,6 +710,9 @@ impl Desk {
                         .map(|paths| paths.as_slice())
                         .chain(cache.live_paths.iter().chain(&pages).map(Vec::as_slice)),
                 );
+            }
+            if canvas_theme.is_none() {
+                cache.paths.retain(|p| !self.v.is_board(p));
             }
             if !cache.enlarged.is_empty() {
                 let mut priority = self.zoom.iter().cloned().collect::<Vec<_>>();
@@ -632,8 +736,12 @@ impl Desk {
             // Scrolling a card grid changes only part of the window queue.
             // Keep overlapping images painted until their revisions are checked.
             cache.entries.retain(|path, (_, data)| {
-                if cache.paths.contains(path) && data.is_ok() {return true}
-                if let Ok(d) = data {cx.drop_image(d.image.clone(), None)}
+                if cache.paths.contains(path) && data.is_ok() {
+                    return true;
+                }
+                if let Ok(d) = data {
+                    cx.drop_image(d.image.clone(), None)
+                }
                 false
             });
         }
@@ -651,8 +759,12 @@ impl Desk {
         let vault = self.v.clone();
         let mut zoom = cache.enlarged.clone();
         zoom.extend(cache.zoom.iter().cloned());
-        let check = cache.next_check % paths.len();
-        cache.next_check = if new { 0 } else { (check + 1) % paths.len() };
+        let verify_index = cache.next_check % paths.len();
+        cache.next_check = if new {
+            0
+        } else {
+            (verify_index + 1) % paths.len()
+        };
         let job = cx.background_executor().spawn(async move {
             // Check metadata for all files, and verify one file's contents
             // per refresh even when every timestamp and length is unchanged.
@@ -660,16 +772,21 @@ impl Desk {
             let stamps = paths
                 .into_iter()
                 .map(|p| {
-                    let meta = vault.image_stamp(&p);
+                    let meta = if vault.is_board(&p) {
+                        vault.board_stamp(&p)
+                    } else {
+                        vault.image_stamp(&p)
+                    };
                     (p, meta)
                 })
                 .collect::<Vec<_>>();
             let mut verified = None;
-            if !new && stamps
-                .iter()
-                .all(|(p, meta)| known.get(p).is_some_and(|(s,_)| s.metadata == *meta))
+            if !new
+                && stamps
+                    .iter()
+                    .all(|(p, meta)| known.get(p).is_some_and(|(s, _)| s.metadata == *meta))
             {
-                let path = &stamps[check].0;
+                let path = &stamps[verify_index].0;
                 let image = read_image(&vault, path);
                 if known[path].0.revision == image.0 {
                     return None;
@@ -682,8 +799,12 @@ impl Desk {
                 if page.strong_count() == 0 || batch.strong_count() == 0 {
                     return None;
                 }
-                let (revision, bytes) = if i == check { verified.take() } else { None }
-                    .unwrap_or_else(|| read_image(&vault, &p));
+                let (revision, bytes) = if i == verify_index {
+                    verified.take()
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| read_image(&vault, &p));
                 let stamp = Stamp { metadata, revision };
                 let value = bytes.and_then(|b| {
                     if let Some((old, Some(data))) = known.get(&p)
@@ -692,7 +813,24 @@ impl Desk {
                     {
                         return Ok(data.clone());
                     }
-                    decode(&p, &b, remaining, zoom.contains(&p))
+                    match b {
+                        Source::Image(bytes) => decode(&p, &bytes, remaining, zoom.contains(&p)),
+                        Source::Canvas(board) => {
+                            let light = canvas_theme.ok_or("Canvas disabled")?;
+                            let data =
+                                board::thumbnail::render(board, p.clone(), light, lang, || {
+                                    batch.strong_count() == 0
+                                })?;
+                            let (image, [width, height]) =
+                                data.picture.ok_or("Canvas image unavailable")?;
+                            check(width, height, remaining)?;
+                            Ok(Decoded {
+                                image,
+                                width,
+                                height,
+                            })
+                        }
+                    }
                 });
                 if let Ok(d) = &value {
                     remaining -= u64::from(d.width) * u64::from(d.height)
@@ -712,9 +850,13 @@ impl Desk {
                 if let Some(entries) = entries {
                     for (path, (_, old)) in std::mem::replace(&mut s.pictures.entries, entries) {
                         if let Ok(data) = old
-                            && !s.pictures.entries.get(&path)
-                                .and_then(|(_, value)|value.as_ref().ok())
-                                .is_some_and(|next|Arc::ptr_eq(&data.image,&next.image)) {
+                            && !s
+                                .pictures
+                                .entries
+                                .get(&path)
+                                .and_then(|(_, value)| value.as_ref().ok())
+                                .is_some_and(|next| Arc::ptr_eq(&data.image, &next.image))
+                        {
                             cx.drop_image(data.image, None);
                         }
                     }

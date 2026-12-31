@@ -118,6 +118,7 @@ pub fn three_way(base: &str, disk: &str, local: &str) -> Comparison {
                 disk: std::sync::Arc::new(a.to_owned()),
                 chosen: b == old,
                 pending: a != old && b != old,
+                initial: (b == old, a != old && b != old),
             });
             for line in a.split_inclusive('\n') {
                 out.lines.push(Line {

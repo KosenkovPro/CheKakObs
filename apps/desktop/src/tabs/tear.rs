@@ -52,6 +52,32 @@ impl Desk {
     }
 }
 
+#[cfg(windows)]
+fn drop_placement(w: &Window, local: Point<Pixels>, cx: &App) -> Option<Placement> {
+    let physical = hit::screen_position(w, local)?;
+    crate::placement::drop_placement(physical, cx)
+}
+
+#[cfg(not(windows))]
+fn drop_placement(w: &Window, local: Point<Pixels>, cx: &App) -> Option<Placement> {
+    let screen = w.bounds().origin + local;
+    let primary = cx.primary_display().map(|d| d.id());
+    let second = std::env::var_os("CK_SECOND").is_some();
+    let display = cx
+        .displays()
+        .into_iter()
+        .find(|d| d.bounds().contains(&screen) && (!second || Some(d.id()) != primary))
+        .or_else(|| w.display(cx));
+    let display = display?;
+    let offset = screen - display.visible_bounds().origin;
+    Some(Placement {
+        display: display.uuid().ok().map(|v| v.to_string()),
+        offset: [offset.x - px(80.), offset.y - px(18.)].map(|v| f32::from(v).round() as i32),
+        size: [740, 600],
+        maximized: false,
+    })
+}
+
 fn detach<T: Clone + 'static>(
     local: Point<Pixels>,
     w: &mut Window,
@@ -68,21 +94,10 @@ fn detach<T: Clone + 'static>(
     };
     let d = preview.read(cx).clone();
     let desk = session.desk.clone();
-    let screen = w.bounds().origin + local;
-    let primary = cx.primary_display().map(|d| d.id());
-    let second = std::env::var_os("CK_SECOND").is_some();
-    let display = cx
-        .displays()
-        .into_iter()
-        .find(|d| d.bounds().contains(&screen) && (!second || Some(d.id()) != primary))
-        .or_else(|| w.display(cx));
-    let Some(display) = display else { return };
-    let offset = screen - display.visible_bounds().origin;
-    let at = Placement {
-        display: display.uuid().ok().map(|v| v.to_string()),
-        offset: [offset.x - px(80.), offset.y - px(18.)].map(|v| f32::from(v).round() as i32),
-        size: [740, 600],
-        maximized: false,
+    let Some(at) = drop_placement(w, local, cx) else {
+        cx.stop_active_drag(w);
+        cx.stop_propagation();
+        return;
     };
     cx.stop_active_drag(w);
     cx.stop_propagation();

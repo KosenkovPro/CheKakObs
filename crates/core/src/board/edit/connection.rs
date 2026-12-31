@@ -10,6 +10,11 @@ pub struct Connection {
     change: Change,
 }
 enum Change {
+    AutoSides {
+        index: usize,
+        from: bool,
+        to: bool,
+    },
     Reverse {
         index: usize,
     },
@@ -59,6 +64,9 @@ impl Connection {
     pub fn id(&self) -> &str {
         &self.id
     }
+    pub fn resetting_sides(&self) -> bool {
+        matches!(self.change, Change::AutoSides { .. })
+    }
     pub fn reversing(&self) -> bool {
         matches!(self.change, Change::Reverse { .. })
     }
@@ -94,6 +102,33 @@ impl Board {
         })
     }
 
+    pub fn automatic_sides(
+        &self,
+        path: &str,
+        id: &str,
+        from: bool,
+        to: bool,
+    ) -> Result<Connection> {
+        let (index, edge) = self
+            .edges
+            .iter()
+            .enumerate()
+            .find(|(_, edge)| edge.id == id)
+            .ok_or("Нет связи")?;
+        let from = from && edge.from_side.is_some();
+        let to = to && edge.to_side.is_some();
+        if !from && !to {
+            return Err("Стороны уже выбираются автоматически".into());
+        }
+        Ok(Connection {
+            path: path.into(),
+            rev: self.revision.clone(),
+            id: id.into(),
+            before: format!("{:?} → {:?}", edge.from_node, edge.to_node),
+            change: Change::AutoSides { index, from, to },
+        })
+    }
+
     pub fn reverse_connection(&self, path: &str, id: &str) -> Result<Connection> {
         let (index, edge) = self
             .edges
@@ -101,9 +136,8 @@ impl Board {
             .enumerate()
             .find(|(_, e)| e.id == id)
             .ok_or("Нет связи")?;
-        if edge.from_node == edge.to_node
-            && edge.from_side.unwrap_or(Side::Right) == edge.to_side.unwrap_or(Side::Top)
-        {
+        let (from, to) = Side::loop_sides(edge.from_side, edge.to_side);
+        if edge.from_node == edge.to_node && from == to {
             return Err("Начало и конец связи совпадают".into());
         }
         Ok(Connection {
@@ -150,7 +184,9 @@ impl Vault {
     pub fn plan_connection(&self, c: &Connection) -> Result<CardPlan> {
         let raw = self.read_canvas_revision(&c.path, &c.rev)?;
         let targets = match c.change {
-            Change::Reverse { index } | Change::Redirect { index, .. } => HashSet::from([index]),
+            Change::AutoSides { index, .. }
+            | Change::Reverse { index }
+            | Change::Redirect { index, .. } => HashSet::from([index]),
             _ => HashSet::new(),
         };
         let (mut cursor, mut expected) = Cursor::parse(&raw, "edges", targets)?;
@@ -171,6 +207,20 @@ impl Vault {
                 let value = edge.to_string();
                 cursor.append_edge(&mut expected, edge, &value, &mut edits)?;
                 value
+            }
+            Change::AutoSides { index, from, to } => {
+                let edge = expected["edges"]
+                    .get_mut(*index)
+                    .filter(|e| e["id"] == c.id)
+                    .ok_or("Связь изменилась")?;
+                let before = endpoints(edge);
+                cursor.clear_sides(*index, edge, *from, *to, &mut edits)?;
+                format!(
+                    "Автоматическая привязка {:?}\nБыло · {}\nСтанет · {}",
+                    c.id,
+                    before,
+                    endpoints(edge)
+                )
             }
             Change::Reverse { index } => {
                 let edge = expected["edges"]
@@ -236,7 +286,7 @@ impl Vault {
     }
 }
 
-fn endpoints(edge: &Value) -> String {
+pub(super) fn endpoints(edge: &Value) -> String {
     let side = |key: &str| edge[key].as_str().unwrap_or("авто");
     format!(
         "{} ({}) → {} ({})",
@@ -248,6 +298,55 @@ fn endpoints(edge: &Value) -> String {
 }
 
 impl Cursor<'_> {
+    pub(super) fn clear_sides(
+        &self,
+        index: usize,
+        edge: &mut Value,
+        from: bool,
+        to: bool,
+        edits: &mut Vec<(std::ops::Range<usize>, String)>,
+    ) -> Result<()> {
+        // Keep untouched members byte-for-byte, including escaped keys,
+        // nested extension objects and the original indentation.
+        let fields = edge.as_object_mut().ok_or("Нет объекта связи")?;
+        let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+        for (key, reset) in [("fromSide", from), ("toSide", to)] {
+            if !reset {
+                continue;
+            }
+            let target = (index, key.to_owned());
+            let start = self
+                .side_keys
+                .get(&target)
+                .ok_or("Нет ключа стороны")?
+                .start;
+            let end = self.spans.get(&target).ok_or("Нет значения стороны")?.end;
+            fields.remove(key).ok_or("Нет стороны связи")?;
+            runs.push(start..end);
+        }
+        runs.sort_by_key(|r| r.start);
+        // Adjacent members share a comma. Remove them as a single run,
+        // especially when they are the first or last two fields.
+        if runs.len() == 2 && self.raw[runs[0].end..runs[1].start].trim() == "," {
+            let last = runs.pop().unwrap();
+            runs[0].end = last.end;
+        }
+        for mut span in runs {
+            let left = self.raw[..span.start].trim_end();
+            if let Some(prefix) = left.strip_suffix(',') {
+                span.start = prefix.len();
+            } else {
+                let right = self.raw[span.end..].trim_start();
+                let rest = right
+                    .strip_prefix(',')
+                    .ok_or("Нет разделителя поля связи")?;
+                span.end = self.raw.len() - rest.trim_start().len();
+            }
+            edits.push((span, String::new()));
+        }
+        Ok(())
+    }
+
     // Arrow styles describe the logical start and end. Leave them in place
     // while moving the nodes and their respective anchor sides.
     fn reverse_endpoints(
@@ -275,22 +374,16 @@ impl Cursor<'_> {
         let fields = edge.as_object_mut().ok_or("Нет объекта связи")?;
         if same {
             // Self-loops have asymmetric automatic anchors in the renderer.
-            let from = fields
-                .get("fromSide")
-                .and_then(Value::as_str)
-                .unwrap_or("right")
-                .to_owned();
-            let to = fields
-                .get("toSide")
-                .and_then(Value::as_str)
-                .unwrap_or("top")
-                .to_owned();
+            let side = |key: &str| -> Result<Option<Side>> {
+                serde_json::from_value(fields.get(key).cloned().unwrap_or(Value::Null)).map_err(err)
+            };
+            let (from, to) = Side::loop_sides(side("fromSide")?, side("toSide")?);
             if from == to {
                 return Err("Начало и конец связи совпадают".into());
             }
             let mut add = String::new();
             for (key, value) in [("fromSide", to), ("toSide", from)] {
-                let value = Value::String(value);
+                let value = json!(value);
                 if fields.contains_key(key) {
                     edits.push((span(key)?, value.to_string()));
                 } else {

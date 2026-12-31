@@ -22,12 +22,15 @@ impl Row {
     pub fn note(v: &View, visual: usize, lang: vault::UiLanguage) -> Self {
         Self {
             kind: "note",
-            preview: Some(crate::navigation::trail::Point {
-                path: &v.path,
-                linked: None,
-                view: Some(v),
-                editor: None,
-            }.preview()),
+            preview: Some(
+                crate::navigation::trail::Point {
+                    path: &v.path,
+                    linked: None,
+                    view: Some(v),
+                    editor: None,
+                }
+                .preview(),
+            ),
             path: Some(v.path.clone()),
             detail: if v.reading == Some(true) {
                 lang.text("Чтение", "Reading")
@@ -38,6 +41,8 @@ impl Row {
             position: Some(json!({
                 "readingAnchorByte":v.reading_anchor.map(|(at, _)| at),
                 "editorAnchorByte":v.scroll_anchor.map(|(at, _)| at),
+                "editorAnchorFraction":v.scroll_anchor.map(|(_, part)| part),
+                "blockScroll":v.block_scroll,"liveOverride":v.live_override,
                 "selectionCount":v.selections.len(),
                 "primary":v.selections.first().map(|(start,end,rev)| json!({
                     "startByte":start,"endByte":end,"reversed":rev
@@ -78,18 +83,44 @@ impl Row {
                 .text("Связанный вид", "Linked view")
                 .into();
             row.pinned = Some(l.pinned.get());
-        } else if let Some(q) = quick
-            && !q.borrow().query.is_empty()
-        {
-            row.kind = "search";
-            row.detail = format!(
-                "{} · {}",
-                d.appearance.language.text("Поиск", "Search"),
-                q.borrow().query
-            );
+        } else if let Some(q) = quick {
+            let saved = q.borrow();
+            if saved.valid() && *saved != vault::QuickTab::default() {
+                let lang = d.appearance.language;
+                row.kind = "search";
+                row.detail = lang.text("Быстрый переход", "Quick switcher").to_owned();
+                if !saved.query.is_empty() {
+                    row.detail.push_str(&format!(" · «{}»", saved.query));
+                }
+                row.detail
+                    .push_str(&format!(" · №{}", saved.offset + saved.selected + 1));
+                if let Some(path) = &saved.path {
+                    row.detail.push_str(&format!(" · {path}"));
+                }
+                row.position = Some(json!({"quick":{
+                    "query":saved.query,"offset":saved.offset,"selected":saved.selected,"path":saved.path
+                }}));
+            }
         }
         row
     }
+    fn with_place(mut self, desk: &Desk, place: &Place) -> Self {
+        let position = self.position.get_or_insert_with(|| json!({}));
+        let group = place.visual_group(desk);
+        position["visualGroup"] = json!(group);
+        position["reopenGroup"] = json!(if group.is_some() {
+            "original"
+        } else if place.can_restore_split(desk) {
+            "restoreSplit"
+        } else {
+            "current"
+        });
+        if !matches!(self.kind, "graph" | "web" | "video") {
+            position["documentSlot"] = json!(place.document_slot);
+        }
+        self
+    }
+
     fn value(&self, index: usize) -> Value {
         json!({"index":index,"kind":self.kind,"path":self.path,"label":self.detail,"pinned":self.pinned,"reading":self.reading,"slot":self.visual,"position":self.position,"canPreview":self.preview.is_some()})
     }
@@ -125,7 +156,10 @@ pub(crate) fn forget<T>(stack: &mut Vec<T>, epoch: &mut u64, index: Option<usize
 impl List {
     pub fn new(id: EntityId, epoch: u64, mut rows: Vec<Row>, d: &Desk) -> Self {
         for row in &mut rows {
-            if !d.workspace.page_preview || (row.kind == "base" && !d.workspace.bases) {
+            if !d.workspace.page_preview
+                || (row.kind == "base" && !d.workspace.bases)
+                || (row.kind == "canvas" && !d.workspace.canvas)
+            {
                 row.preview = None;
             }
         }
@@ -172,7 +206,10 @@ impl List {
                     if a.get("url").is_some() {
                         return Err("Preview does not accept a URL");
                     }
-                    return row.preview.clone().map(Action::Preview)
+                    return row
+                        .preview
+                        .clone()
+                        .map(Action::Preview)
                         .ok_or("Preview unavailable for this closed tab");
                 }
                 None | Some(Value::Bool(false)) => {}
@@ -257,6 +294,13 @@ impl List {
                 } else {
                     row.detail
                 }
+            } else if row.kind == "web"
+                && row
+                    .position
+                    .as_ref()
+                    .is_some_and(|p| p["suspended"] == true)
+            {
+                lang.text("Без автозагрузки", "Suspended").into()
             } else {
                 String::new()
             };
@@ -265,8 +309,25 @@ impl List {
                 label.push_str(lang.text(" · Закреплено", " · Pinned"));
             }
             if let Some(slot) = row.visual {
-                let kind = if row.kind == "graph" {
-                    lang.text("Граф в группе", "Graph in group")
+                if let Some(position) = &row.position {
+                    match position["reopenGroup"].as_str() {
+                        Some("original") => label.push_str(&format!(
+                            " · {} {}",
+                            lang.text("Группа", "Group"),
+                            position["visualGroup"]
+                        )),
+                        Some("restoreSplit") => label
+                            .push_str(lang.text(" · восстановить разделение", " · restore split")),
+                        Some("current") => {
+                            label.push_str(lang.text(" · в текущей группе", " · in current group"))
+                        }
+                        _ => {}
+                    }
+                }
+                let kind = if matches!(row.kind, "web" | "video") {
+                    lang.text("Страница", "Page")
+                } else if row.kind == "graph" {
+                    lang.text("Граф", "Graph")
                 } else {
                     lang.text("Вкладка", "Tab")
                 };
@@ -276,7 +337,10 @@ impl List {
             let preview = row.preview;
             let hint = if let Some(target) = &preview {
                 previews.push((label.clone(), target.clone()));
-                format!("{label}\n{}", lang.text("Alt+щелчок · Предпросмотр", "Alt-click · Preview"))
+                format!(
+                    "{label}\n{}",
+                    lang.text("Alt+щелчок · Предпросмотр", "Alt-click · Preview")
+                )
             } else {
                 label.clone()
             };
@@ -331,9 +395,11 @@ impl List {
                         let choose = choose.clone();
                         let token = token.clone();
                         let target = target.clone();
-                        sub = sub.item(PopupMenuItem::new(label.clone()).on_click(move |_, w, cx| {
-                            choose(Action::Preview(target.clone()), &token, w, cx);
-                        }));
+                        sub = sub.item(PopupMenuItem::new(label.clone()).on_click(
+                            move |_, w, cx| {
+                                choose(Action::Preview(target.clone()), &token, w, cx);
+                            },
+                        ));
                     }
                     sub
                 },
@@ -380,11 +446,12 @@ impl Desk {
             .map(|entry| {
                 let (kind, path, detail, visual) = match entry {
                     Closed::Blank(l, p, q) => {
-                        return Row::blank(self, l.as_deref(), q.as_ref(), p.visual);
+                        return Row::blank(self, l.as_deref(), q.as_ref(), p.visual)
+                            .with_place(self, p);
                     }
-                    Closed::Note(v, p) => return Row::note(v, p.visual, lang),
+                    Closed::Note(v, p) => return Row::note(v, p.visual, lang).with_place(self, p),
                     Closed::File(v, p) => {
-                        let (kind, title) = match v {
+                        let (kind, title) = match v.as_ref() {
                             FileView::Board(_) => ("canvas", lang.text("Холст", "Canvas")),
                             FileView::Base(_) => ("base", lang.text("База", "Base")),
                             FileView::Pdf(_) => ("pdf", "PDF"),
@@ -396,18 +463,32 @@ impl Desk {
                             Some(p.visual),
                         )
                     }
-                    Closed::Suspended(page, _) => (
-                        if page.video_time.is_some() { "video" } else { "web" },
-                        page.video_time.as_ref().map(|_| page.target.clone()),
-                        format!("{} · {}", lang.text("Без автозагрузки", "Suspended"), page.target),
-                        None,
-                    ),
-                    Closed::Web(url, _) => ("web", None, url.clone(), None),
-                    Closed::Video(path, time, _) => (
-                        "video",
-                        Some(path.clone()),
-                        format!("{} · {}", lang.text("Видео", "Video"), time.range_label()),
-                        None,
+                    Closed::Page {
+                        state,
+                        suspended,
+                        place,
+                        ..
+                    } => (
+                        if state.video_time.is_some() {
+                            "video"
+                        } else {
+                            "web"
+                        },
+                        state.video_time.as_ref().map(|_| state.target.clone()),
+                        if let Some(time) = &state.video_time {
+                            let title = if *suspended {
+                                lang.text("Без автозагрузки", "Suspended")
+                            } else {
+                                lang.text("Видео", "Video")
+                            };
+                            let range = vault::MediaTime::parse(&format!("video{time}"))
+                                .map(|t| t.range_label())
+                                .unwrap_or_else(|_| time.clone());
+                            format!("{title} · {range}")
+                        } else {
+                            state.target.clone()
+                        },
+                        Some(place.visual),
                     ),
                     Closed::Graph(g, place) => (
                         "graph",
@@ -423,37 +504,67 @@ impl Desk {
                 };
                 let pinned = match entry {
                     Closed::File(_, p) => Some(p.file_pinned),
-                    Closed::Suspended(page, _) => Some(page.pinned),
-                    Closed::Web(_, pin) | Closed::Video(_, _, pin) => Some(*pin),
+                    Closed::Page { state, .. } => Some(state.pinned),
                     Closed::Graph(g, _) => Some(g.tab_pinned),
                     _ => None,
                 };
-                let (detail, position) = if let Closed::File(FileView::Pdf(pdf), _) = entry {
+                let file = match entry {
+                    Closed::File(view, _) => Some(view.as_ref()),
+                    _ => None,
+                };
+                let (detail, position) = if let Some(FileView::Pdf(pdf)) = file {
                     (
                         format!("PDF · {} {}", lang.text("стр.", "p."), pdf.page),
                         Some(json!({"page":pdf.page,"zoom":pdf.zoom})),
                     )
-                } else if let Closed::File(FileView::Base(base), _) = entry {
+                } else if let Some(FileView::Board(board)) = file {
+                    (
+                        format!("{detail} · {:.0}%", board.zoom * 100.),
+                        Some(json!({"zoom":board.zoom,"pan":board.pan})),
+                    )
+                } else if let Closed::Page {
+                    state,
+                    suspended,
+                    remember,
+                    ..
+                } = entry
+                {
+                    (
+                        detail,
+                        Some(json!({"suspended":suspended,"fragment":state.video_time,
+                        "remembered":remember})),
+                    )
+                } else if let Some(FileView::Base(base)) = file {
                     (
                         match &base.view_name {
                             Some(name) => format!("{detail} · {name}"),
-                            None => format!("{} · {} {}", detail, lang.text("Вид", "View"), base.view.saturating_add(1)),
+                            None => format!(
+                                "{} · {} {}",
+                                detail,
+                                lang.text("Вид", "View"),
+                                base.view.saturating_add(1)
+                            ),
                         },
                         Some(json!({"viewIndex":base.view, "viewName":base.view_name})),
                     )
                 } else {
                     (detail, None)
                 };
-                let preview = match entry {
-                    Closed::File(FileView::Pdf(pdf), _) => {
+                let preview = match file {
+                    Some(FileView::Board(board)) => {
+                        Some(vault::PreviewTarget::File(board.path.clone(), None))
+                    }
+                    Some(FileView::Pdf(pdf)) => {
                         Some(vault::PreviewTarget::PdfPage(pdf.path.clone(), pdf.page))
                     }
-                    Closed::File(FileView::Base(base), _) => {
-                        Some(vault::PreviewTarget::BaseView(base.path.clone(), base.view, base.view_name.clone()))
-                    }
+                    Some(FileView::Base(base)) => Some(vault::PreviewTarget::BaseView(
+                        base.path.clone(),
+                        base.view,
+                        base.view_name.clone(),
+                    )),
                     _ => None,
                 };
-                Row {
+                let row = Row {
                     preview,
                     kind,
                     path,
@@ -462,6 +573,12 @@ impl Desk {
                     pinned,
                     reading: None,
                     visual,
+                };
+                match entry {
+                    Closed::File(_, place)
+                    | Closed::Graph(_, Some(place))
+                    | Closed::Page { place, .. } => row.with_place(self, place),
+                    _ => row,
                 }
             })
             .collect();

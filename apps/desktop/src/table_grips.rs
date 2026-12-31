@@ -4,27 +4,98 @@ use gpui_component::menu::PopupMenu;
 #[derive(Clone)]
 struct Grip {
     mirror: bool,
-    lang: vault::UiLanguage,
+    model: GripMenu,
     editor: EntityId,
     revision: String,
     text: Rope,
     table: usize,
-    column: bool,
-    append: bool,
-    slot: usize,
-    slots: Range<usize>,
     selection: (Range<usize>, bool),
     anchor: Option<usize>,
     span: Range<usize>,
     reversed: bool,
+    offset: usize,
+}
+
+impl std::ops::Deref for Grip {
+    type Target = GripMenu;
+    fn deref(&self) -> &GripMenu {
+        &self.model
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct GripMenu {
+    lang: vault::UiLanguage,
+    column: bool,
+    append: bool,
+    slot: usize,
+    slots: Range<usize>,
     marked: bool,
     count: usize,
     data_rows: usize,
     alignment: Option<vault::ColumnAlignment>,
-    offset: usize,
 }
-impl Grip {
-    fn label(&self) -> String {
+
+impl GripMenu {
+    pub(crate) fn new(
+        lang: vault::UiLanguage,
+        table: &[vault::MarkdownRow],
+        column: bool,
+        slot: usize,
+        selected: Option<&(Range<usize>, Range<usize>)>,
+    ) -> Self {
+        let header = &table[0];
+        let data_rows = table.len().saturating_sub(2);
+        let count = if column {
+            header.cells.len()
+        } else {
+            data_rows
+        };
+        let mut slots = slot..slot + 1;
+        let mut marked = false;
+        if let Some((ys, xs)) = selected {
+            let base = header.header + 2;
+            // A whole row should not turn every column into a drag block.
+            if column && xs.contains(&slot) && (xs.len() < count || ys.start == header.header) {
+                slots = xs.clone();
+                marked = true;
+            } else if !column && ys.start >= base && ys.contains(&(base + slot)) {
+                slots = ys.start - base..ys.end - base;
+                marked = true;
+            }
+        }
+        let alignment = if column {
+            let first = header.align[slots.start];
+            header.align[slots.clone()]
+                .iter()
+                .all(|a| *a == first)
+                .then_some(first)
+        } else {
+            None
+        };
+        Self {
+            lang,
+            column,
+            append: false,
+            slot,
+            slots,
+            marked,
+            count,
+            data_rows,
+            alignment,
+        }
+    }
+
+    pub(crate) fn into_append(mut self) -> Self {
+        self.append = true;
+        self
+    }
+
+    pub(crate) fn slots(&self) -> Range<usize> {
+        self.slots.clone()
+    }
+
+    pub(crate) fn label(&self) -> String {
         if self.append {
             return if self.column {
                 self.lang
@@ -52,6 +123,8 @@ impl Grip {
             self.slot + 1
         )
     }
+}
+impl Grip {
     fn accepts(&self, other: &Self) -> bool {
         self.mirror == other.mirror
             && self.editor == other.editor
@@ -76,7 +149,7 @@ impl Render for Grip {
 }
 
 fn active_editor(desk: &Desk, child: Option<AnyWindowHandle>) -> Option<&Tab> {
-    if !desk.workspace.live || desk.review.is_some() || desk.move_progress.is_some() {
+    if desk.review.is_some() || desk.move_progress.is_some() {
         return None;
     }
     let tab = if let Some(h) = child {
@@ -95,7 +168,7 @@ fn active_editor(desk: &Desk, child: Option<AnyWindowHandle>) -> Option<&Tab> {
         }
         desk.tabs.get(desk.active).filter(|t| t.popout.is_none())?
     };
-    (!tab.opening && tab.conflict.is_none()).then_some(tab)
+    (desk.note_live(tab) && !tab.opening && tab.conflict.is_none()).then_some(tab)
 }
 
 /// A forward drag ends at the target, a backward drag starts there.
@@ -133,6 +206,11 @@ fn drop_part(
     apply(desk, child, source, &Cmd::Table(action), w, cx)
 }
 
+pub(crate) fn fills_axis(cmd: &Cmd) -> bool {
+    use vault::TableAction::*;
+    matches!(cmd, Cmd::Table(FillDown | FillUp | FillRight | FillLeft))
+}
+
 fn apply(
     desk: &mut Desk,
     child: Option<AnyWindowHandle>,
@@ -141,6 +219,22 @@ fn apply(
     w: &mut Window,
     cx: &mut Context<Desk>,
 ) -> vault::Result<()> {
+    // A grip represents the entire axis. A single column used to supply
+    // just a caret in its header, so there were no data cells to fill.
+    let mut expanded;
+    let source = if fills_axis(cmd) {
+        expanded = source.clone();
+        let scope = if source.column {
+            vault::TableCopy::Column
+        } else {
+            vault::TableCopy::Row
+        };
+        expanded.span =
+            vault::table_selection(&source.text.to_string(), source.span.clone(), scope)?;
+        &expanded
+    } else {
+        source
+    };
     if source.mirror {
         return source.apply_mirror(desk, cmd, w, cx);
     }
@@ -170,6 +264,38 @@ impl Grip {
         child: Option<AnyWindowHandle>,
         report: impl Fn(Option<String>, &mut App) + Clone + 'static,
     ) -> PopupMenu {
+        menu = menu
+            .min_w(px(220.))
+            .max_h(px(420.))
+            .scrollable(true)
+            .label(self.label());
+        for (title, checked, cmd) in self.items() {
+            let grip = self.clone();
+            let owner = owner.clone();
+            let report = report.clone();
+            menu = menu.item(PopupMenuItem::new(title).checked(checked).on_click(
+                move |_, w, cx| {
+                    if child.is_some_and(|h| h != w.window_handle()) {
+                        return;
+                    }
+                    let _ = owner.update(cx, |desk, cx| {
+                        let error = apply(desk, child, &grip, &cmd, w, cx).err();
+                        if child.is_some() {
+                            report(error, cx)
+                        } else if let Some(message) = error {
+                            desk.status = message
+                        }
+                        cx.notify()
+                    });
+                },
+            ));
+        }
+        menu
+    }
+}
+
+impl GripMenu {
+    pub(crate) fn items(&self) -> Vec<(String, bool, Cmd)> {
         use vault::ColumnAlignment as Align;
         use vault::TableAction::*;
         let actions = if self.append {
@@ -195,53 +321,42 @@ impl Grip {
         } else {
             self.part_actions()
         };
-        menu = menu
-            .min_w(px(220.))
-            .max_h(px(420.))
-            .scrollable(true)
-            .label(self.label());
-        for (title, cmd) in actions {
-            let title = if self.lang == vault::UiLanguage::En {
-                match &cmd {
-                    Cmd::Table(ExtendColumns(n) | ExtendRows(n)) => format!("Add {n}"),
-                    _ => hotkeys::Command::lookup(&cmd)
-                        .map(|c| {
-                            let label = c.title_in(self.lang);
-                            label.strip_prefix("Table · ").unwrap_or(label).to_owned()
-                        })
-                        .unwrap_or_else(|| title.to_owned()),
-                }
-            } else {
-                title.to_owned()
-            };
-            let checked = matches!(
-                (&cmd, self.alignment),
-                (Cmd::Table(AlignLeft), Some(Align::Left))
-                    | (Cmd::Table(AlignCenter), Some(Align::Center))
-                    | (Cmd::Table(AlignRight), Some(Align::Right))
-                    | (Cmd::Table(AlignDefault), Some(Align::None))
-            );
-            let grip = self.clone();
-            let owner = owner.clone();
-            let report = report.clone();
-            menu = menu.item(PopupMenuItem::new(title).checked(checked).on_click(
-                move |_, w, cx| {
-                    if child.is_some_and(|h| h != w.window_handle()) {
-                        return;
+        actions
+            .into_iter()
+            .map(|(title, cmd)| {
+                let title = if self.lang == vault::UiLanguage::En {
+                    match &cmd {
+                        Cmd::Table(ExtendColumns(n) | ExtendRows(n)) => format!("Add {n}"),
+                        _ => hotkeys::Command::lookup(&cmd)
+                            .map(|c| {
+                                let label = c.title_in(self.lang);
+                                label.strip_prefix("Table · ").unwrap_or(label).to_owned()
+                            })
+                            .unwrap_or_else(|| title.to_owned()),
                     }
-                    let _ = owner.update(cx, |desk, cx| {
-                        let error = apply(desk, child, &grip, &cmd, w, cx).err();
-                        if child.is_some() {
-                            report(error, cx)
-                        } else if let Some(message) = error {
-                            desk.status = message
-                        }
-                        cx.notify()
-                    });
-                },
-            ));
-        }
-        menu
+                } else {
+                    title.to_owned()
+                };
+                let checked = matches!(
+                    (&cmd, self.alignment),
+                    (Cmd::Table(AlignLeft), Some(Align::Left))
+                        | (Cmd::Table(AlignCenter), Some(Align::Center))
+                        | (Cmd::Table(AlignRight), Some(Align::Right))
+                        | (Cmd::Table(AlignDefault), Some(Align::None))
+                );
+                let title = if fills_axis(&cmd) {
+                    let scope = if self.column {
+                        self.lang.text("все строки данных", "all data rows")
+                    } else {
+                        self.lang.text("все столбцы", "all columns")
+                    };
+                    format!("{title} · {scope}")
+                } else {
+                    title
+                };
+                (title, checked, cmd)
+            })
+            .collect()
     }
 
     fn part_actions(&self) -> Vec<(&'static str, Cmd)> {
@@ -278,6 +393,14 @@ impl Grip {
                 };
                 actions.push((asc, Cmd::Table(SortAscending)));
                 actions.push((desc, Cmd::Table(SortDescending)));
+                actions.push((
+                    "Видимые значения по возрастанию",
+                    Cmd::Table(SortVisibleAscending),
+                ));
+                actions.push((
+                    "Видимые значения по убыванию",
+                    Cmd::Table(SortVisibleDescending),
+                ));
             }
             actions.extend([
                 ("По левому краю", Cmd::Table(AlignLeft)),
@@ -300,6 +423,11 @@ impl Grip {
                     },
                     Cmd::Cells(CopyColumn),
                 ),
+                (
+                    "Копировать текст столбцов как TSV",
+                    Cmd::Cells(CopyColumnText),
+                ),
+                ("Копировать столбцы как HTML", Cmd::Cells(CopyColumnHtml)),
             ]);
         } else {
             actions.push(("Вставить строку выше", Cmd::Table(RowAbove)));
@@ -334,9 +462,27 @@ impl Grip {
                 },
                 Cmd::Cells(CopyRow),
             ));
+            actions.push(("Копировать текст строк как TSV", Cmd::Cells(CopyRowText)));
+            actions.push(("Копировать строки как HTML", Cmd::Cells(CopyRowHtml)));
+        }
+        if (self.column && self.data_rows > 1) || (!self.column && multiple) {
+            actions.push(("Заполнить вниз", Cmd::Table(FillDown)));
+            actions.push(("Заполнить вверх", Cmd::Table(FillUp)));
+        }
+        if self.column && multiple && self.data_rows > 0 {
+            actions.push(("Заполнить вправо", Cmd::Table(FillRight)));
+            actions.push(("Заполнить влево", Cmd::Table(FillLeft)));
+        }
+        if self.data_rows < 64 {
+            actions.push(("Поменять строки и столбцы местами", Cmd::Table(Transpose)));
         }
         actions.push(("Выделить таблицу", Cmd::Cells(SelectTable)));
         actions.push(("Копировать таблицу как TSV", Cmd::Cells(CopyTable)));
+        actions.push((
+            "Копировать текст всей таблицы как TSV",
+            Cmd::Cells(CopyTableText),
+        ));
+        actions.push(("Копировать всю таблицу как HTML", Cmd::Cells(CopyTableHtml)));
         if self.column {
             if self.data_rows > 0 {
                 actions.push((
@@ -421,6 +567,64 @@ pub(super) struct GridPaint {
     hover: Vec<(usize, Bounds<Pixels>, Rgba)>,
 }
 
+fn inner_cell(text: &Rope, cell: &Range<usize>) -> Option<Range<usize>> {
+    let raw = text.try_slice(cell.clone()).ok()?.to_string();
+    let inner = vault::cell_content(&raw, 0..raw.len())?;
+    Some(cell.start + inner.start..cell.start + inner.end)
+}
+
+fn rectangle(
+    text: &Rope,
+    tables: &[vault::MarkdownRow],
+    selected: &Range<usize>,
+) -> Option<(Range<usize>, Range<usize>)> {
+    if selected.is_empty() || tables.is_empty() {
+        return None;
+    }
+    vault::table_rectangle_bounds(tables, selected, |cell| inner_cell(text, cell))
+}
+
+pub(super) fn typing_origin(
+    text: &Rope,
+    tables: &[vault::MarkdownRow],
+    selected: &Range<usize>,
+) -> Option<Range<usize>> {
+    let (ys, xs) = rectangle(text, tables, selected)?;
+    let top = tables.get(tables.partition_point(|row| row.row < ys.start))?;
+    inner_cell(text, top.cells.get(xs.start)?)
+}
+
+pub(super) fn highlight(
+    text: &Rope,
+    tables: &[vault::MarkdownRow],
+    selected: &Range<usize>,
+    visible: Range<usize>,
+) -> Option<Vec<Range<usize>>> {
+    let bounds = rectangle(text, tables, selected)?;
+    Some(vault::table_highlight_ranges(tables, &bounds, visible))
+}
+
+fn active_frame(quads: &mut Vec<Shade>, rect: Bounds<Pixels>, color: Rgba) {
+    let edge = px(2.)
+        .min(rect.size.width * 0.5)
+        .min(rect.size.height * 0.5);
+    if edge <= px(0.) {
+        return;
+    }
+    let h = size(rect.size.width, edge);
+    let v = size(edge, rect.size.height);
+    quads.push((Bounds::new(rect.origin, h), color));
+    quads.push((
+        Bounds::new(point(rect.left(), rect.bottom() - edge), h),
+        color,
+    ));
+    quads.push((Bounds::new(rect.origin, v), color));
+    quads.push((
+        Bounds::new(point(rect.right() - edge, rect.top()), v),
+        color,
+    ));
+}
+
 fn grid(t: &Tab, light: bool, surface: Option<HitboxId>, cx: &App) -> GridPaint {
     let state = t.e.read(cx);
     let index = t.live.0.borrow();
@@ -435,6 +639,7 @@ fn grid(t: &Tab, light: bool, surface: Option<HitboxId>, cx: &App) -> GridPaint 
         &s.tables,
         &s.aligned,
         t.live.1.width(),
+        t.live.1.table_anchor.right(state),
         light,
         surface,
     )
@@ -445,6 +650,7 @@ pub(super) fn grid_shades(
     tables: &[vault::MarkdownRow],
     aligned: &RefCell<live_table::Layout>,
     width: Option<Pixels>,
+    anchor_right: bool,
     light: bool,
     surface: Option<HitboxId>,
 ) -> GridPaint {
@@ -458,10 +664,25 @@ pub(super) fn grid_shades(
     };
     let selected = state.selected_range();
     let selection = if state.selections().len() == 1 && !state.is_composing() {
-        vault::table_selection_bounds(tables, &selected)
+        rectangle(state.text(), tables, &selected).or_else(|| {
+            vault::table_selection_bounds(tables, &selected)
+                .filter(|(ys, xs)| ys.len() == 1 && xs.len() == 1)
+        })
     } else {
         None
     };
+    let active_cell = selection.as_ref().and_then(|(ys, xs)| {
+        (ys.len() > 1 || xs.len() > 1).then(|| {
+            (
+                if state.is_selection_reversed() {
+                    ys.start
+                } else {
+                    ys.end - 1
+                },
+                if anchor_right { xs.start } else { xs.end - 1 },
+            )
+        })
+    });
     let rule = colors::color(
         light,
         "--table-border-color",
@@ -530,6 +751,9 @@ pub(super) fn grid_shades(
                     Bounds::new(point(rect.right() - px(1.), rect.top()), v),
                     color,
                 ));
+                if active_cell == Some((row.row, column)) {
+                    active_frame(quads, rect, accent);
+                }
             }
             continue;
         };
@@ -579,6 +803,15 @@ pub(super) fn grid_shades(
             }
             quads.push((Bounds::new(point(x, rect.top()), v), accent));
             quads.push((Bounds::new(point(x + width, rect.top()), v), accent));
+            if let Some((y, col)) = active_cell
+                && row.row == y
+            {
+                let cell = Bounds::new(
+                    point(rect.left() + edges[col], rect.top()),
+                    size(edges[col + 1] - edges[col], rect.size.height),
+                );
+                active_frame(quads, cell, accent);
+            }
         }
     }
     paint
@@ -618,6 +851,7 @@ fn collect(
         tables: &s.tables,
         aligned: &s.aligned,
         width: t.live.1.width(),
+        anchor_right: t.live.1.table_anchor.right(state),
     }
     .handles(bounds, &t.n.rev, lang, false)
 }
@@ -628,6 +862,7 @@ pub(super) struct Grid<'a> {
     pub tables: &'a [vault::MarkdownRow],
     pub aligned: &'a RefCell<live_table::Layout>,
     pub width: Option<Pixels>,
+    pub anchor_right: bool,
 }
 
 impl Grid<'_> {
@@ -664,7 +899,7 @@ impl Grid<'_> {
         if !table[0].complete() {
             return result;
         }
-        let coords = vault::table_selection_bounds(&tables, &selection.0);
+        let coords = vault::table_selection_bounds(tables, &selection.0);
         // Only the two corner cells are needed to distinguish a complete
         // rectangle from an ordinary text selection. Avoid copying the note.
         let content = |cell: &Range<usize>| {
@@ -676,70 +911,36 @@ impl Grid<'_> {
             .as_ref()
             .is_some_and(|(ys, xs)| whole_selection(table, ys, xs, &selection.0, content));
         let make = |column: bool, slot: usize, offset: usize| {
-            let mut slots = slot..slot + 1;
-            let mut marked = false;
-            let mut anchor = None;
-            if let Some((ys, xs)) = &coords {
+            let model = GripMenu::new(lang, table, column, slot, coords.as_ref().filter(|_| whole));
+            let anchor = coords.as_ref().and_then(|(ys, xs)| {
                 let y = if selection.1 { ys.end - 1 } else { ys.start } - row.header;
-                let x = if selection.1 { xs.end - 1 } else { xs.start };
-                if column {
-                    anchor = Some(table[0].cells[x].start);
-                    // A whole row should not turn every column into a drag block.
-                    if whole
-                        && xs.contains(&slot)
-                        && (xs.len() < row.cells.len() || ys.start == row.header)
-                    {
-                        slots = xs.clone();
-                        marked = true;
-                    }
+                let x = if self.anchor_right {
+                    xs.end - 1
                 } else {
-                    if y >= 2 {
-                        anchor = Some(table[y].cells[0].start);
-                    }
-                    let base = row.header + 2;
-                    if whole && ys.start >= base && ys.contains(&(base + slot)) {
-                        slots = ys.start - base..ys.end - base;
-                        marked = true;
-                    }
+                    xs.start
+                };
+                if column {
+                    Some(table[0].cells[x].start)
+                } else {
+                    (y >= 2).then(|| table[y].cells[0].start)
                 }
-            }
-            let span = if slots.len() > 1 {
+            });
+            let span = if model.slots.len() > 1 {
                 selection.0.clone()
             } else {
                 offset..offset
             };
-            let alignment = if column {
-                let first = row.align[slots.start];
-                row.align[slots.clone()]
-                    .iter()
-                    .all(|a| *a == first)
-                    .then_some(first)
-            } else {
-                None
-            };
             Grip {
-                append: false,
+                model,
                 editor,
                 revision: revision.to_owned(),
-                lang,
                 mirror,
                 text: source.clone(),
                 table: row.header,
-                column,
-                slot,
-                count: if column {
-                    row.cells.len()
-                } else {
-                    table.len().saturating_sub(2)
-                },
-                data_rows: table.len().saturating_sub(2),
-                slots,
                 selection: selection.clone(),
                 anchor,
                 span,
                 reversed: false,
-                marked,
-                alignment,
                 offset,
             }
         };
@@ -753,13 +954,13 @@ impl Grid<'_> {
         let header = &table[0];
         if let Some(head) = state.row_bounds(header.row)
             && let Some((left, edges)) = grid_row(header)
-                .or_else(|| table.get(1).and_then(|divider| grid_row(divider)))
+                .or_else(|| table.get(1).and_then(&grid_row))
                 .or_else(|| {
                     table
                         .iter()
                         .take(visible.end.saturating_sub(row.header))
                         .skip(2)
-                        .find_map(|r| grid_row(r))
+                        .find_map(&grid_row)
                 })
         {
             let gap = header.row > 0
@@ -849,7 +1050,7 @@ impl Grid<'_> {
             }
             let at = header.cells[0].start;
             let mut grip = make(column, 0, at);
-            grip.append = true;
+            grip.model.append = true;
             grip.span = at..at;
             result.push((grip, rect));
             true
@@ -1127,7 +1328,8 @@ fn grip_element(
         "{} · {}",
         target.label(),lang.text("Shift + щелчок расширяет выделение, перетаскивание перемещает, правая кнопка открывает меню","Shift-click to extend, drag to move, right-click for options")
     );
-    let element = handle_button(&target, rect, light, tip, CursorStyle::OpenHand)
+
+    handle_button(&target, rect, light, tip, CursorStyle::OpenHand)
         .on_click(move |_, w, cx| {
             cx.stop_propagation();
             if child.is_some_and(|h| h != w.window_handle()) {
@@ -1210,8 +1412,7 @@ fn grip_element(
         .context_menu(move |menu, _, _| {
             menu_target.menu(menu, &menu_owner, child, menu_report.clone())
         })
-        .into_any_element();
-    element
+        .into_any_element()
 }
 
 impl Grip {
@@ -1243,20 +1444,31 @@ impl Grip {
             return Err(stale.into());
         }
         let text = self.text.to_string();
+        if let Cmd::Cells(op) = cmd
+            && let Some(part) = op.html_scope()
+        {
+            return live_table::write_html_cells(
+                vault::copy_table_html(&text, self.span.clone(), part)?,
+                cx,
+            );
+        }
         let (scope, copy) = match cmd {
             Cmd::Cells(SelectRow) => (vault::TableCopy::Row, false),
             Cmd::Cells(SelectColumn) => (vault::TableCopy::Column, false),
             Cmd::Cells(SelectTable) => (vault::TableCopy::Table, false),
-            Cmd::Cells(CopyRow) => (vault::TableCopy::Row, true),
-            Cmd::Cells(CopyColumn) => (vault::TableCopy::Column, true),
-            Cmd::Cells(CopyTable) => (vault::TableCopy::Table, true),
+            Cmd::Cells(CopyRow | CopyRowText) => (vault::TableCopy::Row, true),
+            Cmd::Cells(CopyColumn | CopyColumnText) => (vault::TableCopy::Column, true),
+            Cmd::Cells(CopyTable | CopyTableText) => (vault::TableCopy::Table, true),
             Cmd::Table(action) => {
                 let edit =
                     vault::edit_table(&text, &[(self.span.clone(), self.reversed)], *action)?;
                 if text.get(edit.range.clone()) == Some(edit.text.as_str()) {
                     return Ok(());
                 }
-                if !desk.queue_link_table(cx.weak_entity(), &editor, edit, None, w, cx) {
+                let media = link.table_media().ok_or(stale)?;
+                let corner = live_table::Corner::for_span(state, &media, &self.span, self.reversed)
+                    .after(*action);
+                if !desk.queue_link_table(cx.weak_entity(), &editor, edit, None, corner, w, cx) {
                     return Err(stale.into());
                 }
                 return Ok(());
@@ -1264,7 +1476,15 @@ impl Grip {
             _ => return Err(stale.into()),
         };
         if copy {
-            live_table::write_cells(vault::copy_table_part(&text, self.span.clone(), scope)?, cx);
+            let export = if matches!(
+                cmd,
+                Cmd::Cells(CopyRowText | CopyColumnText | CopyTableText)
+            ) {
+                vault::copy_table_text
+            } else {
+                vault::copy_table_part
+            };
+            live_table::write_cells(export(&text, self.span.clone(), scope)?, cx);
         } else {
             let selection = vault::table_selection(&text, self.span.clone(), scope)?;
             editor.update(cx, |field, cx| {
@@ -1278,6 +1498,10 @@ impl Grip {
 }
 
 impl Grid<'_> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(super) fn mirror_handles(
         &self,
         owner: &WeakEntity<Desk>,
@@ -1366,9 +1590,17 @@ impl Snapshot {
             base.append(styles);
             *styles = base;
         }
-        let block = selection.and_then(|sel| vault::selected_cells(&self.tables, sel));
-        let size = block.as_ref().map(|b| (b.height, b.width));
-        if let Some(block) = block {
+        let block = selection.and_then(|sel| rectangle(&self.source, &self.tables, sel));
+        let size = block.as_ref().map(|(ys, xs)| {
+            let first = self.tables.partition_point(|r| r.row < ys.start);
+            let divider = self.tables[first].header + 1;
+            (ys.len() - usize::from(ys.contains(&divider)), xs.len())
+        });
+        // The viewport overlay and grid still cover large rectangles. Avoid
+        // allocating an extra per-cell decoration for every off-screen row.
+        if let Some((ys, xs)) = block
+            && size.is_some_and(|(height, width)| height.saturating_mul(width) <= 4096)
+        {
             let style = HighlightStyle {
                 background_color: Some(
                     colors::color(
@@ -1393,9 +1625,13 @@ impl Snapshot {
                 ..Default::default()
             };
             styles.extend(
-                block
-                    .ranges
-                    .into_iter()
+                self.tables[self
+                    .tables
+                    .partition_point(|r| r.row < ys.start || r.source.end <= window.start)..]
+                    .iter()
+                    .take_while(|r| r.row < ys.end && r.source.start < window.end)
+                    .filter(|r| !r.divider())
+                    .flat_map(|r| r.cells[xs.clone()].iter().cloned())
                     .filter(|r| !r.is_empty() && r.start < window.end && r.end > window.start)
                     .map(|r| TextDecoration::new(r, style)),
             );

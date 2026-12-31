@@ -45,6 +45,35 @@ impl std::ops::Deref for WindowsWindow {
     }
 }
 
+// CheKakObs: keep placement in monitor DIPs. Client rendering and input
+// share the effective scale, including the user's interface zoom.
+thread_local! {
+    static ZOOM: Cell<u16> = const { Cell::new(100) };
+    static CLIENTS: RefCell<Vec<Weak<WindowsWindowInner>>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn interface_zoom() -> f32 {
+    f32::from(ZOOM.get()) / 100.
+}
+
+/// Apply on the GPUI thread. Never dispatch a synchronous resize during render.
+pub fn set_interface_zoom(percent: u16) {
+    if !(80..=150).contains(&percent) || ZOOM.replace(percent) == percent {
+        return;
+    }
+    let windows = CLIENTS.with(|list| list.borrow().iter().filter_map(Weak::upgrade).collect::<Vec<_>>());
+    for window in windows {
+        if !window.destroyed.get() {
+            // SAFETY: live UI-thread window, no pointer payload. Each recipient
+            // reads the latest setting, so rapid changes coalesce.
+            unsafe {
+                PostMessageW(Some(window.hwnd), crate::events::WM_GPUI_ZOOM,
+                    WPARAM(window.validation_number), LPARAM(0))
+            }.log_err();
+        }
+    }
+}
+
 pub struct WindowsWindowState {
     pub origin: Cell<Point<Pixels>>,
     pub logical_size: Cell<Size<Pixels>>,
@@ -53,6 +82,7 @@ pub struct WindowsWindowState {
     pub border_offset: WindowBorderOffset,
     pub appearance: Cell<WindowAppearance>,
     pub background_appearance: Cell<WindowBackgroundAppearance>,
+    pub monitor_scale: Cell<f32>,
     pub scale_factor: Cell<f32>,
     pub restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
@@ -84,9 +114,14 @@ pub struct WindowsWindowState {
     pub nc_button_pressed: Cell<Option<u32>>,
 
     pub display: Cell<WindowsDisplay>,
+    // CheKakObs: defer display recovery without unminimizing a window.
+    pub recover_on_restore: Cell<bool>,
+    // CheKakObs: WM_DPICHANGED can deliver a nested WM_SIZE or none at all.
+    pub resize_serial: Cell<u64>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
-    fullscreen: Cell<Option<StyleAndBounds>>,
+    // CheKakObs: keep the display where the restore rectangle was measured.
+    fullscreen: Cell<Option<(StyleAndBounds, WindowsDisplay)>>,
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
@@ -159,6 +194,10 @@ impl WindowsWindowState {
         let fullscreen = None;
         let initial_placement = None;
 
+        let monitor_scale = scale_factor;
+        let scale_factor = monitor_scale * interface_zoom();
+        let logical_size = size(DevicePixels(window_params.cx), DevicePixels(window_params.cy))
+            .to_pixels(scale_factor);
         let direct_manipulation = DirectManipulationHandler::new(hwnd, scale_factor)
             .context("initializing Direct Manipulation")?;
 
@@ -169,6 +208,7 @@ impl WindowsWindowState {
             border_offset,
             appearance: Cell::new(appearance),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
+            monitor_scale: Cell::new(monitor_scale),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
             min_size,
@@ -188,6 +228,8 @@ impl WindowsWindowState {
             cursor_visible,
             nc_button_pressed: Cell::new(nc_button_pressed),
             display: Cell::new(display),
+            recover_on_restore: Cell::new(false),
+            resize_serial: Cell::new(0),
             fullscreen: Cell::new(fullscreen),
             initial_placement: Cell::new(initial_placement),
             hwnd,
@@ -208,9 +250,11 @@ impl WindowsWindowState {
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
+        let client = self.logical_size.get();
+        let zoom = self.scale_factor.get() / self.monitor_scale.get();
         Bounds {
             origin: self.origin.get(),
-            size: self.logical_size.get(),
+            size: size(client.width * zoom, client.height * zoom),
         }
     }
 
@@ -228,19 +272,40 @@ impl WindowsWindowState {
         };
         (
             calculate_client_rect(
-                placement.rcNormalPosition,
+                self.display.get().screen_rect(self.hwnd, placement.rcNormalPosition),
                 &self.border_offset,
-                self.scale_factor.get(),
+                self.monitor_scale.get(),
             ),
-            placement.showCmd == SW_SHOWMAXIMIZED.0 as u32,
+            placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+                || (placement.showCmd == SW_SHOWMINIMIZED.0 as u32
+                    && placement.flags.contains(WPF_RESTORETOMAXIMIZED)),
         )
     }
 
     fn window_bounds(&self) -> WindowBounds {
         let (bounds, maximized) = self.calculate_window_bounds();
 
-        if self.is_fullscreen() {
-            WindowBounds::Fullscreen(self.fullscreen_restore_bounds.get())
+        if let Some((_, original)) = self.fullscreen.get() {
+            // A layout saved while fullscreen must describe the same restore
+            // monitor and DPI space as leaving fullscreen at that moment.
+            let display = self.display.get();
+            let saved = self.fullscreen_restore_bounds.get();
+            let pixels = saved.to_device_pixels(original.scale_factor());
+            let rect = RECT {
+                left: pixels.left().0,
+                top: pixels.top().0,
+                right: pixels.right().0,
+                bottom: pixels.bottom().0,
+            };
+            let next = display.restore_from(original, rect, false, true);
+            if next == rect && original.scale_factor() == display.scale_factor() {
+                return WindowBounds::Fullscreen(saved);
+            }
+            WindowBounds::Fullscreen(Bounds {
+                origin: logical_point(next.left as f32, next.top as f32, display.scale_factor()),
+                size: size(DevicePixels(next.right - next.left), DevicePixels(next.bottom - next.top))
+                    .to_pixels(display.scale_factor()),
+            })
         } else if maximized {
             WindowBounds::Maximized(bounds)
         } else {
@@ -288,7 +353,7 @@ impl WindowsWindowInner {
             context.draw_coordinator.clone(),
         )?;
 
-        Ok(Rc::new(Self {
+        let window = Rc::new(Self {
             hwnd,
             platform: context.platform.clone(),
             destroyed: Cell::new(false),
@@ -307,7 +372,13 @@ impl WindowsWindowInner {
             system_settings: WindowsSystemSettings::new(),
             parent_hwnd: context.parent_hwnd,
             windows_build_number: context.windows_build_number,
-        }))
+        });
+        CLIENTS.with(|list| {
+            let mut list = list.borrow_mut();
+            list.retain(|w| w.strong_count() != 0);
+            list.push(Rc::downgrade(&window));
+        });
+        Ok(window)
     }
 
     fn toggle_fullscreen(self: &Rc<Self>) {
@@ -321,7 +392,25 @@ impl WindowsWindowInner {
                     cx,
                     cy,
                 } = match this.state.fullscreen.take() {
-                    Some(state) => state,
+                    Some((mut state, original)) => {
+                        let display = this.state.display.get();
+                        let rect = display.restore_from(
+                            original,
+                            RECT {
+                                left: state.x,
+                                top: state.y,
+                                right: state.x + state.cx,
+                                bottom: state.y + state.cy,
+                            },
+                            state.style.contains(WS_MAXIMIZE),
+                            this.is_resizable,
+                        );
+                        state.x = rect.left;
+                        state.y = rect.top;
+                        state.cx = rect.right - rect.left;
+                        state.cy = rect.bottom - rect.top;
+                        state
+                    }
                     None => {
                         let (window_bounds, _) = this.state.calculate_window_bounds();
                         this.state.fullscreen_restore_bounds.set(window_bounds);
@@ -332,13 +421,13 @@ impl WindowsWindowInner {
                         unsafe { GetWindowRect(this.hwnd, &mut rc) }
                             .context("failed to get window rect")
                             .log_err();
-                        let _ = this.state.fullscreen.set(Some(StyleAndBounds {
+                        this.state.fullscreen.set(Some((StyleAndBounds {
                             style,
                             x: rc.left,
                             y: rc.top,
                             cx: rc.right - rc.left,
                             cy: rc.bottom - rc.top,
-                        }));
+                        }, this.state.display.get())));
                         let style = style
                             & !(WS_THICKFRAME
                                 | WS_SYSMENU
@@ -1636,7 +1725,8 @@ fn retrieve_window_placement(
     // and would otherwise throw off the physical position (e.g. leaving the window
     // partially off-screen when moved to a monitor with a different scale factor).
     let bounds = bounds.to_device_pixels(display.scale_factor());
-    placement.rcNormalPosition = calculate_window_rect(bounds, border_offset);
+    placement.rcNormalPosition =
+        display.placement_rect(hwnd, calculate_window_rect(bounds, border_offset));
     Ok(placement)
 }
 

@@ -97,3 +97,98 @@ pub(super) fn fragments<'a>(
         (line, from, to)
     })
 }
+
+pub(super) struct Anchor {
+    pub(super) page: usize,
+    pub(super) fragment: usize,
+    child: usize,
+}
+
+/// One stop per block, even when a long line or a deletion spans several pages.
+pub(super) fn block_anchors(
+    diff: &Comparison,
+    pages: &[Start],
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<Anchor>> {
+    let mut anchors = Vec::new();
+    for page in 0..pages.len() {
+        if cancelled() {
+            return None;
+        }
+        let mut last = None;
+        let mut headers = 0;
+        for (fragment, (line, _, _)) in fragments(diff, pages, page).enumerate() {
+            if let Some(i) = line.block
+                && last != Some(i)
+            {
+                if i == anchors.len() {
+                    anchors.push(Anchor {
+                        page,
+                        fragment,
+                        child: fragment + headers,
+                    });
+                }
+                headers += 1;
+                last = Some(i);
+            }
+        }
+    }
+    Some(anchors)
+}
+
+impl Snapshot {
+    /// A continuation page repeats the header of a split block as its first child.
+    pub(super) fn block_position(&self, page: usize, index: usize) -> Option<(usize, usize)> {
+        let mut headers = 0;
+        let mut last = None;
+        for (offset, (line, _, _)) in fragments(&self.diff, &self.pages, page).enumerate() {
+            if let Some(i) = line.block
+                && last != Some(i)
+            {
+                if i == index {
+                    return Some((offset, offset + headers));
+                }
+                last = Some(i);
+                headers += 1;
+            }
+        }
+        None
+    }
+}
+
+impl Review {
+    pub(super) fn jump_block(&mut self, forward: bool, pending_only: bool) {
+        if self.preview.is_some() || self.preparing || self.picker.is_some() {
+            return;
+        }
+        let Some(data) = &self.data else { return };
+        let anchors = &data.anchors;
+        let n = anchors.len();
+        if n == 0 {
+            return;
+        }
+        let start = match self.selected_block {
+            Some(i) if forward => i + 1,
+            Some(i) => i,
+            None if forward => anchors.partition_point(|a| a.page < self.page),
+            None => anchors.partition_point(|a| a.page <= self.page),
+        };
+        let Some(index) = (0..n)
+            .map(|step| {
+                if forward {
+                    (start + step) % n
+                } else {
+                    (start + n - 1 - step) % n
+                }
+            })
+            .find(|&i| !pending_only || data.diff.pending(i))
+        else {
+            return;
+        };
+        let anchor = &anchors[index];
+        self.page = anchor.page;
+        self.selected_block = Some(index);
+        self.comparison_scroll = ScrollHandle::new();
+        self.comparison_scroll.scroll_to_top_of_item(anchor.child);
+    }
+}

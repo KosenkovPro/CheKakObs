@@ -1425,8 +1425,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         );
         let input_height_f64 = f64::from(f32::from(bounds_size.height));
 
-        if let Some((offset, fraction)) = state.pending_text_anchor() {
-            let row = state.display_map.offset_to_display_row(offset, false);
+        if let Some((row, fraction)) = state.pending_display_anchor() {
             let y = -state.list_gaps.y(row, line_height_f64) - f64::from(fraction) / 10_000.0 * line_height_f64;
             return (
                 clamp_vertical_scroll_offset_f64(y, scroll_height_f64, input_height_f64),
@@ -1453,7 +1452,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             );
         }
 
-        let mut scroll_y = initial_y_f64;
+        // Resolve after wrapping, Live Preview spacers and list gaps have
+        // settled. Caret reveal below still wins if resizing hid the caret.
+        let mut scroll_y = state.reflow_scroll_y(line_height).unwrap_or(initial_y_f64);
         let mut resize_reveal_owned = false;
 
         let selection = *state.active_selection();
@@ -1935,6 +1936,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 ..end_ix.min(last_layout.visible_range_offset.end);
 
             if range.is_empty() {
+                continue;
+            }
+
+            if let Some(fragments) = state.selection_fragments(start_ix..end_ix, range.clone()) {
+                for fragment in fragments {
+                    let clipped = fragment.start.max(range.start)..fragment.end.min(range.end);
+                    if !clipped.is_empty() {
+                        paths.extend(Self::layout_match_range(clipped, last_layout, bounds));
+                    }
+                }
                 continue;
             }
 
@@ -2638,8 +2649,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         let spacers = provider
             .map(|provider| provider.spacers(lines, cx))
             .unwrap_or_default();
-        self.state.update(cx, |state, _| {
+        self.state.update(cx, |state, cx| {
+            let previous = state.display_map.version();
+            let top = state.before_preview_reflow();
             state.display_map.set_spacers(spacers);
+            if previous != state.display_map.version() {
+                state.after_preview_reflow(top, cx);
+            }
             state.spacers_asked = Some(version);
         });
     }
@@ -4925,7 +4941,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                             (last, caret) => last.is_some() != caret.is_some(),
                         }
                     });
-                    caret_moved || layout.line_height != last_layout.line_height
+                    // Even with the caret offscreen, scrolling or folding can
+                    // change the set of rows used by viewport decorations.
+                    caret_moved
+                        || layout.line_height != last_layout.line_height
+                        || layout.visible_buffer_lines != last_layout.visible_buffer_lines
                 });
             state.last_gutter_bounds = (last_layout.line_number_width > px(0.)).then(|| {
                 editor_gutter_bounds(
@@ -4936,6 +4956,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     last_layout.gutter_side,
                 )
             });
+            let keep_top = state.keep_painted_top(line_height, final_scroll_y_f64);
             state.last_layout = Some(last_layout.clone());
             state.last_bounds = Some(bounds);
             state.last_cursor = Some(state.cursor());
@@ -4947,6 +4968,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             state.deferred_scroll_offset = None;
             state.deferred_scroll_y_f64 = None;
             state.deferred_text_anchor = None;
+            state.remember_painted_top(keep_top);
 
             // Layout consumers need changed geometry, not another notification
             // for every paint of an unchanged input.

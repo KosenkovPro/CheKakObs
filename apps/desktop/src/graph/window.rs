@@ -69,7 +69,7 @@ impl Desk {
                 let child = link.view.read(cx);
                 Some(vault::GraphWindowState {
                     graph: child.graph.as_ref()?.state(true, cx),
-                    panel: child.right,
+                    panel: child.graph.as_ref()?.panel_open,
                     placement,
                 })
             })
@@ -120,6 +120,34 @@ impl Desk {
                     .update(cx, |child, cx| child.build_graph(true, cx));
             }
         }
+    }
+
+    // A note or Canvas save can change edges without replacing the vault Arc. The
+    // regular window poll detects index replacement, not this in-place edit.
+    pub(crate) fn refresh_detached_graphs_after_save(&self, cx: &mut Context<Self>) {
+        if self.graph_windows.is_empty() {
+            return;
+        }
+        let owner = cx.weak_entity();
+        let epoch = Arc::downgrade(&self.window_epoch);
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, |desk, cx| {
+                if !epoch.ptr_eq(&Arc::downgrade(&desk.window_epoch)) {
+                    return;
+                }
+                for link in desk.graph_windows.values() {
+                    link.view.update(cx, |child, cx| {
+                        // A pending vault or exclusion switch owns its own rebuild.
+                        if Arc::ptr_eq(&child.v, &desk.v)
+                            && child.workspace.search.excluded == desk.workspace.search.excluded
+                        {
+                            child.build_graph(true, cx);
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        });
     }
 
     pub(crate) fn clear_graph_windows(&mut self, cx: &mut Context<Self>) {
@@ -174,10 +202,10 @@ impl Desk {
             link.view.update(cx, |child, cx| {
                 let reload = !Arc::ptr_eq(&child.v, &self.v)
                     || child.workspace.search.excluded != self.workspace.search.excluded;
-                if let Some(host) = &mut child.graph_host {
-                    if anchor.is_some() {
-                        host.anchor.clone_from(&anchor);
-                    }
+                if let Some(host) = &mut child.graph_host
+                    && anchor.is_some()
+                {
+                    host.anchor.clone_from(&anchor);
                 }
                 if reload
                     || child.appearance != self.appearance
@@ -226,7 +254,7 @@ impl Desk {
                 Origin::Move(id)
             },
             g.state(true, cx),
-            self.right,
+            g.panel_open,
             None,
             w,
             cx,
@@ -246,11 +274,16 @@ impl Desk {
             Origin::Move(id) => Some(id),
             _ => None,
         };
-        let (display_id, bounds) =
-            placement::restore(saved, w.display(cx).map(|d| d.id()), [900., 680.], cx)
-                .ok_or("Экран для графа недоступен")?;
+        let (display_id, bounds) = placement::restore(
+            saved,
+            crate::placement::parent_display(w, cx),
+            [900., 680.],
+            cx,
+        )
+        .ok_or("Экран для графа недоступен")?;
         let key = format!("graph-{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let options = WindowOptions {
+            focus: !matches!(origin, Origin::Restore),
             app_id: Some(crate::APP_ID.into()),
             display_id,
             window_bounds: Some(bounds),
@@ -420,7 +453,6 @@ impl Desk {
             .filter(|g| !g.busy(cx))
             .ok_or("Завершите редактирование графа")?;
         let state = g.state(true, cx);
-        self.right = child.right;
         self.open_graph_tab(state, w, cx);
         if let Some(link) = self.graph_windows.remove(key) {
             let h = link.window;
@@ -436,6 +468,9 @@ impl Desk {
         let mut area = div()
             .track_focus(&self.view_focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.graph_navigation_key(e, w, cx) {
+                    return;
+                }
                 let Some(host) = &s.graph_host else { return };
                 let Some(chord) = hotkeys::chord(&e.keystroke) else {
                     return;
@@ -478,16 +513,24 @@ impl Desk {
             .font_family(crate::fonts::ui())
             .text_sm()
             .bg(self.tab_surface())
-            .text_color(self.css_color("--text-normal",if self.appearance.light {0x272433} else {0xdad7e0}));
+            .text_color(self.css_color(
+                "--text-normal",
+                if self.appearance.light {
+                    0x272433
+                } else {
+                    0xdad7e0
+                },
+            ));
         let Some(g) = self.graph.as_ref() else {
             return area.child(self.status.clone());
         };
+        let lang = self.appearance.language;
         let title = g
             .options
             .local
             .as_ref()
-            .map(|p| format!("Локальный граф · {p}"))
-            .unwrap_or_else(|| "Граф".into());
+            .map(|p| format!("{} · {p}", lang.text("Локальный граф", "Local graph")))
+            .unwrap_or_else(|| lang.text("Граф", "Graph").into());
         w.set_window_title(&format!("{title} — CheKakObs"));
         let header = div()
             .flex()
@@ -502,9 +545,9 @@ impl Desk {
                 self.btn(
                     70095,
                     if g.tab_pinned {
-                        "Открепить вкладку"
+                        lang.text("Открепить вкладку", "Unpin tab")
                     } else {
-                        "Закрепить вкладку"
+                        lang.text("Закрепить вкладку", "Pin tab")
                     }
                     .into(),
                     Cmd::Pin,
@@ -513,9 +556,9 @@ impl Desk {
             )
             .when(g.options.local.is_some(), |header| {
                 let label = if g.follow_note {
-                    "Зафиксировать центр графа"
+                    lang.text("Зафиксировать центр графа", "Lock graph center")
                 } else {
-                    "Следовать за заметкой"
+                    lang.text("Следовать за заметкой", "Follow active note")
                 };
                 let enable = !g.follow_note;
                 header.child(
@@ -534,19 +577,19 @@ impl Desk {
                     .px_2()
                     .py_1()
                     .hover(|d| d.bg(rgb(0x7755ab)).text_color(rgb(0xffffff)))
-                    .child("Вернуть в главное окно")
+                    .child(lang.text("Вернуть в главное окно", "Return to main window"))
                     .on_click(cx.listener(|child, _, _, cx| {
                         if let Some(host) = &child.graph_host {
                             let key = host.key.clone();
                             host.route(
                                 move |owner, w, cx| {
-                                    if let Err(message) = owner.dock_graph(&key, w, cx) {
-                                        if let Some(link) = owner.graph_windows.get(&key) {
-                                            link.view.update(cx, |child, cx| {
-                                                child.status = message.into();
-                                                cx.notify();
-                                            });
-                                        }
+                                    if let Err(message) = owner.dock_graph(&key, w, cx)
+                                        && let Some(link) = owner.graph_windows.get(&key)
+                                    {
+                                        link.view.update(cx, |child, cx| {
+                                            child.status = message.into();
+                                            cx.notify();
+                                        });
                                     }
                                 },
                                 cx,

@@ -14,8 +14,17 @@ pub struct Shortcut {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
+pub enum KeyItem {
+    Valid(Shortcut),
+    Invalid(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
 pub enum Entry {
-    Keys(Vec<Shortcut>),
+    // Preserve positions even if one object has unknown fields or bad types.
+    // An invalid item must never turn a list into a request to unbind.
+    Keys(Vec<KeyItem>),
     Unsupported(serde::de::IgnoredAny),
 }
 

@@ -3,7 +3,6 @@ use vault::bases::RenamePlan;
 
 pub(super) mod appearance;
 mod chooser;
-mod search_agent;
 mod columns;
 pub(super) mod filters;
 mod formulas;
@@ -12,6 +11,7 @@ mod history;
 mod preview;
 pub(super) mod reorder;
 mod rows;
+mod search_agent;
 pub(super) mod summaries;
 pub(super) mod titles;
 pub(super) mod width;
@@ -21,7 +21,11 @@ enum Adding {
     Duplicate,
 }
 
-pub(super) fn duplicate_title(views: &[String], index: usize, lang: vault::UiLanguage) -> Option<String> {
+pub(super) fn duplicate_title(
+    views: &[String],
+    index: usize,
+    lang: vault::UiLanguage,
+) -> Option<String> {
     let source = views.get(index)?.trim();
     let used: std::collections::BTreeSet<_> =
         views.iter().map(|s| s.trim().to_lowercase()).collect();
@@ -47,6 +51,7 @@ pub(super) struct Edit {
     moving: Option<usize>,
     rows: Option<rows::Found>,
     inline_focus: Option<(FocusHandle, Option<FocusHandle>)>,
+    inline_at: Option<(Host, usize)>,
     columns: Option<vault::bases::Columns>,
     titles: Option<titles::Editor>,
     descending: Option<std::collections::BTreeSet<String>>,
@@ -164,14 +169,152 @@ impl View {
     }
 }
 
+impl View {
+    pub(super) fn has_definition_draft(&self) -> bool {
+        self.summary.as_ref().is_some_and(|panel| panel.has_draft())
+    }
+
+    pub(super) fn unfinished_input(&self) -> bool {
+        self.cell.is_some()
+            || self.edit.is_some()
+            || self.editing_cursor()
+            || self.paste.is_some()
+            || self.has_definition_draft()
+    }
+}
+
 impl Desk {
+    pub(crate) fn pending_base_path(&self) -> Option<&str> {
+        let v = self.base.as_ref()?;
+        v.unfinished_input().then_some(v.path.as_str())
+    }
+
+    pub(crate) fn main_base_edit(&self) -> bool {
+        self.embeds.bases.unfinished_input()
+            || self
+                .split
+                .iter()
+                .chain(self.grid.branches.iter().map(|(_, p)| p))
+                .any(|p| p.embeds.bases.unfinished_input())
+    }
+
+    pub(crate) fn guard_group_bases(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.main_base_edit() {
+            return true;
+        }
+        self.status = self
+            .appearance
+            .language
+            .text(
+                "Завершите или отмените правку встроенной базы перед изменением групп",
+                "Finish or cancel the embedded Base edit before changing groups",
+            )
+            .into();
+        cx.notify();
+        false
+    }
+
+    pub(crate) fn guard_pane_base(&mut self, pane: PaneTarget, cx: &mut Context<Self>) -> bool {
+        let pending = if pane == PaneTarget::Active {
+            self.embeds.bases.unfinished_input()
+        } else {
+            pane.pane(self)
+                .is_some_and(|p| p.embeds.bases.unfinished_input())
+        };
+        if pending {
+            self.status = self
+                .appearance
+                .language
+                .text(
+                    "Завершите или отмените правку встроенной базы перед переходом",
+                    "Finish or cancel the embedded Base edit before navigating",
+                )
+                .into();
+            cx.notify();
+        }
+        !pending
+    }
+
+    pub(crate) fn window_base_edit(&self, h: AnyWindowHandle, id: EntityId) -> bool {
+        self.window_blocks
+            .get(&id)
+            .is_some_and(|v| v.window == h && v.blocks.unfinished_input())
+    }
+
+    pub(crate) fn linked_base_edit(&self, h: AnyWindowHandle, slot: usize) -> bool {
+        self.linked_tab(h, slot)
+            .and_then(|l| l.editor())
+            .is_some_and(|e| self.window_base_edit(h, e.entity_id()))
+    }
+
+    pub(crate) fn guard_base_blocks(
+        &mut self,
+        window: Option<AnyWindowHandle>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let pending = self
+            .window_blocks
+            .values()
+            .find(|block| {
+                window.is_none_or(|h| h == block.window) && block.blocks.unfinished_input()
+            })
+            .map(|block| block.window);
+        let main = window.is_none() && self.main_base_edit();
+        if !main && pending.is_none() {
+            return true;
+        }
+        if window.is_none()
+            && let Some(h) = pending
+        {
+            cx.defer(move |cx| {
+                let _ = h.update(cx, |_, win, _| win.activate_window());
+            });
+        }
+        self.status = self
+            .appearance
+            .language
+            .text(
+                "Завершите или отмените правку встроенной базы перед закрытием",
+                "Finish or cancel the embedded Base edit before closing",
+            )
+            .into();
+        cx.notify();
+        false
+    }
+
     pub(crate) fn guard_base_edit(&mut self, cx: &mut Context<Self>) -> bool {
         let lang = self.appearance.language;
         if let Some(v) = &mut self.base {
+            if v.has_definition_draft() {
+                self.status = lang
+                    .text(
+                        "Завершите или отмените настройку представления базы",
+                        "Finish or cancel the Base view changes",
+                    )
+                    .into();
+                cx.notify();
+                return false;
+            }
+            if v.paste.is_some() || v.editing_cursor() {
+                self.status = lang
+                    .text(
+                        "Завершите или отмените правку диапазона в базе",
+                        "Finish or cancel the Base range edit",
+                    )
+                    .into();
+                cx.notify();
+                return false;
+            }
             v.cell_load = None;
         }
         if let Some(cell) = self.base.as_mut().and_then(|v| v.cell.as_mut()) {
-            cell.error = Some(lang.text("Сохраните правку ячейки или нажмите Esc", "Save the cell edit or press Esc").into());
+            cell.error = Some(
+                lang.text(
+                    "Сохраните правку ячейки или нажмите Esc",
+                    "Save the cell edit or press Esc",
+                )
+                .into(),
+            );
             cx.notify();
             return false;
         }
@@ -179,7 +322,11 @@ impl Desk {
             return true;
         };
         edit.error.get_or_insert_with(|| {
-            lang.text("Завершите работу с представлением или закройте окно клавишей Esc.", "Finish editing the view or press Esc to close the dialog.").into()
+            lang.text(
+                "Завершите работу с представлением или закройте окно клавишей Esc.",
+                "Finish editing the view or press Esc to close the dialog.",
+            )
+            .into()
         });
         cx.notify();
         false
@@ -194,7 +341,9 @@ impl Desk {
     ) {
         self.bases = self.base_states();
         for entry in &mut self.closed {
-            if let crate::reopen::Closed::File(vault::FileView::Base(state), _) = entry {
+            if let crate::reopen::Closed::File(view, _) = entry
+                && let vault::FileView::Base(state) = view.as_mut()
+            {
                 plan.migrate_position(state);
             }
         }
@@ -224,6 +373,7 @@ impl Desk {
                 let mut state = match pane.state.shared_view(path) {
                     Some(vault::FileView::Base(state)) => state.clone(),
                     _ => vault::BaseState {
+                        display: None,
                         view_name: None,
                         path: path.to_owned(),
                         view: view.index,
@@ -257,8 +407,10 @@ impl Desk {
             return;
         }
         let Some(Ok(doc)) = &view.data else { return };
-        if doc.table.is_err() && !matches!(step, Step::Search | Step::Cancel | Step::History)
-            && !view.edit.as_ref().is_some_and(|e| e.history.is_some()) {
+        if doc.table.is_err()
+            && !matches!(step, Step::Search | Step::Cancel | Step::History)
+            && !view.edit.as_ref().is_some_and(|e| e.history.is_some())
+        {
             return;
         }
         if view.edit.as_ref().is_some_and(|e| e.composing(cx)) {
@@ -417,7 +569,9 @@ impl Desk {
                 } else {
                     None
                 };
-                let name = if matches!(step, Step::History) { String::new() } else if let Step::Move(_, to) = step {
+                let name = if matches!(step, Step::History) {
+                    String::new()
+                } else if let Step::Move(_, to) = step {
                     (to + 1).to_string()
                 } else if let Step::Width(column, pixels) = step {
                     let Some(current) = doc.table.as_ref().ok().and_then(|t| t.widths.get(column))
@@ -450,28 +604,60 @@ impl Desk {
                 let input = cx.new(|cx| {
                     InputState::new(w, cx)
                         .default_value(name.clone())
-                        .placeholder(if matches!(step, Step::History) { lang.text("Поиск по дате, времени или ревизии", "Search by date, time or revision") } else if formula.is_some() {
-                            lang.text("Имя новой формулы без formula.", "New formula name without the formula. prefix")
+                        .placeholder(if matches!(step, Step::History) {
+                            lang.text(
+                                "Поиск по дате, времени или ревизии",
+                                "Search by date, time or revision",
+                            )
+                        } else if formula.is_some() {
+                            lang.text(
+                                "Имя новой формулы без formula.",
+                                "New formula name without the formula. prefix",
+                            )
                         } else if moving.is_some() {
                             lang.text("Новый номер представления", "New view position")
                         } else if width.is_some() {
-                            lang.text("48–4096 пикселей или пусто для сброса", "48–4096 pixels, or leave blank to reset")
+                            lang.text(
+                                "48–4096 пикселей или пусто для сброса",
+                                "48–4096 pixels, or leave blank to reset",
+                            )
                         } else if summaries.is_some() {
-                            lang.text("Найти столбец по ключу или заголовку", "Find a column by key or title")
+                            lang.text(
+                                "Найти столбец по ключу или заголовку",
+                                "Find a column by key or title",
+                            )
                         } else if let Some(a) = &appearance {
                             if a.cards() {
-                                lang.text("Ключ свойства обложки, например cover", "Cover property key, e.g. cover")
+                                lang.text(
+                                    "Ключ свойства обложки, например cover",
+                                    "Cover property key, e.g. cover",
+                                )
                             } else {
-                                lang.text("Разделитель между свойствами", "Separator between properties")
+                                lang.text(
+                                    "Разделитель между свойствами",
+                                    "Separator between properties",
+                                )
                             }
                         } else if grouping.is_some() {
-                            lang.text("Ключ группировки, например file.folder", "Group by a key, e.g. file.folder")
+                            lang.text(
+                                "Ключ группировки, например file.folder",
+                                "Group by a key, e.g. file.folder",
+                            )
                         } else if filters.is_some() {
-                            lang.text("Например, file.ext == \"md\"", "For example, file.ext == \"md\"")
+                            lang.text(
+                                "Например, file.ext == \"md\"",
+                                "For example, file.ext == \"md\"",
+                            )
                         } else if columns.is_some() {
-                            lang.text("Найти свойство или ввести ключ, например status", "Find a property or enter a key, e.g. status")
+                            lang.text(
+                                "Найти свойство или ввести ключ, например status",
+                                "Find a property or enter a key, e.g. status",
+                            )
                         } else if rows.is_some() {
-                            lang.text("Поиск по пути, группе и значениям ячеек", "Search paths, groups and cell values")
+                            lang.text(
+                                "Поиск по пути, группе и значениям ячеек",
+                                "Search paths, groups and cell values",
+                            )
                         } else if search {
                             lang.text("Поиск представлений", "Search views")
                         } else {
@@ -485,14 +671,21 @@ impl Desk {
                     input.update(cx, |i, cx| i.focus(w, cx));
                 }
                 let scan = Arc::new(());
-                let watch = (search || moving.is_some() || columns.is_some() || matches!(step, Step::History)).then(|| {
+                let watch = (search
+                    || moving.is_some()
+                    || columns.is_some()
+                    || matches!(step, Step::History))
+                .then(|| {
                     cx.subscribe(
                         &input,
                         |s, field, event: &gpui_component::input::InputEvent, cx| {
                             if matches!(event, gpui_component::input::InputEvent::Change)
                                 && let Some(view) = &mut s.base
                                 && let Some(edit) = &mut view.edit
-                                && (edit.search || edit.moving.is_some() || edit.columns.is_some() || edit.history.is_some())
+                                && (edit.search
+                                    || edit.moving.is_some()
+                                    || edit.columns.is_some()
+                                    || edit.history.is_some())
                                 && edit.input == field
                             {
                                 if let Some(h) = &mut edit.history {
@@ -518,16 +711,23 @@ impl Desk {
                                     s.search(cols, &field.read(cx).value());
                                     edit.stage = Arc::new(());
                                 }
-                                edit.choice = if edit.view_filter.as_ref().is_some_and(|q|q.trim().is_empty()) {
+                                edit.choice = if edit
+                                    .view_filter
+                                    .as_ref()
+                                    .is_some_and(|q| q.trim().is_empty())
+                                {
                                     view.index
-                                } else {0};
+                                } else {
+                                    0
+                                };
                                 edit.scroll.scroll_to_item(edit.choice);
                                 cx.notify();
                             }
                         },
                     )
                 });
-                if !search && !matches!(step, Step::History)
+                if !search
+                    && !matches!(step, Step::History)
                     && moving.is_none()
                     && adding.is_none()
                     && columns.is_none()
@@ -559,9 +759,15 @@ impl Desk {
                     .detach();
                 }
                 view.cell_load = None;
-                let choice = if matches!(step, Step::Search) {view.index} else {0};
+                let choice = if matches!(step, Step::Search) {
+                    view.index
+                } else {
+                    0
+                };
                 let scroll = ScrollHandle::default();
-                if choice != 0 {scroll.scroll_to_item(choice);}
+                if choice != 0 {
+                    scroll.scroll_to_item(choice);
+                }
                 view.edit = Some(Edit {
                     history: matches!(step, Step::History).then(history::Panel::default),
                     search,
@@ -569,6 +775,7 @@ impl Desk {
                     moving,
                     rows,
                     inline_focus: None,
+                    inline_at: None,
                     columns,
                     titles: matches!(step, Step::Columns).then(titles::Editor::default),
                     descending,
@@ -609,7 +816,7 @@ impl Desk {
             _ => {
                 let Some(edit) = &mut view.edit else { return };
                 if edit.history.is_some() {
-                    if matches!(step,Step::Back) && !edit.loading {
+                    if matches!(step, Step::Back) && !edit.loading {
                         edit.plan = None;
                         edit.submitted = None;
                         edit.reviewed = false;
@@ -618,7 +825,9 @@ impl Desk {
                         cx.notify();
                         return;
                     }
-                    if !matches!(step, Step::Review | Step::Save) { return; }
+                    if !matches!(step, Step::Review | Step::Save) {
+                        return;
+                    }
                 }
                 if matches!(step, Step::Review | Step::Save) && !edit.move_ready() {
                     return;
@@ -647,7 +856,13 @@ impl Desk {
                     edit.submitted = None;
                     edit.stage = Arc::new(());
                     edit.reviewed = false;
-                    edit.error = Some(lang.text("Ввод изменился. Повторите проверку.", "Input changed. Review again.").into());
+                    edit.error = Some(
+                        lang.text(
+                            "Ввод изменился. Повторите проверку.",
+                            "Input changed. Review again.",
+                        )
+                        .into(),
+                    );
                     if let Some(draft) = edit.summaries.as_ref().and_then(|s| s.draft.as_ref()) {
                         draft.expression.update(cx, |i, cx| i.focus(w, cx));
                     } else {
@@ -675,7 +890,9 @@ impl Desk {
                     {
                         let vault = self.v.clone();
                         let path = view.path.clone();
-                        let Some(request) = doc.previous_name_request() else { return };
+                        let Some(request) = doc.previous_name_request() else {
+                            return;
+                        };
                         edit.stage = Arc::new(());
                         let id = Arc::downgrade(&edit.stage);
                         edit.submitted = Some(edit.input.read(cx).value());
@@ -701,7 +918,11 @@ impl Desk {
                                 {
                                     edit.submitted = None;
                                     edit.error = Some(
-                                        lang.text("Введённое имя изменилось. Повторите проверку.", "The name changed. Review again.").into(),
+                                        lang.text(
+                                            "Введённое имя изменилось. Повторите проверку.",
+                                            "The name changed. Review again.",
+                                        )
+                                        .into(),
                                     );
                                     cx.notify();
                                     return;
@@ -748,7 +969,14 @@ impl Desk {
                                 .ok()
                                 .and_then(|n| n.checked_sub(1))
                                 .ok_or_else(|| {
-                                    format!("{} {}", lang.text("Укажите позицию от 1 до", "Enter a position from 1 to"), doc.views.len())
+                                    format!(
+                                        "{} {}",
+                                        lang.text(
+                                            "Укажите позицию от 1 до",
+                                            "Enter a position from 1 to"
+                                        ),
+                                        doc.views.len()
+                                    )
                                 })
                                 .and_then(|to| {
                                     self.v.plan_base_move_view(&view.path, doc, from, to)
@@ -757,10 +985,13 @@ impl Desk {
                             let pixels = if name.trim().is_empty() {
                                 Ok(None)
                             } else {
-                                name.trim()
-                                    .parse::<u16>()
-                                    .map(Some)
-                                    .map_err(|_| lang.text("Введите целую ширину от 48 до 4096", "Enter a whole number from 48 to 4096").to_owned())
+                                name.trim().parse::<u16>().map(Some).map_err(|_| {
+                                    lang.text(
+                                        "Введите целую ширину от 48 до 4096",
+                                        "Enter a whole number from 48 to 4096",
+                                    )
+                                    .to_owned()
+                                })
                             };
                             pixels.and_then(|n| self.v.plan_base_width(&view.path, doc, column, n))
                         } else if let Some(s) = &edit.summaries {
@@ -774,7 +1005,12 @@ impl Desk {
                                 .and_then(|next| self.v.plan_base_grouping(&view.path, doc, &next))
                         } else if let Some(filters) = &edit.filters {
                             if !name.trim().is_empty() {
-                                Err(lang.text("Примените введённое выражение или очистите поле", "Apply the expression or clear the field").into())
+                                Err(lang
+                                    .text(
+                                        "Примените введённое выражение или очистите поле",
+                                        "Apply the expression or clear the field",
+                                    )
+                                    .into())
                             } else {
                                 self.v.plan_base_filters(&view.path, doc, &filters.data)
                             }
@@ -842,22 +1078,30 @@ impl Desk {
                                         let cancel = token.clone();
                                         let vault = self.v.clone();
                                         let task = cx.background_executor().spawn(async move {
-                                            check.scan(&vault, || cancel.strong_count() == 0)
+                                            check
+                                                .scan(&vault, || cancel.strong_count() == 0)
                                                 .map(|report| report.summary_in(lang))
                                         });
                                         cx.spawn(async move |this, cx| {
                                             let result = task.await;
                                             let _ = this.update(cx, |s, cx| {
-                                                if let Some(edit) = s.base.as_mut().and_then(|v| v.edit.as_mut())
+                                                if let Some(edit) =
+                                                    s.base.as_mut().and_then(|v| v.edit.as_mut())
                                                     && token.ptr_eq(&Arc::downgrade(&edit.stage))
                                                 {
                                                     edit.move_links = Some(result);
                                                     cx.notify();
                                                 }
                                             });
-                                        }).detach();
+                                        })
+                                        .detach();
                                     } else {
-                                        edit.move_links = Some(Ok(lang.text("Первое представление не изменится","The first view will stay unchanged").into()));
+                                        edit.move_links = Some(Ok(lang
+                                            .text(
+                                                "Первое представление не изменится",
+                                                "The first view will stay unchanged",
+                                            )
+                                            .into()));
                                     }
                                 }
                                 edit.plan = Some(plan);
@@ -937,9 +1181,15 @@ impl Desk {
                             self.refresh_renamed_base(&path, &plan, added, cx);
                             self.view_focus.focus(w, cx);
                             self.status = if plan.restored_source().is_some() {
-                                lang.text("База восстановлена. Предыдущая версия сохранена в истории", "Base restored. Previous version saved in history")
+                                lang.text(
+                                    "База восстановлена. Предыдущая версия сохранена в истории",
+                                    "Base restored. Previous version saved in history",
+                                )
                             } else if removed {
-                                lang.text("Представление удалено. Заметки сохранены без изменений", "View deleted. Notes unchanged")
+                                lang.text(
+                                    "Представление удалено. Заметки сохранены без изменений",
+                                    "View deleted. Notes unchanged",
+                                )
                             } else if moved {
                                 lang.text("Порядок представлений сохранён", "View order saved")
                             } else if changed_filters {
@@ -951,13 +1201,22 @@ impl Desk {
                             } else if changed_appearance {
                                 lang.text("Оформление сохранено", "Appearance saved")
                             } else if renamed_formula {
-                                lang.text("Формула переименована. Ссылки в базе обновлены", "Formula renamed. References updated in this base")
+                                lang.text(
+                                    "Формула переименована. Ссылки в базе обновлены",
+                                    "Formula renamed. References updated in this base",
+                                )
                             } else if removed_formula {
-                                lang.text("Формула удалена из базы. Заметки не изменены", "Formula removed from this base. Notes unchanged")
+                                lang.text(
+                                    "Формула удалена из базы. Заметки не изменены",
+                                    "Formula removed from this base. Notes unchanged",
+                                )
                             } else if changed_formula {
                                 lang.text("Формула сохранена", "Formula saved")
                             } else if changed_group {
-                                lang.text("Группировка и лимит сохранены", "Grouping and limit saved")
+                                lang.text(
+                                    "Группировка и лимит сохранены",
+                                    "Grouping and limit saved",
+                                )
                             } else if changed_sort {
                                 lang.text("Сортировка сохранена", "Sort order saved")
                             } else if changed_order {
@@ -985,17 +1244,27 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> bool {
         let mods = e.keystroke.modifiers;
-        if e.keystroke.key=="z" && (mods.control || mods.platform) && !mods.alt
-            && self.view_focus.is_focused(w) && self.base.as_ref().is_some_and(|v|!v.source && v.mcp_idle()) {
+        if e.keystroke.key == "z"
+            && (mods.control || mods.platform)
+            && !mods.alt
+            && self.view_focus.is_focused(w)
+            && self
+                .base
+                .as_ref()
+                .is_some_and(|v| !v.source && v.mcp_idle())
+        {
             cx.stop_propagation();
             w.prevent_default();
-            if !e.is_held {self.preview_history(None,mods.shift,w,cx);}
+            if !e.is_held {
+                self.preview_history(None, mods.shift, w, cx);
+            }
             return true;
         }
-        if e.keystroke.key=="escape" && self.base.as_mut().and_then(|v|v.paste.take()).is_some(){
+        if e.keystroke.key == "escape" && self.base.as_mut().and_then(|v| v.paste.take()).is_some()
+        {
             cx.stop_propagation();
             w.prevent_default();
-            self.view_focus.focus(w,cx);
+            self.view_focus.focus(w, cx);
             cx.notify();
             return true;
         }
@@ -1034,6 +1303,12 @@ impl Desk {
         if edit.composing(cx) {
             return true;
         }
+        if edit.formula.is_some() && edit.plan.is_none() && self.formula_completion_key(e, w, cx) {
+            return true;
+        }
+        let Some(edit) = self.base.as_ref().and_then(|v| v.edit.as_ref()) else {
+            return true;
+        };
         if edit.titles.as_ref().is_some_and(|t| t.active.is_some()) {
             if matches!(e.keystroke.key.as_str(), "enter" | "escape") {
                 let stage = edit.stage.clone();
@@ -1071,7 +1346,11 @@ impl Desk {
             return true;
         }
         let action = match e.keystroke.key.as_str() {
-            "escape" if edit.preview.is_some() || (edit.history.is_some() && edit.plan.is_some()) => Step::Back,
+            "escape"
+                if edit.preview.is_some() || (edit.history.is_some() && edit.plan.is_some()) =>
+            {
+                Step::Back
+            }
             "escape" => Step::Cancel,
             "enter" if edit.plan.is_none() => Step::Preview,
             _ => return true,
@@ -1095,29 +1374,54 @@ impl Desk {
     pub(super) fn base_tool(&self, v: &View, step: Step, cx: &Context<Self>) -> impl IntoElement {
         let lang = self.appearance.language;
         let icon = match step {
-            Step::Search => (Icon::TabList, lang.text("Выбрать представление", "Choose view")),
+            Step::Search => (
+                Icon::TabList,
+                lang.text("Выбрать представление", "Choose view"),
+            ),
             Step::Add => (Icon::Add, lang.text("Добавить представление", "Add view")),
-            Step::Duplicate => (Icon::CopyBlock, lang.text("Дублировать представление", "Duplicate view")),
-            Step::Move(..) => (Icon::MoveView, lang.text("Переместить представление", "Move view")),
-            Step::Remove => (Icon::DeleteView, lang.text("Удалить представление…", "Delete view…")),
+            Step::Duplicate => (
+                Icon::CopyBlock,
+                lang.text("Дублировать представление", "Duplicate view"),
+            ),
+            Step::Move(..) => (
+                Icon::MoveView,
+                lang.text("Переместить представление", "Move view"),
+            ),
+            Step::Remove => (
+                Icon::DeleteView,
+                lang.text("Удалить представление…", "Delete view…"),
+            ),
             Step::Filters => (Icon::Filter, lang.text("Фильтры", "Filters")),
             Step::Sort => (Icon::SortFiles, lang.text("Сортировка", "Sort")),
-            Step::Grouping => (Icon::GroupRows, lang.text("Группировка и лимит", "Group and limit")),
-            Step::Width(..) => (Icon::ColumnWidth, lang.text("Ширина столбцов", "Column widths")),
+            Step::Grouping => (
+                Icon::GroupRows,
+                lang.text("Группировка и лимит", "Group and limit"),
+            ),
+            Step::Width(..) => (
+                Icon::ColumnWidth,
+                lang.text("Ширина столбцов", "Column widths"),
+            ),
             Step::Summaries => (Icon::Sum, lang.text("Сводки", "Summaries")),
             Step::Appearance => (Icon::Settings, lang.text("Оформление", "Appearance")),
             Step::Columns => (Icon::PropertyList, lang.text("Свойства", "Properties")),
             Step::Formula => (Icon::Formula, lang.text("Формулы", "Formulas")),
             Step::Rows => (Icon::Search, lang.text("Найти в базе", "Search in base")),
             Step::History => (Icon::Clock, lang.text("История базы", "Base history")),
-            Step::Start => (Icon::RenameView, lang.text("Переименовать представление", "Rename view")),
+            Step::Start => (
+                Icon::RenameView,
+                lang.text("Переименовать представление", "Rename view"),
+            ),
             _ => return self.base_action_button(v, step, None, cx),
         };
         self.base_action_button(v, step, Some(icon), cx)
     }
 
     fn base_action_button(
-        &self, v: &View, step: Step, tool: Option<(Icon, &'static str)>, cx: &Context<Self>,
+        &self,
+        v: &View,
+        step: Step,
+        tool: Option<(Icon, &'static str)>,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
         let lang = self.appearance.language;
         let (id, label) = match step {
@@ -1132,9 +1436,10 @@ impl Desk {
             Step::Summaries => (145132, lang.text("Сводки", "Summaries")),
             Step::Columns => (145125, lang.text("Свойства", "Properties")),
             Step::Search => (145120, lang.text("Представления ▾", "Views ▾")),
-            Step::Duplicate if v.edit.as_ref().is_some_and(|e| e.search) => {
-                (145134, lang.text("Дублировать открытое", "Duplicate current view"))
-            }
+            Step::Duplicate if v.edit.as_ref().is_some_and(|e| e.search) => (
+                145134,
+                lang.text("Дублировать открытое", "Duplicate current view"),
+            ),
             Step::Duplicate => (145134, lang.text("Дублировать", "Duplicate")),
             Step::Add => (145121, lang.text("+ Добавить", "+ Add")),
             Step::Type("table") => (145122, lang.text("Таблица", "Table")),
@@ -1150,18 +1455,29 @@ impl Desk {
             Step::Review => (
                 145012,
                 if v.edit.as_ref().is_some_and(|e| e.reviewed) {
-                    lang.text("☑ Исходник и поля проверены", "☑ I reviewed the source and fields")
+                    lang.text(
+                        "☑ Исходник и поля проверены",
+                        "☑ I reviewed the source and fields",
+                    )
                 } else {
-                    lang.text("☐ Исходник и поля проверены", "☐ I reviewed the source and fields")
+                    lang.text(
+                        "☐ Исходник и поля проверены",
+                        "☐ I reviewed the source and fields",
+                    )
                 },
             ),
             Step::Save if v.edit.as_ref().is_some_and(Edit::removing) => {
                 (145137, lang.text("Удалить представление", "Delete view"))
             }
-            Step::Save if v.edit.as_ref().is_some_and(|e|e.history.is_some()) => (145140, lang.text("Восстановить базу", "Restore base")),
+            Step::Save if v.edit.as_ref().is_some_and(|e| e.history.is_some()) => {
+                (145140, lang.text("Восстановить базу", "Restore base"))
+            }
             Step::Save => (145013, lang.text("Сохранить", "Save")),
             Step::Cancel => (145014, lang.text("Отмена", "Cancel")),
-            Step::Previous => (145016, lang.text("Вернуть прежнее имя", "Restore previous name")),
+            Step::Previous => (
+                145016,
+                lang.text("Вернуть прежнее имя", "Restore previous name"),
+            ),
             Step::Back => (145015, lang.text("Назад", "Back")),
         };
         let token = Arc::downgrade(&v.generation);
@@ -1170,21 +1486,26 @@ impl Desk {
         let d = div().id(id);
         let d = match tool {
             Some((icon, title)) => self.base_icon(d, icon, title),
-            None => d.px_3().py_2().rounded_md().cursor_pointer()
-                .hover(move |d| d.bg(tint)).child(label),
+            None => d
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(move |d| d.bg(tint))
+                .child(label),
         };
         let d = d.on_click(cx.listener(move |s, _, w, cx| {
-                if s.base.as_ref().is_some_and(|v| {
-                    token.ptr_eq(&Arc::downgrade(&v.generation))
-                        && match (&stage, &v.edit) {
-                            (None, None) => true,
-                            (Some(id), Some(edit)) => id.ptr_eq(&Arc::downgrade(&edit.stage)),
-                            _ => false,
-                        }
-                }) {
-                    s.rename_step(step, w, cx)
-                }
-            }));
+            if s.base.as_ref().is_some_and(|v| {
+                token.ptr_eq(&Arc::downgrade(&v.generation))
+                    && match (&stage, &v.edit) {
+                        (None, None) => true,
+                        (Some(id), Some(edit)) => id.ptr_eq(&Arc::downgrade(&edit.stage)),
+                        _ => false,
+                    }
+            }) {
+                s.rename_step(step, w, cx)
+            }
+        }));
         #[cfg(all(test, windows))]
         let d = if self
             .base
@@ -1251,7 +1572,9 @@ impl Desk {
                 }
             };
         }
-        if let Some(panel) = &edit.history {return self.base_history_form(area,view,edit,panel,cx);}
+        if let Some(panel) = &edit.history {
+            return self.base_history_form(area, view, edit, panel, cx);
+        }
         if let Some(found) = &edit.rows {
             return self.row_search_form(area, view, edit, found, cx);
         }
@@ -1281,7 +1604,10 @@ impl Desk {
             } else if edit.formula.is_some() {
                 lang.text("Вычисляемые свойства", "Computed properties")
             } else if edit.grouping.is_some() {
-                lang.text("Группы и лимит · свойство группировки", "Group and limit · Group by")
+                lang.text(
+                    "Группы и лимит · свойство группировки",
+                    "Group and limit · Group by",
+                )
             } else if edit.descending.is_some() {
                 lang.text("Сортировка представления", "Sort view")
             } else if edit.columns.is_some() {
@@ -1316,7 +1642,10 @@ impl Desk {
                         .child(if group.is_some() {
                             lang.text("Скопировать настройки", "Copy settings")
                         } else if filters.is_some() {
-                            lang.text("Скопировать оба фильтра и ввод", "Copy both filters and input")
+                            lang.text(
+                                "Скопировать оба фильтра и ввод",
+                                "Copy both filters and input",
+                            )
                         } else if sorting.is_some() {
                             lang.text("Скопировать сортировку и ввод", "Copy sort order and input")
                         } else {
@@ -1350,9 +1679,10 @@ impl Desk {
                 area=area.child(div().font_weight(FontWeight::SEMIBOLD).child(message!("Удалить «{}»? Затем откроется «{}».", "Delete “{}”? “{}” will open next.",plan.before(),plan.after())))
                     .child(lang.text("Заметки и ссылки останутся без изменений. Ссылки на удалённый вид могут перестать работать.", "Notes and links will stay unchanged. Links to the deleted view may stop working."));
                 if view.index == 0 {
-                    area = area.child(
-                        lang.text("Ссылки без имени представления могут открыть другое представление.", "Links without a view name may open a different view."),
-                    );
+                    area = area.child(lang.text(
+                        "Ссылки без имени представления могут открыть другое представление.",
+                        "Links without a view name may open a different view.",
+                    ));
                 }
             } else if edit.moving.is_some() {
                 area=area.child(format!("{} → {}",plan.before(),plan.after()))
@@ -1360,14 +1690,19 @@ impl Desk {
             } else if edit.filters.is_some() {
                 area=area.child(lang.text("Проверьте оба фильтра и дополнительные поля YAML. Заметки останутся без изменений.", "Review both filters and the extra YAML fields. Notes will stay unchanged."));
             } else if edit.width.is_some() {
-                area = area.child(lang.text("Проверьте ширину и остальные поля YAML текущей таблицы.", "Review the column width and other YAML fields for this table."));
+                area = area.child(lang.text(
+                    "Проверьте ширину и остальные поля YAML текущей таблицы.",
+                    "Review the column width and other YAML fields for this table.",
+                ));
             } else if let Some(s) = &edit.summaries {
                 area=area.child(if s.draft.is_some(){
                     lang.text("Формула общая для всей базы. Пересчитываются все затронутые представления. Ниже показаны итоги текущей таблицы и список представлений.", "This formula applies to the whole base. All affected views will be recalculated. The current table totals and list of views appear below.")
                 }else{lang.text("Проверьте итоги и дополнительные поля YAML. Изменения затронут только сводки текущей таблицы.", "Review the totals and extra YAML fields. Only the summaries for this table will change.")});
             } else if edit.appearance.is_some() {
-                area = area
-                    .child(lang.text("Проверьте образец, настройки оформления и дополнительные поля YAML.", "Review the sample, appearance settings and extra YAML fields."));
+                area = area.child(lang.text(
+                    "Проверьте образец, настройки оформления и дополнительные поля YAML.",
+                    "Review the sample, appearance settings and extra YAML fields.",
+                ));
             } else if edit.formula.as_ref().is_some_and(|f| f.rename.is_some()) {
                 area=area.child(lang.text("Проверьте имя и ссылки в YAML. Пересчитываются перечисленные представления. Внешние файлы и неизвестные поля не изменятся.", "Review the name and references in the YAML. The listed views will be recalculated. External files and unknown fields will stay unchanged."));
             } else if edit.formula.is_some() {
@@ -1381,7 +1716,9 @@ impl Desk {
             } else if edit.adding == Some(Adding::Duplicate) {
                 area = area.child(message!("Копия «{}» появится в конце списка. Проверьте настройки и дополнительные поля YAML.", "The copy “{}” will appear at the end of the list. Review its settings and extra YAML fields.",plan.after()));
             } else if edit.adding.is_some() {
-                area = area.child(message!("Новое представление «{}» · проверьте YAML и дополнительные поля", "New view “{}” · Review the YAML and extra fields",
+                area = area.child(message!(
+                    "Новое представление «{}» · проверьте YAML и дополнительные поля",
+                    "New view “{}” · Review the YAML and extra fields",
                     plan.after()
                 ));
             } else {
@@ -1403,7 +1740,9 @@ impl Desk {
             if edit.needs_preview() || edit.width.is_some() || edit.titles.is_some() {
                 source = source.child(
                     div()
-                        .child(message!("Было\n{}\nСтанет\n{}\n", "Before\n{}\nAfter\n{}\n",
+                        .child(message!(
+                            "Было\n{}\nСтанет\n{}\n",
+                            "Before\n{}\nAfter\n{}\n",
                             plan.before(),
                             plan.after()
                         ))
@@ -1412,32 +1751,55 @@ impl Desk {
             }
             if edit.moving.is_some() {
                 let report = match &edit.move_links {
-                    None => lang.text("Ищем ссылки без имени представления…", "Finding links without a view name…").to_owned(),
-                    Some(Err(e)) => message!("Не удалось проверить ссылки · {e}", "Could not check links · {e}"),
+                    None => lang
+                        .text(
+                            "Ищем ссылки без имени представления…",
+                            "Finding links without a view name…",
+                        )
+                        .to_owned(),
+                    Some(Err(e)) => message!(
+                        "Не удалось проверить ссылки · {e}",
+                        "Could not check links · {e}"
+                    ),
                     Some(Ok(text)) => text.clone(),
                 };
                 source = source.child(div().child(report).pb_2());
-            } else if edit.adding.is_none()
-                && edit.columns.is_none()
-                && edit.filters.is_none()
-            {
+            } else if edit.adding.is_none() && edit.columns.is_none() && edit.filters.is_none() {
                 let Some(result) = &edit.links else {
                     return area
-                        .child(lang.text("Ищем ссылки в заметках и на холстах…", "Finding links in notes and canvases…"))
+                        .child(lang.text(
+                            "Ищем ссылки в заметках и на холстах…",
+                            "Finding links in notes and canvases…",
+                        ))
                         .child(actions);
                 };
                 let report = match result {
-                    Err(e) => message!("Не удалось проверить ссылки · {e}", "Could not check links · {e}"),
+                    Err(e) => message!(
+                        "Не удалось проверить ссылки · {e}",
+                        "Could not check links · {e}"
+                    ),
                     Ok(links) => {
-                        let mut text = message!("Сохранённые файлы · ссылок на прежнее имя {} · неоднозначных {} · файлов пропущено {}", "Saved files · Links to the previous name {} · Ambiguous {} · Files skipped {}",
-                            links.count, links.ambiguous, links.skipped
+                        let mut text = message!(
+                            "Сохранённые файлы · ссылок на прежнее имя {} · неоднозначных {} · файлов пропущено {}",
+                            "Saved files · Links to the previous name {} · Ambiguous {} · Files skipped {}",
+                            links.count,
+                            links.ambiguous,
+                            links.skipped
                         );
                         if edit.removing() {
-                            text = message!("Сохранённые файлы · ссылок по имени {} · неоднозначных {} · файлов пропущено {}", "Saved files · Named links {} · Ambiguous {} · Files skipped {}",
-                                links.count, links.ambiguous, links.skipped
+                            text = message!(
+                                "Сохранённые файлы · ссылок по имени {} · неоднозначных {} · файлов пропущено {}",
+                                "Saved files · Named links {} · Ambiguous {} · Files skipped {}",
+                                links.count,
+                                links.ambiguous,
+                                links.skipped
                             );
                             if view.index == 0 {
-                                text.push_str(&message!(" · без имени {}", " · Unnamed {}", links.unqualified));
+                                text.push_str(&message!(
+                                    " · без имени {}",
+                                    " · Unnamed {}",
+                                    links.unqualified
+                                ));
                             }
                         }
                         if links.skipped > 0 {
@@ -1452,7 +1814,11 @@ impl Desk {
                         }
                         if links.count + links.ambiguous + links.unqualified > links.locations.len()
                         {
-                            text.push_str(&message!("\nПоказано адресов {}", "\nLocations shown {}", links.locations.len()))
+                            text.push_str(&message!(
+                                "\nПоказано адресов {}",
+                                "\nLocations shown {}",
+                                links.locations.len()
+                            ))
                         }
                         text
                     }
@@ -1460,7 +1826,9 @@ impl Desk {
                 source = source.child(div().child(report).pb_2());
             }
             if !plan.fields().is_empty() {
-                source = source.child(div().text_color(self.accent()).child(message!("Дополнительные поля · {}\n", "Extra fields · {}\n",
+                source = source.child(div().text_color(self.accent()).child(message!(
+                    "Дополнительные поля · {}\n",
+                    "Extra fields · {}\n",
                     plan.fields().join(", ")
                 )));
             }
@@ -1472,10 +1840,15 @@ impl Desk {
                             .text_color(self.accent()),
                     )
                     .child(div().child(removed.to_owned()).pb_2())
-                    .child(div().child(lang.text("После удаления", "After deletion")).text_color(self.accent()));
+                    .child(
+                        div()
+                            .child(lang.text("После удаления", "After deletion"))
+                            .text_color(self.accent()),
+                    );
             }
             area = area.child(source.child(plan.preview().to_owned()));
-            let ready = edit.move_ready() && (!edit.removing() || matches!(&edit.links, Some(Ok(_))))
+            let ready = edit.move_ready()
+                && (!edit.removing() || matches!(&edit.links, Some(Ok(_))))
                 && (!edit.needs_preview()
                     || edit.preview.as_ref().is_some_and(|p| p.ready(&self.v)));
             if ready && view.external.is_none() {
@@ -1497,7 +1870,9 @@ impl Desk {
             }
         } else {
             if edit.loading {
-                return area.child(lang.text("Поиск в локальной истории…", "Searching local history…")).child(actions);
+                return area
+                    .child(lang.text("Поиск в локальной истории…", "Searching local history…"))
+                    .child(actions);
             }
             if let Some(active) = edit.titles.as_ref().and_then(|t| t.active.as_ref()) {
                 return area.child(self.title_form(edit, active, cx));
@@ -1546,9 +1921,10 @@ impl Desk {
                             .child(button(Step::Type(kind))),
                     );
                 }
-                area = area.child(kinds).child(
-                    lang.text("Новое представление использует общие фильтры базы и показывает имена файлов.", "The new view uses the base filters and shows file names."),
-                );
+                area = area.child(kinds).child(lang.text(
+                    "Новое представление использует общие фильтры базы и показывает имена файлов.",
+                    "The new view uses the base filters and shows file names.",
+                ));
             } else if self.workspace.recovery_enabled {
                 actions = actions.child(button(Step::Previous))
             }

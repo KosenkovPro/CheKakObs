@@ -140,7 +140,13 @@ pub(crate) trait Transfer: Host {
     ) {
         let field = editor.read(cx);
         let session = field.search_session();
-        if !session.open || field.is_composing() {
+        if !session.open
+            || field.is_composing()
+            || session
+                .matcher
+                .selection_scope()
+                .is_some_and(|s| !session.matcher.body_only() || s.is_empty())
+        {
             return;
         }
         let selected = session.matcher.current();
@@ -148,6 +154,7 @@ pub(crate) trait Transfer: Host {
             query: session.query.clone(),
             sensitive: !session.case_insensitive,
             whole: session.is_whole_word(),
+            body_only: session.matcher.body_only(),
             selected: selected.unwrap_or(0),
         };
         if !state.valid() {
@@ -202,6 +209,7 @@ pub(crate) trait Transfer: Host {
                 state.query,
                 !state.sensitive,
                 state.whole,
+                state.body_only,
                 state.selected,
                 source,
                 exact,

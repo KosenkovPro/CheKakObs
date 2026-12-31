@@ -5,16 +5,95 @@ use std::rc::Rc;
 use vault::board::CanvasStep;
 use vault::board::{CanvasRestore, CanvasSnapshot};
 
+mod cards;
+pub(super) use cards::CardState;
+
+// Undo belongs to the document. Card presentation and local search belong
+// to one view, whose row can change roles while a load is still pending.
+struct Local {
+    path: String,
+    group: std::sync::Weak<()>,
+    cards: Option<Box<CardState>>,
+    find: Option<find::SavedFind>,
+}
+
 #[derive(Default)]
-pub(crate) struct Cache(VecDeque<(String, Steps)>);
+pub(crate) struct Cache(VecDeque<(String, Steps)>, VecDeque<Local>);
+
 impl Cache {
+    pub(crate) fn relocate(&mut self, old: &str, new: &str) {
+        self.0
+            .retain(|(path, _)| vault::relocated(path, new, old).is_none());
+        for (path, steps) in &mut self.0 {
+            if let Some(next) = vault::relocated(path, old, new) {
+                steps.relocate(old, new);
+                *path = next;
+            }
+        }
+        // Local card/search anchors contain path-bound revisions.
+        self.1.retain(|v| {
+            vault::relocated(&v.path, old, new).is_none()
+                && vault::relocated(&v.path, new, old).is_none()
+        });
+    }
+
+    fn take_local(&mut self, path: &str, group: &std::sync::Weak<()>) -> Local {
+        if let Some(i) = self
+            .1
+            .iter()
+            .position(|v| v.path == path && v.group.ptr_eq(group))
+        {
+            return self.1.remove(i).unwrap();
+        }
+        Local {
+            path: path.into(),
+            group: group.clone(),
+            cards: None,
+            find: None,
+        }
+    }
+
+    fn keep(&mut self, local: Local) {
+        self.1.retain(|v| {
+            v.group.strong_count() > 0 && !(v.path == local.path && v.group.ptr_eq(&local.group))
+        });
+        if local.find.is_some() || local.cards.is_some() {
+            self.1.push_back(local);
+            while self.1.len() > 8 {
+                self.1.pop_front();
+            }
+        }
+    }
+
+    pub(super) fn take_find(&mut self, view: &View) -> Option<find::SavedFind> {
+        self.1
+            .iter_mut()
+            .find(|v| v.path == view.path && v.group.ptr_eq(&view.view_group))?
+            .find
+            .take()
+    }
+
     pub(super) fn stash(&mut self, view: &mut View) {
-        self.0.retain(|(path, _)| path != &view.path);
-        if !view.steps.available(false) && !view.steps.available(true) {
+        let mut local = self.take_local(&view.path, &view.view_group);
+        if view.pending.is_none() && (view.find.is_some() || view.deferred_find.is_some()) {
+            local.find = view.park_find(None);
+        }
+        local.cards = view.park_cards();
+        self.keep(local);
+        self.store(&view.path, std::mem::take(&mut view.steps));
+    }
+
+    fn take(&mut self, path: &str) -> Option<Steps> {
+        let i = self.0.iter().position(|(key, _)| key == path)?;
+        self.0.remove(i).map(|(_, steps)| steps)
+    }
+
+    fn store(&mut self, path: &str, steps: Steps) {
+        self.0.retain(|(key, _)| key != path);
+        if !steps.available(false) && !steps.available(true) {
             return;
         }
-        self.0
-            .push_back((view.path.clone(), std::mem::take(&mut view.steps)));
+        self.0.push_back((path.to_owned(), steps));
         while self.0.len() > 16
             || self
                 .0
@@ -27,9 +106,36 @@ impl Cache {
             self.0.pop_front();
         }
     }
+    pub(crate) fn resume_preview(&self, view: &mut View, group: &Arc<()>) {
+        view.view_group = Arc::downgrade(group);
+        self.resume_cards(view);
+    }
+
+    fn resume_cards(&self, view: &mut View) {
+        view.parked_cards = self
+            .1
+            .iter()
+            .find(|v| v.path == view.path && v.group.ptr_eq(&view.view_group))
+            .and_then(|v| v.cards.clone());
+        // Search and mention destinations are already prepared. No loader
+        // completion will run to restore the surrounding cards in this case.
+        if view.pending.is_none() && view.parked_cards.is_some() && view.error.is_none() {
+            view.restore_parked_cards();
+            view.restore_card_folds();
+        }
+    }
+
     pub(super) fn resume(&mut self, view: &mut View) {
-        if let Some(i) = self.0.iter().position(|(path, _)| path == &view.path)
-            && let Some((_, steps)) = self.0.remove(i)
+        self.resume_cards(view);
+        // A prepared destination may be transferred again before its first frame.
+        if view.pending.is_none()
+            && view.marked.is_some()
+            && !view.read_only
+            && let Some(saved) = self.take_find(view)
+        {
+            view.defer_find(saved);
+        }
+        if let Some(steps) = self.take(&view.path)
             && !view.steps.available(true)
             && !view.steps.available(false)
         {
@@ -41,12 +147,69 @@ impl Cache {
     }
 }
 
+impl Desk {
+    pub(crate) fn move_canvas_group(&mut self, path: &str, from_other: bool) {
+        let from = Arc::downgrade(&self.main_links[from_other as usize].group);
+        let to = Arc::downgrade(&self.main_links[(!from_other) as usize].group);
+        if let Some(view) = self
+            .board
+            .as_mut()
+            .filter(|v| v.path == path && v.view_group.ptr_eq(&from))
+        {
+            view.view_group = to.clone();
+        }
+        let mut local = self.canvas_cache.take_local(path, &from);
+        local.group = to;
+        self.canvas_cache.keep(local);
+    }
+
+    // Only the window that owns editing can undo. Move both stacks after a
+    // successful detach or return, never into layouts or read-only previews.
+    pub(crate) fn hand_off_canvas_history(&mut self, path: &str, target: &mut Desk, cx: &App) {
+        let source = Arc::downgrade(&self.detached_file_row(path).group);
+        let mut local = self.canvas_cache.take_local(path, &source);
+        if let Some(view) = self.board.as_mut().filter(|v| v.path == path) {
+            if view.pending.is_none() && (view.find.is_some() || view.deferred_find.is_some()) {
+                local.find = view.park_find(Some(cx));
+            }
+            local.cards = view.park_cards();
+        }
+        local.group = Arc::downgrade(&target.detached_file_row(path).group);
+        target.canvas_cache.keep(local);
+        let parked = self.canvas_cache.take(path);
+        let steps = if let Some(view) = self.board.as_mut().filter(|v| v.path == path) {
+            std::mem::take(&mut view.steps)
+        } else {
+            parked.unwrap_or_default()
+        };
+        target.canvas_cache.store(path, steps);
+        if let Some(view) = target.board.as_mut().filter(|v| v.path == path) {
+            // A prepared view already has bytes. A loading view validates the
+            // stacks against the incoming revision in its completion handler.
+            target.canvas_cache.resume(view);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Steps {
     undo: VecDeque<CanvasStep>,
     redo: VecDeque<CanvasStep>,
 }
+impl View {
+    pub(crate) fn relocate_history(&mut self, old: &str, new: &str) {
+        self.steps.relocate(old, new);
+        self.write_scope = Arc::default();
+    }
+}
+
 impl Steps {
+    fn relocate(&mut self, old: &str, new: &str) {
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            step.relocate(old, new);
+        }
+    }
+
     fn stack(&self, redo: bool) -> &VecDeque<CanvasStep> {
         if redo { &self.redo } else { &self.undo }
     }
@@ -98,11 +261,27 @@ impl Steps {
         }
     }
 }
+mod live;
+
+fn next_session() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn report_page(report: &str, page: usize) -> &str {
+    let start = report.floor_char_boundary(page * PAGE);
+    let end = report.floor_char_boundary((page + 1) * PAGE);
+    &report[start..end]
+}
+
 const ROWS: usize = 12;
 const PAGE: usize = 8192;
 
 #[derive(Default)]
 pub(super) struct History {
+    session: u64,
+    snapshot_id: Option<String>,
     request: Rc<()>,
     direction: Option<bool>,
     rows: Vec<(CanvasSnapshot, String)>,
@@ -117,6 +296,26 @@ pub(super) struct History {
     page: usize,
     pub(super) reviewed: bool,
 }
+impl History {
+    fn refilter(&mut self, text: &str) {
+        let query = text.trim().to_ascii_lowercase();
+        self.visible = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (row, label))| {
+                (row.id().contains(&query) || label.to_ascii_lowercase().contains(&query))
+                    .then_some(i)
+            })
+            .collect();
+        self.start = 0;
+        self.snapshot_id = None;
+        self.error = None;
+        self.request = Rc::new(());
+        self.session = next_session();
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Action {
     Open,
@@ -167,6 +366,7 @@ impl Desk {
         cx.notify()
     }
     fn canvas_history_action(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.appearance.language;
         let Some(view) = &mut self.board else { return };
         if matches!(action, Action::Close) {
             view.history = None;
@@ -174,7 +374,7 @@ impl Desk {
             cx.notify();
             return;
         }
-        if view.read_only
+        if (view.read_only && matches!(action, Action::Step(_) | Action::Review | Action::Restore))
             || !self.workspace.canvas
             || (!self.workspace.recovery_enabled
                 && !matches!(action, Action::Step(_))
@@ -199,9 +399,9 @@ impl Desk {
             view.steps.check(&view.path, &view.data);
             let Some(step) = view.steps.stack(redo).back().cloned() else {
                 self.status = if redo {
-                    "Нет действий для повтора"
+                    lang.text("Нет действий для повтора", "Nothing to redo")
                 } else {
-                    "Нет действий для отмены"
+                    lang.text("Нет действий для отмены", "Nothing to undo")
                 }
                 .into();
                 cx.notify();
@@ -209,6 +409,7 @@ impl Desk {
             };
             let h = History {
                 loading: true,
+                session: next_session(),
                 direction: Some(redo),
                 ..Default::default()
             };
@@ -218,7 +419,7 @@ impl Desk {
             let vault = self.v.clone();
             let work = cx
                 .background_executor()
-                .spawn(async move { vault.plan_canvas_step(&step) });
+                .spawn(async move { vault.plan_canvas_step_in(&step, lang) });
             cx.spawn(async move |this, cx| {
                 let result = work.await;
                 let _ = this.update(cx, |s, cx| {
@@ -233,8 +434,12 @@ impl Desk {
             if view.pending.is_some() || view.error.is_some() || view.history.is_some() {
                 return;
             }
-            let input = cx
-                .new(|cx| InputState::new(w, cx).placeholder("Поиск по дате, времени или ревизии"));
+            let input = cx.new(|cx| {
+                InputState::new(w, cx).placeholder(lang.text(
+                    "Поиск по дате, времени или ревизии",
+                    "Search by date, time or revision",
+                ))
+            });
             let watch = cx.subscribe(&input, |s, q, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change)
                     && let Some(h) = s.board.as_mut().and_then(|v| v.history.as_mut())
@@ -242,24 +447,13 @@ impl Desk {
                     && !h.loading
                     && h.plan.is_none()
                 {
-                    let query = q.read(cx).value().trim().to_ascii_lowercase();
-                    h.visible = h
-                        .rows
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, (row, label))| {
-                            (row.id().contains(&query)
-                                || label.to_ascii_lowercase().contains(&query))
-                            .then_some(i)
-                        })
-                        .collect();
-                    h.start = 0;
-                    h.request = Rc::new(());
+                    h.refilter(&q.read(cx).value());
                     cx.notify();
                 }
             });
             let h = History {
                 loading: true,
+                session: next_session(),
                 filter: Some(input),
                 _watch: Some(watch),
                 ..Default::default()
@@ -279,9 +473,11 @@ impl Desk {
                 let mut entries = Vec::with_capacity(rows.len());
                 for row in rows {
                     if cancel.strong_count() == 0 {
-                        return Err("Загрузка отменена".to_owned());
+                        return Err(lang
+                            .text("Загрузка отменена", "Loading cancelled")
+                            .to_owned());
                     }
-                    let label = row.label();
+                    let label = row.label_in(lang);
                     entries.push((row, label));
                 }
                 Ok(entries)
@@ -325,13 +521,15 @@ impl Desk {
                 let vault = self.v.clone();
                 h.request = Rc::new(());
                 let request = h.request.clone();
+                h.snapshot_id = Some(snapshot.id().to_owned());
+                h.session = next_session();
                 h.loading = true;
                 h.error = None;
                 h.page = 0;
                 h.reviewed = false;
                 let task = cx
                     .background_executor()
-                    .spawn(async move { vault.plan_canvas_restore(&snapshot) });
+                    .spawn(async move { vault.plan_canvas_restore_in(&snapshot, lang) });
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
                     let _ = this.update(cx, |s, cx| {
@@ -341,12 +539,17 @@ impl Desk {
                 .detach();
             }
             Action::Back => {
+                h.request = Rc::new(());
+                h.session = next_session();
+                h.snapshot_id = None;
                 h.plan = None;
                 h.error = None;
                 h.reviewed = false;
                 h.page = 0
             }
             Action::Previous | Action::Next => {
+                h.request = Rc::new(());
+                h.session = next_session();
                 let next = matches!(action, Action::Next);
                 if let Some(plan) = &h.plan {
                     if next && (h.page + 1) * PAGE < plan.report().len() {
@@ -362,6 +565,8 @@ impl Desk {
                 }
             }
             Action::Review if h.plan.is_some() && view.external.is_none() => {
+                h.request = Rc::new(());
+                h.session = next_session();
                 h.reviewed = !h.reviewed
             }
             Action::Restore if h.reviewed && view.external.is_none() => {
@@ -374,9 +579,12 @@ impl Desk {
                         self.reload_cards(&path, direction.is_none(), cx);
                         self.view_focus.focus(w, cx);
                         self.status = match direction {
-                            None => "Холст восстановлен · предыдущая версия сохранена в истории",
-                            Some(true) => "Действие повторено",
-                            Some(false) => "Действие отменено",
+                            None => lang.text(
+                                "Холст восстановлен · предыдущая версия сохранена в истории",
+                                "Canvas restored · previous version saved in history",
+                            ),
+                            Some(true) => lang.text("Действие повторено", "Action redone"),
+                            Some(false) => lang.text("Действие отменено", "Action undone"),
                         }
                         .into()
                     }
@@ -437,7 +645,7 @@ impl Desk {
                 input.update(cx, |field, cx| field.focus(w, cx));
                 return true;
             }
-            if focused && k.key != "escape" {
+            if focused && !matches!(k.key.as_str(), "escape" | "pageup" | "pagedown") {
                 if k.key == "enter" && !e.is_held && h.visible.len() == 1 {
                     cx.stop_propagation();
                     w.prevent_default();
@@ -448,8 +656,19 @@ impl Desk {
         }
         cx.stop_propagation();
         w.prevent_default();
-        if e.keystroke.key == "escape" && !e.is_held {
+        let key = &e.keystroke;
+        if !e.is_held && key.key == "escape" {
             self.canvas_history_action(Action::Close, w, cx)
+        } else if !key.modifiers.control
+            && !key.modifiers.platform
+            && !key.modifiers.alt
+            && !key.modifiers.shift
+        {
+            match key.key.as_str() {
+                "pageup" => self.canvas_history_action(Action::Previous, w, cx),
+                "pagedown" => self.canvas_history_action(Action::Next, w, cx),
+                _ => {}
+            }
         }
         true
     }
@@ -464,8 +683,20 @@ impl Desk {
         let bounds = v.bounds.clone();
         let request = v.history.as_ref().map(|h| h.request.clone());
         let tint = self.selected();
+        let lang = self.appearance.language;
+        let accessible = match action {
+            Action::Open => lang.text("Открыть историю холста", "Open canvas history"),
+            Action::Step(true) => lang.text("Проверить повтор", "Preview redo"),
+            Action::Step(false) => lang.text("Проверить отмену", "Preview undo"),
+            Action::Previous => lang.text("Предыдущая страница", "Previous page"),
+            Action::Next => lang.text("Следующая страница", "Next page"),
+            _ => label.as_str(),
+        }
+        .to_owned();
         let d = div()
             .id(key)
+            .role(Role::Button)
+            .aria_label(accessible)
             .px_2()
             .py_1()
             .rounded_md()
@@ -500,10 +731,11 @@ impl Desk {
         d
     }
     pub(super) fn step_button(&self, v: &View, redo: bool, cx: &Context<Self>) -> impl IntoElement {
+        let lang = self.appearance.language;
         let (id, label) = if redo {
-            (145118, "↷ Повторить")
+            (145118, lang.text("↷ Повторить", "↷ Redo"))
         } else {
-            (145117, "↶ Отменить")
+            (145117, lang.text("↶ Отменить", "↶ Undo"))
         };
         self.history_button(
             v,
@@ -527,17 +759,32 @@ impl Desk {
         self.history_button(
             v,
             145030,
-            if compact { "◷" } else { "История" }.into(),
+            if compact {
+                "◷"
+            } else {
+                self.appearance.language.text("История", "History")
+            }
+            .into(),
             Action::Open,
             cx,
         )
     }
     pub(super) fn history_overlay(&self, v: &View, cx: &Context<Self>) -> Option<Div> {
         let h = v.history.as_ref()?;
+        let lang = self.appearance.language;
         let (title, apply) = match h.direction {
-            Some(true) => ("Повтор действия", "Повторить действие"),
-            Some(false) => ("Отмена действия", "Отменить действие"),
-            None => ("История холста", "Восстановить"),
+            Some(true) => (
+                lang.text("Повтор действия", "Redo preview"),
+                lang.text("Повторить действие", "Redo"),
+            ),
+            Some(false) => (
+                lang.text("Отмена действия", "Undo preview"),
+                lang.text("Отменить действие", "Undo"),
+            ),
+            None => (
+                lang.text("История холста", "Canvas history"),
+                lang.text("Восстановить", "Restore"),
+            ),
         };
         let button =
             |key, label: &str, action| self.history_button(v, key, label.to_owned(), action, cx);
@@ -557,7 +804,7 @@ impl Desk {
             .items_center()
             .flex_wrap()
             .gap_2()
-            .child(button(145031, "Закрыть", Action::Close));
+            .child(button(145031, lang.text("Закрыть", "Close"), Action::Close));
         if let Some(message) = &v.external {
             area = area.child(div().text_color(self.accent()).child(message.clone()))
         }
@@ -567,66 +814,94 @@ impl Desk {
         let mut content = div()
             .id((
                 "canvas-history",
-                if h.plan.is_some() { h.page + 1 } else { 0 },
+                if h.plan.is_some() {
+                    h.page * 2 + 1
+                } else {
+                    h.start * 2
+                },
             ))
             .flex_1()
             .min_h_0()
             .overflow_scroll()
             .p_2();
         if h.loading {
-            content = content.child("Проверяем локальную историю…")
+            content =
+                content.child(lang.text("Проверяем локальную историю…", "Checking local history…"))
         } else if let Some(plan) = &h.plan {
             let report = plan.report();
-            let start = report.floor_char_boundary(h.page * PAGE);
-            let end = report.floor_char_boundary((h.page + 1) * PAGE);
-            area=area.child(if h.direction.is_some() {
-                "Проверьте изменения и дополнительные поля JSON перед записью холста."
+            let page = report_page(report, h.page);
+            area=area.child(if v.read_only {
+                lang.text("Только сравнение. Для восстановления разрешите правки холста.", "Comparison only. Enable canvas edits to restore a version.")
+            } else if h.direction.is_some() {
+                lang.text("Проверьте изменения и дополнительные поля JSON перед записью холста.", "Review changes and extra JSON fields before saving the canvas.")
             } else {
-                "Вы замените весь холст. Текущая версия останется в истории. Проверьте изменения и дополнительные поля."
+                lang.text("Вы замените весь холст. Текущая версия останется в истории. Проверьте изменения и дополнительные поля.", "Restoring replaces the entire canvas. The current version stays in history. Review changes and extra fields.")
             });
             area = area.child(plan.impact().to_owned());
             content = content
                 .font_family(crate::fonts::mono())
-                .child(report[start..end].to_owned());
+                .child(page.to_owned());
             if h.direction.is_none() {
-                footer = footer.child(button(145032, "К списку", Action::Back));
+                footer = footer.child(button(
+                    145032,
+                    lang.text("К списку", "Back to versions"),
+                    Action::Back,
+                ));
             }
-            if start > 0 {
+            if h.page > 0 {
                 footer = footer.child(button(145035, "←", Action::Previous))
             }
             if report.len() > PAGE {
                 footer = footer.child(format!("{} / {}", h.page + 1, report.len().div_ceil(PAGE)))
             }
-            if end < report.len() {
+            if h.page + 1 < report.len().div_ceil(PAGE) {
                 footer = footer.child(button(145036, "→", Action::Next))
             }
-            footer = footer.child(button(
-                145033,
-                if h.reviewed {
-                    "☑ Изменения и поля проверены"
-                } else {
-                    "☐ Изменения и поля проверены"
-                },
-                Action::Review,
-            ));
-            if h.reviewed && v.external.is_none() {
+            if v.read_only {
+                footer = footer.child(self.appearance.language.text("Только чтение", "Read-only"));
+            } else if v.external.is_none() {
+                footer = footer.child(button(
+                    145033,
+                    if h.reviewed {
+                        lang.text(
+                            "☑ Изменения и поля проверены",
+                            "☑ Changes and fields reviewed",
+                        )
+                    } else {
+                        lang.text(
+                            "☐ Изменения и поля проверены",
+                            "☐ Changes and fields reviewed",
+                        )
+                    },
+                    Action::Review,
+                ));
+            }
+            if h.reviewed && !v.read_only && v.external.is_none() {
                 footer = footer.child(button(145034, apply, Action::Restore))
             }
         } else if h.rows.is_empty() {
             if h.error.is_none() {
-                content = content.child("Других сохранённых версий пока нет")
+                content = content.child(lang.text(
+                    "Других сохранённых версий пока нет",
+                    "No other saved versions yet",
+                ))
             }
         } else {
             if let Some(input) = &h.filter {
                 area = area.child(Input::new(input));
             }
             area = area.child(format!(
-                "Выберите версию для сравнения · {} из {}",
+                "{} · {} / {}",
+                lang.text(
+                    "Выберите версию для сравнения",
+                    "Choose a version to compare"
+                ),
                 h.visible.len(),
                 h.rows.len()
             ));
             if h.visible.is_empty() {
-                content = content.child("По этому запросу версий нет");
+                content =
+                    content.child(lang.text("По этому запросу версий нет", "No matching versions"));
             }
             for (i, index) in h.visible.iter().enumerate().skip(h.start).take(ROWS) {
                 content = content.child(button(
@@ -636,10 +911,18 @@ impl Desk {
                 ));
             }
             if h.start > 0 {
-                footer = footer.child(button(145035, "← Новее", Action::Previous))
+                footer = footer.child(button(
+                    145035,
+                    lang.text("← Новее", "← Newer"),
+                    Action::Previous,
+                ))
             }
             if h.start + ROWS < h.visible.len() {
-                footer = footer.child(button(145036, "Старее →", Action::Next))
+                footer = footer.child(button(
+                    145036,
+                    lang.text("Старее →", "Older →"),
+                    Action::Next,
+                ))
             }
         }
         Some(
@@ -751,12 +1034,36 @@ impl Desk {
             .map_err(|_| "Restore unconfirmed. Re-read the Canvas before retrying.")?;
         view.steps.record(direction, inverse);
         self.reload_cards(path, direction.is_none(), cx);
+        let lang = self.appearance.language;
         self.status = match direction {
-            None => "Холст восстановлен через MCP",
-            Some(false) => "Действие на холсте отменено через MCP",
-            Some(true) => "Действие на холсте повторено через MCP",
+            None => lang.text("Холст восстановлен через MCP", "Canvas restored via MCP"),
+            Some(false) => lang.text(
+                "Действие на холсте отменено через MCP",
+                "Canvas action undone via MCP",
+            ),
+            Some(true) => lang.text(
+                "Действие на холсте повторено через MCP",
+                "Canvas action redone via MCP",
+            ),
         }
         .into();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+
+    #[test]
+    fn history_pages_preserve_split_multibyte_text() {
+        let report = format!("{}📝{}Я", "x".repeat(PAGE - 1), "a".repeat(PAGE - 4));
+        let pages = (0..report.len().div_ceil(PAGE))
+            .map(|page| report_page(&report, page))
+            .collect::<Vec<_>>();
+        assert_eq!(pages.len(), 3);
+        assert!(pages[1].starts_with('📝'));
+        assert_eq!(pages[2], "Я");
+        assert_eq!(pages.concat(), report);
     }
 }

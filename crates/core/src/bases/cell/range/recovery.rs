@@ -1,3 +1,5 @@
+type RecoveryInfo<'a> = (&'a str, bool, &'a [(String, String, Option<String>)]);
+
 use super::*;
 use crate::preferences;
 use serde::{Deserialize, Serialize};
@@ -89,6 +91,7 @@ impl Vault {
             rows.push(entry.reverse(self, note, &mut size)?);
         }
         Ok(RangePlan {
+            paste_area: None,
             definition: None,
             owners: Default::default(),
             mode: RangeMode::Values,
@@ -107,7 +110,7 @@ impl Vault {
 }
 
 impl RangePlan {
-    pub fn recovery_info(&self) -> Option<(&str, bool, &[(String, String, Option<String>)])> {
+    pub fn recovery_info(&self) -> Option<RecoveryInfo<'_>> {
         self.recovery
             .as_ref()
             .map(|r| (self.base.as_str(), r.keep, r.states.as_slice()))
@@ -352,6 +355,7 @@ impl RangeHistory {
             rows.push(entry.reverse(vault, vault.read(&entry.path)?, &mut size)?);
         }
         Ok(RangePlan {
+            paste_area: None,
             definition: self.definition.clone(),
             owners: Default::default(),
             mode: RangeMode::Values,

@@ -14,7 +14,9 @@ pub struct LiveCallout {
 }
 
 impl LiveCallout {
-    pub fn same_block(&self,other:&Self)->bool { self.id==other.id }
+    pub fn same_block(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 
 #[derive(Clone)]
@@ -201,7 +203,9 @@ impl LiveCard {
         {
             row.text.drain(..skip);
             row.source_map.retain_mut(|(span, source)| {
-                if span.end <= skip { return false; }
+                if span.end <= skip {
+                    return false;
+                }
                 *source += skip.saturating_sub(span.start);
                 span.start = span.start.saturating_sub(skip);
                 span.end -= skip;
@@ -312,11 +316,15 @@ impl LiveCard {
         for (span, source) in row.source_map {
             for i in index(span.start)..parts.len() {
                 let base = starts[i];
-                if base >= span.end { break; }
+                if base >= span.end {
+                    break;
+                }
                 let left = span.start.max(base);
                 let right = span.end.min(base + parts[i].text.len());
                 if left < right {
-                    parts[i].source_map.push((left - base..right - base, source + (left - span.start)));
+                    parts[i]
+                        .source_map
+                        .push((left - base..right - base, source + (left - span.start)));
                 }
             }
         }
@@ -381,20 +389,34 @@ impl LiveNotes {
         card.collapsed(row)?;
         let header = &card.rows[row];
         let id = header.render_index;
-        let end = if nested {
-            header.layout.fold_end?
-        } else {
-            id + 1
-        };
+        let end = header.layout.fold_end;
         let mut next = self.clone();
         let card = Arc::make_mut(&mut next.cards[index]);
-        for line in card
-            .all
-            .iter()
-            .filter(|l| l.render_index >= id && l.render_index < end && !l.continuation)
-        {
-            if line.render_index == id || line.layout.fold_end.is_some() {
-                card.folds.insert(line.render_index, collapsed);
+        card.folds.insert(id, collapsed);
+        if nested {
+            let mut parents = std::collections::BTreeSet::from([id]);
+            for line in card
+                .all
+                .iter()
+                .filter(|l| l.render_index > id && !l.continuation)
+            {
+                if let Some(end) = end {
+                    if line.render_index >= end {
+                        continue;
+                    }
+                } else {
+                    let Some(panel) = &line.callout else { continue };
+                    if !panel.parent.is_some_and(|p| parents.contains(&p)) {
+                        continue;
+                    }
+                    if panel.header {
+                        parents.insert(panel.id);
+                    }
+                }
+                // Fixed callouts pass on ancestry but never become foldable.
+                if let Some(state) = card.folds.get_mut(&line.render_index) {
+                    *state = collapsed;
+                }
             }
         }
         card.project();
@@ -409,12 +431,23 @@ impl LiveRow {
         if !self.text.is_char_boundary(byte) || byte == self.text.len() {
             return None;
         }
-        let start = self.text.grapheme_indices(true)
-            .take_while(|(at, _)| *at <= byte).last()?.0;
-        let i = self.source_map.partition_point(|(range, _)| range.end <= start);
+        let start = self
+            .text
+            .grapheme_indices(true)
+            .take_while(|(at, _)| *at <= byte)
+            .last()?
+            .0;
+        let i = self
+            .source_map
+            .partition_point(|(range, _)| range.end <= start);
         let (range, source) = self.source_map.get(i)?;
-        if !range.contains(&start) || !range.contains(&byte) { return None; }
-        Some((source + (start - range.start), self.text[start..].chars().next()?))
+        if !range.contains(&start) || !range.contains(&byte) {
+            return None;
+        }
+        Some((
+            source + (start - range.start),
+            self.text[start..].chars().next()?,
+        ))
     }
 
     // All offsets remain UTF-8 bytes. Page size is a soft limit for atomic captions
@@ -582,6 +615,7 @@ impl Vault {
             };
             if r != (0..source.len())
                 || self.picture(path, raw).is_some()
+                || self.board_target(path, target).is_some()
                 || self.resolve(path, target).is_none()
             {
                 continue;
@@ -631,13 +665,14 @@ impl Vault {
             &mut documents,
         );
         let mut joined = BTreeMap::<usize, Vec<(usize, u32)>>::new();
-        let rows = if buffers.strict_line_breaks || rows.iter().any(|r| r.layout.code_break.is_some()) {
-            crate::reading_layout::paragraphs(rows, |index, byte, line| {
-                joined.entry(index).or_default().push((byte, line));
-            })
-        } else {
-            rows
-        };
+        let rows =
+            if buffers.strict_line_breaks || rows.iter().any(|r| r.layout.code_break.is_some()) {
+                crate::reading_layout::paragraphs(rows, |index, byte, line| {
+                    joined.entry(index).or_default().push((byte, line));
+                })
+            } else {
+                rows
+            };
         documents.notes.remove(path);
         sources.drafts = documents.drafts;
         for (p, n) in documents.notes {
@@ -713,10 +748,16 @@ impl Vault {
             }
             // The replacement for U+FFFC above has the same UTF-8 length.
             let mut assets = vec![];
-            let source_map = if diagram.is_none() && row.picture.is_none() && row.table.is_none() {
+            let source_map = if diagram.is_none()
+                && row.picture.is_none()
+                && row.canvas.is_none()
+                && row.table.is_none()
+            {
                 row.source_map
-            } else { Vec::new() };
-            if let Some(pic) = row.picture {
+            } else {
+                Vec::new()
+            };
+            if let Some(pic) = row.picture.or(row.canvas) {
                 assets.push((0..value.len(), LiveAsset::Picture(pic)));
             }
             if let Some(f) = diagram {
@@ -731,8 +772,12 @@ impl Vault {
                 }
                 match span {
                     Inline::Picture(pic) => {
-                        if let Some((from,target)) = &pic.link {
-                            links.push(LiveLink { range: range.clone(), from: from.clone(), target: target.clone() });
+                        if let Some((from, target)) = &pic.link {
+                            links.push(LiveLink {
+                                range: range.clone(),
+                                from: from.clone(),
+                                target: target.clone(),
+                            });
                         }
                         assets.push((range, LiveAsset::Picture(pic)));
                         continue;
@@ -857,7 +902,10 @@ impl Vault {
 fn literal_card_offsets_follow_markdown_and_continuations() {
     let dir = tempfile::tempdir().unwrap();
     let root = "![[B]]";
-    let source = format!("# Начало\n\n> **Же\u{301}**\n\n{}\n\n~~~rust\nlet имя = 1;\n~~~", "я".repeat(LiveCard::PAGE_TEXT + 2));
+    let source = format!(
+        "# Начало\n\n> **Же\u{301}**\n\n{}\n\n~~~rust\nlet имя = 1;\n~~~",
+        "я".repeat(LiveCard::PAGE_TEXT + 2)
+    );
     std::fs::write(dir.path().join("A.md"), root).unwrap();
     std::fs::write(dir.path().join("B.md"), &source).unwrap();
     let v = Vault::open(dir.path()).unwrap();
@@ -865,11 +913,17 @@ fn literal_card_offsets_follow_markdown_and_continuations() {
     let rows = &notes.cards[0].rows;
     let quote = rows.iter().find(|r| r.text.contains('Ж')).unwrap();
     let accent = quote.text.find('\u{301}').unwrap();
-    assert_eq!(quote.literal_cursor(accent), Some((source.find("е\u{301}").unwrap(), 'е')));
+    assert_eq!(
+        quote.literal_cursor(accent),
+        Some((source.find("е\u{301}").unwrap(), 'е'))
+    );
     assert_eq!(quote.literal_cursor(accent + 1), None);
     assert_eq!(quote.literal_cursor(quote.text.len()), None);
     let code = rows.iter().find(|r| r.text.contains("имя")).unwrap();
-    assert_eq!(code.literal_cursor(code.text.find("имя").unwrap()), Some((source.find("имя").unwrap(), 'и')));
+    assert_eq!(
+        code.literal_cursor(code.text.find("имя").unwrap()),
+        Some((source.find("имя").unwrap(), 'и'))
+    );
     let mut offset = source.find("яя").unwrap();
     let mut parts = 0;
     for row in rows.iter().filter(|r| r.text.starts_with("яя")) {
@@ -878,7 +932,10 @@ fn literal_card_offsets_follow_markdown_and_continuations() {
         parts += 1;
     }
     assert!(parts > 1);
-    assert_eq!(offset, source.find("яя").unwrap() + (LiveCard::PAGE_TEXT + 2) * "я".len());
+    assert_eq!(
+        offset,
+        source.find("яя").unwrap() + (LiveCard::PAGE_TEXT + 2) * "я".len()
+    );
 }
 
 #[test]

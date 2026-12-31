@@ -65,7 +65,7 @@ impl Vault {
         doc: &Document,
         index: &usize,
         next: &Filters,
-        rev: &String,
+        rev: &str,
     ) -> Result<RenamePlan> {
         let raw = &doc.source;
         if raw.replace("\r\n", "\n").contains(['\r', '\0'])
@@ -116,7 +116,7 @@ impl Vault {
                 common: old.common != next.common,
             }),
             path: path.into(),
-            rev: rev.clone(),
+            rev: rev.to_owned(),
             original: raw.clone(),
             replacement,
             old: describe(&old),
@@ -197,6 +197,10 @@ impl FilterPreview {
                 table.rows.len(),
                 table.summaries.len()
             ));
+            if table.random_sample.is_some() {
+                report
+                    .push_str("random() · При загрузке значения и состав строк могут измениться\n");
+            }
             if table.skipped + table.incomplete_yaml + table.incomplete_backlinks > 0 {
                 report.push_str(&format!(
                     "Пропущенные файлы {} · неполный YAML {} · неполные обратные ссылки {}\n",

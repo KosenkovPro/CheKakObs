@@ -7,6 +7,7 @@ use gpui_component::{
 #[derive(Clone)]
 pub(crate) struct ConflictTarget {
     id: EntityId,
+    source_closed: bool,
     path: String,
     revision: String,
     window: Option<AnyWindowHandle>,
@@ -14,15 +15,30 @@ pub(crate) struct ConflictTarget {
 }
 
 impl ConflictTarget {
+    pub(crate) fn label(&self, lang: vault::UiLanguage) -> &'static str {
+        if self.source_closed {
+            lang.text("Вернуть редактор и сравнить", "Restore editor and compare")
+        } else {
+            lang.text("Сравнить версии", "Compare versions")
+        }
+    }
+
     pub(crate) fn in_window(&self, window: AnyWindowHandle) -> bool {
         self.window == Some(window)
     }
 }
 
 impl Desk {
+    pub(crate) fn open_conflict_target(&self, id: EntityId) -> Option<ConflictTarget> {
+        self.link_source(id)
+            .filter(|t| !t.opening && t.conflict.is_some())
+            .map(|t| self.conflict_target(t))
+    }
+
     pub(crate) fn conflict_target(&self, t: &Tab) -> ConflictTarget {
         ConflictTarget {
             id: t.e.entity_id(),
+            source_closed: self.linked_sources.contains_key(&t.e.entity_id()),
             path: t.n.path.clone(),
             revision: t.n.rev.clone(),
             window: t.popout,
@@ -57,7 +73,8 @@ impl Desk {
             return false;
         }
         if !target.vault.ptr_eq(&Arc::downgrade(&self.vault_session))
-            || !self.tabs.iter().any(|t| {
+            || target.source_closed != self.linked_sources.contains_key(&target.id)
+            || !self.link_source(target.id).is_some_and(|t| {
                 t.e.entity_id() == target.id
                     && t.n.path == target.path
                     && t.n.rev == target.revision
@@ -71,6 +88,42 @@ impl Desk {
                 .into();
             cx.notify();
             return false;
+        }
+        if target.source_closed {
+            // Normal opening reads the source first, which cannot work for
+            // deleted files. Promote the retained entity only on explicit
+            // recovery. Never manufacture a second writer or save its bytes.
+            let Some(tab) = self.linked_sources.get(&target.id) else {
+                return false;
+            };
+            if tab.e.read(cx).is_composing()
+                || tab.e.read(cx).committed_text() != tab.n.text.as_str()
+                // An external read failure creates a recovery draft even for
+                // a clean parked editor. Move it with the editor. Action::Show
+                // verifies the bytes again, including a missing/damaged draft.
+                || tab.popout.is_some()
+                || self.tabs.iter().any(|other| other.n.path == target.path)
+                || self.pending_save.as_ref().is_some_and(|p| p.contains(target.id))
+                || self.move_progress.is_some()
+                || !self.v.changed(&target.path, &target.revision)
+            {
+                self.status = lang
+                    .text("Обновите список конфликтов", "Refresh the conflict list")
+                    .into();
+                cx.notify();
+                return false;
+            }
+            if !self.guard_file_edit(cx) {
+                return false;
+            }
+            let Some(mut tab) = self.linked_sources.remove(&target.id) else {
+                return false;
+            };
+            tab.reading = false;
+            tab.outline.clear_restore();
+            self.sweep.pending.remove(&target.id);
+            self.tabs.push(tab);
+            self.open(target.path.clone(), w, cx);
         }
         self.review_action(Action::Show(target.id), w, cx);
         self.review.as_ref().is_some_and(|r| r.id == target.id)
@@ -106,7 +159,9 @@ impl Desk {
                     for target in &targets {
                         let open = open.clone();
                         let entry = target.clone();
-                        let label = if target.window.is_some() {
+                        let label = if target.source_closed {
+                            format!("{} · {}", target.path, target.label(lang))
+                        } else if target.window.is_some() {
                             format!(
                                 "{} · {}",
                                 target.path,

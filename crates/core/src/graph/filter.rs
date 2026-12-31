@@ -19,29 +19,31 @@ enum Predicate {
     Path(String),
     Search(GraphExpr),
 }
-impl Predicate {
-    fn parse(query: &str) -> Result<Self> {
-        let q = query.trim();
-        // Legacy path filters accepted unquoted names with spaces. Preserve
-        // them unless the rest of the line contains another search clause.
-        if let Some(path) = q.strip_prefix("path:")
-            && !path.contains([':', '"', '(', ')'])
+// Existing layouts also allow unquoted path fragments containing spaces.
+pub fn is_path_filter(query: &str) -> bool {
+    let q = query.trim();
+    if let Some(path) = q.strip_prefix("path:") {
+        return !path.contains([':', '"', '(', ')'])
             && !path.starts_with('/')
             && !path.contains(" OR ")
             && !path.contains(" -")
-            && !path.contains(" [")
-        {
-            return Ok(Self::Path(path.trim().to_lowercase()));
-        }
-        // Keep plain, multi-word path fragments from existing layouts.
-        if q.starts_with(['[', '-', '('])
-            || q.starts_with("![[")
-            || q.contains(':')
-            || q.contains(" OR ")
-        {
-            Ok(Self::Search(GraphExpr::parse(q)?))
+            && !path.contains(" [");
+    }
+    !q.starts_with(['[', '-', '('])
+        && !q.starts_with("![[")
+        && !q.contains(':')
+        && !q.contains(" OR ")
+}
+
+impl Predicate {
+    fn parse(query: &str) -> std::result::Result<Self, (&'static str, std::ops::Range<usize>)> {
+        let q = query.trim();
+        if is_path_filter(q) {
+            Ok(Self::Path(
+                q.strip_prefix("path:").unwrap_or(q).trim().to_lowercase(),
+            ))
         } else {
-            Ok(Self::Path(q.to_lowercase()))
+            Ok(Self::Search(GraphExpr::parse(query)?))
         }
     }
 
@@ -52,31 +54,24 @@ impl Predicate {
         path: &str,
         tags: &[&str],
         lower: &mut Option<String>,
-        text: &mut Option<Option<String>>,
+        text: &mut Option<Option<crate::search::GraphText>>,
     ) -> bool {
         match self {
             Self::Path(q) => {
                 q.is_empty() || lower.get_or_insert_with(|| path.to_lowercase()).contains(q)
             }
             Self::Search(expr) => {
-                if let Some(hit) = expr.indexed(path, tags) {
+                // Canvas edges cover links, not the searchable text of cards and labels.
+                let indexed_tags = (kind != Kind::Canvas).then_some(tags);
+                if let Some(hit) = expr.indexed(path, indexed_tags) {
                     return hit;
                 }
                 if !matches!(kind, Kind::Note | Kind::Canvas) {
                     return false;
                 }
-                text.get_or_insert_with(|| {
-                    v.search_document(path, false).map(|d| {
-                        let s = d.text.strip_prefix('\u{feff}').unwrap_or(&d.text);
-                        if s.len() == d.text.len() && !s.contains("\r\n") {
-                            d.text
-                        } else {
-                            s.replace("\r\n", "\n")
-                        }
-                    })
-                })
-                .as_ref()
-                .is_some_and(|s| expr.matches(path, s))
+                text.get_or_insert_with(|| v.search_document(path, false).map(Into::into))
+                    .as_mut()
+                    .is_some_and(|s| expr.matches(path, s))
             }
         }
     }
@@ -180,6 +175,91 @@ impl Selection {
             .is_some_and(|h| h.belongs_to(index, vault))
     }
 }
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct FilterIssue {
+    pub group: Option<usize>,
+    pub message: String,
+    #[serde(rename = "errorRange")]
+    pub error_range: Option<std::ops::Range<usize>>,
+}
+
+impl FilterIssue {
+    pub fn summary(&self) -> String {
+        match self.group {
+            Some(i) => format!("Группа {} · {}", i + 1, self.message),
+            None => format!("Фильтр графа · {}", self.message),
+        }
+    }
+}
+
+/// Keep parsed predicates tied to the exact queries used for cache keys.
+pub struct FilterPlan<'a> {
+    query: &'a str,
+    groups: &'a [Group],
+    predicates: Vec<Predicate>,
+}
+
+impl<'a> FilterPlan<'a> {
+    pub fn compile(
+        query: &'a str,
+        groups: &'a [Group],
+    ) -> std::result::Result<Self, Vec<FilterIssue>> {
+        if groups.len() > Group::LIMIT {
+            return Err(vec![FilterIssue {
+                group: None,
+                error_range: None,
+                message: "Слишком много групп графа".into(),
+            }]);
+        }
+        let mut predicates = Vec::with_capacity(groups.len() + 1);
+        let mut issues = Vec::new();
+        for (slot, text) in std::iter::once(query)
+            .chain(groups.iter().map(|g| g.query.as_str()))
+            .enumerate()
+        {
+            match Predicate::parse(text) {
+                Ok(predicate) => predicates.push(predicate),
+                Err((message, range)) => issues.push(FilterIssue {
+                    group: slot.checked_sub(1),
+                    message: message.to_owned(),
+                    error_range: Some(range),
+                }),
+            }
+        }
+        if issues.is_empty() {
+            Ok(Self {
+                query,
+                groups,
+                predicates,
+            })
+        } else {
+            Err(issues)
+        }
+    }
+
+    fn parse(query: &'a str, groups: &'a [Group]) -> Result<Self> {
+        Self::compile(query, groups).map_err(|issues| {
+            if groups.len() > Group::LIMIT {
+                issues[0].message.clone()
+            } else {
+                issues[0].summary()
+            }
+        })
+    }
+
+    pub fn select_cached(
+        &self,
+        index: &Arc<Index>,
+        v: &Arc<Vault>,
+        excluded: &Exclusions,
+        previous: Option<&Selection>,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Selection> {
+        let reuse = Reuse::new(index, v, self.query, self.groups, previous);
+        index.evaluate(v, self, excluded, Some(reuse), cancel)
+    }
+}
+
 impl Index {
     pub fn select(
         &self,
@@ -189,11 +269,15 @@ impl Index {
         excluded: &Exclusions,
         cancel: impl Fn() -> bool,
     ) -> Result<Selection> {
-        self.evaluate(v, query, groups, excluded, None, cancel)
+        self.evaluate(
+            v,
+            &FilterPlan::parse(query, groups)?,
+            excluded,
+            None,
+            cancel,
+        )
     }
 
-    /// The caller replaces the index when the graph snapshot is refreshed.
-    /// No text or results from a different index or vault are carried across.
     pub fn select_cached(
         self: &Arc<Self>,
         v: &Arc<Vault>,
@@ -203,34 +287,26 @@ impl Index {
         previous: Option<&Selection>,
         cancel: impl Fn() -> bool,
     ) -> Result<Selection> {
-        if groups.len() > Group::LIMIT {
-            return Err("Слишком много групп графа".into());
-        }
-        let reuse = Reuse::new(self, v, query, groups, previous);
-        self.evaluate(v, query, groups, excluded, Some(reuse), cancel)
+        FilterPlan::parse(query, groups)?.select_cached(self, v, excluded, previous, cancel)
     }
 
     fn evaluate(
         &self,
         v: &Vault,
-        query: &str,
-        groups: &[Group],
+        plan: &FilterPlan<'_>,
         excluded: &Exclusions,
         mut reuse: Option<Reuse<'_>>,
         cancel: impl Fn() -> bool,
     ) -> Result<Selection> {
-        if groups.len() > Group::LIMIT {
-            return Err("Слишком много групп графа".into());
-        }
-        let filter = Predicate::parse(query).map_err(|e| format!("Фильтр графа · {e}"))?;
-        let rules = groups
-            .iter()
-            .enumerate()
-            .map(|(i, g)| Predicate::parse(&g.query).map_err(|e| format!("Группа {} · {e}", i + 1)))
-            .collect::<Result<Vec<_>>>()?;
+        let hidden = self
+            .excluded_nodes(excluded, &cancel)
+            .ok_or("Фильтрация графа отменена")?;
+        let groups = plan.groups;
+        let (filter, rules) = plan.predicates.split_first().expect("main predicate");
         // Build tag lists only on the first uncached rule that consumes them.
-        let needs_tags = std::iter::once(&filter)
-            .chain(&rules)
+        let needs_tags = plan
+            .predicates
+            .iter()
             .map(|p| matches!(p, Predicate::Search(expr) if expr.needs_tags()))
             .collect::<Vec<_>>();
         let mut tags: Option<Vec<Vec<&str>>> = None;
@@ -246,7 +322,7 @@ impl Index {
             if cancel() {
                 return Err("Фильтрация графа отменена".into());
             }
-            if node.kind != Kind::Tag && excluded.matches(&node.path) {
+            if hidden.get(i) == Some(&true) {
                 continue;
             }
             let mut lower = None;
@@ -279,6 +355,9 @@ impl Index {
                             lists[n].push(&item.path);
                         }
                     }
+                    for (&id, variants) in &self.tag_variants {
+                        lists[id].extend(variants.iter().map(|name| name.as_ref()));
+                    }
                     tags = Some(lists);
                 }
                 let labels = tags.as_ref().map_or(&[][..], |all| &all[i][..]);
@@ -289,7 +368,7 @@ impl Index {
                 }
                 Ok(hit)
             };
-            result.visible[i] = matches(0, &filter)?;
+            result.visible[i] = matches(0, filter)?;
             if result.visible[i] {
                 for (j, p) in rules.iter().enumerate() {
                     if !groups[j].query.trim().is_empty() && matches(j + 1, p)? {
@@ -320,6 +399,7 @@ impl Index {
         self.layout_matching(
             options,
             excluded,
+            false,
             |id, _| selection.visible.get(id) == Some(&true),
             cancel,
         )

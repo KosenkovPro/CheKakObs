@@ -332,6 +332,7 @@ impl Desk {
         let previous = std::mem::take(&mut self.page);
         let inverse = match result {
             Ok((inverse, note)) => {
+                self.status = format!("Задача обновлена · {}", task.path);
                 if let Some(tags) = &mut self.tags {
                     tags.update_note(&note);
                 }
@@ -343,23 +344,22 @@ impl Desk {
                 {
                     t.outline.clear_restore();
                     t.counts = None;
-                    if let Some(draft) = t.draft.take() {
-                        let _ = draft.clear();
-                    }
                     t.n = note;
+                    if let Some(message) = t.retire_after_edit(&self.v) {
+                        self.status.push_str(&format!(" · {message}"));
+                    }
                 }
-                self.status = format!("Задача обновлена · {}", task.path);
-                self.after_notes_changed(cx);
+                self.after_notes_changed([task.path.clone()].into(), cx);
                 Some(inverse)
             }
             Err(error) => {
                 self.status = error;
                 self.reload_page(cx);
+                self.invalidate_live_source(&task.path);
                 None
             }
         };
         retain_folds(&previous, &mut self.page);
-        self.invalidate_live_source(&task.path);
         self.poll_live_notes(false, cx);
         self.poll_window_readers(cx);
         cx.notify();

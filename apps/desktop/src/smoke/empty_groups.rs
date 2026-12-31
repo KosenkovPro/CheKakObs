@@ -177,6 +177,43 @@ pub(super) fn pathless(s: &mut Desk, w: &mut Window, cx: &mut Context<Desk>) {
     assert!(s.capture_split(cx).unwrap().second_active);
     s.action(Cmd::NewTab, w, cx);
     s.action(Cmd::RotateGroups, w, cx);
+    let groups = s
+        .mcp_groups("desktop_groups", &serde_json::json!({}), w, cx)
+        .unwrap();
+    assert_eq!(groups["active"], 2);
+    s.action(Cmd::ToggleGroupZoom, w, cx);
+    assert!(s.group_zoomed());
+    assert!(!s.enabled(&Cmd::BalanceGroups));
+    let restore =
+        |token: &serde_json::Value| serde_json::json!({"operation":"restore","token":token});
+    assert!(
+        s.mcp_groups("desktop_group_control", &restore(&groups["token"]), w, cx)
+            .is_err()
+    );
+    let zoom = s
+        .mcp_groups("desktop_groups", &serde_json::json!({}), w, cx)
+        .unwrap();
+    assert_eq!(zoom["maximized"], true);
+    assert_eq!(zoom["dividersVisible"], false);
+    assert_eq!(zoom["dividers"], groups["dividers"]);
+    assert_eq!(zoom["titles"].as_array().unwrap().len(), 2);
+    assert_eq!(s.maximized_slot(), Some(1));
+    let focus = serde_json::json!({"operation":"focus","group":1,"token":zoom["token"]});
+    s.mcp_groups("desktop_group_control", &focus, w, cx)
+        .unwrap();
+    assert_eq!(s.maximized_slot(), Some(0));
+    assert!(
+        s.mcp_groups("desktop_group_control", &restore(&zoom["token"]), w, cx)
+            .is_err()
+    );
+    s.action(Cmd::NextGroup, w, cx);
+    assert_eq!(s.maximized_slot(), Some(1));
+    let back = s
+        .mcp_groups("desktop_groups", &serde_json::json!({}), w, cx)
+        .unwrap();
+    s.mcp_groups("desktop_group_control", &restore(&back["token"]), w, cx)
+        .unwrap();
+    assert!(!s.group_zoomed());
     assert!(s.save_session(w, cx), "{}", s.status);
     let saved = s.v.layouts().unwrap().last.unwrap();
     assert!(saved.tabs.is_empty());

@@ -3,12 +3,17 @@ use std::{fs, io::Read, path::PathBuf, time::SystemTime};
 
 #[derive(Clone)]
 pub struct BaseSnapshot {
+    origin: String,
+    target: String,
     file: PathBuf,
     hash: String,
     modified: SystemTime,
     bytes: u64,
 }
 impl BaseSnapshot {
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
     pub fn id(&self) -> &str {
         &self.hash
     }
@@ -20,7 +25,11 @@ impl BaseSnapshot {
                     .to_string()
             })
             .unwrap_or_else(|_| "Дата неизвестна".into());
-        format!("{date} · {} Б · {}", self.bytes, &self.hash[..10])
+        let mut label = format!("{date} · {} Б · {}", self.bytes, &self.hash[..10]);
+        if self.origin != self.target {
+            label.push_str(&format!(" · {}", self.origin));
+        }
+        label
     }
 }
 impl RenamePlan {
@@ -46,37 +55,41 @@ impl Vault {
             return Err("База изменилась. Перечитайте файл".into());
         }
         let mut rows = Vec::new();
-        if !dir.try_exists().map_err(err)? {
-            return Ok(rows);
-        }
-        for e in fs::read_dir(dir).map_err(err)? {
-            if cancel() {
-                return Err("Загрузка отменена".into());
-            }
-            let e = e.map_err(err)?;
-            let file = e.path();
-            if file.extension().is_none_or(|ext| ext != "base")
-                || !e.file_type().map_err(err)?.is_file()
-            {
+        for (origin, dir) in self.document_archives(path, "base-history", dir, &cancel)? {
+            if !dir.try_exists().map_err(err)? {
                 continue;
             }
-            let Some((hash, _)) = file
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.split_once('-'))
-            else {
-                continue;
-            };
-            if hash == rev || hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
-                continue;
+            for e in fs::read_dir(dir).map_err(err)? {
+                if cancel() {
+                    return Err("Загрузка отменена".into());
+                }
+                let e = e.map_err(err)?;
+                let file = e.path();
+                if file.extension().is_none_or(|ext| ext != "base")
+                    || !e.file_type().map_err(err)?.is_file()
+                {
+                    continue;
+                }
+                let Some((hash, _)) = file
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.split_once('-'))
+                else {
+                    continue;
+                };
+                if hash == rev || hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let meta = e.metadata().map_err(err)?;
+                rows.push(BaseSnapshot {
+                    origin: origin.clone(),
+                    target: path.to_owned(),
+                    hash: hash.into(),
+                    file,
+                    modified: meta.modified().map_err(err)?,
+                    bytes: meta.len(),
+                });
             }
-            let meta = e.metadata().map_err(err)?;
-            rows.push(BaseSnapshot {
-                hash: hash.into(),
-                file,
-                modified: meta.modified().map_err(err)?,
-                bytes: meta.len(),
-            });
         }
         rows.sort_unstable_by(|a, b| {
             b.modified
@@ -86,7 +99,11 @@ impl Vault {
         Ok(rows)
     }
     pub(super) fn read_base_snapshot(&self, path: &str, s: &BaseSnapshot) -> Result<String> {
-        let dir = self.base_archive(path)?;
+        if path != s.target {
+            return Err("Снимок выбран для другой базы".into());
+        }
+        let dir =
+            self.document_snapshot_dir(path, "base-history", self.base_archive(path)?, &s.origin)?;
         let meta = fs::symlink_metadata(&s.file).map_err(err)?;
         if s.file.parent() != Some(&dir)
             || !meta.is_file()
@@ -102,7 +119,7 @@ impl Vault {
             .take(1_048_577)
             .read_to_string(&mut raw)
             .map_err(err)?;
-        if raw.len() as u64 != s.bytes || self.revision(path, raw.as_bytes()) != s.hash {
+        if raw.len() as u64 != s.bytes || self.revision(&s.origin, raw.as_bytes()) != s.hash {
             return Err("Содержимое снимка не соответствует ревизии".into());
         }
         Ok(raw)
@@ -113,6 +130,9 @@ impl Vault {
             return Err("Проверьте текущую версию базы".into());
         }
         let replacement = self.read_base_snapshot(path, s)?;
+        if replacement == original {
+            return Err("Снимок совпадает с текущей версией базы".into());
+        }
         let mut extra = vec![];
         let mut views = vec![];
         for (label, raw) in [("Сейчас", &original), ("В снимке", &replacement)] {

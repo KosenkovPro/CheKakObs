@@ -87,14 +87,16 @@ impl Desk {
         };
         let plan = p.review.as_ref();
         let req = plan.map_or(original, Composition::request);
-        let phase = if p.pending {
+        let input = p.input.read(cx);
+        let phase = if p.pending
+            || (plan.is_none() && !p.destination_query_matches(input.value().as_ref()))
+        {
             "pending"
         } else if plan.is_some() {
             "review"
         } else {
             "input"
         };
-        let input = p.input.read(cx);
         let source = self
             .tabs
             .iter()
@@ -123,13 +125,43 @@ impl Desk {
         let warnings = plan.map_or(0, |p| p.warnings().len());
         let files = plan.map_or(0, |p| p.files().len());
         let details = plan.map_or(0, |p| p.details().len());
-        let total = warnings + files + details;
+        let page = p.destination_page();
+        let candidates = if phase == "input" {
+            p.rows.as_slice()
+        } else {
+            &[]
+        };
+        let selected = candidates.get(p.index).and_then(|(_, cmd)| match cmd {
+            Cmd::Open(path) => Some(path.as_str()),
+            _ => None,
+        });
+        let page_offset = |forward: bool| {
+            candidates.iter().find_map(|(_, cmd)| match cmd {
+                Cmd::Page(to) if (*to / 200 + 1 > page) == forward => Some(*to),
+                _ => None,
+            })
+        };
+        let rows: Vec<_> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (label, cmd))| {
+                let Cmd::Open(path) = cmd else { return None };
+                Some((index, label, path))
+            })
+            .collect();
+        let total = warnings + files + details + rows.len();
         // A plan is immutable. Its generation changes even if the same
         // destination is planned again in the very same picker.
         let token = digest_hex(
             &json!([
                 format!("{:?}", p.input.entity_id()),
                 p.composition_generation,
+                p.composition_suggestion,
+                page,
+                p.index,
+                rows,
+                page_offset(false),
+                page_offset(true),
                 phase,
                 req,
                 input.value().as_ref(),
@@ -147,15 +179,27 @@ impl Desk {
             let mut out = json!({"phase":phase,"token":token,"busy":busy,"sourceCurrent":current,
                 "source":req.from,"revision":req.rev,"selectionBytes":req.selection,"extract":req.selection.is_some(),
                 "destination":plan.map(|_|&req.to),"placement":plan.map(|_|match req.mode {
+                    _ if req.heading.is_some()=>"renameHeading",
                     PlacementMode::Append=>"append",PlacementMode::Prepend=>"prepend",PlacementMode::New=>"new"}),
                 "replacement":req.selection.as_ref().map(|_|match req.replacement {
                     Replacement::Link=>"link",Replacement::Embed=>"embed",Replacement::Empty=>"empty"}),
                 "templateAvailable":!original.template.is_empty(),"template":if req.mode==PlacementMode::New{&req.template}else{""},
-                "trashesSource":req.selection.is_none(),"query":input.value().as_ref(),
+                "headingLine":req.heading.as_ref().map(|(row,_)|row+1),
+                "headingTitle":req.heading.as_ref().map(|(_,title)|title),
+                "previousHeadingTitle":original.heading.as_ref().map(|(_,title)|title),
+                "trashesSource":req.selection.is_none() && req.heading.is_none(),"query":input.value().as_ref(),
+                "suggestedDestination":p.composition_suggestion,
                 "fileCount":files,"warningCount":warnings,"detailCount":details,
                 "changes":p.composition_changes.as_ref().zip(plan).map(|(changes,plan)|changes.snapshot(plan.change(changes.file))),
                 "summaryPage":p.composition_page,"comparison":p.composition_diff.map(|(i,page)|json!({"file":i,"page":page})),
                 "error":p.error,"status":self.status.chars().take(512).collect::<String>()});
+            if phase == "input" && original.heading.is_none() {
+                out["destinationPage"] = json!(page);
+                out["hasPreviousPage"] = json!(page_offset(false).is_some());
+                out["hasNextPage"] = json!(page_offset(true).is_some());
+                out["selectedDestination"] = json!(selected);
+                out["selectedIndex"] = json!(selected.map(|_| p.index));
+            }
             if let Some(file) = file {
                 if a.get("itemOffset").is_some() || a.get("limit").is_some() {
                     return Err("Use only file, token and offset for revisions");
@@ -174,14 +218,24 @@ impl Desk {
                     return Err("Offset exceeds review length");
                 }
                 let limit = a["limit"].as_u64().unwrap_or(25) as usize;
-                let rows=plan.into_iter().flat_map(|plan|{
+                let destinations = rows.iter().map(|(index, label, path)| {
+                    let hit = p.destination_hit(path);
+                    json!({
+                        "kind":"destination","index":index,"label":label,"destination":path,
+                        "selected":*index==p.index,"alias":hit.and_then(|h|h.alias.as_deref()),
+                        "match":hit.and_then(|h|h.matched.as_ref()).map(|m|json!({
+                            "field":m.field,"kind":m.kind,"byteSpans":m.spans
+                        }))
+                    })
+                });
+                let rows=destinations.chain(plan.into_iter().flat_map(|plan|{
                     plan.warnings().iter().map(|s|json!({"kind":"warning","message":s}))
                         .chain(plan.files().enumerate().map(|(i,path)|{
                             let (_,b,a)=plan.change(i).unwrap();
                             json!({"kind":"file","file":i,"path":path,"beforeBytes":b.map(str::len),"afterBytes":a.map(str::len)})
                         }))
                         .chain(plan.details().iter().map(|s|json!({"kind":"link","message":s})))
-                });
+                }));
                 let (items, next) = record_page(a, offset, total, rows.skip(offset).take(limit))?;
                 out["items"] = json!(items);
                 out["total"] = json!(total);
@@ -198,17 +252,71 @@ impl Desk {
             self.dismiss_picker(w, cx);
             return Ok(json!({"phase":"closed"}));
         }
-        if p.pending || busy {
+        if phase == "pending" || busy {
             return Err("Wait for the current operation to finish");
         }
         if !current && !matches!(operation, "show" | "edit") {
             return Err("Source or selection changed. Reopen composer.");
         }
+        if original.heading.is_some()
+            && !matches!(
+                operation,
+                "search" | "planHeading" | "edit" | "show" | "apply"
+            )
+        {
+            return Err(
+                "Expected search, planHeading, edit, show, apply or cancel for heading rename",
+            );
+        }
         match operation {
-            "plan" if plan.is_none() => {
+            "planHeading" if plan.is_none() && original.heading.is_some() => {
+                check_parameters(a, &[])?;
+                self.plan_heading_rename(cx);
+            }
+            "search" if plan.is_none() => {
+                check_parameters(a, &["query"])?;
+                let query = a["query"].as_str().ok_or("Expected query")?;
+                if query.contains(['\n', '\r', '\0']) || query.len() > 16384 {
+                    return Err("Expected single-line query up to 16384 bytes");
+                }
+                p.input.update(cx, |field, cx| {
+                    field.set_value(query.to_owned(), w, cx);
+                    field.focus(w, cx);
+                });
+                self.filter_picker(query.to_owned(), 0, cx);
+            }
+            "refresh" if plan.is_none() => {
+                check_parameters(a, &[])?;
+                self.refresh_composition_destinations(cx);
+            }
+            "previousPage" | "nextPage" if plan.is_none() => {
+                check_parameters(a, &[])?;
+                let to = page_offset(operation == "nextPage").ok_or("No such destination page")?;
+                self.filter_picker(input.value().to_string(), to, cx);
+            }
+            "select" if plan.is_none() => {
+                check_parameters(a, &["index", "destination"])?;
+                let index = a["index"].as_u64().ok_or("Expected row index")? as usize;
+                if !matches!(candidates.get(index), Some((_, Cmd::Open(path))) if Some(path.as_str()) == a["destination"].as_str())
+                {
+                    return Err("Expected exact destination and index from the current page");
+                }
+                self.picker.as_mut().unwrap().highlight(index);
+                cx.notify();
+            }
+            "useSuggestion" if plan.is_none() => {
+                check_parameters(a, &[])?;
+                self.use_composition_suggestion(w, cx)?;
+            }
+            "plan" | "planSelected" if plan.is_none() => {
                 check_parameters(a, &["destination", "placement"])?;
                 let dest = a["destination"].as_str().ok_or("Expected destination")?;
                 let mode = placement(a)?;
+                if operation == "planSelected"
+                    && (selected != Some(dest) || mode == PlacementMode::New)
+                {
+                    return Err("Confirm selectedDestination with placement append or prepend");
+                }
                 if mode != PlacementMode::New && !self.v.contains_note(dest) {
                     return Err("Expected exact existing note path");
                 }

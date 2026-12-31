@@ -93,7 +93,11 @@ impl Desk {
         if list.input.is_none() {
             let input = cx.new(|cx| {
                 InputState::new(w, cx)
-                    .placeholder(self.appearance.language.text("Найти сноску", "Find footnote"))
+                    .placeholder(
+                        self.appearance
+                            .language
+                            .text("Найти сноску", "Find footnote"),
+                    )
                     .default_value(self.sidebar.saved.footnotes.clone())
             });
             cx.subscribe(
@@ -230,6 +234,10 @@ impl Desk {
             return;
         }
         let (row, range, edit) = match action {
+            Action::Copy(range) => {
+                let _ = self.copy_footnote_range(&text, range, cx);
+                return;
+            }
             Action::Duplicate(_, range) => return self.duplicate_range(id, text, range, w, cx),
             Action::Jump(row, range, edit) => (row, range, edit),
             Action::Page(..) => return,
@@ -361,7 +369,11 @@ impl Desk {
         let mut header = div().flex().flex_col().gap_1().px_2();
         let mut body = div().flex().flex_col().gap_2();
         let (Some(q), Some(s)) = (&list.input, &list.current) else {
-            return (header, body.child(lang.text("Загрузка…", "Loading…")), ScrollHandle::new());
+            return (
+                header,
+                body.child(lang.text("Загрузка…", "Loading…")),
+                ScrollHandle::new(),
+            );
         };
         header = header.child(Input::new(q));
         if s.pending.is_some()
@@ -369,10 +381,16 @@ impl Desk {
                 .footnote_source()
                 .is_some_and(|(t, e)| s.matches(t, &e, cx))
         {
-            return (header, body.child(lang.text("Обновление…", "Updating…")), s.scroll.clone());
+            return (
+                header,
+                body.child(lang.text("Обновление…", "Updating…")),
+                s.scroll.clone(),
+            );
         }
         let query = q.read(cx).value().trim().to_lowercase();
         let token = s.token.clone();
+        let position = (s.start, s.limit, s.expanded);
+        let filter = q.read(cx).value();
         let (rows, count) = self.render_footnotes(
             &s.rows,
             &s.cursor,
@@ -381,15 +399,44 @@ impl Desk {
             s.limit,
             s.expanded,
             &query,
-            move |d, a, w, cx| d.footnote_action(&token, a, w, cx),
+            move |d, a, w, cx| {
+                if d.mcp_dialog_open() || cx.has_active_drag() {
+                    return;
+                }
+                {
+                    let list = d.footnote_list.borrow();
+                    if !list
+                        .input
+                        .as_ref()
+                        .is_some_and(|q| q.read(cx).value() == filter)
+                        || !list
+                            .current
+                            .as_ref()
+                            .is_some_and(|s| (s.start, s.limit, s.expanded) == position)
+                    {
+                        return;
+                    }
+                }
+                d.footnote_action(&token, a, w, cx);
+            },
             cx,
         );
         let mut controls = div().flex().flex_wrap().gap_1();
         controls = if self.right_tab() == RightTab::Footnotes {
-            controls.child(self.btn(156000, format!("{} · {count}   ×", lang.text("Сноски", "Footnotes")), Cmd::Footnotes, cx))
+            controls.child(self.btn(
+                156000,
+                format!("{} · {count}   ×", lang.text("Сноски", "Footnotes")),
+                Cmd::Footnotes,
+                cx,
+            ))
         } else {
-            controls.child(div().text_xs().child(format!("{} · {count}", lang.text("Сноски", "Footnotes"))))
+            controls.child(
+                div()
+                    .text_xs()
+                    .child(format!("{} · {count}", lang.text("Сноски", "Footnotes"))),
+            )
         };
+        controls = self.footnote_filters(controls, &s.rows, q, cx);
         if !self.special_view()
             && !self.preview()
             && t.conflict.is_none()
@@ -547,9 +594,9 @@ impl Desk {
                 paged: false,
                 expanded: s.expanded,
                 cursor: Some(&s.cursor),
-                data: Data::Notes(&s.rows),
+                data: Data::Notes(&s.rows, &s.text),
             };
-            (s.token.clone(), session.dispatch(p, self.appearance.language, name, a, w, cx)?)
+            (s.token.clone(), session.dispatch(p, self, name, a, w, cx)?)
         };
         match action {
             Effect::Done(reply) => {
@@ -570,6 +617,10 @@ impl Desk {
                 .as_mut()
                 .ok_or(WAIT)?
                 .apply_step(step),
+            Effect::Note(Action::Copy(range)) => {
+                let text = editor.read(cx).committed_text().clone();
+                return self.copy_footnote_range(&text, range, cx);
+            }
             Effect::Note(action) => self.footnote_action(&token, action, w, cx),
             Effect::More => {
                 self.footnote_list

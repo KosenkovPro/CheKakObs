@@ -106,13 +106,18 @@ impl Popout {
         let body = if self.files.visible {
             self.files_view(d, h, cx)
         } else if self.marks {
-            self.marks_view(d, h, cx)
+            div()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .flex_1()
+                .child(self.marks_view(d, h, cx))
         } else {
             self.search_view(d, cx)?
         };
         let id = self.search.input.entity_id();
         let accent = d.accent();
-        let swapped = d.workspace.swapped_sidebars;
+        let swapped = d.sidebars_swapped();
         let divider = div()
             .id(("window-left-divider", id))
             .absolute()
@@ -189,7 +194,7 @@ pub(crate) struct Rail {
     pub(super) index: references::Indices,
     pub(crate) panel: backlinks::Panel,
     pub(crate) plain: backlinks::Panel,
-    pub(crate) catalog:crate::properties::CatalogPanel,
+    pub(crate) catalog: crate::properties::CatalogPanel,
     pub(super) history: Option<history::WindowHistory>,
     pub(crate) suggestions: Option<suggestions::Panel>,
     jump: Arc<()>,
@@ -222,6 +227,7 @@ impl Rail {
             },
             Some(h.window_id()),
             vertical,
+            docked == Some(true),
             |key, kind| {
                 d.rail_enabled(kind)
                     && docked.is_none_or(|placement| placement == self.docked.contains(key))
@@ -280,7 +286,14 @@ impl Rail {
         self.reports().find(|p| p.filter.entity_id() == id)
     }
     pub(crate) fn report_composing(&self, cx: &App) -> bool {
-        (self.shows(RightTab::Properties)&&self.catalog.active&&self.catalog.input.as_ref().is_some_and(|q|q.read(cx).is_composing()))||self.reports().any(|p| p.filter.read(cx).is_composing())
+        (self.shows(RightTab::Properties)
+            && self.catalog.active
+            && self
+                .catalog
+                .input
+                .as_ref()
+                .is_some_and(|q| q.read(cx).is_composing()))
+            || self.reports().any(|p| p.filter.read(cx).is_composing())
     }
     fn reset_hidden_reports(&mut self) {
         if self.report(RightTab::Backlinks).is_none() {
@@ -290,9 +303,14 @@ impl Rail {
             self.plain.reset();
         }
     }
+    pub(super) fn park_suggestions(&mut self) {
+        if let Some(p) = self.suggestions.take() {
+            self.index[RightTab::Outgoing].parked_suggestions = Some(p.snapshot());
+        }
+    }
     pub(super) fn switch(&mut self, kind: RightTab) {
         if kind != RightTab::Outgoing {
-            self.suggestions = None;
+            self.park_suggestions();
         }
         self.companion = None;
         self.kind = kind;
@@ -331,12 +349,21 @@ impl Desk {
     ) -> Div {
         let lang = self.appearance.language;
         let keys = self.window_left_keys();
+        let labels = self.sidebar_labels();
         let mut header = div().flex().w_full().h(px(40.)).flex_none().items_center();
         for (index, &key) in keys.iter().enumerate() {
             let (icon, label, cmd) = match key {
                 "files" => (Icon::Folder, lang.text("Файлы", "Files"), Cmd::FilesPane),
-                "search" => (Icon::Search, lang.text("Поиск по содержимому", "Search vault"), Cmd::Search),
-                "bookmarks" => (Icon::Bookmark, lang.text("Закладки", "Bookmarks"), Cmd::Bookmarks),
+                "search" => (
+                    Icon::Search,
+                    lang.text("Поиск по содержимому", "Search vault"),
+                    Cmd::Search,
+                ),
+                "bookmarks" => (
+                    Icon::Bookmark,
+                    lang.text("Закладки", "Bookmarks"),
+                    Cmd::Bookmarks,
+                ),
                 _ => continue,
             };
             let active = selected == key;
@@ -347,7 +374,7 @@ impl Desk {
                 .role(Role::Button)
                 .aria_label(label)
                 .flex_1()
-                .min_w_0()
+                .min_w(px(32.))
                 .h(px(32.))
                 .flex()
                 .items_center()
@@ -357,6 +384,13 @@ impl Desk {
                 .when(active, |e| e.bg(self.panel_active()))
                 .when(!active, |e| e.hover(move |e| e.bg(hover)))
                 .child(self.glyph(icon, 16.))
+                .when(labels, |item| {
+                    item.flex_none()
+                        .px_2()
+                        .gap_1()
+                        .max_w(px(152.))
+                        .child(panel_order::caption(label))
+                })
                 .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label).build(w, cx))
                 .on_click(move |_, w, cx| {
                     let _ = window.update(cx, |p, cx| {
@@ -372,10 +406,19 @@ impl Desk {
                 label,
                 &keys,
                 Some(host_id),
+                false,
                 cx,
             ));
         }
-        header
+        self.panel_headers.render(
+            self,
+            header,
+            Some(host_id),
+            "navigation",
+            &keys,
+            keys.iter().position(|key| *key == selected),
+            false,
+        )
     }
 
     pub(super) fn has_rail(&self) -> bool {
@@ -425,8 +468,9 @@ impl Desk {
             .get(&w.window_handle().window_id())
             .is_some_and(|r| {
                 r.visible
-                    && (self.catalog_window_focused(w,cx)||((r.kind == RightTab::Tags || r.companion == Some(RightTab::Tags))
-                        && self.tag_filter_focused(Some(w.window_handle().window_id()), w, cx))
+                    && (self.catalog_window_focused(w, cx)
+                        || ((r.kind == RightTab::Tags || r.companion == Some(RightTab::Tags))
+                            && self.tag_filter_focused(Some(w.window_handle().window_id()), w, cx))
                         || (r
                             .reports()
                             .any(|p| p.filter.read(cx).focus_handle(cx).is_focused(w)))
@@ -471,27 +515,47 @@ impl Desk {
         {
             return;
         }
-        if matches!(cmd,Cmd::AllProperties|Cmd::Properties){
-            let all=matches!(cmd,Cmd::AllProperties);
-            if self.window_mentions.get(&h.window_id()).is_some_and(|r|r.index.composing(cx)||r.report_composing(cx)){return}
-            self.switch_rail(Cmd::Properties,w,cx);
-            if let Some(r)=self.window_mentions.get_mut(&h.window_id()).filter(|r|r.shows(RightTab::Properties)){
-                r.catalog.active=all;
-                r.error=None;
+        if matches!(cmd, Cmd::AllProperties | Cmd::Properties) {
+            let all = matches!(cmd, Cmd::AllProperties);
+            if self
+                .window_mentions
+                .get(&h.window_id())
+                .is_some_and(|r| r.index.composing(cx) || r.report_composing(cx))
+            {
+                return;
             }
-            self.sync_window_catalog(w,cx);
-            self.sync_rail_index(w,cx);
-            if let Some(r)=self.window_mentions.get(&h.window_id()).filter(|r|r.shows(RightTab::Properties)){
-                let input=if all{r.catalog.input.clone()}else{Some(r.index[RightTab::Properties].input.clone())};
-                if let Some(input)=input{input.update(cx,|q,cx|q.focus(w,cx));}
+            self.switch_rail(Cmd::Properties, w, cx);
+            if let Some(r) = self
+                .window_mentions
+                .get_mut(&h.window_id())
+                .filter(|r| r.shows(RightTab::Properties))
+            {
+                r.catalog.active = all;
+                r.error = None;
+            }
+            self.sync_window_catalog(w, cx);
+            self.sync_rail_index(w, cx);
+            if let Some(r) = self
+                .window_mentions
+                .get(&h.window_id())
+                .filter(|r| r.shows(RightTab::Properties))
+            {
+                let input = if all {
+                    r.catalog.input.clone()
+                } else {
+                    Some(r.index[RightTab::Properties].input.clone())
+                };
+                if let Some(input) = input {
+                    input.update(cx, |q, cx| q.focus(w, cx));
+                }
             }
             cx.notify();
-            return
+            return;
         }
-        self.switch_rail(cmd,w,cx)
+        self.switch_rail(cmd, w, cx)
     }
-    fn switch_rail(&mut self,cmd:Cmd,w:&mut Window,cx:&mut Context<Self>){
-        let h=w.window_handle();
+    fn switch_rail(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
+        let h = w.window_handle();
         let current = Target::current(self, h)
             .and_then(|target| target.note(self, h))
             .map(|(t, _)| t.e.entity_id());
@@ -543,10 +607,16 @@ impl Desk {
                 pin: None,
                 visible: false,
                 kind: default_kind,
-                index: references::Indices::new(w, cx, Default::default(), None, self.appearance.language),
+                index: references::Indices::new(
+                    w,
+                    cx,
+                    Default::default(),
+                    None,
+                    self.appearance.language,
+                ),
                 panel: backlinks::Panel::new(w, cx, self.appearance.language),
                 plain: backlinks::Panel::new(w, cx, self.appearance.language),
-                catalog:Default::default(),
+                catalog: Default::default(),
                 history: None,
                 suggestions: None,
                 jump: Arc::new(()),
@@ -563,7 +633,7 @@ impl Desk {
                 rail.visible = !rail.visible;
                 if !rail.visible {
                     rail.reset_hidden_reports();
-                    rail.suggestions = None;
+                    rail.park_suggestions();
                     self.focus_window_note(w, cx);
                 }
             }
@@ -640,9 +710,11 @@ impl Desk {
                         self.focus_window_note(w, cx);
                     }
                 } else if let Some(rail) = self.window_mentions.get(&h.window_id()) {
-                    if kind==RightTab::Properties&&rail.catalog.active{
-                        if let Some(input)=rail.catalog.input.clone(){input.update(cx,|q,cx|q.focus(w,cx));}
-                    }else if let Some(report) = rail.report(kind) {
+                    if kind == RightTab::Properties && rail.catalog.active {
+                        if let Some(input) = rail.catalog.input.clone() {
+                            input.update(cx, |q, cx| q.focus(w, cx));
+                        }
+                    } else if let Some(report) = rail.report(kind) {
                         if report.show_filter {
                             report.filter.update(cx, |q, cx| q.focus(w, cx));
                         } else if focused {
@@ -833,6 +905,10 @@ impl Desk {
         (Some(split), strip)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(super) fn mention_rail(
         &self,
         h: AnyWindowHandle,
@@ -855,7 +931,7 @@ impl Desk {
         } else {
             rail.kind
         };
-        let all=kind==RightTab::Properties&&rail.catalog.active;
+        let all = kind == RightTab::Properties && rail.catalog.active;
         let source = rail.source(self);
         let note = source.map(|t| t.e.entity_id());
         let pinned = rail.pin.is_some() && rail.pin == note;
@@ -880,36 +956,39 @@ impl Desk {
             .items_center()
             .gap_1()
             .justify_end()
-            .when_some(note.filter(|_| kind != RightTab::Tags&&!all), |row, note| {
-                row.child(
-                    button(
-                        if secondary {
-                            "refs-secondary-pin"
-                        } else {
-                            "refs-pin"
-                        },
-                        if pinned {
-                            lang.text("Открепить", "Unpin")
-                        } else {
-                            lang.text("Закрепить", "Pin")
-                        },
+            .when_some(
+                note.filter(|_| kind != RightTab::Tags && !all),
+                |row, note| {
+                    row.child(
+                        button(
+                            if secondary {
+                                "refs-secondary-pin"
+                            } else {
+                                "refs-pin"
+                            },
+                            if pinned {
+                                lang.text("Открепить", "Unpin")
+                            } else {
+                                lang.text("Закрепить", "Pin")
+                            },
+                        )
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            if !d
+                                .rail_by_id(id)
+                                .and_then(|r| r.source(d))
+                                .is_some_and(|t| t.e.entity_id() == note)
+                            {
+                                return;
+                            }
+                            if let Some(r) = d.window_mentions.get_mut(&h.window_id()) {
+                                r.set_pin((!pinned).then_some(note));
+                            }
+                            d.watch_backlinks(cx);
+                            cx.notify();
+                        })),
                     )
-                    .on_click(cx.listener(move |d, _, _, cx| {
-                        if !d
-                            .rail_by_id(id)
-                            .and_then(|r| r.source(d))
-                            .is_some_and(|t| t.e.entity_id() == note)
-                        {
-                            return;
-                        }
-                        if let Some(r) = d.window_mentions.get_mut(&h.window_id()) {
-                            r.set_pin((!pinned).then_some(note));
-                        }
-                        d.watch_backlinks(cx);
-                        cx.notify();
-                    })),
-                )
-            })
+                },
+            )
             .when(!secondary, |row| {
                 row.child(
                     button("refs-close", "×")
@@ -928,8 +1007,8 @@ impl Desk {
             .flex_none()
             .w(width)
             .overflow_hidden()
-            .when(self.workspace.swapped_sidebars, |body| body.border_r_1())
-            .when(!self.workspace.swapped_sidebars, |body| body.border_l_1())
+            .when(self.sidebars_swapped(), |body| body.border_r_1())
+            .when(!self.sidebars_swapped(), |body| body.border_l_1())
             .border_color(hover)
             .bg(self.panel())
             .p_2()
@@ -937,25 +1016,49 @@ impl Desk {
             .gap_1()
             .child(tabs)
             .child(header);
-        if kind==RightTab::Properties{
-            body=body.child(div().flex().flex_wrap().gap_1()
-                .child(button("window-note-properties",lang.text("Заметка", "Note")).when(!all,|d|d.bg(hover)).on_click(cx.listener(|d,_,w,cx|d.rail_command(Cmd::Properties,w,cx))))
-                .child(button("window-all-properties",lang.text("Все свойства", "All properties")).when(all,|d|d.bg(hover)).on_click(cx.listener(|d,_,w,cx|d.rail_command(Cmd::AllProperties,w,cx)))));
+        if kind == RightTab::Properties {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        button("window-note-properties", lang.text("Заметка", "Note"))
+                            .when(!all, |d| d.bg(hover))
+                            .on_click(
+                                cx.listener(|d, _, w, cx| d.rail_command(Cmd::Properties, w, cx)),
+                            ),
+                    )
+                    .child(
+                        button(
+                            "window-all-properties",
+                            lang.text("Все свойства", "All properties"),
+                        )
+                        .when(all, |d| d.bg(hover))
+                        .on_click(
+                            cx.listener(|d, _, w, cx| d.rail_command(Cmd::AllProperties, w, cx)),
+                        ),
+                    ),
+            );
         }
-        if all{
-            let (controls,rows,scroll)=self.catalog_view_for(Some(h.window_id()),&rail.catalog,cx);
-            if let Some(error)=&rail.error{body=body.child(error.clone());}
-            body=body.child(controls).child(div().id(("window-catalog",id)).flex_1().min_h_0().overflow_y_scroll().track_scroll(&scroll).child(rows));
-        }else if kind == RightTab::Tags {
+        if all {
+            let (controls, rows, scroll) =
+                self.catalog_view_for(Some(h.window_id()), &rail.catalog, cx);
+            if let Some(error) = &rail.error {
+                body = body.child(error.clone());
+            }
+            body = body.child(controls).child(
+                div()
+                    .id(("window-catalog", id))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .child(rows),
+            );
+        } else if kind == RightTab::Tags {
             if let Some(panel) = &self.tags {
-                body = body.child(
-                    div()
-                        .id(("window-tags", id))
-                        .min_h_0()
-                        .flex_1()
-                        .overflow_y_scroll()
-                        .child(self.tag_view(panel, Some(h.window_id()), query, cx)),
-                );
+                body = body.child(self.tag_view(panel, Some(h.window_id()), query, cx));
             }
         } else if let Some(t) = source {
             let path = t.n.path.clone();
@@ -982,13 +1085,16 @@ impl Desk {
                 body = body.child(lang.text("Обновление ссылок…", "Updating links…"));
             }
         } else {
-            body = body.child(lang.text("Откройте заметку для просмотра ссылок", "Open a note to see links"));
+            body = body.child(lang.text(
+                "Откройте заметку для просмотра ссылок",
+                "Open a note to see links",
+            ));
         }
         if docked {
             return Some(body.h_full().into_any_element());
         }
         let owner = cx.weak_entity();
-        let swapped = self.workspace.swapped_sidebars;
+        let swapped = self.sidebars_swapped();
         let divider = div()
             .id(("window-panel-divider", id))
             .absolute()
@@ -1000,8 +1106,11 @@ impl Desk {
             .cursor(CursorStyle::ResizeColumn)
             .hover(move |d| d.bg(accent))
             .tooltip(move |w, cx| {
-                gpui_component::tooltip::Tooltip::new(lang.text("Изменить ширину · Двойной щелчок для сброса", "Resize · Double-click to reset"))
-                    .build(w, cx)
+                gpui_component::tooltip::Tooltip::new(lang.text(
+                    "Изменить ширину · Двойной щелчок для сброса",
+                    "Resize · Double-click to reset",
+                ))
+                .build(w, cx)
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -1050,6 +1159,10 @@ impl Desk {
 }
 
 impl Desk {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn open_rail_hit(
         &mut self,
         host: AnyWindowHandle,
@@ -1119,15 +1232,20 @@ impl Desk {
                         || matches!(target,Target::Blank(k) if d.linked_tab(h,k).map(|l|l.visit_id)!=serial)
                         || !h.update(cx,|_,win,cx|win.is_window_active() && win.focused(cx)==focus).unwrap_or(false)
                     {return;}
-                    let result = if let crate::search_panel::SearchOpen::Split { down } = opening {
+                    let result = if let crate::search_panel::SearchOpen::Place(place) = opening {
                         if !group.ptr_eq(&Arc::downgrade(&d.main_links[0].group))
-                            || !d.v.contains_note(&path) || (hit.is_some() && checked.is_none())
                             || d.mcp_dialog_open()
                         {
                             return;
                         }
-                        d.split_search_result(&path, down, checked, main, cx)
-                            .map(|_| main.activate_window())
+                        if d.place_file_result(&path, hit.as_ref(), opening,
+                            crate::search_navigation::ResultOrigin::Backlink(Some(id), stamp.clone()), main, cx)
+                        {
+                            return;
+                        }
+                        if hit.is_some() && checked.is_none() { return; }
+                        d.place_search_result(&path, place, checked, main, cx)
+                            .map(|_| if opening != crate::search_panel::SearchOpen::WINDOW { main.activate_window(); })
                     } else {
                         let duplicate = opening == crate::search_panel::SearchOpen::Duplicate;
                         search::open_result(d,h,path,hit,checked,duplicate,false,main,cx)

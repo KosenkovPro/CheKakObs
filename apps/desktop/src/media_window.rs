@@ -111,6 +111,7 @@ impl Viewport {
         };
         MediaWindowState {
             window,
+            audio_segment: None,
             zoom_milli,
             scroll,
         }
@@ -133,7 +134,9 @@ impl NoteOrigin {
                 }
             }
         }
-        d.tabs.iter().find(|t| t.e.entity_id() == self.editor && t.in_window(self.window))
+        d.tabs
+            .iter()
+            .find(|t| t.e.entity_id() == self.editor && t.in_window(self.window))
     }
 
     fn current(&self, d: &Desk, cx: &App) -> bool {
@@ -141,11 +144,19 @@ impl NoteOrigin {
         if d.window_slides.contains_key(&window) || self.popout.upgrade().is_none() {
             return false;
         }
-        if let Some(index) = d.window_blanks.get(&window).and_then(|b| b.iter().position(|&a| a)) {
-            let Some(link) = d.linked_tab(self.window, index) else { return false };
-            return link.editor().is_some_and(|e| {
-                e.entity_id() == self.editor && !e.read(cx).is_composing()
-            }) && d.link_source(link.source).is_some_and(|t| !t.opening && !t.e.read(cx).is_composing());
+        if let Some(index) = d
+            .window_blanks
+            .get(&window)
+            .and_then(|b| b.iter().position(|&a| a))
+        {
+            let Some(link) = d.linked_tab(self.window, index) else {
+                return false;
+            };
+            return link
+                .editor()
+                .is_some_and(|e| e.entity_id() == self.editor && !e.read(cx).is_composing())
+                && d.link_source(link.source)
+                    .is_some_and(|t| !t.opening && !t.e.read(cx).is_composing());
         }
         d.window_tab(self.window).is_some_and(|t| {
             t.e.entity_id() == self.editor && !t.opening && !t.e.read(cx).is_composing()
@@ -162,6 +173,7 @@ struct Transfer {
     origin: Option<Origin>,
 }
 pub(super) struct Slot {
+    segment: Option<vault::MediaTime>,
     origin: Option<Origin>,
     viewport: Rc<Viewport>,
     path: PathToken,
@@ -248,10 +260,108 @@ impl Desk {
                     .update(cx, |_, w, cx| placement::capture(w, cx))
                     .ok()
                     .flatten()?;
-                Some((path.clone(), slot.viewport.capture(window)))
+                let mut state = slot.viewport.capture(window);
+                if self.v.local_media(path) == Some(LocalMedia::Audio) {
+                    state.audio_segment = slot.segment.map(vault::MediaTime::fragment);
+                }
+                Some((path.clone(), state))
             })
             .collect()
     }
+    pub(crate) fn audio_window_info(&self, path: &str) -> Option<serde_json::Value> {
+        let slot = self.media_out.get(path)?;
+        if self.v.local_media(path) != Some(LocalMedia::Audio) {
+            return None;
+        }
+        let id = slot.id.get()?;
+        slot.window?;
+        let time = slot.segment.unwrap_or_default();
+        let (start, end) = time.milliseconds();
+        let shared = self.audio.current_path() == Some(path)
+            && (slot.segment.is_none() || self.audio.current(path, time));
+        let key = crate::mcp_session::digest_hex(&format!("{id:?}:{:?}:{path}", slot.segment));
+        Some(
+            serde_json::json!({"startMs":start,"endMs":end,"sharedControls":shared,
+            "segmentToken":slot.segment.map(|_| &key[32..]),
+            "playToken":(!shared).then_some(&key[..32])}),
+        )
+    }
+
+    pub(crate) fn audio_segment_action(
+        &mut self,
+        path: &str,
+        token: &str,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if self
+            .audio_window_info(path)
+            .is_none_or(|value| value["segmentToken"] != token)
+        {
+            return Err(self
+                .appearance
+                .language
+                .text("Фрагмент изменился", "Audio segment changed")
+                .into());
+        }
+        if copy {
+            let time = self.media_out[path].segment.ok_or("Фрагмент недоступен")?;
+            let uri = self.v.media_segment_uri(path, time)?;
+            cx.write_to_clipboard(ClipboardItem::new_string(uri));
+            self.status = self
+                .appearance
+                .language
+                .text("Ссылка на фрагмент скопирована", "Segment URI copied")
+                .into();
+        } else if let Some(slot) = self.media_out.get_mut(path) {
+            // Changing the next start must not stop or seek the shared player.
+            slot.segment = None;
+        }
+        cx.refresh_windows();
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn play_audio_window(
+        &mut self,
+        path: &str,
+        token: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if self
+            .audio_window_info(path)
+            .is_none_or(|value| value["playToken"] != token)
+        {
+            return Err(self
+                .appearance
+                .language
+                .text(
+                    "Окно или фрагмент изменился",
+                    "Audio window or segment changed",
+                )
+                .into());
+        }
+        let time = self.media_out[path].segment.unwrap_or_default();
+        self.play_audio(Ok(path.to_owned()), time, None, w, cx)
+    }
+
+    pub(super) fn launch_audio_at(
+        &mut self,
+        path: String,
+        segment: Option<vault::MediaTime>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        self.open_media_window(path.clone(), LocalMedia::Audio, None, w, cx);
+        let Some(slot) = self.media_out.get_mut(&path) else {
+            return Err(self.status.clone());
+        };
+        slot.segment = segment;
+        cx.refresh_windows();
+        Ok(())
+    }
+
     pub(super) fn open_media_window(
         &mut self,
         path: String,
@@ -260,6 +370,12 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if kind == LocalMedia::Audio
+            && saved.is_none()
+            && let Some(slot) = self.media_out.get_mut(&path)
+        {
+            slot.segment = None;
+        }
         self.start_media_window(path, kind, saved, None, w, cx)
     }
 
@@ -467,16 +583,17 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         if let Some(slot) = self.media_out.get(&path) {
-            if let Some(h) = slot.window {
-                if h.update(cx, |_, win, _| win.activate_window()).is_ok() && saved.is_none() {
-                    self.visit_document(&path);
-                    cx.notify();
-                }
+            if let Some(h) = slot.window
+                && saved.is_none()
+                && h.update(cx, |_, win, _| win.activate_window()).is_ok()
+            {
+                self.visit_document(&path);
+                cx.notify();
             }
             return;
         }
         let size = if kind == LocalMedia::Audio {
-            [720., 230.]
+            [720., 280.]
         } else {
             [900., 660.]
         };
@@ -486,7 +603,7 @@ impl Desk {
         };
         let Some((display_id, bounds)) = placement::restore(
             saved.map(|s| &s.window),
-            preferred.or_else(|| w.display(cx).map(|d| d.id())),
+            preferred.or_else(|| crate::placement::parent_display(w, cx)),
             size,
             cx,
         ) else {
@@ -495,6 +612,7 @@ impl Desk {
             return;
         };
         let options = WindowOptions {
+            focus: saved.is_none(),
             app_id: Some(crate::APP_ID.into()),
             display_id,
             window_bounds: Some(bounds),
@@ -513,6 +631,7 @@ impl Desk {
         self.media_out.insert(
             path,
             Slot {
+                segment: saved.and_then(MediaWindowState::segment),
                 origin: None,
                 viewport: viewport.clone(),
                 path: token.clone(),
@@ -721,6 +840,10 @@ impl Render for Viewer {
                 .hover(|b| b.bg(rgba(0x88888832)))
                 .child(label)
         };
+        let owner = self.owner;
+        let desk = self.desk.clone();
+        let editor = cx.entity_id();
+        let source = w.window_handle();
         let mut bar = div()
             .flex()
             .items_center()
@@ -728,7 +851,17 @@ impl Render for Viewer {
             .flex_none()
             .h(px(42.))
             .px_2()
-            .child(div().min_w_0().flex_1().truncate().child(path.clone()));
+            .child(
+                div()
+                    .id("media-path")
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .child(path.clone())
+                    .context_menu(move |menu, w, cx| {
+                        Desk::detached_document_menu(menu, &desk, source, editor, owner, w, cx)
+                    }),
+            );
         bar = bar.children([false, true].map(|recent| {
             d.window_tab_button(recent)
                 .on_click(cx.listener(move |v, _, w, cx| {
@@ -841,9 +974,49 @@ impl Render for Viewer {
                 );
             }
         } else {
-            let time = vault::MediaTime::default();
+            let segment = d.media_out.get(&path).and_then(|slot| slot.segment);
+            let time = segment.unwrap_or_default();
             body = body.flex_col().gap_2().px_4();
-            if d.audio.current_path() == Some(path.as_str()) {
+            let info = d.audio_window_info(&path);
+            if let Some(time) = segment {
+                let mut row = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(format!(
+                        "{} {}",
+                        lang.text("Фрагмент", "Segment"),
+                        time.segment_label()
+                    ));
+                if let Some(token) = info.as_ref().and_then(|v| v["segmentToken"].as_str()) {
+                    for (id, label, copy) in [
+                        (
+                            "copy-segment",
+                            lang.text("Ссылка на фрагмент", "Copy segment URI"),
+                            true,
+                        ),
+                        (
+                            "clear-segment",
+                            lang.text("Сбросить диапазон", "Clear segment"),
+                            false,
+                        ),
+                    ] {
+                        let token = token.to_owned();
+                        row = row.child(button(id, label).on_click(cx.listener(
+                            move |v, _, _, cx| {
+                                v.with_owner(cx, |s, _, cx, path| {
+                                    s.audio_segment_action(&path, &token, copy, cx)
+                                });
+                            },
+                        )));
+                    }
+                }
+                body = body.child(row);
+            }
+            if d.audio.current_path() == Some(path.as_str())
+                && (segment.is_none() || d.audio.current(&path, time))
+            {
                 body = body.child(d.playback_controls(
                     recorder::Bar::Embedded,
                     cx,
@@ -852,18 +1025,28 @@ impl Render for Viewer {
                     },
                 ));
             } else {
-                body = body.child(button("play", "▶ Воспроизвести").on_click(cx.listener(
-                    move |v, _, _, cx| {
-                        v.with_owner(cx, |s, w, cx, path| {
-                            s.play_audio(Ok(path), time, None, w, cx)
-                        });
-                    },
-                )));
+                let token = info
+                    .as_ref()
+                    .and_then(|v| v["playToken"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                body = body.child(
+                    button("play", lang.text("▶ Воспроизвести", "▶ Play")).on_click(cx.listener(
+                        move |v, _, _, cx| {
+                            v.with_owner(cx, |s, w, cx, path| {
+                                s.play_audio_window(&path, &token, w, cx)
+                            });
+                        },
+                    )),
+                );
                 if let Some(message) = d.audio.playback_error(&path, time) {
                     body = body.child(message.to_owned())
                 }
             }
-            body = body.child("Общий проигрыватель · закрытие окна не остановит звук");
+            body = body.child(lang.text(
+                "Общий проигрыватель · закрытие окна не остановит звук",
+                "Shared player · closing this window keeps audio playing",
+            ));
         }
         if let Some(error) = &self.error {
             body = body.child(error.clone());
@@ -1018,8 +1201,8 @@ impl Desk {
         cx: &mut Context<Desk>,
     ) -> chekakobs_mcp::Reply {
         let path = a["path"].as_str().ok_or("Missing path")?;
-        if let Some(base) = a.get("basePath") {
-            if !self
+        if let Some(base) = a.get("basePath")
+            && (!self
                 .file_host
                 .as_ref()
                 .is_some_and(|host| *base == host.path)
@@ -1029,10 +1212,9 @@ impl Desk {
                 || matches!(
                     a["operation"].as_str(),
                     Some("dock" | "returnToNote" | "returnToBase")
-                )
-            {
-                return Err("Use basePath only for an image overlay in a separate Base window");
-            }
+                ))
+        {
+            return Err("Use basePath only for an image overlay in a separate Base window");
         }
         let close = a["operation"] == "close";
         if a["operation"] == "detach" {

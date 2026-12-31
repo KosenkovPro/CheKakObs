@@ -6,8 +6,8 @@ pub struct Capture {
     action: &'static str,
     timestamp: Option<i64>,
     property_date: Option<jiff::civil::Date>,
-    target: String,
-    absolute: bool,
+    pub(super) target: String,
+    pub(super) absolute: bool,
     by_name: bool,
     content: String,
     append: bool,
@@ -27,7 +27,7 @@ fn flag(value: Option<String>) -> Result<bool> {
 }
 
 impl Capture {
-    // Internal property navigation only. URI timestamps still have to be current.
+    // Internal calendar and property navigation only. URI timestamps still have to be current.
     pub fn property_daily(date: &str) -> Result<Self> {
         let day = date.parse::<jiff::civil::Date>().map_err(crate::err)?;
         if day.to_string() != date {
@@ -54,7 +54,7 @@ impl Capture {
         self.timestamp = Some(ms);
         Ok(())
     }
-    pub(super) fn parse(
+    pub(crate) fn parse(
         cmd: &str,
         p: &mut BTreeMap<&str, String>,
         vault: &mut Option<String>,
@@ -141,6 +141,7 @@ impl Capture {
 pub struct CapturePlan {
     pub action: &'static str,
     pub template_revision: Option<String>,
+    template_path: Option<String>,
     pub path: String,
     pub revision: Option<String>,
     pub spacing: &'static str,
@@ -157,6 +158,12 @@ pub struct CapturePlan {
 }
 
 impl CapturePlan {
+    pub fn template_source(&self) -> Option<(&str, &str)> {
+        self.template_path
+            .as_deref()
+            .zip(self.template_revision.as_deref())
+    }
+
     pub fn header_change(&self) -> Option<(&str, &str)> {
         self.header.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))
     }
@@ -213,6 +220,7 @@ impl Vault {
         let mut plan = CapturePlan {
             action: req.action,
             template_revision: template.as_ref().map(|t| t.rev.clone()),
+            template_path: template.as_ref().map(|t| t.path.clone()),
             path,
             revision: None,
             offset: 0,
@@ -228,13 +236,11 @@ impl Vault {
             pane: req.pane,
         };
         if !self.contains_note(&plan.path) {
-            if req.timestamp.is_none()
-                && self
-                    .destination(&plan.path)?
-                    .try_exists()
-                    .map_err(crate::err)?
-            {
-                return Err("Проверьте путь новой заметки".into());
+            if req.timestamp.is_none() {
+                self.require_recovery_name(&plan.path)?;
+            } else if !self.note_reservation_free(&plan.path)? {
+                // A daily or unique note may still need its parent directory.
+                return Err("Путь заметки связан с черновиком или открытым редактором".into());
             }
             if let Some(t) = template {
                 let mut text = t.text.clone();
@@ -409,6 +415,11 @@ impl Vault {
             self.save(&plan.path, rev, &note.text)?;
             Ok(())
         } else {
+            let _template = match (&plan.template_path, &plan.template_revision) {
+                (Some(path), Some(revision)) => Some(self.pin_template(path, revision)?),
+                (None, None) => None,
+                _ => return Err("Повторите предпросмотр шаблона".into()),
+            };
             if plan.action != "new"
                 && let Some((dir, _)) = plan.path.rsplit_once('/')
             {

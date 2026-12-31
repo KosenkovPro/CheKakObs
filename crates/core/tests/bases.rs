@@ -17,6 +17,68 @@ fn sample(source: &str) -> (tempfile::TempDir, Vault) {
 }
 
 #[test]
+fn linked_file_formulas_watch_excluded_targets_and_reject_unknown_files() {
+    let (dir, vault) = sample(
+        r#"filters: 'file.basename == "A"'
+formulas:
+  other: 'link("[[B#Part]]", "alias").asFile()'
+  price: 'formula.other.properties.цена'
+  valid: 'formula.other.hasTag("тест") && formula.other.hasProperty("цена") && formula.other.inFolder("/")'
+  points: 'link("B").linksTo(file) && file("B.md").hasLink(file.asLink())'
+  list: 'formula.other.links.map(value.asFile().basename).join(",")'
+  backlink: 'file("A").backlinks.contains("B.md")'
+  absent: 'file("absent.md").isEmpty() && file("https://example.org").isEmpty()'
+  alias: 'file(link("B")).asLink("See B")'
+  equal: 'file(file) == file && formula.other.isType("file")'
+views:
+  - type: table
+    name: Linked
+    order: [formula.price, formula.valid, formula.points, formula.list, formula.backlink, formula.absent, formula.alias, formula.equal]
+"#,
+    );
+    let path = dir.path().join("B.md");
+    let original = "---\nцена: 27\ntags: [тест]\n---\n# Part\n[[A]]";
+    fs::write(&path, original).unwrap();
+    let doc = vault.base("Таблица.base", 0, || false).unwrap();
+    let table = doc.table.unwrap();
+    assert_eq!(table.rows.len(), 1);
+    assert_eq!(
+        table.rows[0].cells,
+        ["27", "true", "true", "A", "true", "true", "See B", "true"]
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    fs::write(&path, original.replace("27", "28")).unwrap();
+    assert!(doc.rows_watch.changed_for_export(&vault, || false));
+}
+
+#[test]
+fn object_lists_and_escaped_text_in_formulas() {
+    let (dir, vault) = sample(
+        r#"filters: 'file.basename == "A"'
+formulas:
+  fields: 'note.stats.keys().sort().join(",")'
+  total: 'note.stats.values().sum()'
+  escaped: 'escapeHTML(note.caption)'
+views:
+  - type: table
+    name: Stats
+    order: [formula.fields, formula.total, formula.escaped]
+"#,
+    );
+    fs::write(
+        dir.path().join("A.md"),
+        "---\nstats: {b: 3, a: 2}\ncaption: '<A&B>'\n---\n",
+    )
+    .unwrap();
+    let table = vault
+        .base("Таблица.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    assert_eq!(table.rows[0].cells, ["a,b", "5", "&lt;A&amp;B&gt;"]);
+}
+
+#[test]
 fn formulas_are_typed_lazy_and_scoped_to_view() {
     let source = r#"filters: 'file.ext == "md"'
 formulas:
@@ -203,6 +265,256 @@ views:
 }
 
 #[test]
+fn list_operations_keep_first_alias_and_distinct_fragments() {
+    let source = r#"filters: 'file.basename == "A"'
+formulas:
+  local: '[link("B#y", "first"), link("B#x", "other"), link("B#y", "last")].unique().sort()'
+  web: '[link("https://example.org/b", "B"), "https://example.org/b", link("https://example.org/a", "A")].unique().sort()'
+  files: '[file("B"), file("A"), file("B")].unique().sort().map(value.basename).join(",")'
+views:
+  - type: table
+    name: Lists
+    order: [formula.local, formula.web, formula.files]
+"#;
+    let (_dir, vault) = sample(source);
+    let table = vault
+        .base("Таблица.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    let row = &table.rows[0];
+    assert_eq!(row.cells, ["other, first", "A, B", "A,B"]);
+    assert_eq!(row.link_cells[&0][0].fragment, "#x");
+    assert_eq!(row.link_cells[&0][1].fragment, "#y");
+    assert_eq!(row.link_cells[&1][1].path, "https://example.org/b");
+}
+
+#[test]
+fn random_formulas_share_one_value_per_row_until_reload() {
+    let source = r#"filters: 'file.ext == "md"'
+formulas:
+  draw: 'random()'
+  repeat: 'formula.draw'
+  bad: 'random(1)'
+views:
+  - type: table
+    name: Sample
+    filters: 'formula.draw == formula.repeat'
+    order: [file.name, formula.draw, formula.repeat]
+    sort: [{property: formula.draw, direction: ASC}]
+    limit: 3
+  - type: table
+    name: Stable
+    order: [file.name]
+  - type: table
+    name: Invalid
+    order: [formula.bad]
+"#;
+    let (dir, vault) = sample(source);
+    let load = |i| vault.base("Таблица.base", i, || false).unwrap().table;
+    let mut table = load(0).unwrap();
+    let sample = table.random_sample.clone().unwrap();
+    assert_eq!(table.rows.len(), 3);
+    let mut by_path = std::collections::BTreeMap::new();
+    let mut previous = 0.0;
+    for row in &table.rows {
+        let value = row.cell_number(1).unwrap();
+        assert!((0.0..1.0).contains(&value) && value >= previous);
+        assert_eq!(row.cell_number(2), Some(value));
+        by_path.insert(row.path.clone(), value);
+        previous = value;
+    }
+    table.sort(Some(0), true);
+    assert_eq!(table.random_sample.as_ref(), Some(&sample));
+    for row in &table.rows {
+        assert_eq!(row.cell_number(1), Some(by_path[&row.path]));
+    }
+    assert!(load(1).unwrap().random_sample.is_none());
+    assert_ne!(load(0).unwrap().random_sample.as_ref(), Some(&sample));
+    assert!(load(2).is_err());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("Таблица.base")).unwrap(),
+        source
+    );
+}
+
+#[test]
+fn web_links_preserve_reviewable_addresses_separately_from_captions() {
+    let source = r##"filters: 'file.basename == "A"'
+formulas:
+  page: 'link("https://EXAMPLE.org/docs?q=a,b#intro", "План")'
+  list: '[link("B#Notes"), formula.page]'
+  same: 'formula.page == link("https://example.org/docs?q=a,b#intro", "B")'
+  url: 'formula.page.isType("url") && formula.page.startsWith("https://")'
+  plain: 'formula.page.toString()'
+  local: 'link(file, 42)'
+  blocked: '[link("javascript:alert(1)"), link("file:///tmp/test"), link("https://user:pass@example.org/")]'
+views:
+  - type: table
+    name: Web
+    order: [formula.page, formula.list, formula.same, formula.url, formula.plain, formula.local, formula.blocked]
+"##;
+    let (_dir, vault) = sample(source);
+    let table = vault
+        .base("Таблица.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    let row = &table.rows[0];
+    assert_eq!(row.cells[0], "План");
+    let web = &row.link_cells[&0][0];
+    assert!(web.web && web.available);
+    assert_eq!(web.path, "https://example.org/docs?q=a,b#intro");
+    assert_eq!(web.fragment, "");
+    assert_eq!(row.link_cells[&1].len(), 2);
+    assert!(!row.link_cells[&1][0].web);
+    assert_eq!(row.link_cells[&1][0].fragment, "#Notes");
+    assert_eq!(row.link_cells[&1][1].path, web.path);
+    assert_eq!(row.cells[2], "true");
+    assert_eq!(row.cells[3], "true");
+    assert_eq!(row.cells[4], web.path);
+    assert_eq!(row.cells[5], "42");
+    assert_eq!(row.link_cells[&5][0].path, "A.md");
+    assert!(!row.link_cells.contains_key(&6));
+}
+
+#[test]
+fn inert_html_retains_visible_text_gauges_and_byte_ranges() {
+    let source = r##"filters: 'file.basename == "A"'
+formulas:
+  label: 'html("<b>План <i>&amp; сроки</i></b><br><span style=\"color:#abc\">Тест</span>")'
+  gauge: 'html("<progress value=" + шт + " max=8>fallback</progress>")'
+  meter: 'html("<meter min=10 max=20 value=16></meter>")'
+  hidden: 'html("<script>bad()</script><style>.x{}</style><img src=https://example.org/a alt=OK onerror=bad()><span hidden>secret</span>")'
+  literal: 'html(escapeHTML("<b>Текст</b>"))'
+  mixed: '[icon("check"), formula.gauge, formula.label]'
+  typed: 'formula.label.isType("html") && html("<script>x</script>").isEmpty()'
+views:
+  - type: table
+    name: HTML
+    groupBy: {property: formula.gauge}
+    order: [formula.label, formula.gauge, formula.meter, formula.hidden, formula.literal, formula.mixed, formula.typed]
+"##;
+    let (dir, vault) = sample(source);
+    let table = vault
+        .base("Таблица.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    let row = &table.rows[0];
+    assert_eq!(row.cells[0], "План & сроки\nТест");
+    let runs = &row.html_cells[&0];
+    assert!(runs[1].style.bold && runs[1].style.italic);
+    assert_eq!(runs.last().unwrap().style.color, Some(0xaabbcc));
+    assert_eq!(row.group.as_deref(), Some("25%"));
+    assert_eq!(row.group_html[0].progress, Some(0.25));
+    assert_eq!(row.cells[2], "60%");
+    assert_eq!(row.cells[3], "OK");
+    assert_eq!(row.cells[4], "<b>Текст</b>");
+    assert!(!row.html_cells.contains_key(&4));
+    let gauge = &row.html_cells[&5][0];
+    assert_eq!(&row.cells[5][gauge.start..gauge.end], "25%");
+    assert_eq!(row.cells[6], "true");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("Таблица.base")).unwrap(),
+        source
+    );
+}
+
+#[test]
+fn lucide_cells_keep_utf8_offsets_and_group_order() {
+    let source = r#"filters: 'file.basename == "A"'
+formulas:
+  statusIcon: 'icon("lucide-check-circle")'
+  label: '["Готово", formula.statusIcon, "→", icon("arrow-right")]'
+  typed: 'formula.statusIcon.isType("icon")'
+  unknown: 'icon("not-a-real-icon-name")'
+  empty: 'icon(null)'
+views:
+  - type: table
+    name: Icons
+    groupBy: {property: formula.statusIcon}
+    groupOrder: [circle-check]
+    order: [formula.label, formula.typed, formula.unknown, formula.empty]
+"#;
+    let (dir, vault) = sample(source);
+    let table = vault
+        .base("Таблица.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    assert_eq!(table.rows.len(), 1);
+    let row = &table.rows[0];
+    assert_eq!(row.group.as_deref(), Some("circle-check"));
+    assert_eq!(row.group_icons[0].name, "circle-check");
+    assert_eq!(
+        row.cells,
+        [
+            "Готово, circle-check, →, arrow-right",
+            "true",
+            "not-a-real-icon-name",
+            ""
+        ]
+    );
+    assert_eq!(row.icon_cells.len(), 1);
+    assert_eq!(row.icon_cells[&0].len(), 2);
+    for icon in &row.icon_cells[&0] {
+        assert_eq!(&row.cells[0][icon.start..icon.end], icon.name);
+    }
+    assert_eq!(
+        fs::read_to_string(dir.path().join("Таблица.base")).unwrap(),
+        source
+    );
+}
+
+#[test]
+fn image_formulas_keep_paths_in_tables_lists_and_card_covers() {
+    use vault::bases::Cover;
+    let source = r#"filters: 'file.basename == "A"'
+formulas:
+  art: 'image("[[poster.svg|100]]")'
+  pair: '[image(file("poster.svg")), image(link("poster.svg", "Caption"))]'
+  remote: 'image("https://example.org/poster.svg")'
+  missing: 'image("../missing.svg")'
+  typed: 'formula.art.isType("image")'
+views:
+  - type: table
+    name: Table
+    order: [formula.art, formula.pair, formula.remote, formula.missing, formula.typed]
+  - type: list
+    name: List
+    order: [formula.art, formula.pair]
+  - type: cards
+    name: Cards
+    image: formula.art
+    order: [formula.art, formula.pair]
+"#;
+    let (dir, _) = sample(source);
+    fs::write(dir.path().join("poster.svg"), "<svg/>").unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+    for i in 0..3 {
+        let table = vault
+            .base("Таблица.base", i, || false)
+            .unwrap()
+            .table
+            .unwrap();
+        let row = &table.rows[0];
+        assert_eq!(row.image_cells.len(), 2);
+        assert_eq!(row.image_cells[&0], ["poster.svg"]);
+        assert_eq!(row.image_cells[&1], ["poster.svg", "poster.svg"]);
+        assert_eq!(row.cells[0], "poster.svg");
+        if i == 0 {
+            assert_eq!(row.cells[2], "https://example.org/poster.svg");
+            assert_eq!(row.cells[3], "../missing.svg");
+            assert_eq!(row.cells[4], "true");
+        }
+        if i == 2 {
+            assert_eq!(row.cover, Some(Cover::Image("poster.svg".into())));
+        }
+    }
+}
+
+#[test]
 fn list_markers_and_card_covers_use_only_local_images() {
     use vault::bases::{Cover, Marker, Presentation};
     let source = r##"filters: 'file.ext == "md"'
@@ -329,12 +641,17 @@ fn rename_moves_only_matching_view_positions_to_new_revision() {
     let second = v.base(path, 1, || false).unwrap();
     let plan = v.plan_base_rename(path, &first, "Порт").unwrap();
     let mut closed = vault::BaseState {
-        path: path.into(), view: 0, active: false, position: None,
+        display: None,
+        path: path.into(),
+        view: 0,
+        active: false,
+        position: None,
         view_name: first.saved_view_name().map(str::to_owned),
     };
     plan.migrate_position(&mut closed);
     assert_eq!(closed.view_name.as_deref(), Some("Порт"));
     let mut state = vault::BaseState {
+        display: None,
         view_name: None,
         path: path.into(),
         view: 1,
@@ -407,7 +724,10 @@ fn view_links_are_scoped_to_the_base_and_saved_sources() {
     assert_eq!(first.revision, report.hits[1].revision);
     let row = body.lines().nth(first.line.unwrap() - 1).unwrap();
     let start = first.byte_column.unwrap();
-    assert_eq!(&row[start..start + first.byte_length.unwrap()], "one/A B.base#Порт #1");
+    assert_eq!(
+        &row[start..start + first.byte_length.unwrap()],
+        "one/A B.base#Порт #1"
+    );
     assert_eq!(first.excerpt, row);
     assert!(report.hits[2].ambiguous);
     let file = &report.hits[3];
@@ -720,15 +1040,171 @@ fn saved_base_identity_tracks_literal_unique_names_and_discards_stale_positions(
     assert_eq!(first.link_name(), None);
     let pos = first.position(None, 0, [0, 25]).unwrap();
     fs::write(dir.path().join(path), format!("views:\n{b}{a}")).unwrap();
-    let (index, mut now) = vault.refresh_base(path, 0, first.saved_view_name(), || false).unwrap();
+    let (index, mut now) = vault
+        .refresh_base(path, 0, first.saved_view_name(), || false)
+        .unwrap();
     assert_eq!(index, 1);
     assert_eq!(now.saved_view_name(), first.saved_view_name());
     assert!(now.restore_position(Some(pos)).is_none());
     fs::write(dir.path().join(path), format!("views:\n{a}{a}")).unwrap();
-    assert!(vault.base_selected(path, 0, first.saved_view_name(), || false).is_err());
-    assert_eq!(vault.base(path, 0, || false).unwrap().saved_view_name(), None);
-    let legacy: vault::BaseState = serde_json::from_str(
-        r#"{"path":"Таблица.base","view":0,"active":false}"#,
-    ).unwrap();
+    assert!(
+        vault
+            .base_selected(path, 0, first.saved_view_name(), || false)
+            .is_err()
+    );
+    assert_eq!(
+        vault.base(path, 0, || false).unwrap().saved_view_name(),
+        None
+    );
+    let legacy: vault::BaseState =
+        serde_json::from_str(r#"{"path":"Таблица.base","view":0,"active":false}"#).unwrap();
     assert!(legacy.view_name.is_none());
+}
+
+#[test]
+fn formatted_csv_uses_absolute_columns_and_keeps_raw_values() {
+    use vault::bases::{CellFormat, CsvSeparator};
+
+    let (_dir, vault) = sample(
+        r#"filters: 'file.ext == "md"'
+views:
+  - type: table
+    name: CSV
+    order: [file.name, цена, шт]
+"#,
+    );
+    let doc = vault.base("Таблица.base", 0, || false).unwrap();
+    let table = doc.table.as_ref().unwrap();
+    let row = table
+        .rows
+        .iter()
+        .position(|row| row.cells[1] == "7")
+        .unwrap();
+    let formats = [
+        CellFormat::Original,
+        CellFormat::Decimal,
+        CellFormat::Percent,
+    ];
+    let sep = CsvSeparator::Semicolon;
+    let displayed = table
+        .csv_export_formatted(Some(&[row]), Some(1..=2), sep, &formats)
+        .unwrap();
+    assert_eq!((displayed.rows, displayed.columns), (1, 2));
+    assert!(displayed.as_str().starts_with('\u{feff}'));
+    assert!(displayed.as_str().ends_with("\r\n\"7.00\";\"100.00%\""));
+    let raw = table
+        .csv_export_with_separator(Some(&[row]), Some(1..=2), sep)
+        .unwrap();
+    assert!(raw.as_str().ends_with("\r\n\"7\";\"1\""));
+    assert_eq!(table.clipboard_cells(&[row], 1..=2).unwrap(), "7\t1");
+    assert!(
+        table
+            .csv_export_formatted(None, None, sep, &formats[..2])
+            .is_err()
+    );
+
+    let mut state = vault::BaseState {
+        path: "Таблица.base".into(),
+        view: 0,
+        active: true,
+        view_name: None,
+        position: None,
+        display: None,
+    };
+    doc.capture_csv_display(&mut state, sep, true, |i| formats[i]);
+    let saved = serde_json::to_string(&state).unwrap();
+    let roundtrip: vault::BaseState = serde_json::from_str(&saved).unwrap();
+    let (separator, formatted, columns) = doc
+        .restored_csv_display(roundtrip.display.as_ref().unwrap())
+        .unwrap();
+    assert_eq!(separator, sep);
+    assert!(formatted);
+    assert_eq!(
+        columns,
+        &[(1, CellFormat::Decimal), (2, CellFormat::Percent)]
+    );
+    doc.capture_display(&mut state, sep, |i| formats[i]);
+    assert!(
+        !doc.restored_csv_display(state.display.as_ref().unwrap())
+            .unwrap()
+            .1
+    );
+}
+
+#[test]
+fn written_base_inputs_recheck_filtered_rows_outside_the_rolling_sample() {
+    use std::{collections::BTreeSet, sync::Arc};
+    use vault::bases::RowWrites;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("Rows.base"),
+        r#"views:
+  - type: table
+    name: Open
+    filters: 'status == "open"'
+    order: [file.name, status]
+  - type: table
+    name: Names
+    order: [file.name]
+"#,
+    )
+    .unwrap();
+    for n in 0..24 {
+        fs::write(
+            root.join(format!("Note{n:02}.md")),
+            "---\r\nstatus: shut\r\n---\r\n",
+        )
+        .unwrap();
+    }
+    let vault = Vault::open(root).unwrap();
+    let filtered = vault.base("Rows.base", 0, || false).unwrap();
+    let names = vault.base("Rows.base", 1, || false).unwrap();
+    assert!(filtered.table.unwrap().rows.is_empty());
+    let mut pending = Arc::new(RowWrites::default());
+    let first = pending.clone();
+    let target = "Note23.md";
+    let paths = BTreeSet::from([target.to_owned()]);
+    Arc::make_mut(&mut pending).record(&paths);
+    assert!(!first.pending());
+    assert!(pending.pending());
+    assert!(
+        !filtered
+            .rows_watch
+            .changed_after_writes(&vault, &pending, || false)
+    );
+    let file = root.join(target);
+    let time = fs::metadata(&file).unwrap().modified().unwrap();
+    fs::write(&file, "---\r\nstatus: open\r\n---\r\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    assert!(
+        !filtered
+            .rows_watch
+            .changed_after_writes(&vault, &pending, || true)
+    );
+    assert!(
+        filtered
+            .rows_watch
+            .changed_after_writes(&vault, &pending, || false)
+    );
+    assert!(
+        !names
+            .rows_watch
+            .changed_after_writes(&vault, &pending, || false)
+    );
+    let fresh = vault.base("Rows.base", 0, || false).unwrap();
+    assert_eq!(fresh.table.unwrap().rows[0].path, target);
+    let next = pending.clone();
+    Arc::make_mut(&mut pending).record(&paths);
+    assert!(!Arc::ptr_eq(&pending, &next));
+    assert!(
+        !fresh
+            .rows_watch
+            .changed_after_writes(&vault, &pending, || false)
+    );
 }

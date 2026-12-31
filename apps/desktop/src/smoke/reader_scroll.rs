@@ -67,7 +67,7 @@ impl Check {
                 s.action(Cmd::Read, w, cx);
                 assert!(!s.preview() && s.split.as_ref().unwrap().state.reading);
             }
-            1 => s.fold_callout(0, PaneTarget::Secondary, cx),
+            1 => s.fold_callout(0, PaneTarget::Secondary, false, cx),
             2 => {
                 let p = s.split.as_ref().unwrap();
                 assert_eq!(p.scroll.bounds_for_item(1).unwrap().size.height, px(0.));

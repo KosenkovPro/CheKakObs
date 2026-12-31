@@ -12,7 +12,10 @@ macro_rules! modules {
             const ALL: &'static [(Self, &'static str, &'static str)] = &[
                 $((Self::$kind, $source, $setting),)*
             ];
-            fn current(self, w: &Workspace) -> bool {
+            pub fn setting(self) -> &'static str {
+                match self { $(Self::$kind => $setting,)* }
+            }
+            pub fn current(self, w: &Workspace) -> bool {
                 match self { $(Self::$kind => w.$($field).+,)* }
             }
             pub(super) fn set(self, w: &mut Workspace, enabled: bool) {

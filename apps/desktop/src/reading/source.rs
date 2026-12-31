@@ -12,15 +12,17 @@ pub(crate) enum Action {
     SelectedCells(usize, usize),
     Cell(usize, usize),
     CopyCell(usize, usize),
-    TablePart(usize, usize, vault::TableCopy, bool),
+    TablePart(usize, usize, vault::TableCopy, table::Output),
     CalloutType,
     CodeLanguage,
+    QueryError(usize, usize),
     CopyCode,
     CopyFormula(usize),
     Select,
     Copy,
     Reveal,
     Link,
+    Uri,
     Embed,
     Bookmark,
 }
@@ -61,36 +63,81 @@ pub(crate) fn cell_action(table: &vault::ReadingRow, column: usize, copy: bool) 
 }
 
 pub(crate) fn commands(
+    lang: vault::UiLanguage,
     code: Option<bool>,
     callout: bool,
     bookmarks: bool,
     files: bool,
 ) -> impl Iterator<Item = (&'static str, &'static str, Action)> {
     [
-        ("jump", "Перейти к строке в редакторе", Action::Jump),
-        ("copyCode", "Копировать код без разметки", Action::CopyCode),
+        (
+            "jump",
+            lang.text("Перейти к строке в редакторе", "Go to line in editor"),
+            Action::Jump,
+        ),
+        (
+            "copyCode",
+            lang.text("Копировать код без разметки", "Copy code without markup"),
+            Action::CopyCode,
+        ),
         (
             "codeLanguage",
-            "Изменить язык блока кода",
+            lang.text("Изменить язык блока кода", "Change code block language"),
             Action::CodeLanguage,
         ),
         (
             "calloutType",
-            "Изменить тип выноски в редакторе",
+            lang.text(
+                "Изменить тип выноски в редакторе",
+                "Change callout type in editor",
+            ),
             Action::CalloutType,
         ),
-        ("select", "Выделить исходный блок", Action::Select),
-        ("copy", "Копировать блок Markdown", Action::Copy),
-        ("link", "Копировать ссылку на блок или раздел", Action::Link),
+        (
+            "select",
+            lang.text("Выделить исходный блок", "Select source block"),
+            Action::Select,
+        ),
+        (
+            "copy",
+            lang.text("Копировать блок Markdown", "Copy Markdown block"),
+            Action::Copy,
+        ),
+        (
+            "link",
+            lang.text(
+                "Копировать ссылку на блок или раздел",
+                "Copy block or section link",
+            ),
+            Action::Link,
+        ),
+        (
+            "uri",
+            lang.text(
+                "Копировать URI блока или раздела CheKakObs",
+                "Copy CheKakObs block or section URI",
+            ),
+            Action::Uri,
+        ),
         (
             "embed",
-            "Копировать вложение блока или раздела",
+            lang.text(
+                "Копировать вложение блока или раздела",
+                "Copy block or section embed",
+            ),
             Action::Embed,
         ),
-        ("bookmark", "В закладки · блок или раздел", Action::Bookmark),
+        (
+            "bookmark",
+            lang.text("В закладки · блок или раздел", "Bookmark block or section"),
+            Action::Bookmark,
+        ),
         (
             "reveal",
-            "Показать исходный файл в проводнике",
+            lang.text(
+                "Показать исходный файл в проводнике",
+                "Reveal source in file explorer",
+            ),
             Action::Reveal,
         ),
     ]
@@ -121,6 +168,21 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    pub(super) fn property(
+        page: &Arc<vault::ReadingSources>,
+        origin: vault::ReadingOrigin,
+        row: u32,
+    ) -> Self {
+        Self {
+            page: Arc::downgrade(page),
+            origin: Arc::new(origin),
+            row,
+            code: None,
+            formulas: Vec::new(),
+            table: None,
+        }
+    }
+
     pub(crate) fn new(
         line: &vault::ReadingLine,
         page: &Arc<vault::ReadingSources>,
@@ -168,17 +230,17 @@ impl Desk {
                     }
                 } else if action == Action::Find {
                     if pane == PaneTarget::Active {
-                        s.start_reader_find(w,cx);
+                        s.start_reader_find(w, cx);
                     } else {
-                        s.start_split_find(pane,w,cx);
+                        s.start_split_find(pane, w, cx);
                     }
                 } else if let Action::Page(command) = action {
                     if pane == PaneTarget::Active && !s.special_view() && s.graph.is_none() {
                         s.reading_selection_command(command, cx);
-                        s.view_focus.focus(w,cx);
+                        s.view_focus.focus(w, cx);
                     } else if pane != PaneTarget::Active {
-                        s.split_selection_command(pane,command,cx);
-                        s.selection_focus(pane).focus(w,cx);
+                        s.split_selection_command(pane, command, cx);
+                        s.selection_focus(pane).focus(w, cx);
                     }
                 } else if let Err(message) =
                     s.resolve_reader_action(Location::Pane(pane), target, action, w, cx)
@@ -198,10 +260,21 @@ impl Desk {
                 table,
                 embeds.tables.columns(self, page, i, table, cx),
                 i,
-                |range| self.inline_flow(i,line, range, pane, cx),
+                |range| self.inline_flow(i, line, range, pane, cx),
                 run.clone(),
-                |j,cell| self.page_selection(pane).0.bind_cell(cell,&embeds.sources,table,i,j,self.selection_focus(pane),
-                        self.accent().opacity(0.28),move |s|s.selection_for(pane),cx),
+                |j, cell| {
+                    self.page_selection(pane).0.bind_cell(
+                        cell,
+                        &embeds.sources,
+                        table,
+                        i,
+                        j,
+                        self.selection_focus(pane),
+                        self.accent().opacity(0.28),
+                        move |s| s.selection_for(pane),
+                        cx,
+                    )
+                },
             ))
         } else {
             row
@@ -209,16 +282,26 @@ impl Desk {
         if !enabled {
             return row.into_any_element();
         }
-        let (selection,sources)=self.page_selection(pane);
-        let selected=Some(selection.active(sources));
+        let (selection, sources) = self.page_selection(pane);
+        let selected = Some((selection.active(sources), selection.has_cells(sources)));
         let owner = cx.weak_entity();
         let page = Arc::downgrade(sources);
-        self.source_menu(row, line, i, selected, move |cx| {
-            owner.read_with(cx, |desk, cx| {
-                desk.generation(pane).is_some_and(|p| page.ptr_eq(&Arc::downgrade(p)))
-                    && desk.reader_selection_target(pane, cx).is_some()
-            }).unwrap_or(false)
-        }, run)
+        self.source_menu(
+            row,
+            line,
+            i,
+            selected,
+            move |cx| {
+                owner
+                    .read_with(cx, |desk, cx| {
+                        desk.generation(pane)
+                            .is_some_and(|p| page.ptr_eq(&Arc::downgrade(p)))
+                            && desk.reader_selection_target(pane, cx).is_some()
+                    })
+                    .unwrap_or(false)
+            },
+            run,
+        )
     }
 
     pub(crate) fn source_menu(
@@ -226,7 +309,7 @@ impl Desk {
         row: Stateful<Div>,
         line: &vault::ReadingLine,
         row_index: usize,
-        selected: Option<bool>,
+        selected: Option<(bool, bool)>,
         can_open: impl Fn(&App) -> bool + 'static,
         run: impl Fn(Action, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
@@ -273,32 +356,64 @@ impl Desk {
             .enumerate()
             .map(|(i, f)| cell_label(i, &f.source))
             .collect();
-        let lang=self.appearance.language;
+        let lang = self.appearance.language;
         row.context_menu(move |mut menu, w, cx| {
-            if let Some(active)=selected {
+            if let Some((active, cells)) = selected {
                 use selection::Command;
                 if active && can_open(cx) {
                     let edit = run.clone();
-                    menu = menu.item(PopupMenuItem::new(lang.text("Открыть выделение в редакторе","Open selection in editor"))
-                        .on_click(move |_,w,cx|edit(Action::OpenSelection,w,cx)));
+                    menu = menu.item(
+                        PopupMenuItem::new(
+                            lang.text("Открыть выделение в редакторе", "Open selection in editor"),
+                        )
+                        .on_click(move |_, w, cx| edit(Action::OpenSelection, w, cx)),
+                    );
                 }
                 let find = run.clone();
-                menu=menu.item(PopupMenuItem::new(lang.text("Найти в заметке","Find in note"))
-                    .on_click(move |_,w,cx|find(Action::Find,w,cx)));
-                for (command,label,enabled) in [
-                    (Command::Copy,lang.text("Копировать выделение","Copy selection"),active),
-                    (Command::All,lang.text("Выделить всё","Select all"),true),
-                    (Command::Reveal(false),lang.text("Показать начало выделения","Show selection start"),active),
-                    (Command::Reveal(true),lang.text("Показать конец выделения","Show selection end"),active),
-                    (Command::Clear,lang.text("Снять выделение","Clear selection"),active),
+                menu = menu.item(
+                    PopupMenuItem::new(lang.text("Найти в заметке", "Find in note"))
+                        .on_click(move |_, w, cx| find(Action::Find, w, cx)),
+                );
+                for (command, label, enabled) in [
+                    (
+                        Command::Copy,
+                        lang.text("Копировать выделение", "Copy selection"),
+                        active,
+                    ),
+                    (
+                        Command::CopyHtml,
+                        lang.text(
+                            "Копировать выделенные ячейки как HTML",
+                            "Copy selected cells as HTML",
+                        ),
+                        cells,
+                    ),
+                    (Command::All, lang.text("Выделить всё", "Select all"), true),
+                    (
+                        Command::Reveal(false),
+                        lang.text("Показать начало выделения", "Show selection start"),
+                        active,
+                    ),
+                    (
+                        Command::Reveal(true),
+                        lang.text("Показать конец выделения", "Show selection end"),
+                        active,
+                    ),
+                    (
+                        Command::Clear,
+                        lang.text("Снять выделение", "Clear selection"),
+                        active,
+                    ),
                 ] {
                     if enabled {
-                        let run=run.clone();
-                        menu=menu.item(PopupMenuItem::new(label)
-                            .on_click(move |_,w,cx|run(Action::Page(command),w,cx)));
+                        let run = run.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .on_click(move |_, w, cx| run(Action::Page(command), w, cx)),
+                        );
                     }
                 }
-                menu=menu.separator();
+                menu = menu.separator();
             }
             if !math.is_empty() {
                 let math = math.clone();
@@ -307,8 +422,10 @@ impl Desk {
                     sub = sub.max_h(px(420.)).scrollable(true);
                     for (i, label) in math.iter().enumerate() {
                         let run = run.clone();
-                        sub = sub.item(PopupMenuItem::new(label.clone())
-                            .on_click(move |_, w, cx| run(Action::CopyFormula(i), w, cx)));
+                        sub = sub.item(
+                            PopupMenuItem::new(label.clone())
+                                .on_click(move |_, w, cx| run(Action::CopyFormula(i), w, cx)),
+                        );
                     }
                     sub
                 });
@@ -316,69 +433,103 @@ impl Desk {
             if let Some(cells) = &cells {
                 use selection::{Command, TablePart};
                 if complete && let Some(&(_, start, end)) = cells.first() {
-                    for copy in [false, true] {
+                    for copy in table::OUTPUTS {
                         let choices = cells.clone();
                         let run = run.clone();
-                        menu = menu.submenu(table::title(lang, copy), w, cx, move |mut sub, w, cx| {
-                            for (_, scope, _) in table::PARTS.into_iter().filter(|p| p.2 == copy) {
-                                let run = run.clone();
-                                let label = table::label(lang, scope);
-                                if scope == vault::TableCopy::Column {
-                                    let choices = choices.clone();
-                                    sub = sub.submenu(label, w, cx, move |mut cols, _, _| {
-                                        cols = cols.max_h(px(420.)).scrollable(true);
-                                        for (name, a, b) in &choices {
-                                            let run = run.clone();
-                                            let action = Action::TablePart(*a, *b, scope, copy);
-                                            cols = cols.item(PopupMenuItem::new(name.clone())
-                                                .on_click(move |_, w, cx| run(action, w, cx)));
-                                        }
-                                        cols
-                                    });
-                                } else {
-                                    sub = sub.item(PopupMenuItem::new(label).on_click(move |_, w, cx|
-                                        run(Action::TablePart(start, end, scope, copy), w, cx)));
+                        menu =
+                            menu.submenu(table::title(lang, copy), w, cx, move |mut sub, w, cx| {
+                                for (_, scope, _) in
+                                    table::PARTS.into_iter().filter(|p| p.2 == copy)
+                                {
+                                    let run = run.clone();
+                                    let label = table::label(lang, scope);
+                                    if scope == vault::TableCopy::Column {
+                                        let choices = choices.clone();
+                                        sub = sub.submenu(label, w, cx, move |mut cols, _, _| {
+                                            cols = cols.max_h(px(420.)).scrollable(true);
+                                            for (name, a, b) in &choices {
+                                                let run = run.clone();
+                                                let action = Action::TablePart(*a, *b, scope, copy);
+                                                cols = cols.item(
+                                                    PopupMenuItem::new(name.clone()).on_click(
+                                                        move |_, w, cx| run(action, w, cx),
+                                                    ),
+                                                );
+                                            }
+                                            cols
+                                        });
+                                    } else {
+                                        sub = sub.item(PopupMenuItem::new(label).on_click(
+                                            move |_, w, cx| {
+                                                run(
+                                                    Action::TablePart(start, end, scope, copy),
+                                                    w,
+                                                    cx,
+                                                )
+                                            },
+                                        ));
+                                    }
                                 }
-                            }
-                            sub
-                        });
+                                sub
+                            });
                     }
                 }
                 let choices = cells.clone();
                 let select = run.clone();
-                menu = menu.submenu(lang.text("Выделить в таблице", "Select in table"), w, cx, move |mut sub, w, cx| {
-                    for (title, part) in [
-                        (lang.text("Строку", "Row"), TablePart::Row),
-                        (lang.text("Всю таблицу", "Entire table"), TablePart::Table),
-                    ] {
-                        let select = select.clone();
-                        sub = sub.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
-                            select(Action::Page(Command::Table(row_index, part)), w, cx)
-                        }));
-                    }
-                    for (title, column) in [
-                        (lang.text("Ячейку", "Cell"), false),
-                        (lang.text("Столбец", "Column"), true),
-                    ] {
-                        let choices = choices.clone();
-                        let select = select.clone();
-                        sub = sub.submenu(title, w, cx, move |mut items, _, _| {
-                            items = items.max_h(px(420.)).scrollable(true);
-                            for (x, (label, _, _)) in choices.iter().enumerate() {
-                                let select = select.clone();
-                                let part = if column { TablePart::Column(x) } else { TablePart::Cell(x) };
-                                items = items.item(PopupMenuItem::new(label.clone()).on_click(move |_, w, cx| {
-                                    select(Action::Page(Command::Table(row_index, part)), w, cx)
-                                }));
-                            }
-                            items
-                        });
-                    }
-                    sub
-                });
+                menu = menu.submenu(
+                    lang.text("Выделить в таблице", "Select in table"),
+                    w,
+                    cx,
+                    move |mut sub, w, cx| {
+                        for (title, part) in [
+                            (lang.text("Строку", "Row"), TablePart::Row),
+                            (lang.text("Всю таблицу", "Entire table"), TablePart::Table),
+                        ] {
+                            let select = select.clone();
+                            sub = sub.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
+                                select(Action::Page(Command::Table(row_index, part)), w, cx)
+                            }));
+                        }
+                        for (title, column) in [
+                            (lang.text("Ячейку", "Cell"), false),
+                            (lang.text("Столбец", "Column"), true),
+                        ] {
+                            let choices = choices.clone();
+                            let select = select.clone();
+                            sub = sub.submenu(title, w, cx, move |mut items, _, _| {
+                                items = items.max_h(px(420.)).scrollable(true);
+                                for (x, (label, _, _)) in choices.iter().enumerate() {
+                                    let select = select.clone();
+                                    let part = if column {
+                                        TablePart::Column(x)
+                                    } else {
+                                        TablePart::Cell(x)
+                                    };
+                                    items = items.item(PopupMenuItem::new(label.clone()).on_click(
+                                        move |_, w, cx| {
+                                            select(
+                                                Action::Page(Command::Table(row_index, part)),
+                                                w,
+                                                cx,
+                                            )
+                                        },
+                                    ));
+                                }
+                                items
+                            });
+                        }
+                        sub
+                    },
+                );
                 for (title, copy) in [
-                    (lang.text("Выделить ячейку в редакторе", "Select cell in editor"), false),
-                    (lang.text("Копировать Markdown ячейки", "Copy cell Markdown"), true),
+                    (
+                        lang.text("Выделить ячейку в редакторе", "Select cell in editor"),
+                        false,
+                    ),
+                    (
+                        lang.text("Копировать Markdown ячейки", "Copy cell Markdown"),
+                        true,
+                    ),
                 ] {
                     let cells = cells.clone();
                     let run = run.clone();
@@ -400,7 +551,7 @@ impl Desk {
                     });
                 }
             }
-            for (_, title, action) in commands(code, callout, bookmarks, files) {
+            for (_, title, action) in commands(lang, code, callout, bookmarks, files) {
                 let run = run.clone();
                 menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
                     run(action, w, cx);
@@ -413,8 +564,11 @@ impl Desk {
 
     fn reader_selection_target(&self, pane: PaneTarget, cx: &App) -> Option<(Target, Action)> {
         let (rows, embeds, tab) = match pane {
-            PaneTarget::Active if self.preview() && !self.special_view() && self.graph.is_none() =>
-                (&self.page, &self.embeds, self.tabs.get(self.active)?),
+            PaneTarget::Active
+                if self.preview() && !self.special_view() && self.graph.is_none() =>
+            {
+                (&self.page, &self.embeds, self.tabs.get(self.active)?)
+            }
             PaneTarget::Active => return None,
             _ => {
                 let p = pane.pane(self).filter(|p| p.state.reading)?;
@@ -435,9 +589,12 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
-        let (target, action) = self.reader_selection_target(pane, cx)
-            .ok_or(self.appearance.language.text("Выделите непрерывный текст без скрытой разметки или ячейки одной полной таблицы",
-                "Select continuous text without hidden markup or cells in one complete table"))?;
+        let (target, action) =
+            self.reader_selection_target(pane, cx)
+                .ok_or(self.appearance.language.text(
+                "Выделите непрерывный текст без скрытой разметки или ячейки одной полной таблицы",
+                "Select continuous text without hidden markup or cells in one complete table",
+            ))?;
         self.resolve_reader_action(Location::Pane(pane), &target, action, w, cx)
     }
 
@@ -450,21 +607,42 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
         if let Action::Selected(anchor, head) | Action::SelectedCells(anchor, head) = action {
-            let stale = self.appearance.language.text("Выделение или источник изменились", "Selection or source changed");
+            let stale = self.appearance.language.text(
+                "Выделение или источник изменились",
+                "Selection or source changed",
+            );
             if target.origin.revision.is_empty() || target.page.upgrade().is_none() {
                 return Err(stale.into());
             }
-            self.card_source_action(location, &target.origin, target.row, None, None, action, w, cx)?;
+            self.card_source_action(
+                location,
+                &target.origin,
+                target.row,
+                None,
+                None,
+                action,
+                w,
+                cx,
+            )?;
             // Cross-window navigation shares the same editor entity. Preserve
             // the active end only after the requested selection was installed.
             let range = anchor.min(head)..anchor.max(head);
-            let tab = self.tabs.iter().find(|t| t.n.path == target.origin.path).ok_or(stale)?;
+            let tab = self
+                .tabs
+                .iter()
+                .find(|t| t.n.path == target.origin.path)
+                .ok_or(stale)?;
             let field = tab.e.read(cx);
-            if field.is_composing() || field.selected_range() != range || field.selection_summary().0 != 1 {
+            if field.is_composing()
+                || field.selected_range() != range
+                || field.selection_summary().0 != 1
+            {
                 return Err(stale.into());
             }
             if field.is_selection_reversed() != (anchor > head) {
-                tab.e.update(cx, |e, cx| e.set_selected_range_with_direction(range, anchor > head, cx));
+                tab.e.update(cx, |e, cx| {
+                    e.set_selected_range_with_direction(range, anchor > head, cx)
+                });
             }
             return Ok(());
         }
@@ -472,8 +650,16 @@ impl Desk {
             if target.origin.revision.is_empty() || target.page.upgrade().is_none() {
                 return Err("Страница изменилась".into());
             }
-            return self.card_source_action(location, &target.origin, target.row,
-                target.table.as_ref(), None, action, w, cx);
+            return self.card_source_action(
+                location,
+                &target.origin,
+                target.row,
+                target.table.as_ref(),
+                None,
+                action,
+                w,
+                cx,
+            );
         }
         self.resolve_source_action(
             location,
@@ -490,6 +676,10 @@ impl Desk {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn card_source_action(
         &mut self,
         location: Location,
@@ -524,6 +714,10 @@ impl Desk {
         self.resolve_source_action(location, origin, row, table, code, action, w, cx)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     fn resolve_source_action(
         &mut self,
         location: Location,
@@ -552,23 +746,26 @@ impl Desk {
         // the text used to calculate source offsets, even for copy actions.
         let parked = self.linked_sources.values().find(|t| t.n.path == *path);
         let mut parked_dirty = false;
-        let (text, rev, detached) = if let Some(t) = self.tabs.iter().find(|t| t.n.path == *path).or(parked) {
-            if t.opening || t.conflict.is_some() || t.e.read(cx).is_composing()
-                || self.v.changed(path, &t.n.rev)
-            {
-                return Err(stale.into());
-            }
-            let text = t.e.read(cx).value().to_string();
-            parked_dirty = parked.is_some() && text != t.n.text;
-            let rev = self.v.buffer_revision(&t.n, &text)?;
-            (text, rev, t.popout.map(|h| (h, t.e.entity_id())))
-        } else {
-            let note = self.v.read(path)?;
-            let text = note.text.clone();
-            let rev = note.rev.clone();
-            prepared = Some(note);
-            (text, rev, None)
-        };
+        let (text, rev, detached) =
+            if let Some(t) = self.tabs.iter().find(|t| t.n.path == *path).or(parked) {
+                if t.opening
+                    || t.conflict.is_some()
+                    || t.e.read(cx).is_composing()
+                    || self.v.changed(path, &t.n.rev)
+                {
+                    return Err(stale.into());
+                }
+                let text = t.e.read(cx).value().to_string();
+                parked_dirty = parked.is_some() && text != t.n.text;
+                let rev = self.v.buffer_revision(&t.n, &text)?;
+                (text, rev, t.popout.map(|h| (h, t.e.entity_id())))
+            } else {
+                let note = self.v.read(path)?;
+                let text = note.text.clone();
+                let rev = note.rev.clone();
+                prepared = Some(note);
+                (text, rev, None)
+            };
         if rev != origin.revision {
             return Err(stale.into());
         }
@@ -579,13 +776,26 @@ impl Desk {
                 "Формула LaTeX скопирована"
             } else {
                 "Код скопирован"
-            }.into();
+            }
+            .into();
             cx.notify();
             return Ok(());
         }
-        if matches!(action, Action::Link | Action::Embed | Action::Bookmark) {
+        if matches!(
+            action,
+            Action::Link | Action::Embed | Action::Uri | Action::Bookmark
+        ) {
             let mark = vault::Bookmark::reading_target(path, &text, source_row)?;
-            if matches!(action, Action::Link | Action::Embed) {
+            if matches!(action, Action::Uri) {
+                let uri = self.v.saved_fragment_uri(&mark, &text)?;
+                cx.write_to_clipboard(ClipboardItem::new_string(uri));
+                self.status = self
+                    .appearance
+                    .language
+                    .text("URI фрагмента скопирован", "Fragment URI copied")
+                    .into();
+                cx.notify();
+            } else if matches!(action, Action::Link | Action::Embed) {
                 let mut link =
                     self.v
                         .clipboard_fragment(&mark, &text, self.workspace.links.markdown)?;
@@ -607,7 +817,17 @@ impl Desk {
             return Ok(());
         }
         let mut row = source_row;
-        let range = if let Action::SelectedCells(anchor, head) = action {
+        let range = if let Action::QueryError(start, end) = action {
+            let span = vault::query_source_range(
+                &text,
+                source_row as usize,
+                code.ok_or(stale)?,
+                start..end,
+            )
+            .ok_or(stale)?;
+            row = text[..span.start].bytes().filter(|b| *b == b'\n').count() as u32;
+            span
+        } else if let Action::SelectedCells(anchor, head) = action {
             let span = anchor.min(head)..anchor.max(head);
             if vault::table_selection(&text, span.clone(), vault::TableCopy::Range)? != span {
                 return Err(stale.into());
@@ -626,8 +846,9 @@ impl Desk {
             }
             row = text[..at].bytes().filter(|b| *b == b'\n').count() as u32;
             at..at
-        } else if let Action::Cell(start, end) | Action::CopyCell(start, end)
-            | Action::TablePart(start, end, _, _) = action
+        } else if let Action::Cell(start, end)
+        | Action::CopyCell(start, end)
+        | Action::TablePart(start, end, _, _) = action
         {
             let (source, raw) = table.ok_or(stale)?;
             if start < source.start
@@ -647,14 +868,31 @@ impl Desk {
                 return Ok(());
             }
             if let Action::TablePart(_, _, scope, copy) = action {
-                if copy {
+                if copy == table::Output::Html {
+                    let data = vault::copy_table_html(&text, content, scope)?;
+                    if data.html.len() > 4 * 1024 * 1024 || data.tsv.len() > 4 * 1024 * 1024 {
+                        return Err("Размер таблицы превышает 4 МиБ".into());
+                    }
+                    crate::live_table::write_html_cells(data, cx)?;
+                    self.status = self
+                        .appearance
+                        .language
+                        .text("Таблица скопирована", "Table copied")
+                        .into();
+                    cx.notify();
+                    return Ok(());
+                }
+                if copy == table::Output::Tsv {
                     let tsv = vault::copy_table_part(&text, content, scope)?;
                     if tsv.len() > 4 * 1024 * 1024 {
                         return Err("Размер TSV превышает 4 МиБ".into());
                     }
                     crate::live_table::write_cells(tsv, cx);
-                    self.status = self.appearance.language.text(
-                        "Данные таблицы скопированы", "Table data copied").into();
+                    self.status = self
+                        .appearance
+                        .language
+                        .text("Данные таблицы скопированы", "Table data copied")
+                        .into();
                     cx.notify();
                     return Ok(());
                 }
@@ -704,10 +942,14 @@ impl Desk {
         };
         // Resuming a parked tab installs a fresh disk snapshot.
         if parked_dirty {
-            return Err(self.appearance.language.text(
-                "Сохраните связанную заметку перед переходом",
-                "Save the linked note before navigating",
-            ).into());
+            return Err(self
+                .appearance
+                .language
+                .text(
+                    "Сохраните связанную заметку перед переходом",
+                    "Save the linked note before navigating",
+                )
+                .into());
         }
         if let Some((window, id)) = detached {
             self.select_window_source(window, id, (row, range), cx);
@@ -730,7 +972,16 @@ impl Desk {
         if self.at_note(path) {
             self.remember_jump(row, true, cx);
             self.action(Cmd::Jump(row), w, cx);
-            if (!range.is_empty() || matches!(action, Action::CodeLanguage | Action::Cell(..) | Action::TablePart(..) | Action::SelectedCells(..) | Action::Literal(..)))
+            if (!range.is_empty()
+                || matches!(
+                    action,
+                    Action::QueryError(..)
+                        | Action::CodeLanguage
+                        | Action::Cell(..)
+                        | Action::TablePart(..)
+                        | Action::SelectedCells(..)
+                        | Action::Literal(..)
+                ))
                 && self.at_note(path)
             {
                 self.tabs[self.active].e.update(cx, |e, cx| {

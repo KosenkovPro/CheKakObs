@@ -19,6 +19,7 @@ pub enum LineAction {
     JoinLines,
     SortLinesAsc,
     SortLinesDesc,
+    ReverseLines,
     UniqueLines,
 }
 
@@ -121,8 +122,16 @@ pub fn reorder_lines(
         .collect();
     if matches!(
         action,
-        SelectLines | DeleteLines | InsertAbove | InsertBelow | InsertRule
-            | JoinLines | SortLinesAsc | SortLinesDesc | UniqueLines
+        SelectLines
+            | DeleteLines
+            | InsertAbove
+            | InsertBelow
+            | InsertRule
+            | JoinLines
+            | SortLinesAsc
+            | SortLinesDesc
+            | ReverseLines
+            | UniqueLines
     ) {
         return physical_lines(src, selections, &starts, action);
     }
@@ -405,12 +414,12 @@ pub fn reorder_lines(
         let item = &items[&header];
         let at = item.marker_at(0);
         let old = item.marker.len() - 1;
-        let delta = digits.len() as isize - old as isize;
+        let marker_len = digits.len() + 1;
         patches
             .entry(dest)
             .or_default()
             .push((at..at + old, digits));
-        if delta == 0 || item.space.contains('\t') {
+        if marker_len == item.marker.len() {
             continue;
         }
         for (i, &source) in order.iter().enumerate().skip(dest + 1) {
@@ -418,27 +427,10 @@ pub fn reorder_lines(
                 break;
             }
             let raw = line(source);
-            let Some(rest) = raw.strip_prefix(item.quote) else {
-                continue;
-            };
-            if rest.trim().is_empty() {
-                continue;
+            if let Some((at, shift)) = item.continuation_shift(marker_len, raw) {
+                let patch = columns::shift(raw, at, shift).ok_or(overlap)?;
+                patches.entry(i).or_default().push(patch);
             }
-            let indent = rest.bytes().take_while(|&b| b == b' ').count();
-            let min = item.indent.len() + item.marker.len() + item.space.len();
-            if indent < min {
-                continue;
-            }
-            let column = item.quote.len() + indent;
-            let (remove, add) = if delta > 0 {
-                (0, delta as usize)
-            } else {
-                (delta.unsigned_abs().min(indent), 0)
-            };
-            patches
-                .entry(i)
-                .or_default()
-                .push((column - remove..column, " ".repeat(add)));
         }
     }
     // Include both copies even when the last item is duplicated at EOF.
@@ -548,7 +540,10 @@ fn physical_lines(
         src.get(range.clone()).ok_or("Недопустимое выделение")?;
         let first = row_at(range.start);
         let mut last = row_at(range.end - usize::from(!range.is_empty()));
-        if matches!(action, JoinLines | SortLinesAsc | SortLinesDesc | UniqueLines) {
+        if matches!(
+            action,
+            JoinLines | SortLinesAsc | SortLinesDesc | ReverseLines | UniqueLines
+        ) {
             let count = starts.len() - usize::from(src.ends_with('\n'));
             if first == last && action == JoinLines {
                 last += 1;
@@ -581,7 +576,10 @@ fn physical_lines(
     {
         return Err("Проверьте границы свойств заметки".into());
     }
-    if matches!(action, JoinLines | SortLinesAsc | SortLinesDesc | UniqueLines) {
+    if matches!(
+        action,
+        JoinLines | SortLinesAsc | SortLinesDesc | ReverseLines | UniqueLines
+    ) {
         return transform::apply(src, starts, &blocks, selections, action);
     }
     let mut mapped = Vec::new();
@@ -642,14 +640,17 @@ fn physical_lines(
                 0
             };
         if action == InsertRule {
-            let at = begin + text.len() + insert.len() - insert.trim_start_matches(['\r', '\n']).len();
+            let at =
+                begin + text.len() + insert.len() - insert.trim_start_matches(['\r', '\n']).len();
             rules.push((lo - base, at - base));
         }
         mapped.push((index, (caret..caret, false)));
         text.push_str(insert);
         cursor = hi;
     }
-    if let Some(begin) = start && !rules.is_empty() {
+    if let Some(begin) = start
+        && !rules.is_empty()
+    {
         validate_rules(&src[base..], begin - base..cursor - base, &text, &rules)?;
     }
     if action == DeleteLines
@@ -680,7 +681,10 @@ fn validate_rules(
 ) -> Result<()> {
     let options = Options::ENABLE_TABLES | Options::ENABLE_MATH | Options::ENABLE_FOOTNOTES;
     for (event, span) in Parser::new_ext(body, options).into_offset_iter() {
-        if matches!(event, Event::Start(Tag::Table(_) | Tag::CodeBlock(_)) | Event::DisplayMath(_)) {
+        if matches!(
+            event,
+            Event::Start(Tag::Table(_) | Tag::CodeBlock(_)) | Event::DisplayMath(_)
+        ) {
             let end = span.start + body[span.clone()].trim_end_matches(['\r', '\n']).len();
             let index = rules.partition_point(|&(old, _)| old < span.start);
             if rules.get(index).is_some_and(|&(old, _)| old < end) {
@@ -692,7 +696,8 @@ fn validate_rules(
     next.push_str(&body[..replace.start]);
     next.push_str(replacement);
     next.push_str(&body[replace.end..]);
-    let mut actual = Parser::new_ext(&next, options).into_offset_iter()
+    let mut actual = Parser::new_ext(&next, options)
+        .into_offset_iter()
         .filter_map(|(event, span)| matches!(event, Event::Rule).then_some(span.start))
         .peekable();
     for &(_, marker) in rules {

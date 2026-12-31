@@ -1,5 +1,7 @@
 //! Row backgrounds for Live Preview. The buffer index is shared, but the
 //! fold state, editor geometry and source identity belong to the painted view.
+type PanelSnapshot = (Arc<[Panel]>, Rope, bool);
+
 use super::*;
 
 // Reserve an em only for complete callout icons. The fold arrow is split
@@ -95,7 +97,7 @@ pub(super) fn index(spans: &Spans) -> Arc<[Panel]> {
 }
 
 #[derive(Default)]
-pub(crate) struct Layer(RefCell<Option<(Arc<[Panel]>, Rope, bool)>>);
+pub(crate) struct Layer(RefCell<Option<PanelSnapshot>>);
 
 impl Layer {
     pub(crate) fn set(&self, panels: &Arc<[Panel]>, source: &Rope, light: bool) {

@@ -1,6 +1,9 @@
 use super::*;
 use std::{cell::Cell, ops::Range, rc::Rc};
 use vault::{PdfHit, PdfText};
+mod options;
+mod results;
+pub(crate) use options::SearchOptions;
 
 #[derive(Copy, Clone, PartialEq)]
 struct Geometry {
@@ -11,7 +14,7 @@ struct Geometry {
 
 // Prefer the centre of a short hit. For a line wider than the viewport
 // leave its beginning visible and a margin for the preceding characters.
-fn reveal_axis(edge: Pixels, end: Pixels, viewport: Pixels, limit: Pixels) -> Pixels {
+pub(super) fn reveal_axis(edge: Pixels, end: Pixels, viewport: Pixels, limit: Pixels) -> Pixels {
     let start = if end - edge + px(32.) > viewport {
         edge - px(16.)
     } else {
@@ -30,6 +33,8 @@ enum Filter {
 pub(crate) struct Find {
     options: vault::PdfSearch,
     expanded: bool,
+    results_open: bool,
+    results_start: usize,
     highlight_all: bool,
     revision: u64,
     pub(crate) input: Entity<InputState>,
@@ -38,15 +43,18 @@ pub(crate) struct Find {
     pub(crate) error: Option<String>,
     pub(crate) hits: Vec<PdfHit>,
     index: usize,
+    resume_hit: Option<(u32, usize)>,
     anchor: Option<Range<usize>>,
     selected: Option<PdfHit>,
     pub(super) manual: Option<vault::PdfTextSelection>,
     imported_color: Option<u32>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     shown: Rc<Cell<Option<Geometry>>>,
+    anchored_zoom: Rc<Cell<bool>>,
     pub(crate) pending: bool,
     _events: Subscription,
     _request: Arc<()>,
+    match_request: Arc<()>,
 }
 fn load(v: &Vault, path: &str, cancel: impl Fn() -> bool) -> vault::Result<(Stamp, Vec<PdfText>)> {
     let stamp = v.pdf_stamp(path);
@@ -93,6 +101,7 @@ impl Find {
             return;
         }
         self.index = (self.index as isize + delta).rem_euclid(self.hits.len() as isize) as usize;
+        self.results_start = self.index / results::ROWS * results::ROWS;
         t.page = self.hits[self.index].page;
         self.shown.set(None);
         self.selected = None;
@@ -175,6 +184,8 @@ impl Find {
         }
         if start {
             self.revision += 1;
+            self.match_request = Arc::new(());
+            self.resume_hit = None;
             self.pending = false;
             self.manual = None;
             self.anchor = None;
@@ -209,6 +220,10 @@ impl Find {
             .map(|(_, h)| h)
             .chain(self.selected.iter().filter(move |h| h.page == page))
     }
+    pub(super) fn keep_zoom_anchor(&self) {
+        self.anchored_zoom.set(true);
+    }
+
     pub(super) fn overlay(
         &self,
         page: u32,
@@ -218,6 +233,7 @@ impl Find {
     ) -> impl IntoElement {
         let bounds = self.bounds.clone();
         let shown = self.shown.clone();
+        let anchored = self.anchored_zoom.clone();
         let mut target = None;
         let mut marks = vec![];
         if let Some(layer) = self.pages.get(page as usize - 1) {
@@ -305,7 +321,11 @@ impl Find {
                             viewport,
                         };
                         // Ordinary scrolling changes only the origin. Do not recenter on every frame.
-                        if shown.replace(Some(geometry)) != Some(geometry)
+                        let previous = shown.replace(Some(geometry));
+                        let keep =
+                            anchored.replace(false) && previous.is_some_and(|g| g.page == page);
+                        if !keep
+                            && previous != Some(geometry)
                             && let Some(rect) = target
                         {
                             let [l, t, r, b] = rect.map(|v| v as f32 / 65535.);
@@ -358,11 +378,14 @@ impl Desk {
             return;
         }
         let path = t.path.clone();
-        let input = cx.new(|cx| InputState::new(w, cx).placeholder("Найти в PDF"));
+        let placeholder = self.appearance.language.text("Найти в PDF", "Find in PDF");
+        let input = cx.new(|cx| InputState::new(w, cx).placeholder(placeholder));
         let events = cx.subscribe(
             &input,
-            |s, _, event: &gpui_component::input::InputEvent, cx| {
-                if matches!(event, gpui_component::input::InputEvent::Change) {
+            |s, field, event: &gpui_component::input::InputEvent, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change)
+                    && s.pdf.find.as_ref().is_some_and(|f| f.input == field)
+                {
                     s.match_pdf(cx)
                 }
             },
@@ -375,9 +398,12 @@ impl Desk {
         let work = Arc::downgrade(&request);
         self.pdf.find = Some(Find {
             _request: request,
+            match_request: Arc::new(()),
             input: input.clone(),
             options: Default::default(),
             expanded: false,
+            results_open: false,
+            results_start: 0,
             highlight_all: true,
             revision: 0,
             pages: Default::default(),
@@ -385,12 +411,14 @@ impl Desk {
             error: None,
             hits: vec![],
             index: 0,
+            resume_hit: None,
             anchor: None,
             selected: None,
             manual,
             imported_color: None,
             bounds: Default::default(),
             shown: Default::default(),
+            anchored_zoom: Default::default(),
             pending: true,
             _events: events,
         });
@@ -463,14 +491,28 @@ impl Desk {
         cx.notify()
     }
     fn match_pdf(&mut self, cx: &mut Context<Self>) {
+        self.refresh_pdf_matches(false, cx);
+    }
+
+    fn refresh_pdf_matches(&mut self, keep_hit: bool, cx: &mut Context<Self>) {
         let Some(f) = &mut self.pdf.find else { return };
+        if keep_hit {
+            if let Some(hit) = f.hits.get(f.index) {
+                f.resume_hit = Some((hit.page, hit.range.start));
+            }
+        } else {
+            f.resume_hit = None;
+        }
         f.selected = None;
         f.manual = None;
         f.anchor = None;
         f.revision += 1;
+        f.match_request = Arc::new(());
+        let request = Arc::downgrade(&f.match_request);
         let revision = f.revision;
         let options = f.options;
         f.hits.clear();
+        f.results_start = 0;
         f.index = 0;
         cx.notify();
         if f.pages.is_empty() {
@@ -497,10 +539,15 @@ impl Desk {
                 return;
             }
             let q = query.clone();
-            let hits = cx
-                .background_executor()
-                .spawn(async move { options.matches(&pages, &q) })
-                .await;
+            let Some(hits) =
+                cx.background_executor()
+                    .spawn(async move {
+                        options.matches_until(&pages, &q, || request.strong_count() == 0)
+                    })
+                    .await
+            else {
+                return;
+            };
             let _ = this.update(cx, |s, cx| {
                 if let Some(f) = &mut s.pdf.find
                     && f.input == input
@@ -508,11 +555,14 @@ impl Desk {
                     && input.read(cx).value() == query
                     && let Some(t) = &mut s.pdf.active
                 {
+                    f.index = options::resume_index(&hits, f.resume_hit.take());
                     f.hits = hits;
                     f.pending = false;
                     let page = t.page;
                     f.select(t, 0);
                     if page != t.page {
+                        s.pdf.arrival.set(None);
+                        s.pdf.width_anchor.set(None);
                         s.pdf.scroll.set_offset(Default::default())
                     }
                     cx.notify()
@@ -523,33 +573,35 @@ impl Desk {
     }
     fn toggle_pdf_filter(&mut self, filter: Filter, w: &mut Window, cx: &mut Context<Self>) {
         let Some(f) = &mut self.pdf.find else { return };
+        if f.input.read(cx).is_composing() || f.anchor.is_some() {
+            return;
+        }
+        let mut options = f.search_options();
         let flag = match filter {
-            Filter::Case => &mut f.options.case_sensitive,
-            Filter::Settings => &mut f.expanded,
-            Filter::Whole => &mut f.options.whole_words,
-            Filter::Marks => &mut f.options.diacritics,
-            Filter::All => &mut f.highlight_all,
+            Filter::Case => &mut options.search.case_sensitive,
+            Filter::Settings => &mut options.expanded,
+            Filter::Whole => &mut options.search.whole_words,
+            Filter::Marks => &mut options.search.diacritics,
+            Filter::All => &mut options.highlight_all,
         };
         *flag = !*flag;
         f.input.update(cx, |i, cx| i.focus(w, cx));
-        if matches!(filter, Filter::Settings | Filter::All) {
-            cx.notify()
-        } else {
-            self.match_pdf(cx)
-        }
+        self.apply_pdf_options(options, cx);
     }
     pub(super) fn find_bar(&self, f: &Find, compact: bool, cx: &Context<Self>) -> impl IntoElement {
+        let lang = self.appearance.language;
         let status = if let Some(e) = &f.error {
             e.clone()
         } else if f.pending {
-            "Поиск…".into()
+            lang.text("Поиск…", "Searching…").into()
         } else if f.selection_page().is_some() {
             String::new()
         } else if f.hits.is_empty() {
             if f.input.read(cx).value().trim().is_empty() {
-                "Выделите текст мышью".into()
+                lang.text("Выделите текст мышью", "Drag to select text")
+                    .into()
             } else {
-                "Нет совпадений".into()
+                lang.text("Нет совпадений", "No matches").into()
             }
         } else {
             format!(
@@ -561,6 +613,7 @@ impl Desk {
         };
         let button = |filter: Filter, label: &'static str, tip: &'static str, active: bool| {
             let index = filter as usize;
+            let owner = f.input.entity_id();
             let d = div()
                 .id(("pdf-filter", index))
                 .relative()
@@ -573,7 +626,15 @@ impl Desk {
                 .hover(|d| d.bg(rgb(0x544e66)))
                 .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip).build(w, cx))
                 .child(label)
-                .on_click(cx.listener(move |s, _, w, cx| s.toggle_pdf_filter(filter, w, cx)));
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    if s.pdf
+                        .find
+                        .as_ref()
+                        .is_some_and(|f| f.input.entity_id() == owner)
+                    {
+                        s.toggle_pdf_filter(filter, w, cx);
+                    }
+                }));
             #[cfg(all(test, windows))]
             let d = d.child(
                 canvas(
@@ -602,19 +663,31 @@ impl Desk {
             .child(button(
                 Filter::Case,
                 "Aa",
-                "Учитывать регистр",
+                lang.text("Учитывать регистр", "Match case"),
                 f.options.case_sensitive,
             ))
             .child(button(
                 Filter::Settings,
                 "⚙",
-                "Параметры поиска",
+                lang.text("Параметры поиска", "Search options"),
                 f.expanded || f.options.whole_words || f.options.diacritics || !f.highlight_all,
             ));
+        if !f.hits.is_empty() {
+            bar = bar.child(self.pdf_results_toggle(f, cx));
+        }
         if let Some(page) = f.selection_page() {
             for (action, label) in [
-                ("reveal-selection", format!("К выделению · стр. {page}")),
-                ("clear-selection", "Снять выделение".to_owned()),
+                (
+                    "reveal-selection",
+                    format!(
+                        "{} {page}",
+                        lang.text("К выделению · стр.", "Show selection · p.")
+                    ),
+                ),
+                (
+                    "clear-selection",
+                    lang.text("Снять выделение", "Clear selection").to_owned(),
+                ),
             ] {
                 bar = bar.child(
                     div()
@@ -635,19 +708,28 @@ impl Desk {
         for (i, (action, label)) in [
             ("prev-hit", "↑"),
             ("next-hit", "↓"),
-            ("copy-text", "Копировать"),
-            ("quote", "Цитата"),
-            ("selection-link", "Ссылка на текст"),
-            ("selection-embed", "Вложить выделение"),
-            ("area", "Ссылка на область"),
+            ("copy-text", lang.text("Копировать", "Copy")),
+            ("page-text", lang.text("Вся страница", "Copy page text")),
+            ("quote", lang.text("Цитата", "Quote")),
+            (
+                "selection-link",
+                lang.text("Ссылка на текст", "Link to selection"),
+            ),
+            (
+                "selection-embed",
+                lang.text("Вложить выделение", "Embed selection"),
+            ),
+            ("area", lang.text("Ссылка на область", "Link to region")),
             ("close-find", "×"),
         ]
         .into_iter()
         .enumerate()
         {
+            let enabled = self.pdf_command_enabled(action);
             bar = bar.child(
                 div()
                     .id(("pdf-find", i))
+                    .when(!enabled, |d| d.opacity(0.45))
                     .cursor_pointer()
                     .flex_none()
                     .px(if compact { px(5.) } else { px(8.) })
@@ -656,11 +738,11 @@ impl Desk {
                     .hover(|d| d.bg(rgb(0x454451)))
                     .role(Role::Button)
                     .aria_label(label)
-                    .when(action.starts_with("selection-"), |d| d.tooltip(|w,cx| {
-                        gpui_component::tooltip::Tooltip::new("Скопировать ссылку с выделением. В других программах границы текста могут отличаться.").build(w,cx)
+                    .when(action.starts_with("selection-"), |d| d.tooltip(move |w,cx| {
+                        gpui_component::tooltip::Tooltip::new(lang.text("Скопировать ссылку с выделением. В других программах границы текста могут отличаться.", "Copy a link to this selection. Text boundaries may differ in other apps.")).build(w,cx)
                     }))
                     .child(label)
-                    .on_click(cx.listener(move |s, _, w, cx| s.pdf_key(action, w, cx))),
+                    .when(enabled, |d| d.on_click(cx.listener(move |s, _, w, cx| s.pdf_key(action, w, cx)))),
             )
         }
         div()
@@ -668,6 +750,9 @@ impl Desk {
             .flex()
             .flex_col()
             .child(bar)
+            .when(f.results_open && !f.hits.is_empty(), |d| {
+                d.child(self.pdf_results_panel(f, cx))
+            })
             .when(f.expanded, |d| {
                 d.child(
                     div()
@@ -679,20 +764,20 @@ impl Desk {
                         .text_sm()
                         .child(button(
                             Filter::Whole,
-                            "Слово целиком",
-                            "Искать только целые слова",
+                            lang.text("Слово целиком", "Whole words"),
+                            lang.text("Искать только целые слова", "Match whole words only"),
                             f.options.whole_words,
                         ))
                         .child(button(
                             Filter::Marks,
-                            "Диакритика",
-                            "Учитывать диакритические знаки",
+                            lang.text("Диакритика", "Diacritics"),
+                            lang.text("Учитывать диакритические знаки", "Match diacritics"),
                             f.options.diacritics,
                         ))
                         .child(button(
                             Filter::All,
-                            "Выделить все",
-                            "Подсветить все совпадения",
+                            lang.text("Выделить все", "Highlight all"),
+                            lang.text("Подсветить все совпадения", "Highlight all matches"),
                             f.highlight_all,
                         )),
                 )
@@ -701,6 +786,13 @@ impl Desk {
 }
 
 impl Find {
+    pub(super) fn has_page_text(&self, page: u32) -> bool {
+        self.stamp.is_some()
+            && self
+                .pages
+                .get(page.saturating_sub(1) as usize)
+                .is_some_and(|p| !p.text.trim().is_empty())
+    }
     pub(super) fn page_text(&self, path: &str, page: u32) -> Result<(&str, String), &'static str> {
         let stamp = self.stamp.ok_or("Wait for the PDF text layer")?;
         let layer = self
@@ -750,7 +842,8 @@ impl Find {
         Ok(())
     }
 
-    pub(super) fn mcp_state(&self, page: u32, cx: &App) -> serde_json::Value {
+    pub(super) fn mcp_state(&self, target: &PdfTarget, cx: &App) -> serde_json::Value {
+        let page = target.page;
         let query = self.input.read(cx).value();
         let selection = self.current(page).and_then(|hit| {
             let text = &self.pages.get(page as usize - 1)?.text;
@@ -768,9 +861,10 @@ impl Find {
             Some(serde_json::json!({"kind":kind,"start":start,"end":end,"linkPoints":self.selection_points(page)}))
         });
         serde_json::json!({"selection":selection,"selectionPage":self.selection_page(),"query":query.chars().take(512).collect::<String>(),"queryTruncated":query.chars().nth(512).is_some(),
-            "pending":self.pending,"error":self.error,"matches":self.hits.len(),"index":self.hits.get(self.index).map(|_|self.index),
+            "pending":self.pending,"error":self.error,"matches":self.hits.len(),"resultsOpen":self.results_open && !self.hits.is_empty(),"resultsOffset":self.results_start,"resultsPageSize":results::ROWS,"index":self.hits.get(self.index).map(|_|self.index),
             "hasSelection":self.text(page).is_some(),"caseSensitive":self.options.case_sensitive,"wholeWords":self.options.whole_words,
-            "diacritics":self.options.diacritics,"highlightAll":self.highlight_all})
+            "diacritics":self.options.diacritics,"highlightAll":self.highlight_all,
+            "expanded":self.expanded,"optionsToken":self.options_token(target, cx)})
     }
 }
 impl Desk {

@@ -13,6 +13,10 @@ use gpui::{
 };
 use gpui::{Autocapitalize, TextInputAction, TextInputConfiguration};
 use ropey::{Rope, RopeSlice};
+#[path = "selection_history.rs"]
+mod selection_history;
+#[path = "reflow.rs"]
+mod reflow;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -464,6 +468,8 @@ pub struct InputBaseState<M: InputModeKind> {
     /// when it must be asked again.
     pub(super) spacers_asked: Option<usize>,
     pub(super) undo_manager: UndoManager,
+    selection_history: Option<Box<selection_history::History>>,
+    selection_epoch: u64,
     pub(super) inline_tokens: Option<Box<super::inline_tokens::InlineTokenStore>>,
     pub(super) pending_token: Option<super::InlineToken>,
     pub(super) replaying_history: bool,
@@ -494,6 +500,7 @@ pub struct InputBaseState<M: InputModeKind> {
     /// pointer position at the press.
     pub(super) pressed_token: Option<(usize, u64, Point<Pixels>)>,
     pub(super) search_session: super::SearchSession,
+    pub(super) search_plan: Option<fn(&str, &[Range<usize>], &str) -> Result<(Range<usize>, String), String>>,
     /// Advances every time search is explicitly invoked. See
     /// [`InputBaseState::search_activation_revision`].
     pub(super) search_activation_revision: u64,
@@ -585,7 +592,10 @@ pub struct InputBaseState<M: InputModeKind> {
     /// Authoritative `f64` vertical scroll offset (`<= 0.0`) to preserve precision past `2^24` px.
     pub(crate) scroll_y_f64: f64,
     pub(crate) deferred_scroll_y_f64: Option<f64>,
-    pub(crate) deferred_text_anchor: Option<(Rope, usize, u16)>,
+    // Final flag distinguishes a whole buffer line (including media spacers)
+    // from a single wrapped text row.
+    pub(crate) deferred_text_anchor: Option<(Rope, usize, u16, bool)>,
+    painted_top: Option<reflow::PaintedTop>,
     pub(crate) last_synced_handle_y: Cell<Pixels>,
     /// Authoritative `f64` scrollable height in pixels.
     pub(crate) scroll_height_f64: f64,
@@ -668,6 +678,8 @@ pub struct InputBaseState<M: InputModeKind> {
     /// A flag to indicate if we should ignore the next completion event.
     pub(super) silent_replace_text: bool,
     typing_target: Option<Box<dyn Fn(&Rope, Range<usize>) -> Option<Range<usize>>>>,
+    selection_fragments: Option<Box<dyn Fn(&Rope, Range<usize>, Range<usize>) -> Option<Vec<Range<usize>>>>>,
+    pipe_input: Option<Box<dyn Fn(&Rope, &mut [(Range<usize>, String)]) -> bool>>,
     /// A flag to indicate if we should emit InputEvents.
     pub(super) emit_events: bool,
 
@@ -1092,6 +1104,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             display_map: DisplayMap::new(text_style.font(), window.rem_size(), None),
             spacers_asked: None,
             search_session: super::SearchSession::default(),
+            search_plan: None,
             search_activation_revision: 0,
             searchable: false,
             replaceable: true,
@@ -1104,6 +1117,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             selection_pair: None,
             blink_cursor,
             undo_manager,
+            selection_history: None,
+            selection_epoch: 0,
             inline_tokens: None,
             pending_token: None,
             replaying_history: false,
@@ -1165,6 +1180,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             scroll_y_f64: 0.0,
             deferred_scroll_y_f64: None,
             deferred_text_anchor: None,
+            painted_top: None,
             last_synced_handle_y: Cell::new(px(0.)),
             scroll_height_f64: 0.0,
             editor_scrollbar_snapshot: Cell::new(None),
@@ -1199,6 +1215,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             overlay_action_handler: None,
             silent_replace_text: false,
             typing_target: None,
+            selection_fragments: None,
+            pipe_input: None,
             emit_events: true,
             _subscriptions,
             _pending_update: false,
@@ -1373,6 +1391,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         if self.display_map.set_hidden_prefix(range) {
+            if self.search_session.is_active() && self.search_session.matcher.body_only()
+                && !self.is_composing()
+            {
+                self.refresh_scoped_search();
+            }
             cx.notify();
         }
     }
@@ -1386,7 +1409,9 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// CheKakObs: temporarily hide the lines after each preview header.
     /// The end line is exclusive. Never change the user's fold candidates.
     pub fn set_preview_blocks(&mut self, blocks: Vec<crate::input::FoldRange>, cx: &mut Context<Self>) {
+        let top = self.before_preview_reflow();
         if self.display_map.set_preview_blocks(blocks) {
+            self.after_preview_reflow(top, cx);
             cx.notify();
         }
     }
@@ -1886,6 +1911,83 @@ impl<M: InputModeKind> InputBaseState<M> {
         target: impl Fn(&Rope, Range<usize>) -> Option<Range<usize>> + 'static,
     ) {
         self.typing_target = Some(Box::new(target));
+    }
+
+    /// Optional paint-only replacement for a single linear selection.
+    /// Returning None keeps the ordinary highlight. Input, IME and clipboard
+    /// handling still use the actual selection.
+    pub fn set_selection_fragments(
+        &mut self,
+        handler: impl Fn(&Rope, Range<usize>, Range<usize>) -> Option<Vec<Range<usize>>> + 'static,
+    ) {
+        self.selection_fragments = Some(Box::new(handler));
+    }
+
+    pub(super) fn selection_fragments(&self, selected: Range<usize>, visible: Range<usize>) -> Option<Vec<Range<usize>>> {
+        if self.masked || self.is_composing() || self.selections.len() != 1 || self.tokens_visible() {
+            return None;
+        }
+        self.selection_fragments.as_ref()?(&self.text, selected, visible)
+    }
+
+    /// CheKakObs: adapt single-line input containing pipes at each interactive typing position.
+    /// Returning false rejects the batch before opening an undo transaction.
+    pub fn set_pipe_input(
+        &mut self,
+        handler: impl Fn(&Rope, &mut [(Range<usize>, String)]) -> bool + 'static,
+    ) {
+        self.pipe_input = Some(Box::new(handler));
+    }
+
+    // Preedit can itself change the parsed cell boundaries. Only use the
+    // committed rope when replacing precisely one contiguous composition.
+    fn composed_pipe_input(&self, range: &Range<usize>, text: &str) -> Option<Result<String, String>> {
+        let adapt = self.pipe_input.as_ref()?;
+        let marked = self.ime_marked_range?;
+        if !self.is_multi_line() || self.silent_replace_text || self.replaying_history
+            || range.start != marked.start || range.end != marked.end
+            || !text.contains('|') || text.contains(['\n', '\r'])
+        {
+            return None;
+        }
+        let original = self.ime_original_text.as_ref()?;
+        let end = original.len().checked_sub(self.text.len().checked_sub(range.end)?)?;
+        if end < range.start || !original.is_char_boundary(range.start) || !original.is_char_boundary(end) {
+            return None;
+        }
+        let before = original.slice(range.start..end);
+        if before == text { return None; }
+        let mut restored = self.text.clone();
+        let previous = before.to_string();
+        restored.replace(range.clone(), &previous);
+        if &restored != original { return None; }
+        let mut edits = [(range.start..end, text.to_owned())];
+        if !adapt(original, &mut edits) {
+            // End the IME transaction without committing a rejected candidate.
+            return Some(Err(previous));
+        }
+        let [(_, value)] = edits;
+        (value != text).then_some(Ok(value))
+    }
+
+    fn finish_pipe_input(
+        &mut self,
+        range: Range<usize>,
+        result: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A rejected candidate restores the pre-composition text. Keep the
+        // display and undo transaction in sync without announcing a new edit.
+        let emit = self.emit_events;
+        if result.is_err() { self.emit_events = false; }
+        let value = result.unwrap_or_else(|previous| previous);
+        self.replace_text_in_ranges(&[(range, value)], window, cx);
+        self.emit_events = emit;
+        if self.ime_original_text.as_ref() == Some(&self.text) {
+            self.ime_original_text = None;
+        }
+        self.undo_manager.commit_transaction();
     }
 
     fn typing_range(&self, range: Range<usize>) -> Range<usize> {
@@ -3417,10 +3519,14 @@ impl<M: InputModeKind> InputBaseState<M> {
         if self.active_selection().is_empty() {
             self.active_selection_mut().reversed = false;
         }
+        let commit_drag = self.selecting && self.selection_history.is_some();
         self.selecting = false;
         self.selected_unit = None;
         self.column_select_start = None;
         self.auto_scroll.stop();
+        if commit_drag {
+            self.record_selection_step();
+        }
     }
 
     /// Pressing the secondary modifier over a symbol arms go-to-definition at
@@ -3989,6 +4095,48 @@ impl<M: InputModeKind> InputBaseState<M> {
             .collect()
     }
 
+    /// Snapshot copyable selections without changing the system clipboard.
+    pub fn copyable_selection_item(&self) -> Option<ClipboardItem> {
+        self.is_copyable().then(|| self.selection_clipboard())
+    }
+
+    fn selection_clipboard(&self) -> ClipboardItem {
+        let texts = self.selected_texts();
+        let text = texts.join("\n");
+        if !(2..=4096).contains(&texts.len()) {
+            return ClipboardItem::new_string(text);
+        }
+        // Keep ordinary text interoperable. Record sizes only, after the same
+        // newline normalization used on paste by the platform adapters.
+        let lengths = texts.iter().map(|s| {
+            (s.len() - s.matches("\r\n").count()).to_string()
+        }).collect::<Vec<_>>().join(",");
+        ClipboardItem::new_string_with_metadata(text, format!("CheKakObs/fragments/v1/{lengths}"))
+    }
+
+    /// Restore only complete, bounded fragment lists matching the destination.
+    pub fn clipboard_fragments(item: &ClipboardItem, count: usize) -> Option<Vec<String>> {
+        if !(2..=4096).contains(&count) {
+            return None;
+        }
+        let sizes = item.metadata()?.strip_prefix("CheKakObs/fragments/v1/")?;
+        if sizes.len() > count * 21 || sizes.split(',').count() != count {
+            return None;
+        }
+        let text = item.text()?.replace("\r\n", "\n");
+        let mut tail = text.as_str();
+        let mut fragments = Vec::with_capacity(count);
+        for (i, size) in sizes.split(',').enumerate() {
+            if i != 0 {
+                tail = tail.strip_prefix('\n')?;
+            }
+            let len = size.parse::<usize>().ok().filter(|n| *n > 0)?;
+            fragments.push(tail.get(..len)?.to_owned());
+            tail = &tail[len..];
+        }
+        tail.is_empty().then_some(fragments)
+    }
+
     pub fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if self.selections.iter().all(|sel| sel.is_empty()) {
             // Nothing selected here: let Root copy the window's text selection.
@@ -3999,9 +4147,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        let texts = self.selected_texts();
-
-        cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n")));
+        cx.write_to_clipboard(self.selection_clipboard());
     }
 
     pub fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
@@ -4009,9 +4155,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        let texts = self.selected_texts();
-
-        cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n")));
+        cx.write_to_clipboard(self.selection_clipboard());
 
         self.undo_manager.set_pending_intent(EditIntent::Atomic);
         self.replace_text_in_range_silent(None, "", window, cx);
@@ -4108,11 +4252,13 @@ impl<M: InputModeKind> InputBaseState<M> {
         // `split_terminator` drops the empty tail after a final newline: a
         // copied block of complete lines ends with the terminator of its last
         // line, which is not an extra line to match against the cursor count.
-        let lines: Vec<String> = new_text
-            .split_terminator('\n')
-            .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
-            .collect();
         let count = self.selections.len();
+        let lines = Self::clipboard_fragments(&clipboard, count).unwrap_or_else(|| {
+            new_text.split_terminator('\n')
+                .take(count.saturating_add(1))
+                .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+                .collect()
+        });
         if count > 1 && lines.len() == count {
             let mut selections: Vec<CursorSelection> = self.selections.iter().copied().collect();
             selections.sort_by_key(|sel| sel.start);
@@ -4261,6 +4407,28 @@ impl<M: InputModeKind> InputBaseState<M> {
             return (0, 0);
         }
         self.undo_manager.available_steps()
+    }
+
+    /// Transfer a plain single-line draft to a new window without moving
+    /// focus handles or IME subscriptions. The receiver must already carry
+    /// identical text and have no history of its own.
+    pub fn adopt_field_history(&mut self, previous: &mut Self, cx: &mut Context<Self>) -> bool {
+        let eligible = |s: &Self| {
+            !s.is_multi_line() && !s.masked && s.is_editable() && !s.is_composing()
+                && s.inline_tokens.is_none() && !s.undo_manager.has_open_transaction()
+                && !s.undo_manager.is_ignoring() && !s.replaying_history
+        };
+        if !eligible(self) || !eligible(previous)
+            || self.field_history_steps() != (0, 0) || self.value() != previous.value()
+        {
+            return false;
+        }
+        let range = previous.selected_range();
+        let reversed = previous.is_selection_reversed();
+        std::mem::swap(&mut self.undo_manager, &mut previous.undo_manager);
+        self.undo_manager.break_transaction_coalescing();
+        self.set_selected_range_with_direction(range, reversed, cx);
+        true
     }
 
     /// Replay one local field transaction. Never forward an empty history
@@ -4616,6 +4784,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Sets the active selection to the given range, keeping its `reversed`
     /// and `column_anchor` state untouched.
     pub(super) fn set_selection(&mut self, start: usize, end: usize) {
+        self.undo_manager.selection_moved();
         let range = self.normalize_token_range(start..end);
         let (start, end) = (range.start, range.end);
         let active = self.active_selection_mut();
@@ -4626,6 +4795,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Collapses the active selection to a cursor at the given offset,
     /// clearing `reversed`.
     pub(super) fn set_cursor_to(&mut self, offset: usize) {
+        self.undo_manager.selection_moved();
         let offset = self.token_boundary(offset, Bias::Right);
         let active = self.active_selection_mut();
         active.start = offset;
@@ -4636,6 +4806,12 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Visible row range in the last laid-out viewport, `None` before first layout.
     pub fn visible_row_range(&self) -> Option<std::ops::Range<usize>> {
         self.last_layout.as_ref().map(|l| l.visible_range.clone())
+    }
+
+    /// Non-folded, zero-based buffer lines in the last viewport layout,
+    /// including any overscan. Rows may precede the latest document edit.
+    pub fn laid_out_buffer_lines(&self) -> &[usize] {
+        self.last_layout.as_ref().map_or(&[], |l| l.visible_buffer_lines.as_slice())
     }
 
     /// Current scroll offset of the editor viewport.
@@ -4650,10 +4826,95 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.deferred_scroll_offset.unwrap_or_else(|| self.scroll_offset())
     }
 
-    pub(crate) fn pending_text_anchor(&self) -> Option<(usize, u16)> {
-        let (source, offset, fraction) = self.deferred_text_anchor.as_ref()?;
+    fn pending_anchor(&self) -> Option<(usize, u16, bool)> {
+        let (source, offset, fraction, block) = self.deferred_text_anchor.as_ref()?;
         ropey::extra::esoterica::ropes_are_instances(source, &self.text)
-            .then_some((*offset, *fraction))
+            .then_some((*offset, *fraction, *block))
+    }
+
+    fn block_rows(&self, line: usize) -> Option<std::ops::Range<usize>> {
+        let mut rows = self.display_map.buffer_line_to_display_row_range(line)?;
+        let (above, below) = self.display_map.spacer_rows_beside(line);
+        rows.start = rows.start.saturating_sub(above);
+        rows.end = (rows.end + below).min(self.display_map.display_row_count());
+        (!rows.is_empty()).then_some(rows)
+    }
+
+    pub(crate) fn pending_display_anchor(&self) -> Option<(usize, u16)> {
+        self.display_anchor(self.pending_anchor()?)
+    }
+
+    fn display_anchor(&self, (offset, fraction, block): (usize, u16, bool)) -> Option<(usize, u16)> {
+        if block && let Some(rows) = self.block_rows(self.text.offset_to_point(offset).row) {
+            let progress = usize::from(fraction) * rows.len();
+            return Some((rows.start + progress / 10000, (progress % 10000) as u16));
+        }
+        Some((self.display_map.offset_to_display_row(offset, false), fraction))
+    }
+
+    fn pending_text_anchor(&self) -> Option<(usize, u16)> {
+        let (offset, fraction, block) = self.pending_anchor()?;
+        if !block { return Some((offset, fraction)); }
+        let (row, part) = self.pending_display_anchor()?;
+        if self.display_map.is_spacer_row(row) { return None; }
+        Some((self.display_map.display_row_column_to_offset(row, 0), part))
+    }
+
+    // A provider can finish several frames after Live Preview is enabled.
+    // Keep the current top on each geometry change, never a saved mode-switch
+    // position that could undo subsequent wheel movement or navigation.
+    pub(super) fn before_preview_reflow(&self) -> Option<(usize, u16)> {
+        // The last painted map is more accurate than a partially rewrapped
+        // map during prepaint. Fall back to a live sample only after scrolling.
+        if self.can_follow_painted_top() || self.deferred_scroll_offset.is_some() || self.is_composing()
+            || self.auto_scroll.is_active() || self.last_selected_range != Some(*self.active_selection())
+            || self.scroll_y_f64() >= 0.
+        {
+            return None;
+        }
+        self.viewport_block_anchor()
+    }
+
+    pub(super) fn after_preview_reflow(&mut self, top: Option<(usize, u16)>, cx: &mut Context<Self>) {
+        if let Some(anchor) = top && self.viewport_block_anchor() != top {
+            self.restore_block_viewport(anchor, cx);
+        }
+    }
+
+    /// Top buffer line and progress through all its wraps and reserved media rows.
+    /// This is a viewport coordinate only. Spacers cannot be caret positions.
+    pub fn viewport_block_anchor(&self) -> Option<(usize, u16)> {
+        let (row, part) = if self.deferred_scroll_offset.is_some() {
+            if let Some((offset, fraction, true)) = self.pending_anchor() {
+                return Some((offset, fraction));
+            }
+            self.pending_display_anchor()?
+        } else {
+            let y = -self.scroll_y_f64();
+            if y <= 0. { return Some((0, 0)); }
+            let height = f64::from(f32::from(self.line_height()?));
+            if height <= 0. || !height.is_finite() { return None; }
+            let row = self.list_gaps.row_at(y, height);
+            let part = (y - self.list_gaps.y(row, height)) / height;
+            (row, (part * 10000.).clamp(0., 9999.) as u16)
+        };
+        if row >= self.display_map.display_row_count() { return None; }
+        let line = self.display_map.display_row_to_buffer_line(row);
+        let rows = self.block_rows(line)?;
+        if !rows.contains(&row) { return None; }
+        let progress = ((row - rows.start) * 10000 + usize::from(part)) / rows.len();
+        Some((self.text.line_start_offset(line), progress as u16))
+    }
+
+    /// Resolve a source line against the next frame, after its media is measured.
+    pub fn restore_block_viewport(&mut self, (offset, fraction): (usize, u16), cx: &mut Context<Self>) {
+        if offset > self.text.len() || !self.text.is_char_boundary(offset) || fraction >= 10000 {
+            return;
+        }
+        let mut fallback = self.scroll_offset();
+        if offset == 0 && fraction == 0 { fallback.y = px(0.); }
+        self.set_scroll_offset(fallback, cx);
+        self.deferred_text_anchor = Some((self.text.clone(), offset, fraction, true));
     }
 
     /// Byte offset of the top display row and clipped fraction of that row in 1/10000.
@@ -4681,6 +4942,24 @@ impl<M: InputModeKind> InputBaseState<M> {
         Some((offset, (top.fract() * 10_000.0) as u16))
     }
 
+    /// Preserve the source byte for text, and the block fraction when
+    /// the first painted row belongs to an embedded object. A pending
+    /// block can still be waiting for its provider to measure the object.
+    pub fn saved_viewport_anchor(&self) -> (Option<(usize, u16)>, bool) {
+        if let Some((at, part, block)) = self.pending_anchor() {
+            return (Some((at, part)), block);
+        }
+        if let Some(text) = self.viewport_anchor() {
+            return (Some(text), false);
+        }
+        if self.scroll_y_f64() < 0.
+            && let Some(block) = self.viewport_block_anchor()
+        {
+            return (Some(block), true);
+        }
+        (None, false)
+    }
+
     /// Resolve against the next frame's wraps, folds and spacer rows.
     pub fn restore_viewport(
         &mut self,
@@ -4688,12 +4967,22 @@ impl<M: InputModeKind> InputBaseState<M> {
         anchor: Option<(usize, u16)>,
         cx: &mut Context<Self>,
     ) {
+        self.restore_saved_viewport(fallback, anchor, false, cx);
+    }
+
+    pub fn restore_saved_viewport(
+        &mut self,
+        fallback: gpui::Point<gpui::Pixels>,
+        anchor: Option<(usize, u16)>,
+        block: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.set_scroll_offset(fallback, cx);
         if let Some((offset, fraction)) = anchor
-            && offset < self.text.len() && self.text.is_char_boundary(offset)
-            && fraction < 10_000
+            && (offset < self.text.len() || (block && offset == self.text.len()))
+            && self.text.is_char_boundary(offset) && fraction < 10_000
         {
-            self.deferred_text_anchor = Some((self.text.clone(), offset, fraction));
+            self.deferred_text_anchor = Some((self.text.clone(), offset, fraction, block));
         }
     }
 
@@ -5135,6 +5424,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         line_end_affinity: bool,
         cx: &mut Context<Self>,
     ) {
+        self.undo_manager.selection_moved();
         M::clear_inline_completion(self, cx);
 
         self.cursor_line_end_affinity = line_end_affinity;
@@ -5282,6 +5572,15 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         } else {
             offset
+        }
+    }
+
+    /// One source grapheme, without expanding an edit across a collapsed fold.
+    pub fn source_grapheme_step(&self, offset: usize, forward: bool) -> usize {
+        if forward {
+            next_grapheme_boundary(&self.text, offset)
+        } else {
+            previous_grapheme_boundary(&self.text, offset)
         }
     }
 
@@ -5707,6 +6006,19 @@ impl<M: InputModeKind> InputBaseState<M> {
         })
     }
 
+    /// Apply a command in UTF-16 coordinates even when it targets the current
+    /// selection. Native text services can supply the same range for typing.
+    pub fn replace_command_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.undo_manager.set_pending_intent(EditIntent::Atomic);
+        self.replace_text_in_range(Some(range), text, window, cx);
+    }
+
     /// Replace text in range in silent.
     ///
     /// This will not trigger any UI interaction, such as auto-completion.
@@ -5878,6 +6190,33 @@ impl<M: InputModeKind> InputBaseState<M> {
             return false;
         }
         self.replay_history(undo, window, cx);
+        true
+    }
+
+    /// Optional horizontal axis of the last replayed rectangular selection.
+    pub fn replayed_anchor_right(&self) -> Option<bool> {
+        if self.selections.len() != 1 || self.is_composing() {
+            return None;
+        }
+        self.undo_manager.replayed_anchor_right(self.active_selection())
+    }
+
+    /// The caller supplies overrides for the before and after selections.
+    /// Keep them on the exact text transaction, never on a preceding no-op.
+    pub fn replace_rectangular_selection_edit(
+        &mut self,
+        range: Range<usize>,
+        replacement: String,
+        selections: Vec<(Range<usize>, bool)>,
+        sides: [Option<bool>; 2],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let revision = self.undo_manager.revision();
+        if !self.replace_exact_selection_edit(range, replacement, selections, window, cx) {
+            return false;
+        }
+        self.undo_manager.record_anchor_directions(revision, sides);
         true
     }
 
@@ -6313,9 +6652,27 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             .map(|range| self.range_to_utf16(&range.into()))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Some platforms commit the final preedit by unmarking it directly.
+        if self.pipe_input.is_some() && self.is_editable()
+            && let Some(mark) = self.ime_marked_range
+            && mark.start <= mark.end && mark.end <= self.text.len()
+            && self.text.is_char_boundary(mark.start) && self.text.is_char_boundary(mark.end)
+        {
+            let range = mark.start..mark.end;
+            let preedit = self.text.slice(range.clone());
+            if preedit.chars().any(|c| c == '|')
+                && let Some(value) = self.composed_pipe_input(&range, &preedit.to_string())
+            {
+                self.finish_pipe_input(range, value, window, cx);
+                return;
+            }
+        }
         let had_marked_range = self.ime_marked_range.take().is_some();
         self.undo_manager.commit_transaction();
+        if had_marked_range || self.ime_original_text.is_some() {
+            self.update_search(cx);
+        }
         // Unmarking keeps the preedit as committed text, which marked edits
         // never reported. Android keyboards compose every word and often end
         // with only this call (hiding the keyboard, moving the caret).
@@ -6371,7 +6728,10 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             .unwrap_or(self.selected_range());
         let range = self.normalize_token_range(range);
 
-        let range = if range_utf16.is_none() && !self.silent_replace_text {
+        let selection_input = range_utf16.is_none()
+            || (requested_intent.is_none() && self.selections.is_single()
+                && range == self.selected_range());
+        let range = if selection_input && !self.silent_replace_text {
             self.typing_range(range)
         } else {
             range
@@ -6458,6 +6818,15 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         }
 
         if self.is_multi_line() {
+            if ends_composition && requested_intent.is_none()
+                && let Some(result) = self.composed_pipe_input(&range, new_text)
+            {
+                self.finish_pipe_input(range, result, window, cx);
+                return;
+            }
+            let typed_pipe = selection_input && requested_intent.is_none() && !ends_composition
+                && !self.silent_replace_text && !self.replaying_history && self.pipe_input.is_some()
+                && new_text.contains('|') && !new_text.contains(['\n', '\r']);
             let multi_cursor = range_utf16.is_none()
                 && self.ime_marked_range.is_none()
                 && !self.selections.is_single();
@@ -6469,6 +6838,11 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                     .map(|sel| (sel.start..sel.end, new_text.to_string()))
                     .collect();
                 edits.sort_by_key(|(range, _)| range.start);
+                if typed_pipe && let Some(adapt) = &self.pipe_input
+                    && !adapt(&self.text, &mut edits)
+                {
+                    return;
+                }
                 // One keystroke across several cursors is one batch, committed
                 // with the intent of the keystroke so a run of them coalesces
                 // into one undo just like single-cursor typing.
@@ -6508,11 +6882,13 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                         self.selections.iter().copied().collect(),
                     );
                 } else {
-                    self.replace_text_in_ranges(
-                        &[(range.clone(), new_text.to_string())],
-                        window,
-                        cx,
-                    );
+                    let mut edits = [(range.clone(), new_text.to_string())];
+                    if typed_pipe && let Some(adapt) = &self.pipe_input
+                        && !adapt(&self.text, &mut edits)
+                    {
+                        return;
+                    }
+                    self.replace_text_in_ranges(&edits, window, cx);
                 }
             }
             if ends_composition {
@@ -6794,6 +7170,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         }
         if new_text.is_empty() {
             self.undo_manager.commit_transaction();
+            self.update_search(cx);
         }
         cx.notify();
     }
@@ -12140,6 +12517,39 @@ mod tests {
         assert_eq!(text, "9,999");
     }
 
+    #[gpui::test]
+    fn explicit_selection_typing_and_command_use_distinct_ranges(cx: &mut TestAppContext) {
+        let view = InputView::build_textarea(cx, |state| state.default_value("😀A|B"));
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|window, cx| {
+            view.input.update(cx, |s, cx| {
+                s.set_typing_target(|_, selected| (selected == (4..7)).then_some(4..5));
+                s.set_pipe_input(|_, edits| {
+                    for (_, value) in edits {
+                        *value = value.replace('|', "\\|");
+                    }
+                    true
+                });
+                s.set_selections(vec![(4..7, true)], cx);
+                s.replace_text_in_range(Some(2..5), "|", window, cx);
+                assert_eq!(s.value(), "😀\\||B");
+                s.undo(&Undo, window, cx);
+                assert_eq!(s.value(), "😀A|B");
+                assert_eq!(s.selected_range(), 4..7);
+
+                s.replace_and_mark_text_in_range(Some(2..5), "n", Some(1..1), window, cx);
+                assert_eq!(s.value(), "😀n|B");
+                s.replace_text_in_range(Some(2..3), "|", window, cx);
+                assert_eq!(s.value(), "😀\\||B");
+                s.undo(&Undo, window, cx);
+                assert_eq!(s.value(), "😀A|B");
+                s.set_selections(vec![(4..7, false)], cx);
+                s.replace_command_range(2..5, "C|D", window, cx);
+                assert_eq!(s.value(), "😀C|D");
+            });
+        });
+    }
+
     /// An IME composition (marking then commit) undoes as a single unit.
     #[gpui::test]
     fn test_ime_composition_undoes_as_one_unit(cx: &mut TestAppContext) {
@@ -15565,6 +15975,37 @@ mod tests {
                 // A distinct offset adds a cursor.
                 state.add_cursor_at(4, cx);
                 assert_eq!(state.selections.len(), 2);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn rectangular_anchor_follows_replayed_step_and_discards_redo_branch(cx: &mut TestAppContext) {
+        let view = multi_line(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+        setup_cursors(&mut cx, &input, "|abcd");
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_selected_range(0..3, cx);
+                assert!(state.replace_rectangular_selection_edit(
+                    1..2, "X".into(), vec![(1..4, true)], [Some(true), Some(false)], window, cx,
+                ));
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.selected_range(), 0..3);
+                assert_eq!(state.replayed_anchor_right(), Some(true));
+                state.set_selected_range(0..3, cx);
+                assert_eq!(state.replayed_anchor_right(), None);
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.selected_range(), 1..4);
+                assert!(state.is_selection_reversed());
+                assert_eq!(state.replayed_anchor_right(), Some(false));
+                state.undo(&Undo, window, cx);
+                assert!(state.replace_exact_selection_edit(
+                    1..2, "Y".into(), vec![(0..3, false)], window, cx,
+                ));
+                assert_eq!(state.replayed_anchor_right(), None);
+                assert_eq!(state.editor_history().2, 0);
             });
         });
     }

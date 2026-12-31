@@ -9,6 +9,19 @@ pub(super) struct Navigation {
     visible: Option<(String, Vec<usize>)>,
 }
 
+// Other sidebars share direction(), but recursive folds belong to Outline.
+pub(crate) fn outline_direction(event: &KeyDownEvent, empty: bool) -> Option<&'static str> {
+    let m = event.keystroke.modifiers;
+    if empty && m.shift && !m.control && !m.platform && !m.alt {
+        match event.keystroke.key.as_str() {
+            "left" => return Some("foldBranch"),
+            "right" => return Some("unfoldBranch"),
+            _ => {}
+        }
+    }
+    direction(event, empty)
+}
+
 pub(crate) fn direction(event: &KeyDownEvent, empty: bool) -> Option<&'static str> {
     let k = &event.keystroke;
     let m = k.modifiers;
@@ -64,7 +77,9 @@ impl Tree {
         scroll: &ScrollHandle,
         current: Option<usize>,
     ) -> Result<usize, &'static str> {
-        if !query.is_empty() && matches!(direction, "left" | "right") {
+        if !query.is_empty()
+            && matches!(direction, "left" | "right" | "foldBranch" | "unfoldBranch")
+        {
             return Err("Clear the heading filter before navigating branches");
         }
         let direct = query.is_empty() && self.folded.is_empty();
@@ -110,6 +125,7 @@ impl Tree {
             "down" => base.map_or(start, |i| (i + 1).min(count - 1)),
             "pageUp" => base.unwrap_or(start).saturating_sub(page),
             "pageDown" => (base.unwrap_or(start) + page).min(count - 1),
+            "foldBranch" | "unfoldBranch" => base.unwrap_or(start),
             "left" | "right" => {
                 let rank = base.unwrap_or(start);
                 let i = at(rank);
@@ -131,7 +147,9 @@ impl Tree {
             _ => return Err("Unknown outline direction"),
         };
         let index = at(rank);
-        if let Some(i) = branch {
+        if matches!(direction, "foldBranch" | "unfoldBranch") {
+            self.set_subtree(index, direction == "foldBranch");
+        } else if let Some(i) = branch {
             self.toggle(Some(i));
         }
         let limit = limit.max(1);

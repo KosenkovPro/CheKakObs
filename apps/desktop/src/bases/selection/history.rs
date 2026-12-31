@@ -71,7 +71,7 @@ impl Desk {
         cx: &App,
     ) -> vault::Result<PastePlan> {
         let (view, owner) = self.range_view(at, cx)?;
-        if view.source || !view.mcp_idle() || view.checking {
+        if view.source || !view.mcp_idle() || view.checking || view.row_writes.pending() {
             return Err("Дождитесь обновления базы".into());
         }
         let doc = view
@@ -118,16 +118,12 @@ impl Desk {
         match self.plan_history(at, redo, cx) {
             Ok(plan) => {
                 if let Some(v) = self.panel_mut(at, &plan.generation) {
-                    v.paste = Some(std::rc::Rc::new(plan));
-                    if let Some(s) = &v.selection {
-                        s.focus.focus(w, cx)
-                    } else if at.is_some() {
+                    if at.is_some() && v.selection.is_none() {
                         v.history_focus
                             .get_or_insert_with(|| cx.focus_handle())
                             .focus(w, cx);
-                    } else {
-                        self.view_focus.focus(w, cx);
                     }
+                    v.paste = Some(plan.open(w, cx));
                 }
             }
             Err(error) => self.status = error,

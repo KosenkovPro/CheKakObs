@@ -123,7 +123,9 @@ impl Page {
                         } else {
                             title
                         };
-                        if p.url != url { p.remembered = None; }
+                        if p.url != url {
+                            p.remembered = None;
+                        }
                         p.url = url;
                         p.text = Some(text);
                         p.loaded = true;
@@ -248,7 +250,9 @@ impl Page {
     fn navigate(&mut self, url: String, restore: Option<Pixels>, cx: &mut Context<Desk>) {
         let local = self.loaded && self.url.split('#').next() == url.split('#').next();
         self.selection = Default::default();
-        if self.url != url { self.remembered = None; }
+        if self.url != url {
+            self.remembered = None;
+        }
         self.url = url;
         if local {
             self.generation = self.generation.wrapping_add(1);

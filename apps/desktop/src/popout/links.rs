@@ -7,7 +7,14 @@ pub(super) enum Origin {
 }
 
 impl Origin {
-    fn current(&self, p: &Popout, d: &Desk, h: AnyWindowHandle, from: &str, cx: &App) -> bool {
+    pub(super) fn current(
+        &self,
+        p: &Popout,
+        d: &Desk,
+        h: AnyWindowHandle,
+        from: &str,
+        cx: &App,
+    ) -> bool {
         let Some(t) = d.window_tab(h) else {
             return false;
         };
@@ -32,7 +39,7 @@ impl Origin {
                 r.sources.as_ref()
             }
             Self::Live(page) => {
-                if !d.workspace.live
+                if !d.note_live(t)
                     || p.readers.contains_key(&t.e.entity_id())
                     || !t.has_live_card(page, cx)
                 {
@@ -57,10 +64,44 @@ pub(super) struct Choice {
     link: String,
     paths: Vec<String>,
     selected: usize,
-    focus: FocusHandle,
+    filtered: Vec<usize>,
+    query: String,
+    input: Option<(Entity<InputState>, Subscription)>,
+    scroll: ScrollHandle,
+    error: String,
 }
 
 impl Choice {
+    fn filter(&mut self, query: String) {
+        self.filtered = picker::link_choices::paths(&self.paths, &query)
+            .map(|(i, _)| i)
+            .collect();
+        self.query = query;
+        self.selected = 0;
+        self.scroll = ScrollHandle::new();
+        self.error.clear();
+        self.token = Arc::new(());
+    }
+
+    fn highlight(&mut self, index: usize) {
+        if index < self.filtered.len() {
+            self.selected = index;
+            self.scroll.scroll_to_item(index);
+        }
+    }
+
+    fn viewport(&self) -> hotkeys::PickerViewport<'_> {
+        hotkeys::PickerViewport::new(&self.scroll, self.filtered.len(), self.selected)
+    }
+
+    fn busy(&self, cx: &App) -> bool {
+        let Some((field, _)) = &self.input else {
+            return false;
+        };
+        let input = field.read(cx);
+        input.is_composing() || input.value().as_ref() != self.query
+    }
+
     pub(super) fn valid(&self, d: &Desk, h: AnyWindowHandle, cx: &App) -> bool {
         if let Some(token) = &self.rail {
             return d
@@ -93,7 +134,7 @@ impl Choice {
 impl Popout {
     pub(super) fn follow_mirror(
         &mut self,
-        beside: bool,
+        mode: crate::navigation::LinkOpen,
         click: Option<(usize, Modifiers, Point<Pixels>)>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -108,7 +149,7 @@ impl Popout {
                 return None;
             }
             let link = d.linked_tab(h, i)?;
-            Some(d.linked_command(&link, beside, click, cx))
+            Some(d.linked_command(&link, mode, click, cx))
         }) else {
             return;
         };
@@ -131,7 +172,7 @@ impl Popout {
             if d.review.is_some()
                 || d.move_progress.is_some()
                 || !p.valid(d, h, cx)
-                || !d.v.link_targets(&p.from, &p.link).contains(&p.from)
+                || !d.v.navigation_paths(&p.from, &p.link).contains(&p.from)
             {
                 return Err("Исходная вкладка или ссылка изменилась".into());
             }
@@ -142,10 +183,14 @@ impl Popout {
                 .and_then(|l| l.editor())
                 .ok_or("Вкладка закрыта")?;
             let e = editor.read(cx);
-            let row = match crate::navigation::fragment_destination(&e.value(), &p.link, d.appearance.language)? {
+            let row = match crate::navigation::fragment_destination(
+                &e.value(),
+                &p.link,
+                d.appearance.language,
+            )? {
                 FragmentJump::Line(row) => row,
                 FragmentJump::Choose(query) => {
-                    let pending = block_choice::Pending::capture(d,h,p.source,query,cx)?;
+                    let pending = block_choice::Pending::capture(d, h, p.source, query, cx)?;
                     return Ok(Destination::Choose(pending));
                 }
             };
@@ -202,7 +247,10 @@ impl Popout {
         let h = w.window_handle();
         // Reject stale clicks before fallback routing, including URLs and files.
         if let Some(origin) = &origin {
-            let (Cmd::Link(from, _) | Cmd::LinkBeside(from, _) | Cmd::WindowLink(from, _)) = &cmd
+            let (Cmd::Link(from, _)
+            | Cmd::SplitLink(from, _)
+            | Cmd::LinkBeside(from, _)
+            | Cmd::WindowLink(from, _)) = &cmd
             else {
                 return;
             };
@@ -235,8 +283,8 @@ impl Popout {
                     return None;
                 }
                 // Match main-window priority when e.g. map.pdf and map.pdf.md coexist.
-                let paths = d.v.link_targets(from, link);
-                if paths.is_empty() || d.v.file_target(from, link).is_some() {
+                let paths = d.v.navigation_paths(from, link);
+                if paths.is_empty() || (paths.len() == 1 && !d.v.contains_note(&paths[0])) {
                     return None;
                 }
                 Some((
@@ -248,8 +296,32 @@ impl Popout {
             })
         {
             self.clear_preview(w, cx);
-            let focus = cx.focus_handle();
-            let multiple = paths.len() > 1;
+            // A unique target is dispatched immediately and never needs a text field.
+            let input = (paths.len() > 1).then(|| {
+                let lang = self
+                    .desk
+                    .read_with(cx, |d, _| d.appearance.language)
+                    .unwrap_or_default();
+                let input = cx.new(|cx| {
+                    InputState::new(w, cx)
+                        .placeholder(lang.text("Уточните путь к файлу", "Specify the file path"))
+                });
+                let change = cx.subscribe(
+                    &input,
+                    |s, field, event: &gpui_component::input::InputEvent, cx| {
+                        if matches!(event, gpui_component::input::InputEvent::Change)
+                            && let Some(p) = s.link_choice.as_mut()
+                            && p.input.as_ref().is_some_and(|(input, _)| *input == field)
+                            && field.read(cx).value().as_ref() != p.query
+                        {
+                            p.filter(field.read(cx).value().to_string());
+                            cx.notify();
+                        }
+                    },
+                );
+                (input, change)
+            });
+            let focus = input.as_ref().map(|(field, _)| field.clone());
             self.link_choice = Some(Choice {
                 token: Arc::new(()),
                 source,
@@ -260,12 +332,16 @@ impl Popout {
                 from: from.clone(),
                 origin,
                 link: link.clone(),
+                filtered: (0..paths.len()).collect(),
                 paths,
                 selected: 0,
-                focus: focus.clone(),
+                input,
+                scroll: ScrollHandle::new(),
+                query: String::new(),
+                error: String::new(),
             });
-            if multiple {
-                focus.focus(w, cx);
+            if let Some(input) = focus {
+                input.update(cx, |field, cx| field.focus(w, cx));
                 cx.notify();
             } else {
                 self.choose_link(Some(0), w, cx);
@@ -274,8 +350,10 @@ impl Popout {
         }
         // Keep attachments, external URLs, new windows and creation on the main surface.
         let _ = self.owner.update(cx, |_, parent, cx| {
-            let _ = self.desk.update(cx, |d, cx| d.action(cmd, parent, cx));
+            // Activate the owner before routing. The action may focus an
+            // existing detached viewer, which must keep that focus.
             parent.activate_window();
+            let _ = self.desk.update(cx, |d, cx| d.action(cmd, parent, cx));
         });
     }
 
@@ -301,49 +379,73 @@ impl Popout {
                     && p.origin
                         .as_ref()
                         .is_none_or(|o| o.current(self, d, h, &p.from, cx))
-                    && d.v.link_targets(&p.from, &p.link) == p.paths)
+                    && d.v.navigation_paths(&p.from, &p.link) == p.paths)
             })
             .map_err(|_| "Workspace closed")??;
+        let (input, _) = p.input.as_ref().ok_or("Picker closed")?;
+        let busy = p.busy(cx);
         let token = crate::mcp_session::digest_hex(&format!(
-            "{:p}/{:?}/{}",
+            "{:p}/{:?}/{:?}/{}",
             Arc::as_ptr(&p.token),
+            input.entity_id(),
             p.source,
-            json!([p.from, p.link, p.paths, p.separate, p.selected, current])
+            json!([
+                p.from, p.link, p.paths, p.separate, p.selected, current, p.query
+            ])
         ));
         if name == "desktop_picker" {
-            let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-            let limit = args["limit"].as_u64().unwrap_or(25) as usize;
-            let mut rows = Vec::new();
-            let mut bytes = 0;
-            for (index, path) in p.paths.iter().enumerate().skip(offset).take(limit) {
-                let row = json!({"index":index,"label":path,"available":current});
-                bytes += row.to_string().len();
-                if bytes > 65536 && !rows.is_empty() {
-                    break;
-                }
-                rows.push(row);
-            }
-            let end = offset + rows.len();
-            return Ok(
-                json!({"token":token,"linkChoice":true,"selected":p.selected,
-                "pending":false,"canCreate":false,"stale":!current,"query":"","rows":rows,
-                "total":p.paths.len(),"nextOffset":(end<p.paths.len()).then_some(end)}),
-            );
+            return self
+                .desk
+                .read_with(cx, |d, _| {
+                    picker::link_choices::Page {
+                        token: &token,
+                        query: &p.query,
+                        viewport: p.viewport(),
+                        busy,
+                        stale: !current,
+                        error: &p.error,
+                    }
+                    .read(
+                        args,
+                        &d.v,
+                        p.filtered.iter().map(|&i| p.paths[i].as_str()),
+                    )
+                })
+                .map_err(|_| "Workspace closed")?;
         }
-        if args["token"] != token {
-            return Err("Link choices changed. Inspect desktop_picker again");
+        if args["token"] != token || busy {
+            return Err("Link choices busy or changed. Inspect desktop_picker again");
         }
         match name {
             "desktop_dismiss" => self.choose_link(None, w, cx),
-            "desktop_picker_select" | "desktop_choose" if current => {
-                let index = args["index"].as_u64().ok_or("Missing index")? as usize;
-                if index >= p.paths.len() {
-                    return Err("Unknown link choice");
+            "desktop_filter" if current => {
+                let query = args["query"].as_str().ok_or("Missing query")?;
+                if query.chars().any(char::is_control) {
+                    return Err("Use a single line");
                 }
+                input
+                    .clone()
+                    .update(cx, |field, cx| field.set_value(query.to_owned(), w, cx));
+                self.link_choice
+                    .as_mut()
+                    .ok_or("Picker closed")?
+                    .filter(query.to_owned());
+                cx.notify();
+            }
+            "desktop_picker_scroll" if current && !cx.has_active_drag() => {
+                let y = p.viewport().scroll_to(&args["scrollY"])?;
+                cx.notify();
+                return Ok(json!({"dispatched":true,"scrollY":y}));
+            }
+            "desktop_picker_select" | "desktop_choose" if current => {
+                let index = p.viewport().select(args, true)?;
                 if name == "desktop_choose" {
                     self.choose_link(Some(index), w, cx);
                 } else {
-                    self.link_choice.as_mut().ok_or("Picker closed")?.selected = index;
+                    self.link_choice
+                        .as_mut()
+                        .ok_or("Picker closed")?
+                        .highlight(index);
                     cx.notify();
                 }
             }
@@ -357,24 +459,39 @@ impl Popout {
             return;
         };
         let h = w.window_handle();
+        let index = if let Some(i) = index {
+            let Some(&actual) = p.filtered.get(i).filter(|_| !p.busy(cx)) else {
+                self.link_choice = Some(p);
+                return;
+            };
+            Some(actual)
+        } else {
+            None
+        };
         if let Some(i) = index
-            && p.paths.len() > 1
-            && let Ok(current) = self
-                .desk
-                .read_with(cx, |d, _| d.v.link_targets(&p.from, &p.link))
+            && let Some(input) = p.input.as_ref().map(|(field, _)| field.clone())
+            && let Ok((current, lang)) = self.desk.read_with(cx, |d, _| {
+                (
+                    d.v.navigation_paths(&p.from, &p.link),
+                    d.appearance.language,
+                )
+            })
             && current != p.paths
-            && !current.is_empty()
         {
-            p.selected = p
-                .paths
-                .get(i)
-                .and_then(|path| current.iter().position(|v| v == path))
-                .unwrap_or(0);
+            let old = p.paths[i].clone();
             p.paths = current;
-            p.token = Arc::new(());
-            p.focus.focus(w, cx);
+            p.filter(p.query.clone());
+            if let Some(row) = p.filtered.iter().position(|&i| p.paths[i] == old) {
+                p.highlight(row);
+            }
+            p.error = lang
+                .text(
+                    "Список файлов изменился. Уточните выбор",
+                    "File list changed. Check your choice.",
+                )
+                .into();
+            input.update(cx, |field, cx| field.focus(w, cx));
             self.link_choice = Some(p);
-            self.format_error = Some("Список заметок изменился. Уточните выбор".into());
             cx.notify();
             return;
         }
@@ -416,9 +533,20 @@ impl Popout {
                                     })
                                     .unwrap_or(false)
                             })
-                            || d.v.link_targets(&p.from, &p.link) != p.paths
+                            || d.v.navigation_paths(&p.from, &p.link) != p.paths
                         {
                             return Err("Ссылка или исходная вкладка изменилась".into());
+                        }
+                        if !d.v.contains_note(&path) {
+                            let (address, _) = d.v.selected_file_link(&p.from, &p.link, &path)?;
+                            let command = if p.separate {
+                                Cmd::LinkBeside(p.from.clone(), address)
+                            } else {
+                                Cmd::Link(p.from.clone(), address)
+                            };
+                            main.activate_window();
+                            d.action(command, main, cx);
+                            return Ok(());
                         }
                         if (p.rail.is_some()
                             || (p.origin.is_some()
@@ -438,7 +566,11 @@ impl Popout {
                             }
                             let hit = if p.link.split('|').next().is_some_and(|s| s.contains('#')) {
                                 let e = t.e.read(cx);
-                                let row = match crate::navigation::fragment_destination(&e.value(), &p.link, d.appearance.language)? {
+                                let row = match crate::navigation::fragment_destination(
+                                    &e.value(),
+                                    &p.link,
+                                    d.appearance.language,
+                                )? {
                                     FragmentJump::Line(row) => row,
                                     FragmentJump::Choose(query) => {
                                         let id = t.e.entity_id();
@@ -469,7 +601,11 @@ impl Popout {
                                 .ok_or("Дождитесь открытия заметки и завершите ввод")?;
                             if p.link.split('|').next().is_some_and(|s| s.contains('#')) {
                                 let e = t.e.read(cx);
-                                let row = match crate::navigation::fragment_destination(&e.value(), &p.link, d.appearance.language)? {
+                                let row = match crate::navigation::fragment_destination(
+                                    &e.value(),
+                                    &p.link,
+                                    d.appearance.language,
+                                )? {
                                     FragmentJump::Line(row) => row,
                                     FragmentJump::Choose(query) => {
                                         let id = t.e.entity_id();
@@ -482,8 +618,9 @@ impl Popout {
                                     return Err("Позиция недоступна".into());
                                 }
                                 let at = e.text().line_to_byte_idx(row as usize, lf);
+                                view.table_anchor_right = None;
                                 view.selections = vec![(at, at, false)];
-                                view.scroll_anchor = Some((at, 0));
+                                view.set_text_anchor(Some((at, 0)));
                                 view.scroll = (0, 0);
                             }
                             let link = d
@@ -533,120 +670,158 @@ impl Popout {
         let Some(p) = self.link_choice.as_mut() else {
             return;
         };
-        cx.stop_propagation();
-        w.prevent_default();
-        let last = p.paths.len() - 1;
-        let i = p.selected;
-        match e.keystroke.key.as_str() {
+        if p.busy(cx) {
+            return;
+        }
+        let key = e.keystroke.key.as_str();
+        match key {
             "escape" => self.choose_link(None, w, cx),
-            "enter" if !e.is_held => self.choose_link(Some(i), w, cx),
-            "up" => p.selected = i.saturating_sub(1),
-            "down" => p.selected = (i + 1).min(last),
-            "pageup" => p.selected = i.saturating_sub(6),
-            "pagedown" => p.selected = (i + 6).min(last),
-            "home" => p.selected = 0,
-            "end" => p.selected = last,
+            "enter" => {
+                if !e.is_held && !p.filtered.is_empty() {
+                    let i = p.selected;
+                    self.choose_link(Some(i), w, cx);
+                }
+            }
+            "up" | "down" | "pageup" | "pagedown" => {
+                let direction = match key {
+                    "pageup" => "pageUp",
+                    "pagedown" => "pageDown",
+                    _ => key,
+                };
+                if let Ok(index) = p.viewport().destination(direction) {
+                    p.highlight(index);
+                }
+            }
+            "home" | "end" if p.query.is_empty() => {
+                p.highlight(if key == "home" {
+                    0
+                } else {
+                    p.filtered.len().saturating_sub(1)
+                });
+            }
             _ => return,
         }
+        cx.stop_propagation();
+        w.prevent_default();
         cx.notify();
     }
 
     pub(super) fn link_view(&self, d: &Desk, cx: &Context<Self>) -> Option<AnyElement> {
         let p = self.link_choice.as_ref()?;
-        let start = p.selected / 6 * 6;
-        let mut card = div()
-            .flex()
-            .flex_col()
-            .p_3()
-            .gap_1()
-            .rounded_lg()
-            .shadow_lg()
-            .bg(d.panel())
-            .w_full()
-            .max_w(px(620.))
-            .max_h(relative(0.95))
+        let lang = d.appearance.language;
+        let mut list = div()
             .id("link-options")
+            .min_h_0()
+            .max_h(px(350.))
             .overflow_y_scroll()
-            .child(format!(
-                "Выберите заметку · {} из {}",
-                p.selected + 1,
-                p.paths.len()
-            ));
-        for (i, path) in p.paths.iter().enumerate().skip(start).take(6) {
+            .track_scroll(&p.scroll);
+        if p.filtered.is_empty() {
+            list = list.child(
+                div()
+                    .p_3()
+                    .child(lang.text("Ничего не найдено", "No results found")),
+            );
+        }
+        for (i, &source) in p.filtered.iter().enumerate() {
+            let path = &p.paths[source];
+            let hint = path.clone();
             let token = p.token.clone();
-            card = card.child(
+            let hover = d.selected();
+            list = list.child(
                 div()
                     .id(("window-link", i))
+                    .role(Role::Button)
+                    .aria_label(path.clone())
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
+                    })
                     .rounded_md()
-                    .p_2()
-                    .flex_none()
+                    .px_3()
+                    .py_2()
                     .cursor_pointer()
-                    .when(i == p.selected, |row| row.bg(d.selected()))
-                    .hover(|row| row.bg(d.selected()))
-                    .child(path.clone())
+                    .when(i == p.selected, |row| row.bg(hover))
+                    .hover(move |row| row.bg(hover))
+                    .child(div().truncate().child(picker::link_choices::title(
+                        path,
+                        &p.query,
+                        d.appearance.light,
+                    )))
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                     .on_click(cx.listener(move |s, _, w, cx| {
-                        if s.link_choice.as_ref().is_some_and(|p| {
-                            Arc::ptr_eq(&token, &p.token) && p.selected / 6 == start / 6
-                        }) {
+                        if s.link_choice
+                            .as_ref()
+                            .is_some_and(|p| Arc::ptr_eq(&token, &p.token) && !p.busy(cx))
+                        {
                             s.choose_link(Some(i), w, cx);
                         }
                     })),
             );
         }
-        let mut footer = div()
+        let card = div()
             .flex()
-            .gap_3()
-            .text_sm()
-            .child("↑ ↓  Выбор    Enter  Открыть");
-        for (id, label, at) in [
-            ("links-prev", "‹", start.checked_sub(1)),
-            (
-                "links-next",
-                "›",
-                (start + 6 < p.paths.len()).then_some(start + 6),
-            ),
-            ("links-close", "Отмена", None),
-        ] {
-            if at.is_none() && id != "links-close" {
-                continue;
-            }
-            let token = p.token.clone();
-            footer = footer.child(
+            .flex_col()
+            .p_3()
+            .gap_2()
+            .rounded_lg()
+            .shadow_lg()
+            .bg(d.panel())
+            .border_1()
+            .border_color(d.selected())
+            .w(px(620.))
+            .max_w(relative(0.93))
+            .max_h_full()
+            .min_h_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
                 div()
-                    .id(id)
-                    .px_2()
-                    .cursor_pointer()
-                    .hover(|b| b.underline())
-                    .child(label)
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        if !s.link_choice.as_ref().is_some_and(|p| {
-                            Arc::ptr_eq(&token, &p.token) && p.selected / 6 == start / 6
-                        }) {
-                            return;
-                        }
-                        if let Some(i) = at {
-                            if let Some(p) = &mut s.link_choice {
-                                p.selected = i;
-                                cx.notify();
-                            }
-                        } else {
-                            s.choose_link(None, w, cx);
-                        }
-                    })),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(d.accent())
+                    .child(div().min_w_0().truncate().child(lang.text(
+                        "НЕСКОЛЬКО ФАЙЛОВ С ЭТИМ ИМЕНЕМ",
+                        "MULTIPLE FILES WITH THIS NAME",
+                    )))
+                    .child(hotkeys::palette_position(d, p.selected, p.filtered.len())),
+            )
+            .child(Input::new(&p.input.as_ref()?.0))
+            .when(!p.error.is_empty(), |card| {
+                card.child(div().text_color(rgb(0xdf647b)).child(p.error.clone()))
+            })
+            .child(list)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(d.accent())
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(d.selected())
+                    .child(lang.text(
+                        "↑ ↓  Выбор      Enter  Открыть      Esc  Отмена",
+                        "↑ ↓  Select      Enter  Open      Esc  Cancel",
+                    )),
             );
-        }
         Some(
             div()
                 .absolute()
                 .inset_0()
                 .occlude()
-                .track_focus(&p.focus)
-                .bg(rgba(0x00000077))
+                .bg(rgba(0x08071066))
                 .flex()
-                .items_center()
                 .justify_center()
-                .p_3()
-                .child(card.child(footer))
+                .items_start()
+                .pt(px(65.))
+                .pb_4()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, w, cx| {
+                        cx.stop_propagation();
+                        s.choose_link(None, w, cx);
+                    }),
+                )
+                .child(card)
                 .into_any_element(),
         )
     }

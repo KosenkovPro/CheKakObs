@@ -4,7 +4,8 @@ use super::*;
 pub(super) struct Filter {
     pub(super) input: Option<Entity<InputState>>,
     pub(super) query: String,
-    pub(super) saved: Option<(BTreeSet<String>, usize)>,
+    pub(super) saved: Option<layout::SavedList>,
+    label: Option<&'static str>,
 }
 
 impl Panel {
@@ -26,10 +27,19 @@ impl Desk {
         let Some(view) = self.tags.as_mut().and_then(|p| p.filter_view_mut(window)) else {
             return;
         };
-        if view.filter.input.is_some() {
+        let label = self.appearance.language.text("Найти тег", "Find tag");
+        let changed = view.filter.label.replace(label) != Some(label);
+        if let Some(q) = &view.filter.input {
+            if changed {
+                q.update(cx, |field, cx| field.set_placeholder(label, w, cx));
+            }
             return;
         }
-        let input = cx.new(|cx| InputState::new(w, cx).placeholder("Найти тег"));
+        let input = cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder(label)
+                .default_value(view.filter.query.clone())
+        });
         cx.subscribe(
             &input,
             move |d, q, event: &gpui_component::input::InputEvent, cx| {
@@ -66,25 +76,35 @@ impl Desk {
         if p.filter.query == query.as_ref() {
             return;
         }
+        let filtering = !query.trim().trim_start_matches('#').is_empty();
+        if filtering && p.filter.saved.is_none() {
+            p.filter.saved = Some(layout::SavedList {
+                position: p.position(),
+                branches: std::mem::take(&mut p.collapsed),
+                limit: p.limit,
+            });
+        }
         p.filter.query = query.to_string();
-        if query.trim().trim_start_matches('#').is_empty() {
-            if let Some((branches, limit)) = p.filter.saved.take() {
-                p.collapsed = branches;
-                p.limit = limit;
-            }
-        } else {
-            if p.filter.saved.is_none() {
-                p.filter.saved = Some((std::mem::take(&mut p.collapsed), p.limit));
-            }
+        if filtering || p.filter.saved.is_some() {
+            p.cursor = None;
+            p.pending_position = None;
+            p.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        if filtering {
             p.collapsed.clear();
             p.limit = 150;
+        } else if let Some(saved) = p.filter.saved.take() {
+            p.collapsed = saved.branches;
+            p.limit = saved.limit;
+            p.pending_position = saved.position;
         }
-        p.rebuild(&panel.catalog);
+        p.rebuild(&panel.catalog, panel.watch.is_some());
         cx.notify();
     }
 
     pub(crate) fn tag_filter_composing(&self, window: Option<WindowId>, cx: &App) -> bool {
-        self.tags.as_ref()
+        self.tags
+            .as_ref()
             .and_then(|p| p.view(window))
             .and_then(|v| v.filter.input.as_ref())
             .is_some_and(|q| q.read(cx).is_composing())
@@ -124,7 +144,37 @@ impl Desk {
         let Some(q) = p.filter.input.clone() else {
             return false;
         };
-        if q.read(cx).is_composing() || !matches!(e.keystroke.key.as_str(), "escape" | "enter") {
+        if q.read(cx).is_composing() {
+            return true;
+        }
+        let empty = q.read(cx).value().is_empty();
+        let k = &e.keystroke;
+        let direction = match k.key.as_str() {
+            "left" | "right"
+                if k.modifiers.alt
+                    && !k.modifiers.shift
+                    && !k.modifiers.control
+                    && !k.modifiers.platform =>
+            {
+                Some(k.key.as_str())
+            }
+            _ => outline::direction(e, empty),
+        };
+        if let Some(direction) = direction {
+            w.prevent_default();
+            cx.stop_propagation();
+            if !self.tags.as_ref().is_some_and(|panel| panel.loading)
+                && !self.jump_busy(cx)
+                && !cx.has_active_drag()
+                && q.read(cx).value().as_ref() == p.filter.query
+                && let Some(tool) =
+                    p.navigate(direction, p.page_step(crate::tree_style::Style::new(self)))
+            {
+                self.tag_tool(window, &p.stamp.clone(), tool, cx);
+            }
+            return true;
+        }
+        if !matches!(e.keystroke.key.as_str(), "escape" | "enter") {
             return true;
         }
         w.prevent_default();
@@ -133,7 +183,9 @@ impl Desk {
             return true;
         }
         if e.keystroke.key == "escape" {
-            if !q.read(cx).value().is_empty() {
+            if p.cursor.is_some() {
+                self.tag_tool(window, &p.stamp.clone(), Tool::Select(None), cx);
+            } else if !q.read(cx).value().is_empty() {
                 q.update(cx, |field, cx| field.set_value("", w, cx));
                 self.apply_tag_filter(window, &q, cx);
             } else if window.is_some() {
@@ -151,13 +203,18 @@ impl Desk {
                 .take(p.limit)
                 .filter(|r| r.key.contains(&needle));
             let exact = matching.clone().find(|r| r.key == needle);
-            if let Some(row) = exact.or_else(|| matching.next()) {
+            if let Some(row) = p
+                .cursor
+                .and_then(|i| p.rows.get(i))
+                .or(exact)
+                .or_else(|| matching.next())
+            {
                 let toggle = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
                 let name = row.name.clone();
                 if window.is_some() {
-                    self.defer_tag_search(&name, toggle, p.stamp.clone(), w, cx)
+                    self.defer_tag_search(&name, toggle, k.modifiers.shift, p.stamp.clone(), w, cx)
                 } else {
-                    self.select_tag(&name, toggle, w, cx)
+                    self.select_panel_tag(&name, toggle, k.modifiers.shift, w, cx)
                 }
             }
         }

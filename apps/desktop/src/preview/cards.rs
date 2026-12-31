@@ -2,19 +2,50 @@ use super::*;
 use crate::mcp_session::{digest_hex, record_page};
 use serde_json::{Value, json};
 
-pub(super) fn math_fields<'a>(source: &mut Value, formulas: impl Iterator<Item = &'a vault::Figure>) {
-    let list: Vec<_> = formulas.enumerate().map(|(index, f)| {
-        let mut chars = f.source.chars();
-        let preview: String = chars.by_ref().take(128).collect();
-        json!({"formula":index,"display":f.kind == vault::FigureKind::Display,
+pub(super) fn math_fields<'a>(
+    source: &mut Value,
+    formulas: impl Iterator<Item = &'a vault::Figure>,
+) {
+    let list: Vec<_> = formulas
+        .enumerate()
+        .map(|(index, f)| {
+            let mut chars = f.source.chars();
+            let preview: String = chars.by_ref().take(128).collect();
+            json!({"formula":index,"display":f.kind == vault::FigureKind::Display,
             "preview":preview,"truncated":chars.next().is_some()})
-    }).collect();
+        })
+        .collect();
     if !list.is_empty() {
         source["formulas"] = json!(list);
         if let Some(actions) = source["actions"].as_array_mut() {
             actions.push(json!("copyFormula"));
         }
     }
+}
+
+/// Match the hard lines used by the card renderer. Soft wraps depend on
+/// window width and never change the address an agent should use.
+pub(super) fn table_location(
+    item: &mut Value,
+    table: Option<&vault::ReadingRow>,
+    text: &str,
+    range: &std::ops::Range<usize>,
+) {
+    let Some(table) = table else { return };
+    let column = table.cells.partition_point(|cell| cell.end <= range.start);
+    let Some(cell) = table.cells.get(column) else {
+        return;
+    };
+    if range.start < cell.start || range.end > cell.end {
+        return;
+    }
+    let Some(prefix) = text.get(cell.start..range.start) else {
+        return;
+    };
+    item["column"] = json!(column);
+    item["cellLine"] = json!(prefix.bytes().filter(|b| *b == b'\n').count());
+    item["start"] = json!(range.start);
+    item["end"] = json!(range.end);
 }
 
 pub(super) fn table_record(table: &vault::ReadingRow, text: &str) -> Value {
@@ -48,9 +79,11 @@ fn row_record(card: usize, line: usize, row: usize, r: &vault::LiveRow) -> Value
         .iter()
         .enumerate()
         .map(|(i, l)| {
-            json!({
+            let mut item = json!({
                 "link":i,"label":r.text.get(l.range.clone()),"from":l.from,"target":l.target
-            })
+            });
+            table_location(&mut item, r.table.as_deref(), &r.text, &l.range);
+            item
         })
         .collect::<Vec<_>>();
     let markers = r
@@ -64,6 +97,7 @@ fn row_record(card: usize, line: usize, row: usize, r: &vault::LiveRow) -> Value
                     json!({"kind":"footnote","number":number,"sourceRow":row,"return":back})
                 }
             };
+            table_location(&mut value, r.table.as_deref(), &r.text, &m.range);
             value["marker"] = json!(index);
             value["path"] = json!(m.origin.path);
             value["label"] = json!(r.text.get(m.range.clone()));
@@ -82,6 +116,10 @@ fn row_record(card: usize, line: usize, row: usize, r: &vault::LiveRow) -> Value
 }
 
 impl Desk {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn note_cards(
         &self,
         t: &Tab,
@@ -107,7 +145,9 @@ impl Desk {
                 None,
             ));
         };
-        if page.sources.strict_line_breaks != self.workspace.strict_line_breaks || page.sources.folding != self.workspace.folding() {
+        if page.sources.strict_line_breaks != self.workspace.strict_line_breaks
+            || page.sources.folding != self.workspace.folding()
+        {
             return Err("Wait for embedded paragraphs to refresh");
         }
         // A new immutable page receives a new serial even if its anchors did not move.
@@ -143,7 +183,14 @@ impl Desk {
                 .map(|(i, card, p, j, r)| {
                     let mut row = row_record(i, card.line, j, r);
                     row["pictures"] = json!(r.assets.iter().filter_map(|(_, asset)| match asset {
-                        vault::LiveAsset::Picture(p) => Some(&p.path),
+                        vault::LiveAsset::Picture(p) if self.v.local_media(&p.path) == Some(vault::LocalMedia::Picture) => Some(&p.path),
+                        _ => None,
+                    }).collect::<Vec<_>>());
+                    row["canvases"] = json!(r.assets.iter().filter_map(|(range, asset)| match asset {
+                        vault::LiveAsset::Picture(p) if self.v.is_board(&p.path) => {
+                            let link = r.links.iter().position(|l| &l.range == range)?;
+                            Some(json!({"path":p.path,"link":link,"target":r.links[link].target}))
+                        }
                         _ => None,
                     }).collect::<Vec<_>>());
                     if r.source.is_some() {
@@ -225,7 +272,16 @@ impl Desk {
                 "formula" => op == "source" && a["sourceAction"] == "copyFormula",
                 "column" => {
                     op == "source"
-                        && matches!(a["sourceAction"].as_str(), Some("cell" | "copyCell" | "selectColumn" | "copyColumn"))
+                        && matches!(
+                            a["sourceAction"].as_str(),
+                            Some(
+                                "cell"
+                                    | "copyCell"
+                                    | "selectColumn"
+                                    | "copyColumn"
+                                    | "copyColumnHtml"
+                            )
+                        )
                 }
                 "row" => !matches!(op, "reveal" | "page"),
                 "path" => matches!(op, "task" | "tag" | "footnote" | "source" | "picture"),
@@ -255,8 +311,17 @@ impl Desk {
         }
         if op == "page" {
             if let Some(cards) = mirror {
-                cards.change(t, &page, &crate::live_cards::Action::Page {card:index, from:sheet, to:number("page")?}, cx)?;
-                return Ok((dispatched,None));
+                cards.change(
+                    t,
+                    &page,
+                    &crate::live_cards::Action::Page {
+                        card: index,
+                        from: sheet,
+                        to: number("page")?,
+                    },
+                    cx,
+                )?;
+                return Ok((dispatched, None));
             }
             self.turn_card_page(
                 editor.entity_id(),
@@ -277,23 +342,39 @@ impl Desk {
         if op == "picture" {
             let path = a["path"].as_str().ok_or("Expected picture path")?;
             if self.v.local_media(path) != Some(vault::LocalMedia::Picture)
-                || !row.assets.iter().any(|(_, asset)| matches!(asset, vault::LiveAsset::Picture(p) if p.path == path))
-                || row.source.as_ref().is_some_and(|(origin,_)| !self.current_link_origin(&t.n.path,&origin.path,&page.sources,cx))
-            { return Err("Picture changed. Refresh desktop_note_cards"); }
-            return Ok((dispatched, Some(NoteAction::CardPicture(page.clone(), path.to_owned()))));
+                || !row.assets.iter().any(
+                    |(_, asset)| matches!(asset, vault::LiveAsset::Picture(p) if p.path == path),
+                )
+                || row.source.as_ref().is_some_and(|(origin, _)| {
+                    !self.current_link_origin(&t.n.path, &origin.path, &page.sources, cx)
+                })
+            {
+                return Err("Picture changed. Refresh desktop_note_cards");
+            }
+            return Ok((
+                dispatched,
+                Some(NoteAction::CardPicture(page.clone(), path.to_owned())),
+            ));
         }
         if op == "fold" {
             let collapsed = a["collapsed"].as_bool().ok_or("Expected collapsed")?;
             let nested = match a.get("nested") {
                 None => false,
-                Some(v) if row.layout.fold_end.is_some() => {
-                    v.as_bool().ok_or("Expected boolean nested")?
-                }
-                _ => return Err("Use nested only for block folds"),
+                Some(v) => v.as_bool().ok_or("Expected boolean nested")?,
             };
             if let Some(cards) = mirror {
-                cards.change(t, &page, &crate::live_cards::Action::Fold {card:index, row:row_number, collapsed, nested}, cx)?;
-                return Ok((dispatched,None));
+                cards.change(
+                    t,
+                    &page,
+                    &crate::live_cards::Action::Fold {
+                        card: index,
+                        row: row_number,
+                        collapsed,
+                        nested,
+                    },
+                    cx,
+                )?;
+                return Ok((dispatched, None));
             }
             self.fold_card_block(
                 editor.entity_id(),
@@ -313,19 +394,34 @@ impl Desk {
                 Some(value) => value.as_str().ok_or("Expected sourceAction")?,
             };
             let action = if key == "jumpAt" {
-                let (at,ch) = row.literal_cursor(number("textByte")?)
+                let (at, ch) = row
+                    .literal_cursor(number("textByte")?)
                     .ok_or("Choose a UTF-8 character in source.literalRanges")?;
-                crate::reading::source::Action::Literal(at,ch)
+                crate::reading::source::Action::Literal(at, ch)
             } else if key == "copyFormula" {
                 let i = number("formula")?;
-                crate::reading::source::card_formulas(row).nth(i).ok_or("Unknown formula")?;
+                crate::reading::source::card_formulas(row)
+                    .nth(i)
+                    .ok_or("Unknown formula")?;
                 crate::reading::source::Action::CopyFormula(i)
-            } else if crate::reading::source::table::PARTS.iter().any(|p| p.0 == key) {
-                let column = a.get("column").map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok())
-                    .ok_or("Invalid column")).transpose()?;
+            } else if crate::reading::source::table::PARTS
+                .iter()
+                .any(|p| p.0 == key)
+            {
+                let column = a
+                    .get("column")
+                    .map(|v| {
+                        v.as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .ok_or("Invalid column")
+                    })
+                    .transpose()?;
                 crate::reading::source::table::part_action(
-                    row.table.as_ref().ok_or("Choose a table row")?, key, column,
-                ).ok_or("Choose a complete table and supply column only for column actions")?
+                    row.table.as_ref().ok_or("Choose a table row")?,
+                    key,
+                    column,
+                )
+                .ok_or("Choose a complete table and supply column only for column actions")?
             } else if matches!(key, "cell" | "copyCell") {
                 crate::reading::source::cell_action(
                     row.table.as_ref().ok_or("Choose a table row")?,
@@ -435,12 +531,7 @@ impl Desk {
         if op != "follow" {
             return Err("Action unavailable. Check page preview settings");
         }
-        let cmd = match a["destination"].as_str().unwrap_or("current") {
-            "current" => Cmd::Link(from, target),
-            "tab" => Cmd::LinkBeside(from, target),
-            "window" => Cmd::WindowLink(from, target),
-            _ => return Err("Unknown destination"),
-        };
+        let cmd = self.checked_link_command(from, target, a["destination"].as_str())?;
         Ok((dispatched, Some(NoteAction::CardLink(page, cmd))))
     }
 }

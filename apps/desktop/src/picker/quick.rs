@@ -110,11 +110,7 @@ impl Desk {
                 self.filter_picker(query, offset, cx);
             }
         } else {
-            p.select_row(if next {
-                (p.index + 8).min(p.rows.len() - 1)
-            } else {
-                p.index.saturating_sub(8)
-            });
+            p.select_row(p.picker_viewport().page(next));
             cx.notify();
         }
     }
@@ -128,7 +124,10 @@ impl Desk {
         query: &str,
         cx: &App,
     ) -> impl FnOnce() -> vault::quick::Index + Send + 'static {
-        let index = self.quick_index.watching(self.quick_alias_epoch.clone());
+        let index = self
+            .quick_index
+            .watching(self.quick_alias_epoch.clone())
+            .with_other_files(self.workspace.show_other_files);
         let mut drafts = Vec::new();
         if vault::quick::SwitcherQuery::parse(query).uses_aliases() {
             for tab in &self.tabs {
@@ -224,6 +223,12 @@ pub(super) fn scope_choices(
         ),
         ("audio", "Аудио", "Audio", d.workspace.quick_attachments),
         ("video", "Видео", "Video", d.workspace.quick_attachments),
+        (
+            "file",
+            "Другие файлы",
+            "Other files",
+            d.workspace.quick_attachments && d.workspace.show_other_files,
+        ),
     ] {
         let active = scope.types.contains(kind);
         if !active && !available {
@@ -236,6 +241,32 @@ pub(super) fn scope_choices(
             next.types.insert(kind);
         }
         choices.push((lang.text(ru, en).to_owned(), active, next.render()));
+    }
+    for ext in &scope.extensions {
+        let mut next = scope.clone();
+        next.extensions.remove(ext);
+        let label = if ext.is_empty() {
+            lang.text("Без расширения", "No extension").to_owned()
+        } else {
+            format!(".{ext}")
+        };
+        choices.push((format!("{label} ×"), true, next.render()));
+    }
+    if let Some(path) = path
+        && let Some(next) = scope.extension_query(path)
+        && next != scope.render()
+    {
+        let suffix = path
+            .rsplit('/')
+            .next()
+            .and_then(|name| name.rsplit_once('.'))
+            .map_or("", |(_, ext)| ext);
+        let label = if suffix.is_empty() {
+            lang.text("Без расширения", "No extension").to_owned()
+        } else {
+            format!("{} .{suffix}", lang.text("Только", "Only"))
+        };
+        choices.push((label, false, next));
     }
     if let Some(folder) = &scope.folder {
         let mut next = scope.clone();

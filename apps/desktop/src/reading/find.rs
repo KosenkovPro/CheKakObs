@@ -23,12 +23,14 @@ pub(crate) struct Find {
     transfer: transfer::Positions,
     results: results::Index,
     shown: Cell<Option<(usize, usize, usize)>>,
+    literal_hit: Cell<bool>,
     input: Entity<InputState>,
     _subscription: Subscription,
     back: FocusHandle,
     pattern: Option<regex::Regex>,
     sensitive: bool,
     whole: bool,
+    body_only: bool,
     hidden: Cell<Option<usize>>,
     properties: properties::Properties,
     awaiting_frame: Cell<bool>,
@@ -46,8 +48,17 @@ pub(crate) struct Find {
 
 pub(crate) trait Host: Sized + 'static {
     fn find_slot(&mut self, owner: EntityId) -> &mut Option<Find>;
-    fn find_content(&self, owner: EntityId) -> Option<(&Find, &[vault::ReadingLine])>;
+    fn find_content(
+        &self,
+        owner: EntityId,
+    ) -> Option<(&Find, &[vault::ReadingLine], Option<&viewport::Page>)>;
     fn select_find_hit(&mut self, owner: EntityId, cx: &App) -> Result<(), &'static str>;
+    fn open_find_source(
+        &mut self,
+        owner: EntityId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str>;
     fn select_current(
         &mut self,
         owner: EntityId,
@@ -66,6 +77,10 @@ pub(crate) trait Host: Sized + 'static {
         index: usize,
     ) -> bool;
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     fn start_find(
         &mut self,
         owner: EntityId,
@@ -93,6 +108,10 @@ pub(crate) trait Host: Sized + 'static {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     fn install_find(
         &mut self,
         owner: EntityId,
@@ -128,12 +147,14 @@ pub(crate) trait Host: Sized + 'static {
             transfer: Default::default(),
             results: Default::default(),
             shown: Cell::new(None),
+            literal_hit: Cell::new(false),
             input: input.clone(),
             _subscription: events,
             back,
             scroll,
             sensitive: false,
             whole: false,
+            body_only: false,
             hidden: Cell::new(None),
             properties: Default::default(),
             awaiting_frame: Cell::new(false),
@@ -153,6 +174,7 @@ pub(crate) trait Host: Sized + 'static {
         {
             f.sensitive = saved.sensitive;
             f.whole = saved.whole;
+            f.body_only = saved.body_only;
             f.compile(cx);
             f.selected.set(saved.selected);
             // The layout already restores scroll anchors. Do not jump or expand folds.
@@ -173,8 +195,10 @@ pub(crate) trait Host: Sized + 'static {
                 f.back.focus(w, cx);
                 *self.find_slot(owner) = None;
             }
-            Op::Case | Op::Whole => {
-                if matches!(op, Op::Whole) {
+            Op::Case | Op::Whole | Op::Body => {
+                if matches!(op, Op::Body) {
+                    f.body_only = !f.body_only;
+                } else if matches!(op, Op::Whole) {
                     f.whole = !f.whole;
                 } else {
                     f.sensitive = !f.sensitive;
@@ -203,11 +227,16 @@ pub(crate) trait Host: Sized + 'static {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     fn mcp_reading_find(
         &mut self,
         owner: EntityId,
         path: &str,
         generation: Option<usize>,
+        lang: vault::UiLanguage,
         name: &str,
         a: &serde_json::Value,
         w: &mut Window,
@@ -222,6 +251,9 @@ pub(crate) trait Host: Sized + 'static {
         if f.input.read(cx).is_composing() {
             return Err("Finish IME composition first");
         }
+        let query_selection = crate::mcp_find::field_selection(f.input.read(cx));
+        let history = f.input.read(cx).editor_history();
+        let focused = f.input.read(cx).focus_handle(cx).is_focused(w);
         let query = f.input.read(cx).value().to_string();
         let count = f.count.get();
         let pending = generation != Some(f.generation.get())
@@ -235,6 +267,7 @@ pub(crate) trait Host: Sized + 'static {
         };
         let body = if pending { None } else { f.transfer.describe() };
         let property_count = f.properties.count.get();
+        let counter_menu = (!pending).then(|| f.jump_menu(lang));
         let hidden = f.hidden.get().is_some() || f.properties.hidden();
         let token = crate::mcp_session::digest_hex(
             &json!([
@@ -246,8 +279,11 @@ pub(crate) trait Host: Sized + 'static {
                 path,
                 a.get("view"),
                 query,
+                query_selection,
+                history,
                 f.sensitive,
                 f.whole,
+                f.body_only,
                 f.hidden.get(),
                 property,
                 body,
@@ -259,24 +295,34 @@ pub(crate) trait Host: Sized + 'static {
                 f.page_number.get(),
                 f.properties.signature.get(),
                 f.results.signature(),
+                counter_menu,
                 count,
                 current
             ])
             .to_string(),
         );
         if name == "desktop_find" {
+            let width = crate::mcp_find::context::width(a)?;
             let offset = a["offset"].as_u64().unwrap_or(0) as usize;
             if offset > count || ((offset != 0 || a.get("token").is_some()) && a["token"] != token)
             {
                 return Err("Refresh desktop_find and use the same token for pagination");
             }
-            let mut reply = json!({"path":path,"token":token,"mode":"reading","query":query,"caseSensitive":f.sensitive,"wholeWord":f.whole,"hidden":hidden,"propertyMatch":property,"bodyMatch":body,"propertyTotal":property_count,"pending":pending,"total":count,"current":current,"invalid":f.invalid,"replaceable":false,"items":[],"nextOffset":null});
+            let mut reply = json!({"path":path,"token":token,"mode":"reading","panelReady":true,"focusedField":focused.then_some("query"),
+                "queryHistory":{"undo":history.1,"redo":history.2},"replacementHistory":null,
+                "querySelection":query_selection,"replaceMode":false,"replacementSelection":null,"query":query,"caseSensitive":f.sensitive,"wholeWord":f.whole,"bodyOnly":f.body_only,"canToggleBody":true,"hidden":hidden,"propertyMatch":property,"bodyMatch":body,"propertyTotal":property_count,"pending":pending,"total":count,"current":current,"invalid":f.invalid,"replaceable":false,"items":[],"nextOffset":null});
             if !pending {
+                let [visible, folded] = f.results.destinations(f.selected.get(), count);
+                reply["counterMenu"] = json!(counter_menu);
+                reply["canOpenSource"] = json!(f.can_open_source());
+                reply["foldedBodyTotal"] = json!(folded.total);
+                reply["visibleBodyTotal"] = json!(visible.total);
                 let limit = a["limit"].as_u64().unwrap_or(25).clamp(1, 100) as usize;
                 let end = (offset + limit).min(count);
-                let (panel, rows) = self.find_content(owner).ok_or("Reading page unavailable")?;
+                let (panel, rows, map) =
+                    self.find_content(owner).ok_or("Reading page unavailable")?;
                 let items = panel
-                    .items(rows, offset..end)
+                    .items(rows, offset..end, map, width)
                     .ok_or("Reading layout changed. Refresh desktop_find")?;
                 let next = offset + items.len();
                 reply["items"] = serde_json::Value::Array(items);
@@ -286,6 +332,21 @@ pub(crate) trait Host: Sized + 'static {
         }
         let op = crate::mcp_find::action(a, path, &token)?;
         match op {
+            "bodyOnly" | "wholeNote" => {
+                if f.body_only != (op == "bodyOnly") {
+                    f.body_only = op == "bodyOnly";
+                    f.compile(cx);
+                    cx.notify();
+                }
+                return Ok(json!({"bodyOnly":f.body_only,"dispatched":true,"textChanged":false}));
+            }
+            "focusQuery" => return crate::mcp_find::focus_field(&f.input, a, w, cx),
+            "replaceSelection" | "undoInput" | "redoInput" => {
+                if a["field"] != "query" {
+                    return Err("Reading mode supports only the query field");
+                }
+                return crate::mcp_find::edit_find_field(&f.input, op, a, w, cx);
+            }
             "search" => {
                 let text = crate::mcp_find::query(a)?;
                 f.whole = a["wholeWord"].as_bool().unwrap_or(f.whole);
@@ -296,12 +357,44 @@ pub(crate) trait Host: Sized + 'static {
                 cx.notify();
             }
             "close" => self.find_action(owner, Op::Dismiss, w, cx),
-            "next" | "previous" | "reveal" | "goTo" | "selectCurrent" if pending => {
+            "next"
+            | "previous"
+            | "reveal"
+            | "goTo"
+            | "selectCurrent"
+            | "nextFolded"
+            | "previousFolded"
+            | "nextVisibleBody"
+            | "previousVisibleBody"
+                if pending =>
+            {
                 return Err("Wait for reading layout and refresh desktop_find");
+            }
+            "openSource" => {
+                if pending {
+                    return Err("Wait for reading layout and refresh desktop_find");
+                }
+                self.open_find_source(owner, w, cx)?;
+                return Ok(json!({"dispatched":true,"matchNumber":current}));
             }
             "selectCurrent" => {
                 self.select_current(owner, w, cx)?;
                 return Ok(json!({"selected":1,"primaryMatch":current}));
+            }
+            "nextFolded" | "previousFolded" | "nextVisibleBody" | "previousVisibleBody" => {
+                let [visible, folded] = f.results.destinations(f.selected.get(), count);
+                let group = if op.ends_with("Folded") {
+                    folded
+                } else {
+                    visible
+                };
+                let index = if op.starts_with("next") {
+                    group.next
+                } else {
+                    group.previous
+                }
+                .ok_or("No body matches in this visibility group")?;
+                self.find_action(owner, Op::Jump(index), w, cx);
             }
             "goTo" => {
                 let index = crate::mcp_find::match_index(a, count)?;
@@ -332,6 +425,21 @@ pub(crate) trait Host: Sized + 'static {
         if f.input.read(cx).is_composing() {
             return true;
         }
+        if crate::field_history::field_history_key(&f.input, e, w, cx) {
+            return true;
+        }
+        if k.key == "enter"
+            && (k.modifiers.control || k.modifiers.platform)
+            && !k.modifiers.shift
+            && !k.modifiers.alt
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            if !e.is_held {
+                let _ = self.open_find_source(owner, w, cx);
+            }
+            return true;
+        }
         let op = match k.key.as_str() {
             "escape" => Op::Dismiss,
             "enter" | "f3" => Op::Step(!k.modifiers.shift),
@@ -352,6 +460,7 @@ pub(crate) enum Op {
     Jump(usize),
     Case,
     Whole,
+    Body,
     Reveal,
     Dismiss,
 }
@@ -371,6 +480,14 @@ impl Find {
         self.generation.set(0);
         self.awaiting_frame.set(true);
         self
+    }
+
+    pub(crate) fn translate_query(&self, lang: vault::UiLanguage, w: &mut Window, cx: &mut App) {
+        let hint = lang.text("Найти в заметке", "Find in note");
+        if self.input.read(cx).presentation().placeholder().as_ref() != hint {
+            self.input
+                .update(cx, |input, cx| input.set_placeholder(hint, w, cx));
+        }
     }
 
     fn focus_query(&mut self, seed: Option<String>, w: &mut Window, cx: &mut App) {
@@ -396,6 +513,7 @@ impl Find {
             query: self.input.read(cx).value().to_string(),
             sensitive: self.sensitive,
             whole: self.whole,
+            body_only: self.body_only,
             selected: self.selected.get(),
         };
         saved.valid().then_some(saved)
@@ -403,6 +521,72 @@ impl Find {
 
     pub(crate) fn on_page(&self, sources: &Arc<vault::ReadingSources>) -> bool {
         self.generation.get() == Arc::as_ptr(sources) as usize
+    }
+
+    fn can_open_source(&self) -> bool {
+        !self.awaiting_frame.get()
+            && !self.reveal.get()
+            && if self.properties.current_hit() {
+                !self.properties.hidden() && self.properties.source_range().is_some()
+            } else {
+                self.shown.get().is_some() && self.literal_hit.get()
+            }
+    }
+
+    pub(crate) fn source_hit(
+        &self,
+        page: &Arc<vault::ReadingSources>,
+        rows: &[vault::ReadingLine],
+        map: Option<&viewport::Page>,
+        desk: &Desk,
+        tab: &Tab,
+        cx: &App,
+    ) -> Result<(source::Target, source::Action), &'static str> {
+        if self.properties.current_hit() {
+            let map = map.ok_or("Wait for reading layout")?;
+            let editor = tab.e.read(cx);
+            if !self.on_page(page)
+                || !self.can_open_source()
+                || self.composing(cx)
+                || cx.has_active_drag()
+                || tab.opening
+                || tab.conflict.is_some()
+                || editor.is_composing()
+                || !map.matches_source(editor.committed_text())
+            {
+                return Err("Reveal a mapped property match in the current reading view");
+            }
+            let (row, span) = self
+                .properties
+                .mapped_source(map)
+                .ok_or("Property source unavailable")?;
+            let revision = desk
+                .v
+                .buffer_revision(&tab.n, &editor.value())
+                .map_err(|_| "Source changed")?;
+            let origin = vault::ReadingOrigin {
+                path: tab.n.path.clone(),
+                revision,
+                base_path: None,
+            };
+            return Ok((
+                source::Target::property(page, origin, row),
+                source::Action::Selected(span.start, span.end),
+            ));
+        }
+        let (row, start, end) = self.visible_hit(cx)?;
+        if !self.on_page(page) || !self.literal_hit.get() {
+            return Err("Reveal a literal Markdown match first");
+        }
+        let line = rows.get(row).ok_or("Reading page changed")?;
+        let span = line
+            .literal_source(start..end)
+            .ok_or("Match crosses Markdown markup")?;
+        let target = source::Target::new(line, page).ok_or("Source unavailable")?;
+        if target.origin.revision.is_empty() {
+            return Err("Refresh the source first");
+        }
+        Ok((target, source::Action::Selected(span.start, span.end)))
     }
 
     pub(crate) fn visible_hit(&self, cx: &App) -> Result<(usize, usize, usize), &'static str> {
@@ -570,6 +754,12 @@ impl Find {
                     current,
                 );
                 if current {
+                    self.literal_hit.set(
+                        line.origin.as_ref().is_some_and(|o| !o.revision.is_empty())
+                            && line
+                                .literal_source(range.start + m.start()..range.start + m.end())
+                                .is_some(),
+                    );
                     self.shown.set(Some((
                         self.results.row.get(),
                         range.start + m.start(),
@@ -625,18 +815,153 @@ impl Find {
             .hidden
             .get()
             .filter(|_| ready && self.reveal.get() && !stale && !mapped);
-        let unwrapped_hit = self.shown.get().is_some_and(|(row, _, _)| blocks.horizontal(row).is_some());
-        let mut bar = div()
+        let unwrapped_hit = self
+            .shown
+            .get()
+            .is_some_and(|(row, _, _)| blocks.horizontal(row).is_some());
+        use gpui_component::{
+            Disableable, IconName, Selectable, Sizable,
+            button::{Button, ButtonVariants},
+        };
+        let button = |name: &'static str, hint: &'static str, op: Op| {
+            let input = self.input.clone();
+            let id = self.owner;
+            Button::new((name, input.entity_id()))
+                .xsmall()
+                .accessibility_label(hint)
+                .tooltip(hint)
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    if s.find_slot(id).as_ref().is_some_and(|f| f.input == input) {
+                        s.find_action(id, op, w, cx)
+                    }
+                }))
+        };
+        let action = |name, icon: IconName, hint, op| button(name, hint, op).icon(icon);
+        let options = gpui_component::h_flex()
+            .gap_1()
+            .child(
+                action(
+                    "reader-case",
+                    IconName::CaseSensitive,
+                    lang.text("Учитывать регистр", "Match case"),
+                    Op::Case,
+                )
+                .compact()
+                .text()
+                .selected(self.sensitive)
+                .toggled(self.sensitive),
+            )
+            .child(
+                action(
+                    "reader-word",
+                    IconName::WholeWord,
+                    lang.text("Только целые слова", "Whole word"),
+                    Op::Whole,
+                )
+                .compact()
+                .text()
+                .selected(self.whole)
+                .toggled(self.whole),
+            );
+        let reveal = pending.is_none()
+            && (unwrapped_hit || self.hidden.get().is_some() || self.properties.hidden());
+        let controls = gpui_component::h_flex()
+            .flex_wrap()
+            .justify_end()
+            .max_w_full()
+            .flex_basis(rems(14.))
+            .gap_1()
+            .child(
+                button(
+                    "reader-body",
+                    lang.text(
+                        "Искать только в тексте заметки без свойств",
+                        "Search only the note body, excluding properties",
+                    ),
+                    Op::Body,
+                )
+                .label("¶")
+                .ghost()
+                .selected(self.body_only)
+                .toggled(self.body_only),
+            )
+            .when(reveal, |row| {
+                row.child(
+                    action(
+                        "reader-reveal",
+                        IconName::Eye,
+                        if unwrapped_hit {
+                            lang.text("Показать совпадение в коде", "Reveal match in code")
+                        } else {
+                            lang.text("Показать скрытое совпадение", "Reveal hidden match")
+                        },
+                        Op::Reveal,
+                    )
+                    .ghost(),
+                )
+            })
+            .child(
+                action(
+                    "reader-previous",
+                    IconName::ChevronLeft,
+                    lang.text(
+                        "Предыдущее совпадение · Shift+Enter",
+                        "Previous match · Shift+Enter",
+                    ),
+                    Op::Step(false),
+                )
+                .ghost()
+                .disabled(n == 0 || !ready),
+            )
+            .child(
+                action(
+                    "reader-next",
+                    IconName::ChevronRight,
+                    lang.text("Следующее совпадение · Enter", "Next match · Enter"),
+                    Op::Step(true),
+                )
+                .ghost()
+                .disabled(n == 0 || !ready),
+            )
+            .child(self.match_counter(label, lang, sources, cx))
+            .child(
+                action(
+                    "reader-close",
+                    IconName::Close,
+                    lang.text("Закрыть поиск · Esc", "Close find · Esc"),
+                    Op::Dismiss,
+                )
+                .ghost(),
+            );
+        let bar = gpui_component::h_flex()
             .id(("reading-find", self.input.entity_id()))
-            .flex()
             .flex_wrap()
             .flex_none()
-            .items_center()
+            .w_full()
+            .min_w_0()
             .gap_1()
-            .py_1()
+            .px_3()
+            .py_2()
             .text_sm()
-            .child(div().flex_1().min_w(px(95.)).child(Input::new(&self.input)))
-            .child(self.match_counter(label, lang, sources, cx))
+            .bg(desk.panel())
+            .border_b_1()
+            .border_color(desk.chrome_line())
+            .child(
+                div()
+                    .flex()
+                    .flex_auto()
+                    .flex_basis(rems(13.))
+                    .min_w_0()
+                    .child(
+                        Input::new(&self.input)
+                            .small()
+                            .w_full()
+                            .shadow_none()
+                            .focus_bordered(false)
+                            .suffix(options),
+                    ),
+            )
+            .child(controls)
             .when(mapped || (stale && n > 0) || pending.is_some(), |bar| {
                 let owner = cx.weak_entity();
                 let generation = Arc::downgrade(sources);
@@ -655,13 +980,12 @@ impl Find {
                                     {
                                         return;
                                     }
-                                    if let Some(index) = pending {
-                                        if !f.reveal.get()
+                                    if let Some(index) = pending
+                                        && (!f.reveal.get()
                                             || f.hidden.get() != Some(index)
-                                            || !s.reveal_match(id, &generation, index)
-                                        {
-                                            return;
-                                        }
+                                            || !s.reveal_match(id, &generation, index))
+                                    {
+                                        return;
                                     }
                                     cx.notify();
                                 });
@@ -671,75 +995,6 @@ impl Find {
                     .absolute(),
                 )
             });
-        for (i, (text, hint, op)) in [
-            ("Aa", lang.text("Учитывать регистр", "Match case"), Op::Case),
-            (
-                "ab",
-                lang.text("Только целые слова", "Match whole words"),
-                Op::Whole,
-            ),
-            (
-                "▸",
-                if unwrapped_hit {
-                    lang.text("Показать совпадение в коде", "Reveal match in code")
-                } else {
-                    lang.text("Показать скрытое совпадение", "Reveal hidden match")
-                },
-                Op::Reveal,
-            ),
-            (
-                "↑",
-                lang.text(
-                    "Предыдущее совпадение · Shift+Enter",
-                    "Previous match · Shift+Enter",
-                ),
-                Op::Step(false),
-            ),
-            (
-                "↓",
-                lang.text("Следующее совпадение · Enter", "Next match · Enter"),
-                Op::Step(true),
-            ),
-            (
-                "×",
-                lang.text("Закрыть поиск · Esc", "Close find · Esc"),
-                Op::Dismiss,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if matches!(op, Op::Reveal)
-                && ((!unwrapped_hit && self.hidden.get().is_none() && !self.properties.hidden()) || pending.is_some())
-            {
-                continue;
-            }
-            let input = self.input.clone();
-            let id = self.owner;
-            bar = bar.child(
-                div()
-                    .id(("reader-find", i))
-                    .role(Role::Button)
-                    .aria_label(hint)
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(
-                        matches!(op, Op::Case) && self.sensitive
-                            || matches!(op, Op::Whole) && self.whole,
-                        |d| d.bg(desk.accent().opacity(0.35)),
-                    )
-                    .hover(|d| d.bg(rgba(0x88888848)))
-                    .child(text)
-                    .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint).build(w, cx))
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        if s.find_slot(id).as_ref().is_some_and(|f| f.input == input) {
-                            s.find_action(id, op, w, cx)
-                        }
-                    })),
-            );
-        }
         let content = div()
             .flex()
             .flex_col()
@@ -802,8 +1057,57 @@ impl Find {
 }
 
 impl Host for Desk {
+    fn open_find_source(
+        &mut self,
+        owner: EntityId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let pane = self.split_find_target(owner).unwrap_or(PaneTarget::Active);
+        let f = self
+            .pane_find(pane)
+            .filter(|f| f.owner == owner)
+            .ok_or("Reading panel changed")?;
+        let (embeds, rows, tab) = if let Some(p) = pane.pane(self) {
+            (
+                &p.embeds,
+                &p.page,
+                self.tabs.iter().find(|t| t.n.path == p.state.selected),
+            )
+        } else {
+            if !self.preview() || self.special_view() {
+                return Err("Reading view changed");
+            }
+            (&self.embeds, &self.page, self.tabs.get(self.active))
+        };
+        let tab = tab.ok_or("Note unavailable")?;
+        if !embeds.media_ready(tab, cx) {
+            return Err("Wait for reading layout");
+        }
+        let (target, action) = f.source_hit(
+            &embeds.sources,
+            rows,
+            embeds.viewport.as_deref(),
+            self,
+            tab,
+            cx,
+        )?;
+        if let Err(message) =
+            self.resolve_reader_action(source::Location::Pane(pane), &target, action, w, cx)
+        {
+            self.status = message;
+            cx.notify();
+            return Err("Source changed or unavailable. Refresh the reader");
+        }
+        let slot = self.find_slot(owner);
+        if slot.as_ref().is_some_and(|f| f.owner == owner) {
+            *slot = None;
+        }
+        cx.notify();
+        Ok(())
+    }
     fn select_find_hit(&mut self, owner: EntityId, cx: &App) -> Result<(), &'static str> {
-        let (panel, rows) = self
+        let (panel, rows, _) = self
             .find_content(owner)
             .ok_or("Reading panel unavailable")?;
         let hidden = self.selection_hidden(rows);
@@ -821,7 +1125,10 @@ impl Host for Desk {
         }
         selection.select_hit(&embeds.sources, rows, &hidden, &scroll, hit)
     }
-    fn find_content(&self, owner: EntityId) -> Option<(&Find, &[vault::ReadingLine])> {
+    fn find_content(
+        &self,
+        owner: EntityId,
+    ) -> Option<(&Find, &[vault::ReadingLine], Option<&viewport::Page>)> {
         if let Some((_, p)) = self
             .split_readers()
             .find(|(_, p)| p.mirror.entity_id() == owner)
@@ -829,11 +1136,13 @@ impl Host for Desk {
             return Some((
                 p.reader_find.as_ref().filter(|f| f.owner == owner)?,
                 &p.page,
+                p.embeds.viewport.as_deref(),
             ));
         }
         Some((
             self.reader_find.as_ref().filter(|f| f.owner == owner)?,
             &self.page,
+            self.embeds.viewport.as_deref(),
         ))
     }
     fn reveal_match(
@@ -864,7 +1173,9 @@ impl Host for Desk {
             return false;
         }
         Self::reveal_reading_row(&mut self.page, index);
-        self.tabs[self.active].reading_scroll.remember_folds(&self.page);
+        self.tabs[self.active]
+            .reading_scroll
+            .remember_folds(&self.page);
         true
     }
     fn find_slot(&mut self, owner: EntityId) -> &mut Option<Find> {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::search_panel::{SearchOpen, SearchPlace};
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 
@@ -10,6 +11,24 @@ impl Desk {
                 .items
                 .iter()
                 .any(|p| p.opening || p.detach_when_ready.is_some())
+    }
+
+    pub(crate) fn page_window_menu(&self, i: usize) -> Option<(&'static str, &'static str)> {
+        let p = self.web.items.get(i)?;
+        let lang = self.appearance.language;
+        if p.host.is_some() {
+            Some((
+                lang.text("Вернуть в главное окно", "Return to main window"),
+                "dock",
+            ))
+        } else if !p.suspended && (p.text_only || p.browser.is_some() || p.portable.is_some()) {
+            Some((
+                lang.text("Переместить в новое окно", "Move to new window"),
+                "detach",
+            ))
+        } else {
+            None
+        }
     }
 
     pub(crate) fn move_page_window(
@@ -57,6 +76,23 @@ impl Desk {
         if a["reviewed"] != true {
             return Err("Review the exact destination first");
         }
+        let placement = match a.get("paneType").map(Value::as_str) {
+            None | Some(Some("default" | "tab")) => SearchOpen::Duplicate,
+            Some(Some("window")) => SearchOpen::WINDOW,
+            Some(Some("right")) => SearchOpen::split(false),
+            Some(Some("down")) => SearchOpen::split(true),
+            _ => return Err("Unknown web placement"),
+        };
+        self.open_internal_web(a["url"].as_str().ok_or("Missing URL")?, placement, w, cx)
+    }
+
+    pub(crate) fn open_internal_web(
+        &mut self,
+        raw: &str,
+        placement: SearchOpen,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Reply {
         if self.window_move_pending()
             || self.web_obscured()
             || self.mcp_dialog_open()
@@ -67,7 +103,7 @@ impl Desk {
         {
             return Err("Web viewer disabled or desktop busy");
         }
-        let url = vault::web::address(a["url"].as_str().ok_or("Missing URL")?)
+        let url = vault::web::address(raw)
             .map_err(|_| "Expected an HTTP(S) address without credentials")?;
         if vault::web::Filter::parse(&self.workspace.web_domains)
             .map_err(|_| "Invalid domain filter")?
@@ -75,12 +111,53 @@ impl Desk {
         {
             return Err("Domain blocked in settings");
         }
+        let (pane_type, peer) = match placement {
+            SearchOpen::Place(SearchPlace::Split { down }) => {
+                let target = self
+                    .new_page_group(down, w, cx)
+                    .ok_or("Cannot create web group")?;
+                (if down { "down" } else { "right" }, Some(target))
+            }
+            SearchOpen::WINDOW => ("window", None),
+            _ => ("tab", None),
+        };
         let count = self.web.items.len();
-        // The MCP operation explicitly targets an internal tab. Avoid a blocking
-        // open-in-browser dialog that could outlive the client request.
-        self.open_view(url, None, Default::default(), w, cx);
+        // Keep the source pane selected while the new WebView2 controller
+        // starts. The deferred detach follows the page identity, not its index.
+        if let Some(peer) = peer {
+            let mut page = self.start_page(url, None, Default::default(), w, cx);
+            let row = if peer == PaneTarget::Secondary {
+                &mut self.main_links[1]
+            } else {
+                &mut peer.pane_mut(self).ok_or("Web group closed")?.branch_links
+            };
+            page.group = Arc::downgrade(&row.group);
+            row.web = Some(Rc::downgrade(&page.life));
+            self.web.items.push(page);
+            cx.notify();
+        } else if placement == SearchOpen::WINDOW {
+            if !self.guard_file_edit(cx) {
+                return Err("Finish editing the document first");
+            }
+            let mut page = self.start_page(url, None, Default::default(), w, cx);
+            let ready = page.text_only || page.browser.is_some();
+            if !ready {
+                page.detach_when_ready = Some((w.window_handle(), std::time::Instant::now()));
+            }
+            self.web.items.push(page);
+            if ready {
+                self.detach_page(count, w, cx);
+            }
+            cx.notify();
+        } else {
+            self.open_view(url, None, Default::default(), w, cx);
+        }
         let page = self.web.items.get(count).ok_or("Could not open web tab")?;
-        Ok(json!({"dispatched":true,"textOnly":page.text_only,"pagePosition":count+1}))
+        Ok(
+            json!({"dispatched":true,"textOnly":page.text_only,"pagePosition":count+1,
+            "paneType":pane_type,
+            "pending":page.opening || page.detach_when_ready.is_some()}),
+        )
     }
 
     pub(crate) fn mcp_page(
@@ -161,7 +238,7 @@ impl Desk {
             }
         }
         let mut state = json!({"view":a["view"],"title":p.title,"url":p.url,"loaded":p.loaded,"active":self.web.active==Some(i),
-            "detached":p.host.is_some(),"busy":busy,"textOnly":p.text_only,"readerPending":p.reader_pending,"reader":text.is_some(),
+            "detached":p.host.is_some(),"windowPending":p.opening || p.detach_when_ready.is_some(),"failed":p.failed,"busy":busy,"textOnly":p.text_only,"readerPending":p.reader_pending,"reader":text.is_some(),
             "find":p.find.as_ref().map(find::Find::state),"selection":p.selected(),"textBytes":text.map(str::len),"focusedLink":p.nav.focus,"linkCount":p.nav.links.len(),"linksTruncated":p.nav.truncated,"message":p.message,"blocked":p.blocked,"folder":self.workspace.web_folder,"actions":actions});
         let token = crate::mcp_session::digest_hex(
             &json!([

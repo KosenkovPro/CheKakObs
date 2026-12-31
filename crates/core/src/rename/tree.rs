@@ -1,4 +1,8 @@
+type TreePositions = (BTreeSet<String>, Vec<(PathBuf, PathBuf)>);
+
 use super::*;
+mod copy;
+pub use copy::TreeCopyPlan;
 pub(super) type Snapshot = std::collections::BTreeMap<String, String>;
 
 #[cfg(windows)]
@@ -87,12 +91,23 @@ impl RenamePlan {
 }
 impl Vault {
     pub fn movable_entry(&self, path: &str) -> bool {
-        self.folders.contains(path) || (self.assets.contains(path) && !self.bases.contains(path))
+        self.folders.contains(path) || self.assets.contains(path) || self.canvases.contains(path)
     }
     pub(super) fn snapshot_tree(&self, path: &str) -> Result<Snapshot> {
+        self.snapshot_with(path, |p| self.open_move_input(p), &|| false)
+    }
+    fn snapshot_with(
+        &self,
+        path: &str,
+        mut open: impl FnMut(&Path) -> Result<fs::File>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Snapshot> {
         let root = self.entry_destination(path.trim_end_matches('/'))?;
         let mut files = Snapshot::new();
         for entry in walkdir::WalkDir::new(&root).follow_root_links(false) {
+            if cancelled() {
+                return Err("Просмотр закрыт".into());
+            }
             let entry = entry.map_err(err)?;
             let p = entry.path();
             let folder = entry.file_type().is_dir();
@@ -123,10 +138,29 @@ impl Vault {
             }
             let digest = if folder {
                 String::new()
+            } else if self.canvases.contains(&key) || self.bases.contains(&key) {
+                // Validate and hash the same bytes. Never serialize a projection over the file.
+                use std::io::Read;
+                let canvas = self.canvases.contains(&key);
+                let limit = if canvas { 8 * 1024 * 1024 } else { 1024 * 1024 };
+                let mut raw = String::new();
+                open(p)?
+                    .take(limit + 1)
+                    .read_to_string(&mut raw)
+                    .map_err(|e| format!("{key} · {e}"))?;
+                if raw.len() as u64 > limit {
+                    return Err(format!("Документ слишком велик для переноса · {key}"));
+                }
+                if canvas {
+                    self.check_canvas_move(&key, &raw)
+                } else {
+                    crate::bases::check_inline_source(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
+                }
+                .map_err(|e| format!("{key} · {e}"))?;
+                blake3::hash(raw.as_bytes()).to_string()
             } else {
                 let mut h = blake3::Hasher::new();
-                h.update_reader(fs::File::open(p).map_err(err)?)
-                    .map_err(err)?;
+                h.update_reader(open(p)?).map_err(err)?;
                 h.finalize().to_string()
             };
             files.insert(
@@ -193,23 +227,43 @@ impl Vault {
             rev: String::new(),
             raw: String::new(),
             edits: vec![],
+            dependencies: Default::default(),
+            matches: vec![],
             warnings: vec![],
             details: vec![],
         };
         let mut next = self.clone();
-        for paths in [&mut next.paths, &mut next.assets, &mut next.folders] {
+        for paths in [
+            &mut next.paths,
+            &mut next.assets,
+            &mut next.folders,
+            &mut next.canvases,
+            &mut next.bases,
+        ] {
             *paths = paths.iter().map(|p| plan.translated(p)).collect();
         }
         self.link_plan(next, plan)
     }
     pub fn plan_move_files(&self, files: &BTreeSet<String>, folder: &str) -> Result<RenamePlan> {
-        self.plan_move_roots(files, folder, false)
+        self.plan_move_roots(files, folder, false, &mut Vec::new())
+    }
+
+    pub fn review_move_files(
+        &self,
+        files: &BTreeSet<String>,
+        folder: &str,
+    ) -> (Result<RenamePlan>, Vec<MoveConflict>) {
+        let mut conflicts = Vec::new();
+        // An edited group still needs a visible move row when only one root remains.
+        let result = self.plan_move_roots(files, folder, true, &mut conflicts);
+        (result, conflicts)
     }
     fn plan_move_roots(
         &self,
         files: &BTreeSet<String>,
         folder: &str,
         retain_batch: bool,
+        conflicts: &mut Vec<MoveConflict>,
     ) -> Result<RenamePlan> {
         if files.is_empty() {
             return Err("Выберите файлы или папки".into());
@@ -217,52 +271,16 @@ impl Vault {
         if !folder.is_empty() && !self.folders.contains(folder) {
             return Err("Папка назначения недоступна".into());
         }
-        let mut batch = std::collections::BTreeMap::new();
-        let mut destinations = BTreeSet::new();
+        let batch = self.move_targets(files, folder, conflicts)?;
+        if !retain_batch && files.len() == 1 {
+            let (path, to) = batch.first_key_value().ok_or("Выберите файлы или папки")?;
+            return self.plan_rename(path, to);
+        }
         let mut snapshot = Snapshot::new();
-        for path in files {
-            if !(self.contains_note(path) || self.movable_entry(path)) {
-                return Err(format!("Перенос не поддерживается · {path}"));
-            }
-            // In sorted order a selected ancestor precedes its descendants.
-            if path
-                .match_indices('/')
-                .any(|(i, _)| batch.contains_key(&path[..=i]))
-            {
-                continue;
-            }
-            let source_name = path.trim_end_matches('/');
-            let name = source_name
-                .rsplit('/')
-                .next()
-                .filter(|n| !n.is_empty())
-                .ok_or("Недопустимый путь")?;
-            let dir = path.ends_with('/');
-            let to_name = format!("{folder}{name}");
-            let source = self.entry_destination(source_name)?;
-            let dest = self.entry_destination(&to_name)?;
-            if dir
-                && (folder.starts_with(path)
-                    || dest
-                        .parent()
-                        .is_some_and(|parent| parent.starts_with(&source)))
-            {
-                return Err(format!("Нельзя перенести папку внутрь себя · {path}"));
-            }
-            if to_name.contains(['#', '[', ']', '^', '%']) {
-                return Err(format!("Недопустимое имя · {to_name}"));
-            }
-            if !destinations.insert(to_name.to_lowercase()) || destination_taken(&source, &dest)? {
-                return Err(format!("Имя занято · {to_name}"));
-            }
-            let to = if dir { format!("{to_name}/") } else { to_name };
-            if !retain_batch && files.len() == 1 {
-                return self.plan_rename(path, &to);
-            }
+        for path in batch.keys() {
             for (relative, digest) in self.snapshot_tree(path)? {
                 snapshot.insert(format!("{path}{relative}"), digest);
             }
-            batch.insert(path.clone(), to);
         }
         let (from, to) = batch.first_key_value().unwrap();
         let plan = RenamePlan {
@@ -274,10 +292,18 @@ impl Vault {
             raw: String::new(),
             edits: vec![],
             details: vec![],
+            dependencies: Default::default(),
+            matches: vec![],
             warnings: vec![],
         };
         let mut next = self.clone();
-        for paths in [&mut next.paths, &mut next.assets, &mut next.folders] {
+        for paths in [
+            &mut next.paths,
+            &mut next.assets,
+            &mut next.folders,
+            &mut next.canvases,
+            &mut next.bases,
+        ] {
             *paths = paths.iter().map(|p| plan.translated(p)).collect();
         }
         self.link_plan(next, plan)
@@ -289,7 +315,7 @@ impl Vault {
         let dest = p.to.trim_end_matches('/');
         let folder = dest.rfind('/').map_or("", |i| &dest[..=i]);
         let roots = p.batch.keys().cloned().collect();
-        self.plan_move_roots(&roots, folder, true)
+        self.plan_move_roots(&roots, folder, true, &mut Vec::new())
     }
     // Keep original full paths as journal keys, including empty directories.
     // Single-tree journals retain the older relative-key representation.
@@ -325,17 +351,18 @@ impl Vault {
             } else {
                 key.clone()
             };
-            if Path::new(&path)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-                && !path.ends_with('/')
+            if Path::new(&path).extension().is_some_and(|ext| {
+                ["md", "base", "canvas"]
+                    .iter()
+                    .any(|kind| ext.eq_ignore_ascii_case(kind))
+            }) && !path.ends_with('/')
             {
                 paths.insert(path);
             }
         }
         for original in paths {
             let current = p.current_path(&original, moved);
-            let path = self.checked(&current)?;
+            let path = self.checked_entry(&current)?;
             if let Some(lock) = claims.get(&original) {
                 lock.verify(&path)?;
             } else {
@@ -345,6 +372,45 @@ impl Vault {
         }
         Ok(())
     }
+    // Keep unmodified files stable while link edits are written. NoteLock
+    // coordinates our own writers, FILE_SHARE_READ also excludes other apps.
+    // Rewritten notes are pinned separately after their atomic replacements.
+    #[cfg(windows)]
+    fn pin_tree_inputs(
+        &self,
+        plan: &RenamePlan,
+        moved: &BTreeSet<String>,
+        claims: &Claims,
+    ) -> Result<Vec<fs::File>> {
+        let rewritten: BTreeSet<_> = plan.edits.iter().map(|e| e.path.as_str()).collect();
+        let mut files = Vec::new();
+        for (key, digest) in plan.tree.as_ref().ok_or("Нет снимка переноса")? {
+            if digest.is_empty() {
+                continue;
+            }
+            let original = if plan.batch.is_empty() {
+                format!("{}{key}", plan.from)
+            } else {
+                key.clone()
+            };
+            if rewritten.contains(original.as_str()) {
+                continue;
+            }
+            let path = plan.current_path(&original, moved);
+            let file = access::external_input(&self.canonical_file(&path)?)
+                .map_err(|e| format!("{e} · {path}"))?;
+            if self.restricted_inputs && !crate::reader::unique(&file) {
+                return Err(format!("Обнаружена жёсткая ссылка · {path}"));
+            }
+            if let Some(lock) = claims.get(&original) {
+                lock.verify_file(&file)
+                    .map_err(|e| format!("{e} · {path}"))?;
+            }
+            files.push(file);
+        }
+        Ok(files)
+    }
+
     fn refresh_move(&mut self) -> Result<()> {
         if let Some(mut next) = self.rescan(&[])? {
             next.missing.clone_from(&self.missing);
@@ -352,7 +418,13 @@ impl Vault {
         }
         Ok(())
     }
-    pub(super) fn apply_tree(&mut self, plan: RenamePlan, policy: LinkPolicy, prior_paths: history_paths::Hints) -> Result<()> {
+    pub(super) fn apply_tree(
+        &mut self,
+        plan: RenamePlan,
+        policy: LinkPolicy,
+        prior_paths: history_paths::Hints,
+        journal_started: &mut bool,
+    ) -> Result<()> {
         let mut claims = Claims::new();
         let initial = BTreeSet::new();
         self.claim_tree(&plan, &initial, &mut claims)?;
@@ -379,8 +451,11 @@ impl Vault {
             prior_paths,
             plan,
             phase: Phase::Prepared,
+            link_run: None,
+            copy_key: None,
             skipped: policy == LinkPolicy::Skip,
         };
+        *journal_started = true;
         self.journal(&j)?;
         let result = (|| -> Result<()> {
             let mut moved = BTreeSet::new();
@@ -396,25 +471,18 @@ impl Vault {
                 #[cfg(test)]
                 trash::interrupt("tree-moved");
             }
-            j.phase = Phase::Created;
-            self.journal(&j)?;
             self.refresh_move()?;
             let p = &j.plan;
             self.claim_tree(p, &moved, &mut claims)?;
+            #[cfg(windows)]
+            let _inputs = self.pin_tree_inputs(p, &moved, &claims)?;
             if self.transfer_snapshot(p, &moved)? != *p.tree.as_ref().unwrap() {
                 return Err("Состав изменился при переносе".into());
             }
-            for e in &p.edits {
-                let path = p.translated(&e.path);
-                self.save_claimed(
-                    &path,
-                    &self.revision(&path, e.before.as_bytes()),
-                    &normalized(&e.after),
-                    claims.get_mut(&e.path).ok_or("Нет блокировки заметки")?,
-                )?;
-                #[cfg(test)]
-                trash::interrupt("tree-links");
-            }
+            // Only a durable Created record permits the first link rewrite.
+            j.phase = Phase::Created;
+            self.publish_rename_links(&mut j, &mut claims)?;
+            let _links = self.pin_rename_links(&j.plan, &claims, true)?;
             j.phase = Phase::Complete;
             self.journal(&j)
         })();
@@ -422,7 +490,7 @@ impl Vault {
             if j.phase == Phase::Undone {
                 return Err(e);
             }
-            return match self.rollback_claimed(&mut j, &mut claims) {
+            return match self.rollback_claimed(&mut j, &mut claims, None) {
                 Ok(_) => Err(format!("{e} · изменения отменены")),
                 Err(reason) => Err(format!("{e} · откат остановлен · {reason}")),
             };
@@ -430,17 +498,8 @@ impl Vault {
         Ok(())
     }
 
-    pub(super) fn rollback_tree(&mut self, j: &mut Journal) -> Result<(String, String)> {
-        self.rollback_claimed(j, &mut Claims::new())
-    }
-    fn rollback_claimed(
-        &mut self,
-        j: &mut Journal,
-        claims: &mut Claims,
-    ) -> Result<(String, String)> {
-        self.refresh_move()?;
+    fn tree_positions(&self, j: &Journal) -> Result<TreePositions> {
         let p = &j.plan;
-        let complete = j.phase == Phase::Complete;
         let mut moved = BTreeSet::new();
         let mut targets = vec![];
         for (from, to) in p.moves() {
@@ -470,6 +529,43 @@ impl Vault {
                 return Err(format!("Объект не перенесён · {from}"));
             }
         }
+        Ok((moved, targets))
+    }
+
+    pub(super) fn prepared_moves(&self, j: &Journal) -> Result<Vec<(String, String)>> {
+        let (moved, _) = self.tree_positions(j)?;
+        Ok(j.reverse_moves()
+            .into_iter()
+            .filter(|(_, from)| moved.contains(from))
+            .collect())
+    }
+
+    pub(super) fn rollback_tree(
+        &mut self,
+        j: &mut Journal,
+        reviewed: &[(String, String)],
+    ) -> Result<(String, String)> {
+        self.rollback_claimed(j, &mut Claims::new(), Some(reviewed))
+    }
+
+    fn rollback_claimed(
+        &mut self,
+        j: &mut Journal,
+        claims: &mut Claims,
+        reviewed: Option<&[(String, String)]>,
+    ) -> Result<(String, String)> {
+        self.refresh_move()?;
+        j.discard_unstarted_links();
+        let (moved, targets) = self.tree_positions(j)?;
+        if j.phase == Phase::Prepared
+            && reviewed.is_some_and(|moves| {
+                moves.len() != moved.len() || moves.iter().any(|(_, from)| !moved.contains(from))
+            })
+        {
+            return Err("Состав перенесённых файлов изменился. Откройте журнал заново".into());
+        }
+        let p = &j.plan;
+        let complete = j.phase == Phase::Complete;
         self.claim_tree(p, &moved, claims)?;
         let mut expected = p.tree.clone().unwrap();
         let mut restore = vec![];
@@ -482,6 +578,7 @@ impl Vault {
             let path = p.current_path(&e.path, &moved);
             let rev = self.revision(&path, e.after.as_bytes());
             if !moved.is_empty() && j.phase != Phase::Prepared && !self.changed(&path, &rev) {
+                e.verify_publication(claims)?;
                 if let Some(key) = key {
                     expected.insert(key.into(), blake3::hash(e.after.as_bytes()).to_string());
                 }
@@ -493,8 +590,12 @@ impl Vault {
         if self.transfer_snapshot(p, &moved)? != expected {
             return Err("Содержимое изменено извне. Откат остановлен".into());
         }
-        j.phase = Phase::Reverting;
-        self.journal(j)?;
+        // Prepared has never published link edits. Keep that evidence across
+        // another interruption even if an unrelated destination now exists.
+        if j.phase != Phase::Prepared {
+            j.phase = Phase::Reverting;
+            self.journal(j)?;
+        }
         for (path, rev, edit) in restore {
             self.save_claimed(
                 &path,
@@ -513,6 +614,14 @@ impl Vault {
                 trash::interrupt("tree-restored");
             }
             self.refresh_move()?;
+        }
+        // Open after the reverse moves so Windows can rename the directories.
+        let _links = self.pin_rename_links(p, claims, false)?;
+        let original = BTreeSet::new();
+        #[cfg(windows)]
+        let _inputs = self.pin_tree_inputs(p, &original, claims)?;
+        if self.transfer_snapshot(p, &original)? != *p.tree.as_ref().unwrap() {
+            return Err("Содержимое изменилось при восстановлении исходных путей".into());
         }
         j.phase = Phase::Undone;
         self.journal(j)?;

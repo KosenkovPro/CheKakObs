@@ -8,7 +8,9 @@ impl Desk {
         self.mirror_hosts().map(|(_, link)| link)
     }
 
-    pub(super) fn mirror_hosts(&self) -> impl Iterator<Item = (live_media::PlayerHost, &Rc<Linked>)> {
+    pub(super) fn mirror_hosts(
+        &self,
+    ) -> impl Iterator<Item = (live_media::PlayerHost, &Rc<Linked>)> {
         use live_media::PlayerHost;
         let panes = [PaneTarget::Active, PaneTarget::Secondary]
             .into_iter()
@@ -72,12 +74,12 @@ impl State {
             .cards
             .iter()
             .enumerate()
-            .filter_map(|(i, card)| {
-                (!active
+            .filter(|&(_, card)| {
+                !active
                     .iter()
-                    .any(|a| a.start < card.range.end && card.range.start < a.end))
-                .then(|| (i, self.local.card_page(card)))
+                    .any(|a| a.start < card.range.end && card.range.start < a.end)
             })
+            .map(|(i, card)| (i, self.local.card_page(card)))
             .collect()
     }
 }
@@ -143,7 +145,7 @@ impl MirrorCards {
         let tab = d.link_source(link.source);
         let source = tab.and_then(|t| {
             t.live.0.borrow().as_ref().and_then(|s| {
-                if !d.workspace.live
+                if !d.note_live(t)
                     || !s.projected
                     || t.opening
                     || field.is_composing()
@@ -285,9 +287,62 @@ impl MirrorCards {
     }
 }
 
+use crate::popout::linked::MarkerAction;
 use crate::preview::NoteAction;
 use crate::reading::source::Location;
 use serde_json::Value;
+
+enum WindowAction {
+    Marker(MarkerAction),
+    Card(NoteAction),
+    Media(crate::mcp_session::embeds::Target),
+}
+
+pub(crate) struct WindowRequest {
+    pub handle: AnyWindowHandle,
+    slot: usize,
+    link: Rc<Linked>,
+    action: WindowAction,
+}
+
+impl WindowRequest {
+    pub(crate) fn current(&self, d: &Desk, w: &Window, cx: &App) -> bool {
+        w.window_handle() == self.handle
+            && popout::selected_link_editor(d, w, cx, self.slot)
+            && d.linked_tab(self.handle, self.slot)
+                .is_some_and(|l| Rc::ptr_eq(&l, &self.link))
+    }
+
+    pub(crate) fn apply(
+        self,
+        mut reply: Value,
+        pop: &mut popout::Popout,
+        w: &mut Window,
+        cx: &mut Context<popout::Popout>,
+    ) -> chekakobs_mcp::Reply {
+        let task = matches!(
+            &self.action,
+            WindowAction::Marker(MarkerAction::Toggle(_))
+                | WindowAction::Card(NoteAction::CardTask(..))
+        );
+        let accepted = match self.action {
+            WindowAction::Marker(MarkerAction::Toggle(task)) => pop.window_mirror_task(task, w, cx),
+            WindowAction::Marker(MarkerAction::Navigate(visit)) => {
+                pop.window_mirror_marker(visit, w, cx)
+            }
+            WindowAction::Card(action) => pop.mirror_card_jump(&self.link, action, w, cx),
+            WindowAction::Media(player) => pop.play_mirror_embed(player, w, cx),
+        };
+        if !accepted {
+            return Err("Linked action refused. Refresh desktop_views and the source note");
+        }
+        if task {
+            reply["applied"] = Value::Bool(true);
+            reply["transferred"] = Value::Bool(true);
+        }
+        Ok(reply)
+    }
+}
 
 impl MirrorCards {
     pub(crate) fn press(&self, ev: &MouseDownEvent) -> bool {
@@ -296,7 +351,10 @@ impl MirrorCards {
     pub(crate) fn release_visual(&self, ev: &MouseUpEvent) -> Option<NoteAction> {
         self.media.pictures.at(ev.position)?;
         let (path, cmd) = self.media.release_image(ev)?;
-        Some(cmd.map(NoteAction::Command).unwrap_or(NoteAction::MirrorImage(path, None)))
+        Some(
+            cmd.map(NoteAction::Command)
+                .unwrap_or(NoteAction::MirrorImage(path, None)),
+        )
     }
 
     pub(crate) fn release(&self, ev: &MouseUpEvent) -> Option<(Page, live_cards::Action)> {
@@ -334,7 +392,7 @@ impl Desk {
         action: live_cards::Action,
         cx: &mut Context<Self>,
     ) -> Result<Option<NoteAction>, &'static str> {
-        if !self.workspace.live || self.jump_busy(cx) || self.mcp_dialog_open() {
+        if !self.live_for(link.source) || self.jump_busy(cx) || self.mcp_dialog_open() {
             return Err("Карточка недоступна");
         }
         let tab = self.link_source(link.source).ok_or("Источник закрыт")?;
@@ -347,7 +405,7 @@ impl Desk {
                 Ok(None)
             }
             live_cards::Action::Picture(path) => Ok(Some(NoteAction::CardPicture(page, path))),
-            live_cards::Action::Task(task) => Ok(Some(NoteAction::CardTask(page,task))),
+            live_cards::Action::Task(task) => Ok(Some(NoteAction::CardTask(page, task))),
             live_cards::Action::Marker(target, toggle) => {
                 Ok(Some(NoteAction::CardMarker(page, target, toggle)))
             }
@@ -367,7 +425,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Result<Option<Cmd>, &'static str> {
         let stale = "Card source changed. Refresh desktop_note_cards";
-        if !self.workspace.live
+        if !self.live_for(link.source)
             || self.jump_busy(cx)
             || self.mcp_dialog_open()
             || cx.has_active_drag()
@@ -385,8 +443,10 @@ impl Desk {
         };
         match action {
             NoteAction::CardLink(page, cmd) => {
-                let (Cmd::Link(from, _) | Cmd::LinkBeside(from, _) | Cmd::WindowLink(from, _)) =
-                    &cmd
+                let (Cmd::Link(from, _)
+                | Cmd::SplitLink(from, _)
+                | Cmd::LinkBeside(from, _)
+                | Cmd::WindowLink(from, _)) = &cmd
                 else {
                     return Err(stale);
                 };
@@ -444,11 +504,12 @@ impl Desk {
         path: &str,
         cx: &App,
     ) -> Option<EntityId> {
-        if !self.workspace.live
+        if !self.live_for(link.source)
             || self.jump_busy(cx)
             || self.mcp_dialog_open()
             || cx.has_active_drag()
-            || self.v.local_media(path) != Some(vault::LocalMedia::Picture)
+            || (self.v.local_media(path) != Some(vault::LocalMedia::Picture)
+                && !(self.workspace.canvas && self.workspace.page_preview && self.v.is_board(path)))
         {
             return None;
         }
@@ -484,12 +545,14 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        if let NoteAction::CardTask(page,task) = jump {
-            if !self.pane_link(target).is_some_and(|l|Rc::ptr_eq(l,link)) {
+        if let NoteAction::CardTask(page, task) = jump {
+            if !self.pane_link(target).is_some_and(|l| Rc::ptr_eq(l, link)) {
                 return Err("Linked view changed");
             }
-            let intent = link.card_task_intent(self,&page,task,cx).ok_or("Refresh embedded tasks")?;
-            if !self.main_mirror_task(target,intent,w,cx) {
+            let intent = link
+                .card_task_intent(self, &page, task, cx)
+                .ok_or("Refresh embedded tasks")?;
+            if !self.main_mirror_task(target, intent, w, cx) {
                 return Err("Task not applied. Refresh desktop_views and desktop_note_cards");
             }
             return Ok(());
@@ -504,6 +567,10 @@ impl Desk {
         if let NoteAction::CardPicture(page, path) = jump {
             self.mirror_picture_owner(link, &page, &path, cx)
                 .ok_or("Picture changed. Refresh desktop_note_cards")?;
+            if self.v.is_board(&path) {
+                self.preview_visit(vault::PreviewTarget::File(path, None), None, w, cx)?;
+                return Ok(());
+            }
             self.dismiss_hover(cx);
             self.show_picture(Some(path), w, cx);
             return Ok(());
@@ -519,6 +586,7 @@ impl Desk {
     pub(crate) fn mirror_cards_request(
         &mut self,
         hit: Option<&tab_search::Hit>,
+        pending: &mut Option<WindowRequest>,
         name: &str,
         args: &Value,
         w: &mut Window,
@@ -554,22 +622,52 @@ impl Desk {
             }
             return Ok(None);
         };
-        let links = matches!(name, "desktop_note_links" | "desktop_preview_link" | "desktop_follow_link");
+        let links = matches!(
+            name,
+            "desktop_note_links" | "desktop_preview_link" | "desktop_follow_link"
+        );
         let source_marker = matches!(name, "desktop_note_markers" | "desktop_marker_control")
             && matches!(args["kind"].as_str(), Some("list" | "rule"));
-        if !self.workspace.live && !links && !source_marker {
+        if !self.live_for(link.source) && !links && !source_marker {
             return Err(stale);
         }
-        let (_,editor) = self.linked_input(&link, cx).map_err(|_| stale)?;
+        let (_, editor) = self.linked_input(&link, cx).map_err(|_| stale)?;
         let tab = self.link_source(link.source).ok_or(stale)?;
         let embeds = matches!(name, "desktop_media_embeds" | "desktop_open_embed");
-        if links || embeds || matches!(name,"desktop_note_markers" | "desktop_marker_control") {
-            let (reply,action) = if embeds {
+        if links || embeds || matches!(name, "desktop_note_markers" | "desktop_marker_control") {
+            let (mut reply, action) = if embeds {
                 use crate::mcp_session::embeds::ResultPage;
-                if link.inline_preview(cx) != Some(true) { return Err(stale); }
+                if link.inline_preview(cx) != Some(true) {
+                    return Err(stale);
+                }
                 let cards = link.cards().ok_or(stale)?;
-                match self.media_catalog(tab, tab.surface(), Some(&cards), None, None, name, args, cx)? {
+                match self.media_catalog(
+                    tab,
+                    tab.surface(),
+                    Some(&cards),
+                    None,
+                    None,
+                    name,
+                    args,
+                    cx,
+                )? {
                     ResultPage::List(page) => return Ok(Some(page)),
+                    ResultPage::Canvas {
+                        path,
+                        marker: Some(at),
+                        ..
+                    } => {
+                        let action = match args["operation"].as_str() {
+                            Some("reveal") => live_media::CanvasAction::Reveal,
+                            Some("preview") => live_media::CanvasAction::Preview,
+                            _ => live_media::CanvasAction::Open,
+                        };
+                        (
+                            serde_json::json!({"dispatched":true,"kind":"canvas"}),
+                            Some(NoteAction::MirrorCanvas(path, Some(at), action)),
+                        )
+                    }
+                    ResultPage::Canvas { .. } => return Err(stale),
                     ResultPage::Pdf(pdf) => {
                         let slot = pdf.slot.as_ref().ok_or(stale)?;
                         if cx.has_active_drag() || self.zoom.is_some() {
@@ -577,15 +675,20 @@ impl Desk {
                         }
                         pdf.reveal_live(cx);
                         if let Some(action) = pdf.action {
-                            crate::pdf::InlineHost::Editor(Rc::downgrade(slot))
-                                .activate(self, &pdf.target, action, w, cx);
+                            crate::pdf::InlineHost::Editor(Rc::downgrade(slot)).activate(
+                                self,
+                                &pdf.target,
+                                action,
+                                w,
+                                cx,
+                            );
                         }
                         cx.notify();
                         return Ok(Some(serde_json::json!({"dispatched":true,"kind":"pdf"})));
                     }
                     ResultPage::Picture { path, marker, .. } => (
                         serde_json::json!({"dispatched":true,"kind":"image"}),
-                        Some(NoteAction::MirrorImage(path, marker))
+                        Some(NoteAction::MirrorImage(path, marker)),
                     ),
                     ResultPage::Open(player) => {
                         let stale = "Media changed. Refresh desktop_media_embeds";
@@ -594,68 +697,97 @@ impl Desk {
                         }
                         let attachment = player.live.as_ref().ok_or(stale)?;
                         if let Some(handle) = window {
-                            if !attachment.valid_window(self, handle, cx) { return Err(stale); }
-                            let pop = handle.update(cx, |_, other, cx| Root::read(other, cx)
-                                .view().clone().downcast::<popout::Popout>().ok())
-                                .ok().flatten().ok_or(stale)?;
-                            cx.defer(move |cx| {
-                                let _ = handle.update(cx, |_, other, cx| {
-                                    pop.update(cx, |p, cx| p.play_mirror_embed(player, other, cx))
-                                });
+                            if !attachment.valid_window(self, handle, cx) {
+                                return Err(stale);
+                            }
+                            *pending = Some(WindowRequest {
+                                handle,
+                                slot: selected.ok_or(stale)?.1,
+                                link,
+                                action: WindowAction::Media(player),
                             });
-                            return Ok(Some(serde_json::json!({"state":"queued"})));
+                            return Ok(Some(serde_json::json!({"dispatched":true,"kind":"media"})));
                         }
                         let pane = target.unwrap_or(PaneTarget::Active);
-                        if !attachment.valid(self, pane, cx) { return Err(stale); }
+                        if !attachment.valid(self, pane, cx) {
+                            return Err(stale);
+                        }
                         attachment.reveal(&editor, cx);
                         let anchor = web::Anchor::editor(pane, player.row, attachment.clone());
-                        return self.dispatch_media(anchor, player.path, player.time, w, cx).map(Some);
+                        return self
+                            .dispatch_media(anchor, player.path, player.time, w, cx)
+                            .map(Some);
                     }
                 }
             } else if links {
-                self.note_link_request(tab, tab.surface(), None, window, Some(editor), name, args, w, cx)?.apply(self, cx)
+                self.note_link_request(
+                    tab,
+                    tab.surface(),
+                    None,
+                    window,
+                    Some(editor),
+                    name,
+                    args,
+                    w,
+                    cx,
+                )?
+                .apply(self, cx)
             } else {
                 if args["kind"] == "source" {
                     return Err("Use reading view for source markers");
                 }
-                if link.inline_preview(cx) != Some(self.workspace.live)
-                    || !matches!(args["kind"].as_str(), Some("task" | "footnote" | "tag" | "rule" | "list"))
+                if link.inline_preview(cx) != Some(self.live_for(link.source))
+                    || !matches!(
+                        args["kind"].as_str(),
+                        Some("task" | "footnote" | "tag" | "rule" | "list")
+                    )
                 {
                     return Err(stale);
                 }
                 self.note_markers(tab, tab.surface(), None, Some(&editor), name, args, cx)?
             };
-            let Some(action) = action else {return Ok(Some(reply))};
-            use crate::popout::linked::MarkerAction;
+            let Some(action) = action else {
+                return Ok(Some(reply));
+            };
             let dispatch = match action {
-                NoteAction::EditorTask(mark) => MarkerAction::Toggle(link.task_intent(self,mark,cx).ok_or(stale)?),
-                other => MarkerAction::Navigate(link.marker_visit(self,other,cx).ok_or(stale)?),
+                NoteAction::EditorTask(mark) => {
+                    MarkerAction::Toggle(link.task_intent(self, mark, cx).ok_or(stale)?)
+                }
+                other => MarkerAction::Navigate(link.marker_visit(self, other, cx).ok_or(stale)?),
             };
             if let Some(handle) = window {
-                let pop = handle.update(cx, |_,other,cx| Root::read(other,cx).view().clone()
-                    .downcast::<popout::Popout>().ok()).ok().flatten().ok_or(stale)?;
-                cx.defer(move |cx| {
-                    let _ = handle.update(cx, |_,other,cx| {
-                        pop.update(cx, |p,cx| match dispatch {
-                            MarkerAction::Toggle(task)=>p.window_mirror_task(task,other,cx),
-                            MarkerAction::Navigate(visit)=>p.window_mirror_marker(visit,other,cx),
-                        })
-                    });
+                *pending = Some(WindowRequest {
+                    handle,
+                    slot: selected.ok_or(stale)?.1,
+                    link,
+                    action: WindowAction::Marker(dispatch),
                 });
-                return Ok(Some(serde_json::json!({"state":"queued"})));
+                return Ok(Some(reply));
             }
-            let pane=target.unwrap_or(PaneTarget::Active);
-            let applied=match dispatch {
-                MarkerAction::Toggle(task)=>self.main_mirror_task(pane,task,w,cx),
-                MarkerAction::Navigate(visit)=>self.main_mirror_marker(pane,visit,w,cx),
+            let pane = target.unwrap_or(PaneTarget::Active);
+            let task = matches!(&dispatch, MarkerAction::Toggle(_));
+            let applied = match dispatch {
+                MarkerAction::Toggle(task) => self.main_mirror_task(pane, task, w, cx),
+                MarkerAction::Navigate(visit) => self.main_mirror_marker(pane, visit, w, cx),
             };
-            if !applied && embeds { return Err("Picture changed. Refresh desktop_media_embeds"); }
-            if !applied && links { return Err("Link changed. Refresh desktop_views and desktop_note_links"); }
-            if !applied { return Err("Marker changed. Refresh desktop_views and desktop_note_markers"); }
+            if !applied && embeds {
+                return Err("Picture changed. Refresh desktop_media_embeds");
+            }
+            if !applied && links {
+                return Err("Link changed. Refresh desktop_views and desktop_note_links");
+            }
+            if !applied {
+                return Err("Marker changed. Refresh desktop_views and desktop_note_markers");
+            }
+            if task {
+                reply["applied"] = Value::Bool(true);
+                reply["transferred"] = Value::Bool(true);
+            }
             return Ok(Some(reply));
         }
         let cards = link.cards().ok_or(stale)?;
-        let (mut reply, action) = self.note_cards(tab, tab.surface(), Some(&cards), window, name, args, cx)?;
+        let (mut reply, action) =
+            self.note_cards(tab, tab.surface(), Some(&cards), window, name, args, cx)?;
         if let Some(NoteAction::CardPreview(target, anchor)) = action {
             let position = if let Some(handle) = window {
                 handle
@@ -667,25 +799,19 @@ impl Desk {
             self.mirror_agent_preview(target, anchor, cards.editor.clone(), window, position, cx);
         } else if let Some(action) = action {
             if let Some(handle) = window {
-                let pop = handle
-                    .update(cx, |_, other, cx| {
-                        Root::read(other, cx)
-                            .view()
-                            .clone()
-                            .downcast::<popout::Popout>()
-                            .ok()
-                    })
-                    .ok()
-                    .flatten()
-                    .ok_or(stale)?;
-                cx.defer(move |cx| {
-                    let _ = handle.update(cx, |_, other, cx| {
-                        pop.update(cx, |p, cx| p.mirror_card_jump(&link, action, other, cx))
-                    });
+                *pending = Some(WindowRequest {
+                    handle,
+                    slot: selected.ok_or(stale)?.1,
+                    link,
+                    action: WindowAction::Card(action),
                 });
-                reply = serde_json::json!({"state":"queued"});
             } else {
+                let task = matches!(&action, NoteAction::CardTask(..));
                 self.main_card_jump(target.unwrap_or(PaneTarget::Active), &link, action, w, cx)?;
+                if task {
+                    reply["applied"] = Value::Bool(true);
+                    reply["transferred"] = Value::Bool(true);
+                }
             }
         }
         Ok(Some(reply))
@@ -703,7 +829,8 @@ impl Desk {
         if !self.workspace.page_preview {
             return;
         }
-        if self.workspace.live && let Some(cards) = link.cards()
+        if self.live_for(link.source)
+            && let Some(cards) = link.cards()
             && let Some((target, anchor)) = cards.media.cards.link_at(ev.position)
         {
             if self.mirror_card_anchor(cards.editor.entity_id(), window, &anchor, cx) {
@@ -712,11 +839,20 @@ impl Desk {
             return;
         }
         if (ev.modifiers.control || ev.modifiers.platform)
-            && let Some(target) = link.cards().and_then(|c| c.media.pictures.link_at(ev.position))
-                .map(|(_, dest)| dest).or_else(|| link.hover_destination(ev, cx))
+            && let Some(target) = link
+                .cards()
+                .and_then(|c| c.media.pictures.link_at(ev.position))
+                .map(|(_, dest)| dest)
+                .or_else(|| link.hover_destination(ev, cx))
             && let Ok((from, editor)) = self.linked_input(link, cx)
         {
-            self.editor_preview((vault::PreviewTarget::Link(from, target), None), ev, editor, window, cx);
+            self.editor_preview(
+                (vault::PreviewTarget::Link(from, target), None),
+                ev,
+                editor,
+                window,
+                cx,
+            );
         }
     }
 
@@ -727,11 +863,17 @@ impl Desk {
         anchor: &preview::CardAnchor,
         cx: &App,
     ) -> bool {
-        self.workspace.live && self.visible_link_editor(id, window)
-            .is_some_and(|link| self.valid_link_card(link, id, anchor, cx))
+        self.live_for(id)
+            && self
+                .visible_link_editor(id, window)
+                .is_some_and(|link| self.valid_link_card(link, id, anchor, cx))
     }
 
-    pub(crate) fn visible_link_editor(&self, id: EntityId, window: Option<AnyWindowHandle>) -> Option<&Rc<Linked>> {
+    pub(crate) fn visible_link_editor(
+        &self,
+        id: EntityId,
+        window: Option<AnyWindowHandle>,
+    ) -> Option<&Rc<Linked>> {
         let link = if let Some(h) = window {
             self.window_blanks
                 .get(&h.window_id())
@@ -753,7 +895,13 @@ impl Desk {
         link.filter(|l| l.editor().is_some_and(|e| e.entity_id() == id))
     }
 
-    fn valid_link_card(&self, link: &Linked, id: EntityId, anchor: &preview::CardAnchor, cx: &App) -> bool {
+    fn valid_link_card(
+        &self,
+        link: &Linked,
+        id: EntityId,
+        anchor: &preview::CardAnchor,
+        cx: &App,
+    ) -> bool {
         let Some(cards) = link.cards().filter(|c| c.editor.entity_id() == id) else {
             return false;
         };

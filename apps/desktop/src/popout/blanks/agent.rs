@@ -3,8 +3,13 @@ use crate::picker::agent::{Snapshot, row, target};
 use serde_json::{Value, json};
 
 impl Popout {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn mcp_quick_window(
         &mut self,
+        submission: &mut Option<QuickSubmission>,
         slot: Option<usize>,
         source: Option<EntityId>,
         name: &str,
@@ -56,12 +61,7 @@ impl Popout {
                 let origin = source
                     .and_then(|id| d.link_source(id))
                     .map(|t| t.n.path.as_str());
-                let destination = (!d.workspace.quick_existing_only && !vault::quick::SwitcherQuery::parse(&query).filtered())
-                    .then(|| {
-                        d.v.new_note_path(&query, &d.workspace.new_note_folder, origin)
-                            .ok()
-                    })
-                    .flatten();
+                let (destination, creation_error) = d.quick_creation_status(&query, origin);
                 let rows = b
                     .hits
                     .iter()
@@ -86,18 +86,21 @@ impl Popout {
                     error: b.error.clone().unwrap_or_default(),
                     query,
                     destination,
+                    creation_error,
                     rows,
                     selected: b.hits.get(b.selected).map(|_| b.selected),
                     selected_page: None,
-                    actions: vec![
-                        "open",
-                        "tab",
-                        "right",
-                        "down",
-                        "filter",
-                        if source.is_none() { "new" } else { "dismiss" },
-                    ],
+                    viewport: Some(b.picker_viewport().describe()),
+                    actions: vec!["filter", if source.is_none() { "new" } else { "dismiss" }],
                 };
+                if source.is_none() {
+                    if d.workspace.canvas {
+                        state.actions.push("newCanvas");
+                    }
+                    if d.workspace.bases {
+                        state.actions.push("newBase");
+                    }
+                }
                 state.complete(d);
                 state.handle(d, name, a)
             })
@@ -108,7 +111,26 @@ impl Popout {
         let op = a["operation"].as_str().unwrap();
         let path = a["path"].as_str().unwrap_or_default();
         self.blank.cancel_enter();
+        if let Some((action, v)) = self
+            .desk
+            .read_with(cx, |d, _| {
+                crate::picker::QuickFileAction::from_op(op, d.workspace.links.markdown)
+                    .map(|action| (action, d.v.clone()))
+            })
+            .map_err(|_| "Workspace closed")?
+        {
+            return action.run(&v, path, cx);
+        }
         match op {
+            "scroll" => {
+                let y = self.blank.picker_viewport().scroll_to(&a["scrollY"])?;
+                cx.notify();
+                return Ok(json!({"dispatched":true,"scrollY":y}));
+            }
+            "moveUp" | "moveDown" | "pageUp" | "pageDown" | "first" | "last" => {
+                self.blank.selected = self.blank.picker_viewport().destination(op)?;
+                self.blank.reveal_selection();
+            }
             "select" => {
                 self.blank.selected = self
                     .blank
@@ -126,11 +148,26 @@ impl Popout {
                 self.search(cx);
             }
             "nextPage" | "previousPage" => self.turn_page(op == "nextPage", cx),
-            "open" | "right" | "down" | "tab" | "window" => {
+            "open" | "right" | "down" | "tab" | "window" | "views" => {
                 self.submit_note(Some(path.into()), false, target(op), w, cx)
             }
-            "create" => self.submit_note(None, true, QuickTarget::Tab, w, cx),
-            "new" => self.open_from_blank(None, w, cx),
+            "create" | "new" => {
+                let named = op == "create";
+                let target = if named {
+                    QuickTarget::Tab
+                } else {
+                    QuickTarget::Current
+                };
+                let confirmed = named.then(|| path.to_owned());
+                *submission = Some(
+                    self.prepare_submission(None, named, confirmed, target, w, cx)
+                        .ok_or("Cannot create a note now. Refresh desktop_quick")?,
+                );
+            }
+            "newCanvas" | "newBase" if source.is_none() => {
+                self.blank_document_picker(op == "newCanvas", w, cx)?;
+                return Ok(json!({"dispatched":true,"picker":"main","created":false}));
+            }
             "dismiss" => self.cancel_quick(cx),
             "forget" | "clearRecent" => {
                 let stamp = Arc::downgrade(&self.blank.token);

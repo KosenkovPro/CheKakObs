@@ -173,21 +173,32 @@ impl Desk {
     ) -> Stateful<Div> {
         let row = &p.branch_strip;
         let strip = if let Some(positions) = positions {
-            tabs::track_spines(div(), p.branch_links.spines.clone(), positions)
-                .id("nested-stack")
-                .min_h_0()
-                .overflow_hidden()
+            tabs::track_spines(
+                div(),
+                p.branch_links.spines.clone(),
+                positions,
+                &p.branch_links,
+            )
+            .id("nested-stack")
+            .min_h_0()
+            .overflow_hidden()
         } else {
             let count = p.state.other.len() + p.state.empty_tabs.len() + p.state.file_slots.len();
-            row.select(self.selected_graph_header(&p.branch_links, count + self.group_pages(&p.branch_links).len())
+            row.select(
+                self.selected_graph_header(
+                    &p.branch_links,
+                    count + self.group_pages(&p.branch_links).len(),
+                )
                 .map(|(id, i)| (id, if self.branch_stacked(p) { 0 } else { i }))
-                .or_else(|| active.map(|j| (None, j))));
-            row.row()
+                .or_else(|| active.map(|j| (None, j))),
+            );
+            row.row(self.branch_stacked(p))
                 .id("nested-tabs")
                 .overflow_x_scroll()
                 .track_scroll(&row.scroll)
         };
-        strip.flex()
+        strip
+            .flex()
             .min_w_0()
             .flex_1()
             .capture_any_mouse_up(tabs::outside)
@@ -243,7 +254,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<usize> {
-        if self.picker.is_some() || !self.guard_file_edit(cx) {
+        if self.picker.is_some() || !self.guard_group_bases(cx) || !self.guard_file_edit(cx) {
             return None;
         }
         if let Some(site) = self.local_drop(local) {
@@ -267,7 +278,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<tabs::DropSite> {
-        if self.picker.is_some() || !self.guard_file_edit(cx) {
+        if self.picker.is_some() || !self.guard_group_bases(cx) || !self.guard_file_edit(cx) {
             return None;
         }
         let (target, group) = if role == self.pane_role(false) {
@@ -431,8 +442,14 @@ impl Desk {
     }
     pub(crate) fn grid_file_owner(&self, path: &str) -> Option<usize> {
         let key = Pick::File(path.into());
-        let roles = if self.split.is_some() { self.grid.group_order() } else { vec![0] };
-        let mut owners = roles.into_iter().filter(|&i| self.visual_keys(i).contains(&key));
+        let roles = if self.split.is_some() {
+            self.grid.group_order()
+        } else {
+            vec![0]
+        };
+        let mut owners = roles
+            .into_iter()
+            .filter(|&i| self.visual_keys(i).contains(&key));
         let first = owners.next()?;
         owners.next().is_none().then_some(first)
     }
@@ -469,7 +486,8 @@ impl Desk {
     }
     fn visual_keys(&self, id: usize) -> Vec<Pick> {
         if id >= 2 {
-            return self.branch_items(&self.grid.branches[id - 2].1.state)
+            return self
+                .branch_items(&self.grid.branches[id - 2].1.state)
                 .into_iter()
                 .map(|(_, _, key)| key)
                 .collect();
@@ -545,13 +563,17 @@ impl Desk {
         if source == target && self.reorder_behind_graph(source) {
             return self.reorder_in_place(source, &key, at, cx);
         }
-        if source >= 2 || target >= 2 || self.reorder_behind_graph(source) || self.reorder_behind_graph(target) {
+        if source >= 2
+            || target >= 2
+            || self.reorder_behind_graph(source)
+            || self.reorder_behind_graph(target)
+        {
             return self
                 .transfer_grid((source, target), key, at, None, w, cx)
                 .then_some(())
                 .ok_or("Tab transfer unavailable. Refresh desktop_views and check pending edits");
         }
-        if !self.guard_file_edit(cx) {
+        if !self.guard_group_bases(cx) || !self.guard_file_edit(cx) {
             return Err("Finish editing the file first");
         }
         let from_other = source != self.pane_role(false);
@@ -595,7 +617,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.guard_file_edit(cx) {
+        if !self.guard_group_bases(cx) || !self.guard_file_edit(cx) {
             return false;
         }
         let order = self.grid.group_order();
@@ -634,18 +656,26 @@ impl Desk {
         // bring the source into the secondary role without activating it.
         // A two-pane split has no explicit grid.order. Resolve both using
         // visual positions, which stay stable when a branch changes roles.
-        let Some(src_slot) = order.iter().position(|&id| id == source) else { return false };
-        let Some(dst_slot) = order.iter().position(|&id| id == target) else { return false };
+        let Some(src_slot) = order.iter().position(|&id| id == source) else {
+            return false;
+        };
+        let Some(dst_slot) = order.iter().position(|&id| id == target) else {
+            return false;
+        };
         if target >= 2 && self.stage_secondary(target - 2, w, cx).is_none() {
             return false;
         }
         if self.grid.group_order().get(dst_slot) != Some(&self.pane_role(false)) {
             self.switch_group(None, w, cx);
-            if self.split.is_none() || self.grid.group_order().get(dst_slot) != Some(&self.pane_role(false)) {
+            if self.split.is_none()
+                || self.grid.group_order().get(dst_slot) != Some(&self.pane_role(false))
+            {
                 return false;
             }
         }
-        let Some(&src_id) = self.grid.group_order().get(src_slot) else { return false };
+        let Some(&src_id) = self.grid.group_order().get(src_slot) else {
+            return false;
+        };
         if src_id >= 2 && self.stage_secondary(src_id - 2, w, cx).is_none() {
             return false;
         }
@@ -686,9 +716,6 @@ impl Desk {
                 // Keep the source pin and avoid moving a detached writer's cursor.
                 t.restore_group_view(view.clone(), cx);
             }
-            if let Pick::File(path) = &key {
-                self.move_file_pin(path,true);
-            }
             if let Pick::File(path) = &key
                 && let Some(i) = state.shared.iter().position(|v| v.path() == path)
             {
@@ -707,6 +734,9 @@ impl Desk {
             self.finish_file_return(file, cx);
             w.activate_window();
         }
+        if crossing && let Pick::File(path) = &key {
+            self.move_file_state(path, true);
+        }
         self.split = None;
         self.file_slots = out.files;
         self.empty_tabs = out.blanks;
@@ -724,6 +754,55 @@ impl Desk {
         }
         cx.notify();
         true
+    }
+}
+
+impl Desk {
+    // Deletion retires every view of the same editor. Keep the remaining
+    // mixed tab order and choose a neighbour only where the note was selected.
+    pub(crate) fn remove_trashed_panes(
+        &mut self,
+        path: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = Pick::Note(path.to_owned());
+        let update = |desk: &Desk, pane: &Pane, cx: &mut Context<Desk>| {
+            if !pane.state.other.iter().any(|v| v.path == path) {
+                return None;
+            }
+            let mut state = desk
+                .capture_pane(pane, cx)
+                .unwrap_or_else(|| pane.state.clone());
+            let row = desk
+                .branch_items(&state)
+                .into_iter()
+                .map(|(_, _, k)| k)
+                .collect::<Vec<_>>();
+            let index = row.iter().position(|k| k == &key)?;
+            Slots::remove_other(&mut state, &key, row, index);
+            state.current.retain(|p| p != path);
+            if state.other.is_empty() && state.file_slots.is_empty() && state.empty_tabs.is_empty()
+            {
+                state.empty_tabs.push(true);
+            }
+            Some(state)
+        };
+        if let Some(pane) = &self.split {
+            if let Some(state) = update(self, pane, cx) {
+                self.split = Some(self.make_pane(state, w, cx));
+            } else if let Some(pane) = &mut self.split {
+                pane.state.current.retain(|p| p != path);
+            }
+        }
+        for i in 0..self.grid.branches.len() {
+            if let Some(state) = update(self, &self.grid.branches[i].1, cx) {
+                let mut next = self.make_pane(state, w, cx);
+                let old = &mut self.grid.branches[i].1;
+                next.branch_links = std::mem::take(&mut old.branch_links);
+                *old = next;
+            }
+        }
     }
 }
 

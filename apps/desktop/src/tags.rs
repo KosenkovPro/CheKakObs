@@ -1,6 +1,9 @@
 use super::*;
 mod filter;
+mod layout;
 mod mcp;
+mod menu;
+mod navigation;
 pub(crate) use mcp::TagResult;
 use std::collections::BTreeSet;
 use std::sync::{
@@ -17,6 +20,7 @@ pub(super) struct Panel {
     watch: Option<Arc<vault::tags::TagWatch>>,
     polling: bool,
     generation: u64,
+    written: Arc<BTreeSet<String>>,
     pending: std::collections::BTreeMap<String, vault::tags::NoteTags>,
     main: bool,
     companion: bool,
@@ -33,6 +37,11 @@ impl std::ops::Deref for Panel {
 pub(crate) struct View {
     stamp: Arc<()>,
     epoch: u64,
+    cursor: Option<usize>,
+    pending_position: Option<vault::TagPosition>,
+    scroll: ScrollHandle,
+    controls: ScrollHandle,
+    reveal: std::cell::Cell<bool>,
     filter: filter::Filter,
     reverse: bool,
     pub rows: Vec<Row>,
@@ -51,6 +60,7 @@ impl Default for Panel {
             watch: None,
             polling: false,
             generation: 0,
+            written: Arc::default(),
             pending: Default::default(),
             main: false,
             companion: false,
@@ -64,6 +74,11 @@ impl Default for View {
         Self {
             stamp: Arc::new(()),
             epoch: 0,
+            cursor: None,
+            pending_position: None,
+            scroll: ScrollHandle::new(),
+            controls: ScrollHandle::new(),
+            reveal: std::cell::Cell::new(false),
             filter: Default::default(),
             reverse: false,
             rows: vec![],
@@ -82,6 +97,8 @@ impl Drop for Panel {
 #[derive(Clone)]
 enum Tool {
     Branch(String),
+    Subtree(String, bool),
+    Select(Option<usize>),
     Tree,
     Sort,
     Reverse,
@@ -92,6 +109,15 @@ enum Tool {
 }
 
 impl Panel {
+    pub(crate) fn invalidate_paths(&mut self, paths: &BTreeSet<String>) {
+        self.generation = self.generation.wrapping_add(1);
+        let written = Arc::make_mut(&mut self.written);
+        for path in paths {
+            self.pending.remove(path);
+            written.insert(path.clone());
+        }
+    }
+
     pub(super) fn update_note(&mut self, n: &Note) {
         self.update_tags(&n.path, vault::tags::NoteTags::parse(&n.text));
     }
@@ -105,10 +131,10 @@ impl Panel {
     }
     fn rebuild(&mut self) {
         if self.main {
-            self.primary.rebuild(&self.catalog);
+            self.primary.rebuild(&self.catalog, self.watch.is_some());
         }
         for view in self.windows.values_mut() {
-            view.rebuild(&self.catalog);
+            view.rebuild(&self.catalog, self.watch.is_some());
         }
     }
     fn view(&self, window: Option<WindowId>) -> Option<&View> {
@@ -119,46 +145,14 @@ impl Panel {
     }
 }
 impl View {
-    pub(crate) fn snapshot(&self) -> vault::WindowTags {
-        let mut bytes = 0;
-        let collapsed = self
-            .filter
-            .saved
-            .as_ref()
-            .map_or(&self.collapsed, |s| &s.0)
-            .iter()
-            .filter(|s| !s.is_empty() && vault::WindowPanel::filter_valid(s))
-            .take(4096)
-            .take_while(|s| {
-                bytes += s.len();
-                bytes <= vault::WindowTags::MAX_BYTES
-            })
-            .cloned()
-            .collect();
-        vault::WindowTags {
-            tree: self.tree,
-            frequency: self.frequency,
-            reverse: self.reverse,
-            limit: self
-                .filter
-                .saved
-                .as_ref()
-                .map_or(self.limit, |s| s.1)
-                .min(vault::OutlineState::MAX_ROWS),
-            collapsed,
-        }
-    }
-    fn restore(&mut self, state: vault::WindowTags) {
-        self.tree = state.tree;
-        self.frequency = state.frequency;
-        self.reverse = state.reverse;
-        self.limit = state.limit;
-        self.collapsed = state.collapsed.into_iter().collect();
-    }
-    fn rebuild(&mut self, catalog: &Catalog) {
+    fn rebuild(&mut self, catalog: &Catalog, ready: bool) {
         self.stamp = Arc::new(());
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.epoch = NEXT.fetch_add(1, Ordering::Relaxed);
+        let key = self
+            .cursor
+            .and_then(|i| self.rows.get(i))
+            .map(|r| r.key.clone());
         self.rows = catalog.filtered_rows(
             self.tree,
             self.frequency,
@@ -166,6 +160,15 @@ impl View {
             &self.collapsed,
             &self.filter.query,
         );
+        if ready && let Some(position) = self.pending_position.take() {
+            self.restore_position(position);
+            return;
+        }
+        let previous = self.cursor;
+        self.cursor =
+            key.and_then(|key| self.rows.iter().take(self.limit).position(|r| r.key == key));
+        self.reveal
+            .set(self.cursor.is_some() && (self.reveal.get() || self.cursor != previous));
     }
 }
 
@@ -173,6 +176,39 @@ impl Desk {
     pub(crate) fn window_tag_state(&self, id: WindowId) -> Option<vault::WindowTags> {
         self.tags.as_ref()?.windows.get(&id).map(View::snapshot)
     }
+    pub(crate) fn main_tag_options(&self) -> (bool, (bool, bool)) {
+        if let Some(view) = self.tags.as_ref().and_then(|p| p.view(None)) {
+            return (view.tree, (view.frequency, view.reverse));
+        }
+        self.sidebar
+            .saved
+            .tags
+            .as_ref()
+            .map_or((true, (false, false)), |state| {
+                (state.tree, (state.frequency, state.reverse))
+            })
+    }
+
+    pub(crate) fn set_main_tag_options(&mut self, tree: bool, (frequency, reverse): (bool, bool)) {
+        if let Some(panel) = self.tags.as_mut().filter(|p| p.main) {
+            let view = &mut panel.primary;
+            view.tree = tree;
+            view.frequency = frequency;
+            view.reverse = reverse;
+            view.rebuild(&panel.catalog, panel.watch.is_some());
+        } else {
+            // Keep the deferred filter, cursor and folded branches intact.
+            let state = self
+                .sidebar
+                .saved
+                .tags
+                .get_or_insert_with(|| View::default().snapshot());
+            state.tree = tree;
+            state.frequency = frequency;
+            state.reverse = reverse;
+        }
+    }
+
     pub(crate) fn main_tag_state(&self) -> Option<vault::WindowTags> {
         self.tags.as_ref()?.view(None).map(View::snapshot)
     }
@@ -183,16 +219,27 @@ impl Desk {
         self.companion_kind() == Some(RightTab::Tags)
     }
 
-    pub(crate) fn focus_tags(&self, window: Option<WindowId>, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(input) = self.tags.as_ref().and_then(|p| p.view(window))
-            .and_then(|v| v.filter.input.as_ref()) {
+    pub(crate) fn focus_tags(
+        &self,
+        window: Option<WindowId>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(input) = self
+            .tags
+            .as_ref()
+            .and_then(|p| p.view(window))
+            .and_then(|v| v.filter.input.as_ref())
+        {
             input.update(cx, |q, cx| q.focus(w, cx));
         }
     }
 
     pub(crate) fn close_tags(&mut self) {
-        if self.workspace.navigation_inspectors.contains("tags") && self.split_inspector()
-            && let Some(p) = self.tags.as_mut().filter(|p| p.main) {
+        if self.navigation_inspectors().contains("tags")
+            && self.split_inspector()
+            && let Some(p) = self.tags.as_mut().filter(|p| p.main)
+        {
             // Switching inspectors must not discard the docked filter or its focus.
             p.companion = true;
             return;
@@ -224,12 +271,13 @@ impl Desk {
                 if let Some(state) = self.sidebar.saved.tags.take() {
                     p.primary.restore(state);
                 }
-                p.primary.rebuild(&p.catalog);
+                p.primary.rebuild(&p.catalog, p.watch.is_some());
                 p.main = true;
                 p.companion = true;
             }
-        } else if !self.workspace.navigation_inspectors.contains("tags")
-            && self.tags.as_ref().is_some_and(|p| p.companion) {
+        } else if !self.navigation_inspectors().contains("tags")
+            && self.tags.as_ref().is_some_and(|p| p.companion)
+        {
             self.release_main_tags();
         }
         if let Some(p) = &mut self.tags {
@@ -248,18 +296,16 @@ impl Desk {
                 self.tags = None;
             }
         }
-        for (id, rail) in self
-            .window_mentions
-            .iter_mut()
-            .filter(|(_, r)| r.visible && (r.kind == RightTab::Tags || r.companion == Some(RightTab::Tags)))
-        {
+        for (id, rail) in self.window_mentions.iter_mut().filter(|(_, r)| {
+            r.visible && (r.kind == RightTab::Tags || r.companion == Some(RightTab::Tags))
+        }) {
             let p = self.tags.get_or_insert_with(Panel::default);
             p.windows.entry(*id).or_insert_with(|| {
                 let mut view = View::default();
                 if let Some(state) = rail.tags.take() {
                     view.restore(state);
                 }
-                view.rebuild(&p.catalog);
+                view.rebuild(&p.catalog, p.watch.is_some());
                 view
             });
         }
@@ -293,7 +339,7 @@ impl Desk {
         }
         p.main = true;
         p.companion = false;
-        p.primary.rebuild(&p.catalog);
+        p.primary.rebuild(&p.catalog, p.watch.is_some());
         self.sync_tag_views(cx);
     }
     pub(super) fn scan_tags(&mut self, cx: &mut Context<Self>) {
@@ -301,6 +347,7 @@ impl Desk {
         p.cancel.store(true, Ordering::Relaxed);
         p.cancel = Arc::default();
         p.pending.clear();
+        p.written = Arc::default();
         p.loading = true;
         p.watch = None;
         p.polling = false;
@@ -336,7 +383,9 @@ impl Desk {
     pub(super) fn poll_tag_changes(&mut self, cx: &mut Context<Self>) {
         if self.move_progress.is_some()
             || !(self.sidebar_visible() && (self.main_tags().is_some() || self.companion_tags()))
-                && !self.window_mentions.values().any(|r| r.visible && (r.companion == Some(RightTab::Tags) || r.kind == RightTab::Tags))
+                && !self.window_mentions.values().any(|r| {
+                    r.visible && (r.companion == Some(RightTab::Tags) || r.kind == RightTab::Tags)
+                })
         {
             return;
         }
@@ -349,8 +398,10 @@ impl Desk {
         let cancel = p.cancel.clone();
         let v = self.v.clone();
         p.polling = true;
+        let written = p.written.clone();
         let job = cx.background_executor().spawn(async move {
-            let result = watch.refresh(&v, || cancel.load(Ordering::Relaxed));
+            let result =
+                watch.refresh_after_writes(&v, &written, || cancel.load(Ordering::Relaxed));
             (cancel, result)
         });
         cx.spawn(async move |this, cx| {
@@ -365,6 +416,7 @@ impl Desk {
                     return;
                 }
                 if let Some(delta) = result {
+                    p.written = Arc::default();
                     let (next, changed) = delta.apply(&mut p.catalog);
                     p.watch = Some(Arc::new(next));
                     if changed {
@@ -384,6 +436,61 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.select_panel_tag(name, toggle, false, w, cx)
+    }
+
+    fn tag_bookmarks(&self) -> Option<std::rc::Rc<bookmarks::Rows>> {
+        (self.workspace.bookmarks_enabled && self.workspace.search_enabled)
+            .then(|| self.visible_marks())
+    }
+
+    fn bookmark_tag(
+        &mut self,
+        name: &str,
+        exact: bool,
+        stamp: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, &'static str> {
+        let snapshot = self
+            .tag_bookmarks()
+            .filter(|s| s.stamp() == stamp)
+            .ok_or("Tag bookmarks changed. Refresh desktop_tags")?;
+        if self.mark_edit.is_some()
+            || self.mcp_dialog_open()
+            || self.jump_busy(cx)
+            || cx.has_active_drag()
+        {
+            return Err("Finish the current operation first");
+        }
+        let mut target = vault::Bookmark::Search {
+            term: tag_query("", name, false, exact),
+            case_sensitive: false,
+        };
+        if !self.workspace.targets.contains(&target)
+            && let Some(saved) = snapshot.tag_search(&name.to_lowercase(), exact)
+        {
+            target = vault::Bookmark::Search {
+                term: saved.to_owned(),
+                case_sensitive: false,
+            };
+        }
+        self.place_marks(vec![vault::MarkItem::Target(target)], w, cx);
+        self.mark_edit
+            .as_ref()
+            .filter(|edit| edit.window == w.window_handle())
+            .map(|edit| edit.key.is_some())
+            .ok_or("Could not open bookmark form")
+    }
+
+    pub(crate) fn select_panel_tag(
+        &mut self,
+        name: &str,
+        toggle: bool,
+        exact: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.workspace.search_enabled {
             self.status = "Поиск выключен".into();
             cx.notify();
@@ -393,7 +500,7 @@ impl Desk {
         if query.is_composing() {
             return;
         }
-        let term = tag_query(&query.value(), name, toggle);
+        let term = tag_query(&query.value(), name, toggle, exact);
         self.parked_query = None;
         self.search_open = true;
         self.term = term;
@@ -412,11 +519,12 @@ impl Desk {
                     && p.view(window).is_some_and(|v| Arc::ptr_eq(&v.stamp, stamp))
             })
             && match window {
-                None => self.sidebar_visible() && (self.main_tags().is_some() || self.companion_tags()),
-                Some(id) => self
-                    .window_mentions
-                    .get(&id)
-                    .is_some_and(|r| r.visible && (r.kind == RightTab::Tags || r.companion == Some(RightTab::Tags))),
+                None => {
+                    self.sidebar_visible() && (self.main_tags().is_some() || self.companion_tags())
+                }
+                Some(id) => self.window_mentions.get(&id).is_some_and(|r| {
+                    r.visible && (r.kind == RightTab::Tags || r.companion == Some(RightTab::Tags))
+                }),
             }
     }
     fn tag_tool(
@@ -447,11 +555,40 @@ impl Desk {
             }
         };
         match tool {
+            Tool::Select(choice) => {
+                if let Some(i) = choice {
+                    if i >= p.rows.len() || i >= p.limit.saturating_add(150) {
+                        return;
+                    }
+                    if i >= p.limit {
+                        p.limit += 150;
+                    }
+                }
+                p.pending_position = None;
+                p.cursor = choice;
+                p.reveal.set(choice.is_some());
+                cx.notify();
+                return;
+            }
             Tool::Tree => p.tree = !p.tree,
             Tool::Sort => p.frequency = !p.frequency,
             Tool::Reverse => p.reverse = !p.reverse,
             Tool::Expand => p.collapsed.clear(),
             Tool::Fold => p.collapsed = panel.catalog.branches(),
+            Tool::Subtree(key, fold) => {
+                let inside = |candidate: &str| {
+                    candidate == key
+                        || candidate
+                            .strip_prefix(&key)
+                            .is_some_and(|tail| tail.starts_with('/'))
+                };
+                if fold {
+                    p.collapsed
+                        .extend(panel.catalog.branches().into_iter().filter(|k| inside(k)));
+                } else {
+                    p.collapsed.retain(|k| !inside(k));
+                }
+            }
             Tool::Branch(key) => {
                 if !p.collapsed.remove(&key) {
                     p.collapsed.insert(key);
@@ -464,7 +601,7 @@ impl Desk {
                 return;
             }
         }
-        p.rebuild(&panel.catalog);
+        p.rebuild(&panel.catalog, panel.watch.is_some());
         cx.notify();
     }
     pub(super) fn tag_view(
@@ -474,10 +611,11 @@ impl Desk {
         term: &str,
         cx: &Context<Self>,
     ) -> Div {
+        let l = self.appearance.language;
+        let style = crate::tree_style::Style::new(self);
         let Some(p) = panel.view(window) else {
-            return div().child("Обновление…");
+            return div().child(l.text("Обновление…", "Updating…"));
         };
-        let color = self.panel_active();
         let hover = self.chrome_hover();
         let button = |id: &'static str, label: &'static str, tool: Tool| {
             let stamp = p.stamp.clone();
@@ -485,10 +623,15 @@ impl Desk {
                 .id(id)
                 .role(Role::Button)
                 .aria_label(match tool {
-                    Tool::Refresh => "Обновить теги",
-                    Tool::Reverse => "Изменить направление сортировки",
-                    Tool::Tree => "Переключить дерево и список",
-                    Tool::Sort => "Сменить поле сортировки",
+                    Tool::Refresh => l.text("Обновить теги", "Refresh tags"),
+                    Tool::Reverse => {
+                        l.text("Изменить направление сортировки", "Reverse sort order")
+                    }
+                    Tool::Tree => l.text(
+                        "Переключить дерево и список",
+                        "Switch between tree and list",
+                    ),
+                    Tool::Sort => l.text("Сменить поле сортировки", "Change sort field"),
                     _ => label,
                 })
                 .px_2()
@@ -510,7 +653,7 @@ impl Desk {
                     .flex()
                     .justify_between()
                     .items_center()
-                    .child(div().px_2().text_xs().child("ТЕГИ"))
+                    .child(div().px_2().text_xs().child(l.text("ТЕГИ", "TAGS")))
                     .child(button("reload-tags", "↻", Tool::Refresh))
                     .when(window.is_none() && !panel.companion, |d| {
                         d.child(self.btn(80103, "×".into(), Cmd::Tags, cx))
@@ -524,18 +667,18 @@ impl Desk {
                     .child(button(
                         "tree-tags",
                         if p.tree {
-                            "Дерево"
+                            l.text("Дерево", "Tree")
                         } else {
-                            "Список"
+                            l.text("Список", "List")
                         },
                         Tool::Tree,
                     ))
                     .child(button(
                         "sort-tags",
                         if p.frequency {
-                            "По частоте"
+                            l.text("По частоте", "By count")
                         } else {
-                            "По имени"
+                            l.text("По имени", "By name")
                         },
                         Tool::Sort,
                     ))
@@ -549,31 +692,52 @@ impl Desk {
                         Tool::Reverse,
                     ))
                     .when(p.tree, |d| {
-                        d.child(button("fold-tags", "Свернуть", Tool::Fold))
-                            .child(button("expand-tags", "Раскрыть", Tool::Expand))
+                        d.child(button(
+                            "fold-tags",
+                            l.text("Свернуть", "Collapse"),
+                            Tool::Fold,
+                        ))
+                        .child(button(
+                            "expand-tags",
+                            l.text("Раскрыть", "Expand"),
+                            Tool::Expand,
+                        ))
                     }),
             );
         if let Some(q) = &p.filter.input {
             list = list.child(div().px_2().child(Input::new(q).cleanable(true)));
         }
+        let controls = div()
+            .id("tag-controls")
+            .track_scroll(&p.controls)
+            .flex_none()
+            .max_h(relative(0.55))
+            .overflow_y_scroll()
+            .child(list);
+        let mut list = div()
+            .id("tag-rows")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&p.scroll);
         if panel.loading {
-            list = list.child(div().px_2().child("Обновление…"));
+            list = list.child(div().px_2().child(l.text("Обновление…", "Updating…")));
         } else if p.rows.is_empty() {
             list = list.child(div().px_2().child(if p.filter.query.is_empty() {
-                "Нет тегов"
+                l.text("Нет тегов", "No tags")
             } else {
-                "Ничего не найдено"
+                l.text("Ничего не найдено", "No results")
             }));
         }
         if panel.catalog.skipped != 0 {
-            list = list.child(
-                div()
-                    .px_2()
-                    .text_xs()
-                    .child(format!("Пропущено файлов · {}", panel.catalog.skipped)),
-            );
+            list = list.child(div().px_2().text_xs().child(format!(
+                "{} · {}",
+                l.text("Пропущено файлов", "Skipped files"),
+                panel.catalog.skipped
+            )));
         }
         let selected = selected_tags(term);
+        let marks = self.tag_bookmarks();
         for (i, row) in p.rows.iter().take(p.limit).enumerate() {
             let name = row.name.clone();
             let key = row.key.clone();
@@ -582,10 +746,15 @@ impl Desk {
             } else {
                 name.clone()
             };
-            let mut item = div()
-                .flex()
-                .items_center()
-                .pl(px(12. * row.depth.min(6) as f32));
+            let cursor = p.cursor == Some(i);
+            let mut item = style.row_frame(
+                div().id(("tag-row", i)),
+                row.depth,
+                row.branch,
+                selected.contains_key(&row.key),
+                false,
+                cursor,
+            );
             if row.branch {
                 let stamp = p.stamp.clone();
                 item = item.child(
@@ -595,22 +764,19 @@ impl Desk {
                         .aria_label(format!(
                             "{} #{}",
                             if p.collapsed.contains(&key) {
-                                "Раскрыть"
+                                l.text("Раскрыть", "Expand")
                             } else {
-                                "Свернуть"
+                                l.text("Свернуть", "Collapse")
                             },
                             name
                         ))
-                        .px_2()
-                        .py_1()
+                        .flex_none()
+                        .w(px(18.))
+                        .h_full()
+                        .flex()
+                        .items_center()
                         .cursor_pointer()
-                        .rounded_md()
-                        .hover(move |d| d.bg(hover))
-                        .child(if p.collapsed.contains(&key) {
-                            "▸"
-                        } else {
-                            "▾"
-                        })
+                        .child(style.tag_icon(p.collapsed.contains(&key)))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.tag_tool(window, &stamp, Tool::Branch(key.clone()), cx)
                         })),
@@ -618,7 +784,8 @@ impl Desk {
             } else {
                 item = item.child(
                     div()
-                        .w(px(23.))
+                        .w(px(18.))
+                        .flex_none()
                         .text_center()
                         .text_color(self.accent())
                         .child("#"),
@@ -630,82 +797,183 @@ impl Desk {
             } else {
                 "Ctrl"
             };
-            let tip = format!("#{name} · {modifier}+клик для выбора нескольких тегов");
-            list = list.child(
-                item.child(
-                    div()
-                        .id(("select-tag", i))
-                        .role(Role::Button)
-                        .aria_label(format!("#{} · {}", name, row.count))
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .flex_1()
-                        .min_w_0()
-                        .cursor_pointer()
-                        .py_1()
-                        .px_2()
-                        .rounded_md()
-                        .when(selected.contains(&row.key), |d| d.bg(color))
-                        .when(!selected.contains(&row.key), |d| {
-                            d.hover(move |d| d.bg(hover))
-                        })
-                        .tooltip(move |w, cx| {
-                            gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                        })
-                        .child(div().flex_1().min_w_0().truncate().child(title))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(self.muted_text())
-                                .child(row.count.to_string()),
-                        )
-                        .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
-                            if !s.tag_current(window, &stamp) {
-                                return;
-                            }
-                            let toggle = e.modifiers().control || e.modifiers().platform;
-                            if let Some(id) = window {
-                                if id == w.window_handle().window_id() {
-                                    s.defer_tag_search(&name, toggle, stamp.clone(), w, cx);
-                                }
-                            } else {
-                                s.select_tag(&name, toggle, w, cx)
-                            }
-                        })),
+            let saved = marks.as_ref().and_then(|m| {
+                match (
+                    m.tag_search(&row.key, false).is_some(),
+                    m.tag_search(&row.key, true).is_some(),
+                ) {
+                    (true, true) => {
+                        Some(l.text("В закладках оба поиска", "Both searches bookmarked"))
+                    }
+                    (true, false) => {
+                        Some(l.text("В закладках поиск по ветке", "Branch search bookmarked"))
+                    }
+                    (false, true) => {
+                        Some(l.text("В закладках поиск по тегу", "Exact tag search bookmarked"))
+                    }
+                    _ => None,
+                }
+            });
+            let mut tip = format!(
+                "#{name} · {} {} · {} {}\nShift+{} · {modifier}+{}",
+                l.text("Только тег", "Direct"),
+                row.direct_count,
+                l.text("С вложенными", "Including subtags"),
+                row.branch_count,
+                l.text(
+                    "клик или Shift+Enter для поиска без вложенных тегов",
+                    "click or Shift+Enter to exclude subtags"
                 ),
+                l.text(
+                    "клик для выбора нескольких тегов",
+                    "click to select multiple tags"
+                )
             );
+            if let Some(label) = saved {
+                tip.push('\n');
+                tip.push_str(label);
+            }
+            let item = item.child(
+                div()
+                    .id(("select-tag", i))
+                    .role(Role::Button)
+                    .aria_label(tip.clone())
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .h_full()
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
+                    })
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .when(saved.is_some(), |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(self.accent())
+                                .child("★"),
+                        )
+                    })
+                    .when(selected.get(&row.key) == Some(&true), |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(self.accent())
+                                .child("="),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(self.muted_text())
+                            .child(row.count.to_string()),
+                    )
+                    .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                        if !s.tag_current(window, &stamp) {
+                            return;
+                        }
+                        let toggle = e.modifiers().control || e.modifiers().platform;
+                        if let Some(id) = window {
+                            if id == w.window_handle().window_id() {
+                                s.defer_tag_search(
+                                    &name,
+                                    toggle,
+                                    e.modifiers().shift,
+                                    stamp.clone(),
+                                    w,
+                                    cx,
+                                );
+                            }
+                        } else {
+                            s.select_panel_tag(&name, toggle, e.modifiers().shift, w, cx)
+                        }
+                    })),
+            );
+            let target = menu::Target {
+                desk: cx.weak_entity(),
+                window,
+                stamp: p.stamp.clone(),
+                index: i,
+            };
+            let row = div()
+                .flex_none()
+                .child(item.context_menu(move |menu, w, cx| target.build(menu, w, cx)));
+            list = list.child(if cursor && p.reveal.replace(false) {
+                outline::reveal_row(row, &p.scroll)
+            } else {
+                row
+            });
         }
         if p.limit < p.rows.len() {
-            list = list.child(button("more-tags", "Ещё теги", Tool::More));
+            list = list.child(button(
+                "more-tags",
+                l.text("Ещё теги", "More tags"),
+                Tool::More,
+            ));
         }
-        list
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_1()
+            .child(controls)
+            .child(list)
     }
 }
 
-fn selected_tags(term: &str) -> BTreeSet<String> {
-    term.split_whitespace()
-        .filter_map(|s| s.strip_prefix("tag:"))
-        .map(|s| s.trim_start_matches('#').to_lowercase())
-        .collect()
+pub(crate) fn exact_pattern(name: &str) -> String {
+    regex::escape(name).replace('/', "\\/")
 }
 
-pub(crate) fn tag_query(raw: &str, name: &str, toggle: bool) -> String {
-    let new = format!("tag:#{name}");
-    let mut terms = vec![];
-    if toggle && raw.split_whitespace().all(|t| t.starts_with("tag:")) {
-        terms = raw.split_whitespace().map(str::to_owned).collect();
+// Decode only the anchored literal generated by this panel. An arbitrary
+// regular expression must never be treated as a tag name when toggling.
+pub(super) fn tag_term(term: &str) -> Option<(String, bool)> {
+    let value = term.strip_prefix("tag:")?;
+    if let Some(body) = value.strip_prefix("/^").and_then(|s| s.strip_suffix("$/")) {
+        let name = body.replace('\\', "");
+        if vault::tags::property_tag("tags", &name)? != name {
+            return None;
+        }
+        return (exact_pattern(&name) == body).then(|| (name.to_lowercase(), true));
+    }
+    let name = vault::tags::property_tag("tags", value)?;
+    Some((name.to_lowercase(), false))
+}
+
+fn selected_tags(term: &str) -> std::collections::BTreeMap<String, bool> {
+    term.split_whitespace().filter_map(tag_term).collect()
+}
+
+pub(crate) fn tag_query(raw: &str, name: &str, toggle: bool, exact: bool) -> String {
+    let new = if exact {
+        format!("tag:/^{}$/", exact_pattern(name))
+    } else {
+        format!("tag:#{name}")
+    };
+    if !toggle || !raw.split_whitespace().all(|t| t.starts_with("tag:")) {
+        return new;
     }
     let key = name.to_lowercase();
-    let old = terms.len();
-    terms.retain(|t| {
-        t.trim_start_matches("tag:")
-            .trim_start_matches('#')
-            .to_lowercase()
-            != key
-    });
-    if old == terms.len() {
-        terms.push(new);
+    let mut matched = false;
+    let mut terms = Vec::new();
+    for term in raw.split_whitespace() {
+        if let Some((old, scope)) = tag_term(term)
+            && old == key
+        {
+            matched |= scope == exact;
+        } else {
+            terms.push(term);
+        }
+    }
+    // Changing the scope replaces just this tag. Repeating it deselects it.
+    if !matched {
+        terms.push(&new);
     }
     terms.join(" ")
 }

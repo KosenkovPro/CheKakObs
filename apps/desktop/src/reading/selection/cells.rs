@@ -45,44 +45,59 @@ impl Rectangle {
         vault::selected_query(&terms, true)
     }
 
-    pub(super) fn text(
+    pub(super) fn visit_text(
         &self,
         rows: &[vault::ReadingLine],
         hidden: &[bool],
-        limit: usize,
-    ) -> Option<String> {
+        emit: &mut impl FnMut(&str) -> Option<()>,
+    ) -> Option<()> {
         let [(top, left), (bottom, right)] = self.corners();
-        let mut out = String::new();
+        let mut empty_row = true;
         for (dy, line) in rows.get(top..=bottom)?.iter().enumerate() {
             let table = line.table.as_ref()?;
-            if !self.same(table) || hidden[top + dy] {
+            if !self.same(table) || *hidden.get(top + dy)? {
                 return None;
             }
             if dy > 0 {
-                out.push('\n');
+                emit("\n")?;
             }
+            empty_row = true;
             for (dx, cell) in table.cells.get(left..=right)?.iter().enumerate() {
                 if dx > 0 {
-                    out.push('\t');
+                    emit("\t")?;
+                    empty_row = false;
                 }
                 let value = line.text.get(cell.clone())?;
-                if out.len() + value.len() > limit {
-                    return None;
-                }
-                vault::append_tsv_cell(&mut out, value).ok()?;
-                if out.len() > limit {
-                    return None;
-                }
+                empty_row &= value.is_empty();
+                vault::visit_tsv_cell(value, &mut *emit)?;
             }
         }
-        if out.is_empty() || out.ends_with('\n') {
-            out.push('\n');
+        if empty_row {
+            emit("\n")?;
         }
-        (out.len() <= limit).then_some(out)
+        Some(())
     }
 }
 
 impl Selection {
+    pub(crate) fn has_cells(&self, page: &Arc<Page>) -> bool {
+        self.rectangle(page).is_some()
+    }
+
+    pub(super) fn html_cells(
+        &self,
+        page: &Arc<Page>,
+        rows: &[vault::ReadingLine],
+        hidden: &[bool],
+    ) -> Option<vault::TableClipboard> {
+        const LIMIT: usize = 4 * 1024 * 1024;
+        let [(top, left), (bottom, right)] = self.rectangle(page)?.corners();
+        // Validate every row against the original table and current folds before copying.
+        let tsv = self.text(page, rows, hidden, LIMIT)?;
+        let html = vault::reading_cells_html(rows.get(top..=bottom)?, left..=right, LIMIT)?;
+        Some(vault::TableClipboard { html, tsv })
+    }
+
     pub(crate) fn query(
         &self,
         page: &Arc<Page>,
@@ -208,9 +223,26 @@ impl Selection {
         } else {
             cell
         };
-        cell.when(selected, |c| c.bg(color))
+        let head = selected
+            && self
+                .rectangle(page)
+                .is_some_and(|rect| rect.head == (row, col));
+        cell.when(selected, |c| {
+            c.bg(if head {
+                Rgba {
+                    a: (color.a * 1.5).min(1.),
+                    ..color
+                }
+            } else {
+                color
+            })
+        })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(crate) fn bind_cell<T: 'static>(
         &self,
         cell: Stateful<Div>,
@@ -284,6 +316,7 @@ impl Selection {
                     s.cells = None;
                     s.head = (row, offset);
                 }
+                s.multiple.clear();
                 s.begin_drag(e.position);
                 s.page = initial.clone();
                 focus.focus(w, cx);
@@ -311,19 +344,23 @@ impl Selection {
 
 /// Positions are byte offsets in the rendered row, but the synthetic bar
 /// between cells is a layout aid. Preserve literal bars inside cells.
-pub(super) fn fragment(line: &vault::ReadingLine, left: usize, right: usize) -> Option<String> {
+pub(super) fn fragment(
+    line: &vault::ReadingLine,
+    left: usize,
+    right: usize,
+    emit: &mut impl FnMut(&str) -> Option<()>,
+) -> Option<()> {
     let table = line.table.as_ref()?;
-    let mut out = String::new();
     let mut first = true;
     for cell in &table.cells {
         if cell.end < left || cell.start > right {
             continue;
         }
         if !first {
-            out.push('\t');
+            emit("\t")?;
         }
         first = false;
-        out.push_str(line.text.get(left.max(cell.start)..right.min(cell.end))?);
+        emit(line.text.get(left.max(cell.start)..right.min(cell.end))?)?;
     }
-    Some(out)
+    Some(())
 }

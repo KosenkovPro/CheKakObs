@@ -95,7 +95,7 @@ impl Vault {
         doc: &Document,
         index: &usize,
         next: &Grouping,
-        rev: &String,
+        rev: &str,
     ) -> Result<RenamePlan> {
         let raw = &doc.source;
         if raw.replace("\r\n", "\n").contains(['\r', '\0'])
@@ -160,7 +160,7 @@ impl Vault {
         Ok(RenamePlan {
             remap: Some(PositionChange::FirstPage(*index)),
             path: path.into(),
-            rev: rev.clone(),
+            rev: rev.to_owned(),
             original: raw.clone(),
             replacement,
             extra,

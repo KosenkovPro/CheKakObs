@@ -15,6 +15,8 @@ fn navigation(cmd: &Cmd) -> bool {
         cmd,
         Cmd::Cycle(_)
             | Cmd::TabNumber(_)
+            | Cmd::Split(_)
+            | Cmd::ToggleGroupZoom
             | Cmd::NextGroup
             | Cmd::PreviousGroup
             | Cmd::FocusGroup(_)
@@ -45,7 +47,12 @@ impl Bindings {
             for key in entry.keys(workspace) {
                 match hotkeys::resolve(workspace, key) {
                     Some(
-                        Cmd::Pin | Cmd::GoBack | Cmd::GoForward | Cmd::Quick | Cmd::FindTabs | Cmd::RecentTabs,
+                        Cmd::Pin
+                        | Cmd::GoBack
+                        | Cmd::GoForward
+                        | Cmd::Quick
+                        | Cmd::FindTabs
+                        | Cmd::RecentTabs,
                     ) => {
                         keys.insert(key.to_owned());
                         dock.insert(key.to_owned());

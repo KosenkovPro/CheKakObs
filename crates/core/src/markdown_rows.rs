@@ -231,6 +231,37 @@ pub fn adjacent_cell_range(
     Some(target)
 }
 
+/// Raw source and destination cells for vertical navigation. The editor
+/// checks trimmed source bounds without materializing the full document.
+pub fn vertical_cell_ranges(
+    rows: &[MarkdownRow],
+    selection: Range<usize>,
+    up: bool,
+) -> Option<(Range<usize>, Range<usize>)> {
+    let i = rows.partition_point(|r| r.source.end < selection.start);
+    let row = rows.get(i)?;
+    if selection.start > selection.end || row.divider() || !row.complete() {
+        return None;
+    }
+    let column = row
+        .cells
+        .iter()
+        .position(|c| c.start <= selection.start && selection.end <= c.end)?;
+    let first = rows.partition_point(|r| r.header < row.header);
+    if !rows.get(first)?.complete() {
+        return None;
+    }
+    let next = if up {
+        rows[first..i].iter().rev().find(|r| !r.divider())?
+    } else {
+        rows[i + 1..].iter().find(|r| !r.divider())?
+    };
+    if next.header != row.header || !next.complete() {
+        return None;
+    }
+    Some((row.cells[column].clone(), next.cells.get(column)?.clone()))
+}
+
 pub(crate) fn render(
     src: &str,
     row: MarkdownRow,
@@ -265,7 +296,8 @@ pub(crate) fn render(
         let base = line.text.len();
         line.text.push_str(&out.text);
         let shift = |r: Range<usize>| base + r.start..base + r.end;
-        line.source_map.extend(out.source_map.into_iter().map(|(r,at)|(shift(r),at)));
+        line.source_map
+            .extend(out.source_map.into_iter().map(|(r, at)| (shift(r), at)));
         line.spans
             .extend(out.spans.into_iter().map(|(r, a)| (shift(r), a)));
         line.formats
@@ -284,6 +316,35 @@ pub(crate) fn render(
 mod tests {
     use super::*;
     const SRC: &str = "---\nx: y\n---\nЖ 🌱\n\n| Имя | Счёт | Где |\n| :--- | ---: | :---: |\n| **ёж** | 42 | [[Цель\\|сюда]] |\n| а\\|б |  | [там](B.md) |\n\n~~~\n| Нет |\n| --- |\n~~~";
+    #[test]
+    fn vertical_table_navigation_keeps_column_and_skips_divider() {
+        let rows = markdown_rows(SRC);
+        let step = |at, up| {
+            let (_, target) = vertical_cell_ranges(&rows, at, up)?;
+            cell_content(SRC, target)
+        };
+        let header = cell_content(SRC, rows[0].cells[1].clone()).unwrap();
+        let body = step(header.clone(), false).unwrap();
+        assert_eq!(&SRC[body.clone()], "42");
+        assert_eq!(step(body.clone(), true), Some(header.clone()));
+        let empty = step(body.clone(), false).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(step(empty.clone(), true), Some(body));
+        assert!(step(header, true).is_none());
+        assert!(step(empty, false).is_none());
+        assert!(step(rows[1].cells[0].clone(), false).is_none());
+    }
+
+    #[test]
+    fn vertical_table_navigation_never_crosses_tables_or_columns() {
+        let src = "| a | b |\r\n|---|---|\r\n| x | y |\r\n\r\n| c | d |\r\n|---|---|\r\n| z | w |";
+        let rows = markdown_rows(src);
+        assert!(vertical_cell_ranges(&rows, rows[2].cells[0].clone(), false).is_none());
+        assert!(vertical_cell_ranges(&rows, rows[3].cells[1].clone(), true).is_none());
+        let span = rows[0].cells[0].start..rows[0].cells[1].end;
+        assert!(vertical_cell_ranges(&rows, span, false).is_none());
+    }
+
     #[test]
     fn markdown_table_cells_keep_offsets_alignment_and_empty_fields() {
         let rows = markdown_rows(SRC);

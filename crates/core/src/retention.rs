@@ -23,13 +23,16 @@ impl Retention {
         }
     }
     pub fn label_in(self, lang: crate::UiLanguage) -> &'static str {
-        lang.text(self.label(), match self {
-            Self::Unlimited => "Unlimited",
-            Self::Week => "7 days",
-            Self::Month => "30 days",
-            Self::Quarter => "90 days",
-            Self::Year => "365 days",
-        })
+        lang.text(
+            self.label(),
+            match self {
+                Self::Unlimited => "Unlimited",
+                Self::Week => "7 days",
+                Self::Month => "30 days",
+                Self::Quarter => "90 days",
+                Self::Year => "365 days",
+            },
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -87,7 +90,7 @@ pub(crate) fn revision_name(s: &Snapshot) -> Option<&str> {
     }
     version_id(s.source.file_name()?.to_str()?)
 }
-fn version_id(name: &str) -> Option<&str> {
+pub(super) fn version_id(name: &str) -> Option<&str> {
     let (rev, nonce) = name.strip_suffix(".md")?.split_once('-')?;
     (rev.len() == 64
         && rev.bytes().all(|b| b.is_ascii_hexdigit())
@@ -110,13 +113,27 @@ impl Vault {
         Ok(dir)
     }
     fn check_version(&self, path: &str, s: &Snapshot, file: &Path) -> Result<()> {
-        let meta = file.symlink_metadata().map_err(err)?;
+        if !file.symlink_metadata().map_err(err)?.is_file() {
+            return Err(CHANGED.into());
+        }
+        self.check_version_handle(path, s, &fs::File::open(file).map_err(err)?)
+    }
+    fn check_version_handle(&self, path: &str, s: &Snapshot, file: &fs::File) -> Result<()> {
+        use std::io::Read;
+        let meta = file.metadata().map_err(err)?;
         if !meta.is_file()
             || meta.modified().map_err(err)? != s.modified
             || meta.len() != s.bytes
             || meta.permissions().readonly()
-            || self.revision(path, &fs::read(file).map_err(err)?)
-                != revision_name(s).ok_or(CHANGED)?
+        {
+            return Err(CHANGED.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(s.bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(err)?;
+        if bytes.len() as u64 != s.bytes
+            || self.revision(path, &bytes) != revision_name(s).ok_or(CHANGED)?
         {
             return Err(CHANGED.into());
         }
@@ -191,6 +208,12 @@ impl Vault {
         {
             return Err(CHANGED.into());
         }
+        // Detect unsupported streams, links and busy snapshots before sealing
+        // the journal. Each entry is guarded again when actually removed.
+        #[cfg(windows)]
+        for snapshot in &plan.entries {
+            drop(access::draft_handle(&snapshot.source)?);
+        }
         let stage = tempfile::Builder::new()
             .prefix(".ck-expire-")
             .tempdir_in(&plan.dir)
@@ -203,6 +226,8 @@ impl Vault {
                 return Err(e);
             }
         };
+        #[cfg(windows)]
+        let sealed = self.guard_history_journal(path, &journal)?;
         #[cfg(test)]
         trash::interrupt("expiry-sealed");
         let mut count = 0;
@@ -217,6 +242,12 @@ impl Vault {
         }
         #[cfg(test)]
         trash::interrupt("expiry-before-commit");
+        #[cfg(windows)]
+        {
+            access::dispose(&sealed)?;
+            drop(sealed);
+        }
+        #[cfg(not(windows))]
         fs::remove_file(journal).map_err(err)?;
         #[cfg(test)]
         trash::interrupt("expiry-committed");
@@ -232,23 +263,11 @@ impl Vault {
         if moved.try_exists().map_err(err)? {
             return Err(CHANGED.into());
         }
-        fs::rename(&s.source, &moved).map_err(err)?;
-        #[cfg(test)]
-        trash::interrupt("expiry-moved");
-        // Recheck the isolated bytes. Never unlink the public name after a check.
-        let result = self
-            .check_version(&plan.path, s, &moved)
-            .and_then(|_| fs::remove_file(&moved).map_err(err));
-        if let Err(e) = result {
-            if moved.symlink_metadata().is_ok_and(|m| m.is_file())
-                && fs::hard_link(&moved, &s.source).is_ok()
-            {
-                let _ = fs::remove_file(&moved);
-                return Err(e);
-            }
-            return Err(format!("{e}. Файл оставлен в {}", moved.display()));
-        }
-        Ok(())
+        access::staged_remove(&s.source, &moved, None, |file| {
+            #[cfg(test)]
+            trash::interrupt("expiry-moved");
+            self.check_version_handle(&plan.path, s, file)
+        })
     }
 }
 

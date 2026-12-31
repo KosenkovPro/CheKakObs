@@ -203,7 +203,7 @@ impl Desk {
         if (t.reading || t.popout.is_some())
             && let Some((at, _)) = t.reading_scroll.capture(editor.read(cx).text())
         {
-            main.scroll_anchor = Some((at, 0));
+            main.set_text_anchor(Some((at, 0)));
             main.scroll = (0, 0);
         }
         let plan = MainStrip::plan(
@@ -234,7 +234,7 @@ impl Desk {
                 })
                 .map_err(|_| "Окно редактора закрыто")?;
             if let Some(anchor) = anchor {
-                previous.scroll_anchor = anchor.map(|(at, _)| (at, 0));
+                previous.set_text_anchor(anchor.map(|(at, _)| (at, 0)));
                 previous.scroll = (0, 0);
             }
             let link =
@@ -259,7 +259,7 @@ impl Desk {
         writer.reading = false;
         writer.pinned = incoming.pinned.get();
         writer.outline.clear_restore();
-        writer.live.queue_folds(&here,editor.read(cx));
+        writer.live.queue_folds(&here, editor.read(cx));
         plan.apply(self);
         groups::restore_editor(&editor, &here, cx);
         self.tab_menu = false;

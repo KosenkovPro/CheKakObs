@@ -3,6 +3,22 @@ use crate::properties::form_mcp::{CLOSED, Command, State};
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 impl Popout {
+    pub(crate) fn mcp_follow_property(
+        &mut self,
+        jump: &crate::properties::mirror::Jump,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Reply {
+        if self.pending_property.is_some() || !self.follow_property(jump, w, cx) {
+            return Err("Property action refused. Refresh desktop_views and desktop_properties");
+        }
+        Ok(json!({
+            "state":"dispatched",
+            "formPending":self.pending_property.is_some(),
+            "formOpen":self.field_sheet.as_ref().is_some_and(|sheet| sheet.edit.is_some()),
+        }))
+    }
+
     pub(crate) fn property_form_mcp(
         &mut self,
         id: EntityId,
@@ -36,7 +52,7 @@ impl Popout {
             return Err("Finish current operation first");
         }
         let current = d.workspace.properties
-            && self.readers.contains_key(&id)==src.reading
+            && self.readers.contains_key(&id) == src.reading
             && !d.window_slides.contains_key(&h.window_id())
             && src.valid_origin(d, h, cx)
             && d.window_tab(h).is_some_and(|t| {
@@ -98,7 +114,10 @@ impl Popout {
         };
         let command = pages.command(&state, tool, a, cx)?;
         if let Command::Value(text) = &command
-            && matches!(a["operation"].as_str(), Some("chooseLink" | "chooseTag" | "chooseValueSuggestion"))
+            && matches!(
+                a["operation"].as_str(),
+                Some("chooseLink" | "chooseTag" | "chooseValueSuggestion")
+            )
             && !form.completion.accepts(d, &form.value, text, cx)
         {
             cx.notify();
@@ -123,7 +142,7 @@ impl Popout {
                     None => json!({"state":"applied"}),
                 });
             }
-            Command::Stage(action) => self.stage_field(action,w,cx),
+            Command::Stage(action) => self.stage_field(action, w, cx),
             Command::Name(name) => self.set_field_name(name, w, cx),
             Command::Copy(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));

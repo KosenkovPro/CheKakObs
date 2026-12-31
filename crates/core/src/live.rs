@@ -9,7 +9,9 @@ pub enum LiveStyle {
     Marker,
     Heading(usize),
     TableHeader,
-    SetextUnderline { title_start: usize },
+    SetextUnderline {
+        title_start: usize,
+    },
     Task(bool),
     Bullet(char),
     OrderedMarker,
@@ -45,8 +47,14 @@ pub fn live_embeds(
         if !matches!(style, LiveStyle::Link(_)) || r.start < offset {
             continue;
         }
-        if source.get(r.clone()).is_some_and(|s| !crate::graph::linked_images(s).is_empty()) {
-            row += source.as_bytes()[offset..r.start].iter().filter(|&&b| b == b'\n').count();
+        if source
+            .get(r.clone())
+            .is_some_and(|s| !crate::graph::linked_images(s).is_empty())
+        {
+            row += source.as_bytes()[offset..r.start]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
             offset = r.start;
             found.push((row, r.clone()));
             continue;
@@ -196,6 +204,111 @@ pub fn source_navigation(source: &str) -> LiveSpans {
     spans
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InlineJump {
+    NextLink,
+    PreviousLink,
+    NextTag,
+    PreviousTag,
+}
+
+pub struct InlineDestination {
+    pub range: Range<usize>,
+    pub index: usize,
+    pub total: usize,
+    pub wrapped: bool,
+}
+
+/// Byte positions in one immutable editor snapshot. Store no captions or URLs.
+#[derive(Default)]
+pub struct InlineIndex {
+    links: Vec<Range<usize>>,
+    tags: Vec<Range<usize>>,
+    nested_links: bool,
+}
+
+impl InlineIndex {
+    fn push(&mut self, source: &str, mut span: Range<usize>, style: &LiveStyle) {
+        match style {
+            LiveStyle::Tag(_) => self.tags.push(span),
+            LiveStyle::Link(_) => {
+                if source[span.clone()].starts_with('[')
+                    && source[..span.start].ends_with('!')
+                    && !crate::delimiters::escaped(source, span.start - 1)
+                {
+                    span.start -= 1;
+                }
+                self.nested_links |= self.links.last().is_some_and(|last| last.end > span.end);
+                self.links.push(span);
+            }
+            _ => {}
+        }
+    }
+
+    /// The caller must bind the selections to the same buffer as this index.
+    pub fn destination(
+        &self,
+        action: InlineJump,
+        selections: &[(Range<usize>, bool)],
+    ) -> crate::Result<InlineDestination> {
+        use InlineJump::*;
+        let [(selection, _)] = selections else {
+            return Err("Для перехода оставьте один курсор".into());
+        };
+        let tags = matches!(action, NextTag | PreviousTag);
+        let targets = if tags { &self.tags } else { &self.links };
+        let total = targets.len();
+        if total == 0 {
+            return Err(if tags {
+                "В тексте нет тегов"
+            } else {
+                "В тексте нет ссылок"
+            }
+            .into());
+        }
+        let (index, wrapped) = if matches!(action, NextTag | NextLink) {
+            let i = targets.partition_point(|r| r.start < selection.end);
+            (i % total, i == total)
+        } else {
+            // Nested links can have end offsets out of source order.
+            let previous = if !tags && self.nested_links {
+                targets.iter().rposition(|r| r.end <= selection.start)
+            } else {
+                targets
+                    .partition_point(|r| r.end <= selection.start)
+                    .checked_sub(1)
+            };
+            (previous.unwrap_or(total - 1), previous.is_none())
+        };
+        Ok(InlineDestination {
+            range: targets[index].clone(),
+            index,
+            total,
+            wrapped,
+        })
+    }
+}
+
+impl InlineJump {
+    pub fn destination(
+        self,
+        source: &str,
+        selections: &[(Range<usize>, bool)],
+    ) -> crate::Result<InlineDestination> {
+        let [(selection, _)] = selections else {
+            return Err("Для перехода оставьте один курсор".into());
+        };
+        source
+            .get(selection.clone())
+            .ok_or("Недопустимое положение курсора")?;
+        let mut index = InlineIndex::default();
+        for (span, style) in source_navigation(source) {
+            index.push(source, span, &style);
+        }
+        index.destination(self, selections)
+    }
+}
+
 pub fn cursor_tag(
     source: &str,
     selections: &[(Range<usize>, bool)],
@@ -220,12 +333,12 @@ pub fn cursor_tag(
 }
 
 pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
-    parse_model(source, None, true, None)
+    parse_model(source, None, true, None, None)
 }
 
 pub fn live_editor_model(source: &str) -> (LiveSpans, Vec<LiveFold>, Vec<crate::EditorCode>) {
     let mut code = crate::live_code::Collector::default();
-    let (spans, folds) = parse_model(source, Some(&mut code), true, None);
+    let (spans, folds) = parse_model(source, Some(&mut code), true, None, None);
     (spans, folds, code.blocks)
 }
 
@@ -239,18 +352,49 @@ pub struct LiveListItem {
     pub ordinal: Option<u64>,
 }
 
-pub fn editor_with_lists(source: &str, preview: bool) -> (LiveSpans, Vec<LiveFold>, Vec<crate::EditorCode>, Vec<LiveListItem>) {
+pub fn editor_with_lists(
+    source: &str,
+    preview: bool,
+) -> (
+    LiveSpans,
+    Vec<LiveFold>,
+    Vec<crate::EditorCode>,
+    Vec<LiveListItem>,
+) {
     let mut code = crate::live_code::Collector::default();
     let mut items = Vec::new();
-    let (spans, folds) = parse_model(source, Some(&mut code), preview, Some(&mut items));
+    let (spans, folds) = parse_model(source, Some(&mut code), preview, Some(&mut items), None);
     (spans, folds, code.blocks, items)
+}
+
+pub fn indexed_editor_model(
+    source: &str,
+    preview: bool,
+) -> (
+    LiveSpans,
+    Vec<LiveFold>,
+    Vec<crate::EditorCode>,
+    Vec<LiveListItem>,
+    InlineIndex,
+) {
+    let mut code = crate::live_code::Collector::default();
+    let mut items = Vec::new();
+    let mut index = InlineIndex::default();
+    let (spans, folds) = parse_model(
+        source,
+        Some(&mut code),
+        preview,
+        Some(&mut items),
+        Some(&mut index),
+    );
+    (spans, folds, code.blocks, items, index)
 }
 
 /// Keep literal delimiters and link targets in source mode. Skip preview-only
 /// work such as replacement glyphs, task controls, fold ranges and footnotes.
 pub fn source_editor_model(source: &str) -> (LiveSpans, Vec<crate::EditorCode>) {
     let mut code = crate::live_code::Collector::default();
-    let (spans, _) = parse_model(source, Some(&mut code), false, None);
+    let (spans, _) = parse_model(source, Some(&mut code), false, None, None);
     (spans, code.blocks)
 }
 
@@ -263,9 +407,11 @@ fn parse_model(
     mut code: Option<&mut crate::live_code::Collector>,
     preview: bool,
     mut items: Option<&mut Vec<LiveListItem>>,
+    mut index: Option<&mut InlineIndex>,
 ) -> (LiveSpans, Vec<LiveFold>) {
     let body = properties::body(source);
-    if (source.starts_with("---\n") || source.starts_with("---\r\n")) && source.len() == body.len() {
+    if (source.starts_with("---\n") || source.starts_with("---\r\n")) && source.len() == body.len()
+    {
         return Default::default();
     }
     let base = source.len() - body.len();
@@ -313,7 +459,9 @@ fn parse_model(
                 let width = if item.starts_with(['-', '+', '*'])
                     && source.as_bytes()[base + at] == item.as_bytes()[0]
                 {
-                    if preview { bullets.push((at, list_bullet(depth))); }
+                    if preview {
+                        bullets.push((at, list_bullet(depth)));
+                    }
                     1
                 } else {
                     let digits = item.bytes().take_while(u8::is_ascii_digit).take(10).count();
@@ -321,7 +469,9 @@ fn parse_model(
                         && matches!(item.as_bytes().get(digits), Some(b'.' | b')'))
                         && source[base + at..].starts_with(&item[..=digits])
                     {
-                        if preview { add(at..at + digits + 1, LiveStyle::OrderedMarker); }
+                        if preview {
+                            add(at..at + digits + 1, LiveStyle::OrderedMarker);
+                        }
                         digits + 1
                     } else {
                         continue;
@@ -331,11 +481,18 @@ fn parse_model(
                     let start = base + at;
                     // Ignore blank separator lines, even in a loose list. Use
                     // original bytes, so trailing comments stay inside the item.
-                    let end = start + source[start..base + range.end]
-                        .trim_end_matches([' ', '\t', '\r', '\n']).len();
+                    let end = start
+                        + source[start..base + range.end]
+                            .trim_end_matches([' ', '\t', '\r', '\n'])
+                            .len();
                     // A leaf row still owns its marker. It must not inherit a
                     // syntax fold spanning all its siblings.
-                    items.push(LiveListItem { marker: start..start + width, end, depth, ordinal });
+                    items.push(LiveListItem {
+                        marker: start..start + width,
+                        end,
+                        depth,
+                        ordinal,
+                    });
                 }
                 continue;
             }
@@ -352,24 +509,36 @@ fn parse_model(
                     // each independently so editing one reveals its syntax.
                     let mut at = range.start;
                     for line in title.split_inclusive('\n') {
-                        add(at..at + line.trim_end().len(), LiveStyle::Heading(level as usize));
+                        add(
+                            at..at + line.trim_end().len(),
+                            LiveStyle::Heading(level as usize),
+                        );
                         at += line.len();
                     }
                     let start = range.start + block.len() - marker.len();
                     let end = start + marker.len();
                     let trimmed = marker.trim();
                     if !trimmed.is_empty()
-                        && (trimmed.bytes().all(|b| b == b'=') || trimmed.bytes().all(|b| b == b'-'))
+                        && (trimmed.bytes().all(|b| b == b'=')
+                            || trimmed.bytes().all(|b| b == b'-'))
                         && source.get(base + start..base + end) == Some(marker)
                     {
-                        add(start..end, LiveStyle::SetextUnderline { title_start: base + range.start });
+                        add(
+                            start..end,
+                            LiveStyle::SetextUnderline {
+                                title_start: base + range.start,
+                            },
+                        );
                     }
                 } else if let Some((level, title)) = crate::references::heading(block) {
                     let content = crate::references::atx_title(title);
                     let end = range.start + block.trim_end().len();
                     let title_start = range.start + block.len() - block[level..].trim_start().len();
                     add(range.start..range.start + level, LiveStyle::Marker);
-                    add(title_start..title_start + content.len(), LiveStyle::Heading(level as usize));
+                    add(
+                        title_start..title_start + content.len(),
+                        LiveStyle::Heading(level),
+                    );
                     if content.len() < title.len() {
                         add(title_start + content.len()..end, LiveStyle::Marker);
                     }
@@ -402,25 +571,43 @@ fn parse_model(
         add(r.end - 2..r.end, LiveStyle::Marker);
     }
     let visible = crate::references::mask_code(body);
-    navigation(body, &visible, &mut add);
+    // Record source targets before preview-only footnote replacement.
+    navigation(body, &visible, &mut |range, style| {
+        if let Some(index) = index.as_deref_mut()
+            && !range.is_empty()
+        {
+            index.push(source, base + range.start..base + range.end, &style);
+        }
+        add(range, style);
+    });
     if !preview {
-        spans.retain(|(_, style)| !matches!(style,
-            LiveStyle::HorizontalRule | LiveStyle::SetextUnderline { .. }));
+        spans.retain(|(_, style)| {
+            !matches!(
+                style,
+                LiveStyle::HorizontalRule | LiveStyle::SetextUnderline { .. }
+            )
+        });
         spans.extend(comments.into_iter().map(|r| (r, LiveStyle::Comment)));
         spans.sort_by_key(|(r, _)| r.start);
         return (spans, Vec::new());
     }
     let tasks = crate::reading::visible_tasks(body, &visible);
+    let html = crate::references::block_html_comments(&visible, 0);
     let mut bullets = bullets.into_iter().peekable();
     let mut offset = 0;
     let first = source[..base].bytes().filter(|b| *b == b'\n').count();
     let mut folds = Vec::<LiveFold>::new();
     let mut open = Vec::<(usize, Option<usize>)>::new();
     let mut quotes = crate::callouts::Quotes::default();
-    let mut headers = std::collections::BTreeMap::<usize, (&'static str, std::sync::Arc<str>)>::new();
+    let mut headers =
+        std::collections::BTreeMap::<usize, (&'static str, std::sync::Arc<str>)>::new();
     for (row, line) in body.split_inclusive('\n').enumerate() {
         let raw = line.trim_end_matches(['\r', '\n']);
         let masked = &visible[offset..offset + raw.len()];
+        let original = &source[base + offset..base + offset + raw.len()];
+        if let Some(id) = crate::references::block_suffix(original, masked, offset, &html) {
+            add(offset + id.start..offset + id.end, LiveStyle::Marker);
+        }
         // Parse the real title (including inline code), but never let a
         // quoted example inside a fenced code block open a callout.
         let quote = quotes.parse(
@@ -470,7 +657,13 @@ fn parse_model(
                         kind,
                         glyph: Some(c),
                     };
-                    let title = LiveStyle::Callout { row: first + row, header_row: first + row, kind, identifier: header.identifier.clone(), glyph: None };
+                    let title = LiveStyle::Callout {
+                        row: first + row,
+                        header_row: first + row,
+                        kind,
+                        identifier: header.identifier.clone(),
+                        glyph: None,
+                    };
                     let end = offset + quote.prefix;
                     if quote.fallback.is_empty() {
                         let space = usize::from(prefix.ends_with([' ', '\t']));
@@ -662,6 +855,17 @@ pub fn live_projection(
             continue;
         };
         match kind {
+            LiveStyle::Comment => {
+                // Leave line endings intact so each view can reveal its own active rows.
+                let mut at = r.start;
+                for line in raw.split_inclusive('\n') {
+                    let end = at + line.trim_end_matches(['\r', '\n']).len();
+                    if at < end {
+                        parts.push((at..end, None));
+                    }
+                    at += line.len();
+                }
+            }
             LiveStyle::Footnote { number, .. } => {
                 let digits = number.to_string();
                 let mut chars = raw.char_indices();
@@ -720,11 +924,17 @@ pub fn live_projection(
                         2 + start..raw.len() - 2
                     }
                 } else if let Some((inner, at, image)) = crate::graph::linked_image(raw) {
-                    let Some(alt) = crate::graph::inline_caption(&raw[inner.clone()]) else {continue};
+                    let Some(alt) = crate::graph::inline_caption(&raw[inner.clone()]) else {
+                        continue;
+                    };
                     let start = inner.start + alt.start;
                     let label = &raw[start..inner.start + alt.end];
                     let title = crate::pictures::sized_caption(label).unwrap_or(label);
-                    if title.trim().is_empty() { at..at + image.len() } else { start..start + title.len() }
+                    if title.trim().is_empty() {
+                        at..at + image.len()
+                    } else {
+                        start..start + title.len()
+                    }
                 } else if embed && let Some(label) = crate::defined_links::caption(raw) {
                     if let Some(title) = crate::pictures::sized_caption(&raw[label.clone()])
                         && !title.is_empty()
@@ -881,7 +1091,7 @@ mod projection_tests {
         }
         assert_eq!(
             shown,
-            "---\nx: '- [ ]'\n---\n🌱\n☑ раз\n  ☐ два\n☑ три\n> ☐ шаг\n3. ☐ четвёртая\n4) ☑ пятая\n- [!] нет\n~~~\n- [ ] код\n~~~"
+            "---\nx: '- [ ]'\n---\n🌱\n☑ раз\n  ☐ два\n☑ три\n> ☐ шаг\n3. ☐ четвёртая\n4) ☑ пятая\n• [!] нет\n~~~\n- [ ] код\n~~~"
         );
         assert_eq!(
             spans

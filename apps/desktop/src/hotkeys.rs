@@ -1,30 +1,48 @@
 mod filter;
+mod viewport;
+pub(crate) use viewport::{PickerViewport, palette_hint, palette_position};
 mod keys;
+mod reset;
+pub(super) use reset::ResetReview;
 pub(crate) mod import;
+pub(crate) use filter::{CommandQuery, PalettePage, command_parts, command_priority, filter_bar};
 #[cfg(windows)]
 pub(crate) use keys::printable_vk;
-pub(crate) use filter::{PalettePage, CommandQuery, command_priority, command_parts, filter_bar};
 mod view;
-pub(crate) use view::CommandView;
 use super::{
     Cmd, Desk,
     grid::Direction::{Down as GroupDown, Left as GroupLeft, Right as GroupRight, Up as GroupUp},
     live_table::Cells::{
-        ChooseSize, ClearContents, ConvertTable, CopyColumn, CopyRange, CopyRow, CopyTable, PasteBlock,
-        PasteTable, SelectColumn, SelectRow, SelectTable,
+        AppendCellText, ChooseSize, ClearContents, ConvertTable, CopyColumn, CopyColumnHtml,
+        CopyColumnText, CopyHtml, CopyRange, CopyRow, CopyRowHtml, CopyRowText, CopyTable,
+        CopyTableHtml, CopyTableText, CopyText, CutRange, PasteBlock, PasteTable, PasteTransposed,
+        PrependCellText, RepeatBlock, ReplaceCellText, SelectColumn, SelectRow, SelectTable,
     },
+    settings::Scheme::{Dark as DarkTheme, Light as LightTheme, System as SystemTheme},
 };
 use gpui::{Context, Keystroke};
-use vault::Occurrence::{Next as OccurrenceNext, Previous as OccurrencePrevious, Skip as OccurrenceSkip, All as OccurrenceAll, Primary as OccurrencePrimary};
 use vault::ImageSize::{Reset as ImageReset, Select as ImageSelect};
+use vault::InlineJump::{NextLink, NextTag, PreviousLink, PreviousTag};
+use vault::InlineToken::{Embed as EmbedToken, Tag as TagToken, Wiki as WikiToken};
 use vault::ListKey::{
     Backspace as ListBackspace, Continue as ListContinue, Enter as ListEnter, Indent as ListIndent,
     Outdent as ListOutdent, Renumber,
 };
-use vault::SectionAction::{
-    Demote, Next as HeadingNext, NextSibling, Parent as HeadingParent, Previous as HeadingPrevious,
-    PreviousSibling, Promote, Select as SelectSection, SelectBody as SelectSectionBody, MoveUp as SectionUp, MoveDown as SectionDown,
+use vault::Occurrence::{
+    All as OccurrenceAll, Next as OccurrenceNext, Previous as OccurrencePrevious,
+    Primary as OccurrencePrimary, Skip as OccurrenceSkip, SkipPrevious as OccurrenceSkipPrevious,
 };
+use vault::Occurrence::{ExpandBrackets, MatchBracket};
+use vault::Occurrence::{
+    LineEnds as OccurrenceLineEnds, LineStarts as OccurrenceLineStarts,
+    ReverseDirection as OccurrenceReverseDirection, SplitLines as OccurrenceSplitLines,
+};
+use vault::SectionAction::{
+    Demote, MoveDown as SectionDown, MoveUp as SectionUp, Next as HeadingNext, NextSibling,
+    Parent as HeadingParent, Previous as HeadingPrevious, PreviousSibling, Promote,
+    Select as SelectSection, SelectBody as SelectSectionBody,
+};
+pub(crate) use view::CommandView;
 const APPEND_ROW: vault::TableAction = vault::TableAction::ExtendRows(1);
 const APPEND_COLUMN: vault::TableAction = vault::TableAction::ExtendColumns(1);
 const SMALL_IMAGE: vault::ImageSize = vault::ImageSize::Set(240, None);
@@ -32,17 +50,26 @@ const MEDIUM_IMAGE: vault::ImageSize = vault::ImageSize::Set(480, None);
 const LARGE_IMAGE: vault::ImageSize = vault::ImageSize::Set(720, None);
 use vault::{
     Format::{Code, Emphasis, Highlight, Strike, Strong},
+    IndentAction::{Decrease as IndentLess, Increase as IndentMore, ToSpaces, ToTabs},
     LineAction::{
-        DeleteLines, Down, Duplicate, InsertAbove, InsertBelow, InsertRule, RawDown, RawDuplicate, RawUp,
-        SelectLines, Up, JoinLines, SortLinesAsc, SortLinesDesc, UniqueLines,
+        DeleteLines, Down, Duplicate, InsertAbove, InsertBelow, InsertRule, JoinLines, RawDown,
+        RawDuplicate, RawUp, ReverseLines, SelectLines, SortLinesAsc, SortLinesDesc, UniqueLines,
+        Up,
     },
     LineStyle::{Bullet, ClearHeading, H1, H2, H3, H4, H5, H6, Numbered, Quote, Task},
     TableAction::{
         AlignCenter, AlignDefault, AlignLeft, AlignRight, CellBreak, ClearColumn, ClearRow,
-        ColumnAfter, ColumnBefore, ColumnLeft, ColumnRight, DuplicateColumn, DuplicateRow,
-        InsertTable, NextCellDown, RemoveColumn, RemoveRow, RowAbove, RowBelow, RowDown, RowUp,
-        SortAscending, SortDescending,
+        ColumnAfter, ColumnBefore, ColumnLeft, ColumnRight, DeleteTable, DuplicateColumn,
+        DuplicateRow, FillDown, FillLeft, FillRight, FillUp, InsertTable, NextCellDown,
+        RemoveColumn, RemoveRow, RowAbove, RowBelow, RowDown, RowUp, SortAscending, SortDescending,
+        SortVisibleAscending, SortVisibleDescending, Transpose,
     },
+    TaskAction::{
+        Complete as CompleteTask, NextCustom, NextDone, NextOpen, PreviousCustom, PreviousDone,
+        PreviousOpen, Reopen as ReopenTask, SelectCustom, SelectDone, SelectOpen, SelectStatuses,
+        Toggle as ToggleTask,
+    },
+    TextCase::{CapitalizeWords, Invert as CaseInvert, Lower as CaseLower, Upper as CaseUpper},
     Workspace,
 };
 
@@ -55,6 +82,12 @@ pub(super) struct Command {
 }
 
 // Keep the stable on-disk ID independent of the localized title.
+use crate::navigation::LinkOpen::{
+    Beside as NewTab, Current as Here, Split as NewSplit, Window as NewWindow,
+};
+
+const ZOOM_OUT: i8 = -1;
+
 macro_rules! catalog {
     ($($id:literal, $title:literal, $english:literal, $cmd:ident $(($arg:tt))?, [$($key:literal),*];)*) => {
         pub const COMMANDS: &[Command] = &[$(Command{id:$id,title:$title,english:$english,defaults:&[$($key),*]}),*];
@@ -88,6 +121,9 @@ catalog! {
     "bookmark-block", "Закладки · Блок с идентификатором", "Bookmark block", MarkCursor(true), [];
     "bookmark-search", "Закладки · Поисковый запрос", "Bookmark search", MarkSearch, [];
     "menu", "Меню вкладки", "Tab menu", Menu, [];
+    "pan-stack-left", "Показать вкладку слева в стопке", "Reveal tab to the left in stack", PanStack(false), [];
+    "pan-stack-right", "Показать вкладку справа в стопке", "Reveal tab to the right in stack", PanStack(true), [];
+    "center-stack", "Вернуть активную вкладку в центр стопки", "Center active tab in stack", CenterStack, [];
     "stack-tabs", "Сложить или развернуть вкладки", "Stack tabs", Stack, [];
     "next-tab", "Следующая вкладка", "Next tab", Cycle(true), ["Ctrl+Tab"];
     "prev-tab", "Предыдущая вкладка", "Previous tab", Cycle(false), ["Ctrl+Shift+Tab"];
@@ -104,6 +140,7 @@ catalog! {
     "linked-popout", "Открыть связанный вид в новом окне", "Open linked view in a new window", LinkedPopout, [];
     "popout", "Вынести редактор в отдельное окно", "Move editor to a new window", Popout, [];
     "split-right", "Разделить вправо", "Split right", Split(false), [];
+    "toggle-group-zoom", "Развернуть или восстановить активную группу", "Toggle active group maximization", ToggleGroupZoom, [];
     "balance-groups", "Выровнять все группы вкладок", "Balance tab groups", BalanceGroups, [];
     "rotate-groups", "Изменить направление разделения групп", "Change split orientation", RotateGroups, [];
     "sync-scroll", "Синхронная прокрутка одной заметки в группах и окнах", "Toggle synced scrolling", SyncScroll, [];
@@ -127,8 +164,12 @@ catalog! {
     "copy-vault-path", "Скопировать путь от корня хранилища", "Copy vault-relative path", CopyVaultPath, [];
     "search-cursor-tag", "Искать по тегу под курсором", "Search for tag under cursor", CursorTag(false), [];
     "toggle-cursor-tag", "Добавить или убрать тег под курсором в поиске", "Toggle tag under cursor in search", CursorTag(true), [];
-    "follow-link", "Открыть ссылку под курсором", "Follow link under cursor", CursorLink(false), ["Alt+Enter"];
-    "follow-link-beside", "Открыть ссылку под курсором в новой вкладке", "Open link beside current tab", CursorLink(true), ["Alt+Shift+Enter"];
+    "follow-link", "Открыть ссылку под курсором", "Follow link under cursor", CursorLink(Here), ["Alt+Enter"];
+    "follow-link-beside", "Открыть ссылку под курсором в новой вкладке", "Open link beside current tab", CursorLink(NewTab), ["Alt+Shift+Enter"];
+    "follow-link-split", "Открыть ссылку под курсором в соседней группе", "Open link under cursor in new split", CursorLink(NewSplit), [];
+    "follow-link-window", "Открыть ссылку под курсором в новом окне", "Open link under cursor in new window", CursorLink(NewWindow), [];
+    "paste-clipboard", "Вставить из буфера обмена", "Paste from clipboard", PasteClipboard, [];
+    "attach-file", "Прикрепить файлы…", "Attach files…", AttachFile, [];
     "paste-image", "Вставить изображение из буфера обмена", "Paste image", PastePicture, [];
     "paste-html", "Вставить HTML как Markdown", "Paste HTML as Markdown", PasteHtml, [];
     "paste-plain", "Вставить без преобразований", "Paste as plain text", PasteText(false), ["Ctrl+Shift+V"];
@@ -139,22 +180,90 @@ catalog! {
     "image-width-720", "Ширина изображения 720 пикселей", "Set image width to 720 px", ResizeImage(LARGE_IMAGE), [];
     "image-size-reset", "Сбросить размер изображения", "Reset image size", ResizeImage(ImageReset), [];
     "toggle-embed", "Переключить между ссылкой и вложением", "Toggle embed", ToggleEmbed, [];
+    "link-next", "Выделить следующую ссылку", "Select next link", InlineJump(NextLink), [];
+    "link-previous", "Выделить предыдущую ссылку", "Select previous link", InlineJump(PreviousLink), [];
+    "tag-next", "Выделить следующий тег", "Select next tag", InlineJump(NextTag), [];
+    "tag-previous", "Выделить предыдущий тег", "Select previous tag", InlineJump(PreviousTag), [];
+    "select-link", "Выделить ссылку или вложение", "Select link or embed", SelectLink, [];
+    "remove-wiki-alias", "Убрать псевдоним вики-ссылки", "Remove wiki link alias", RemoveAlias, [];
     "edit-link-caption", "Изменить подпись ссылки или вложения", "Edit link caption", EditCaption, [];
+    "insert-wikilink", "Вставить вики-ссылку", "Insert wiki link", InsertToken(WikiToken), [];
+    "insert-embed", "Встроить заметку или файл", "Insert embed", InsertToken(EmbedToken), [];
+    "insert-tag", "Вставить тег", "Insert tag", InsertToken(TagToken), [];
     "edit-link", "Вставить ссылку или изменить адрес", "Edit link", EditLink, ["Ctrl+K"];
     "remove-link", "Убрать ссылку и оставить подпись", "Remove link", RemoveLink, [];
+    "copy-section-uri", "Скопировать URI раздела CheKakObs", "Copy CheKakObs section URI", CopyFragmentUri(false), [];
+    "copy-block-uri", "Скопировать URI блока с ID", "Copy CheKakObs URI of marked block", CopyFragmentUri(true), [];
     "copy-block-link", "Скопировать ссылку на блок · добавить ID при необходимости", "Copy block link", CopyBlockLink(false), [];
     "copy-block-embed", "Скопировать вложение блока · добавить ID при необходимости", "Copy block embed", CopyBlockLink(true), [];
-    "copy-note-link", "Скопировать ссылку на заметку", "Copy note link", CopyNoteLink, [];
+    "copy-note-link", "Скопировать ссылку на документ", "Copy document link", CopyNoteLink, [];
     "toggle-inline-title", "Показать или скрыть заголовок в заметке", "Toggle inline title", ToggleTitle, [];
     "toggle-note-header", "Показать или скрыть путь к заметке", "Toggle tab title bar", ToggleHeader, [];
+    "interface-zoom-in", "Увеличить масштаб интерфейса", "Zoom in interface", InterfaceZoom(1), [];
+    "interface-zoom-out", "Уменьшить масштаб интерфейса", "Zoom out interface", InterfaceZoom(ZOOM_OUT), [];
+    "interface-zoom-reset", "Сбросить масштаб интерфейса", "Reset interface zoom", InterfaceZoom(0), [];
     "increase-font-size", "Увеличить размер текста заметок", "Increase note font size", FontLarger, [];
     "decrease-font-size", "Уменьшить размер текста заметок", "Decrease note font size", FontSmaller, [];
     "reset-font-size", "Сбросить размер текста заметок", "Reset note font size", FontReset, [];
+    "theme-switch", "Сменить светлую или тёмную тему", "Toggle light and dark themes", SwitchTheme, [];
+    "theme-light", "Включить светлую тему", "Use light theme", ThemeMode(LightTheme), [];
+    "theme-dark", "Включить тёмную тему", "Use dark theme", ThemeMode(DarkTheme), [];
+    "theme-system", "Использовать системную тему", "Use system theme", ThemeMode(SystemTheme), [];
+    "default-editor-mode", "Использовать режим правки хранилища", "Use vault default editing mode", DefaultEditorMode, [];
+    "toggle-source-mode", "Переключить Live Preview и исходный режим", "Toggle Live Preview and source mode", ToggleSourceMode, [];
+    "toggle-spellcheck", "Включить или отключить проверку орфографии", "Toggle spellcheck", ToggleSpellcheck, [];
+    "toggle-default-view", "Сменить режим открытия заметок по умолчанию", "Toggle default view for new notes", ToggleDefaultView, [];
     "toggle-readable-width", "Включить или отключить читаемую ширину", "Toggle readable line length", ToggleWidth, [];
     "open-note-external", "Открыть заметку во внешней программе", "Open note in external app", OpenExternal, [];
     "go-to-block", "Перейти к блоку", "Go to block", GoToBlock, [];
     "go-to-heading", "Перейти к заголовку", "Go to heading", GoToHeading, [];
     "go-to-line", "Перейти к строке и столбцу", "Go to line", GoToLine, [];
+    "find-in-body", "Найти в тексте без свойств", "Find in note body", FindBody, [];
+    "find-in-selection", "Найти в выделенном тексте", "Find in selection", FindSelection, [];
+    "pdf-first-page", "PDF · Первая страница", "PDF · First page", Pdf("home"), [];
+    "pdf-previous-page", "PDF · Предыдущая страница", "PDF · Previous page", Pdf("left"), [];
+    "pdf-next-page", "PDF · Следующая страница", "PDF · Next page", Pdf("right"), [];
+    "pdf-last-page", "PDF · Последняя страница", "PDF · Last page", Pdf("end"), [];
+    "pdf-go-to-page", "PDF · Перейти к странице…", "PDF · Go to page…", Pdf("enter"), [];
+    "pdf-screen-up", "PDF · На экран вверх", "PDF · Scroll up one screen", Pdf("pageup"), [];
+    "pdf-screen-down", "PDF · На экран вниз", "PDF · Scroll down one screen", Pdf("pagedown"), [];
+    "pdf-zoom-in", "PDF · Увеличить масштаб", "PDF · Zoom in", Pdf("+"), [];
+    "pdf-zoom-out", "PDF · Уменьшить масштаб", "PDF · Zoom out", Pdf("-"), [];
+    "pdf-zoom-percent", "PDF · Задать масштаб…", "PDF · Set zoom…", Pdf("zoom-percent"), [];
+    "pdf-actual-size", "PDF · Масштаб 100%", "PDF · Actual size (100%)", Pdf("actual-size"), [];
+    "pdf-fit-page", "PDF · Страница целиком", "PDF · Fit page", Pdf("0"), [];
+    "pdf-fit-width", "PDF · По ширине страницы", "PDF · Fit width", Pdf("fit-width"), [];
+    "pdf-sidebar", "PDF · Показать или скрыть боковую панель", "PDF · Toggle sidebar", Pdf("sidebar"), [];
+    "pdf-annotations", "PDF · Показать или скрыть аннотации", "PDF · Toggle annotations", Pdf("annotations"), [];
+    "pdf-previous-annotation", "PDF · Предыдущая аннотация на странице", "PDF · Previous annotation on page", Pdf("previous-mark"), [];
+    "pdf-next-annotation", "PDF · Следующая аннотация на странице", "PDF · Next annotation on page", Pdf("next-mark"), [];
+    "pdf-copy-annotation", "PDF · Скопировать ссылку на аннотацию", "PDF · Copy annotation link", Pdf("copy-mark"), [];
+    "pdf-region", "PDF · Включить или выключить выделение области", "PDF · Toggle region selection", Pdf("region"), [];
+    "pdf-copy-region-link", "PDF · Скопировать ссылку на область", "PDF · Copy region link", Pdf("region-link"), [];
+    "pdf-copy-region-embed", "PDF · Скопировать встраивание области", "PDF · Copy region embed", Pdf("region-embed"), [];
+    "pdf-copy-page-link", "PDF · Скопировать ссылку на страницу", "PDF · Copy page link", Pdf("copy"), [];
+    "pdf-copy-page-uri", "PDF · Скопировать URI страницы", "PDF · Copy page URI", Pdf("page-uri"), [];
+    "pdf-copy-page-text", "PDF · Скопировать текст страницы", "PDF · Copy page text", Pdf("page-text"), [];
+    "pdf-copy-text", "PDF · Скопировать текст", "PDF · Copy text", Pdf("copy-text"), [];
+    "pdf-copy-quote", "PDF · Скопировать цитату со ссылкой", "PDF · Copy quote with link", Pdf("quote"), [];
+    "pdf-copy-selection-link", "PDF · Скопировать ссылку на текст", "PDF · Copy text selection link", Pdf("selection-link"), [];
+    "pdf-copy-selection-embed", "PDF · Скопировать встраивание текста", "PDF · Copy text selection embed", Pdf("selection-embed"), [];
+    "pdf-copy-selection-area", "PDF · Скопировать ссылку на область текста", "PDF · Copy text area link", Pdf("area"), [];
+    "pdf-reveal-selection", "PDF · Перейти к выделенному тексту", "PDF · Reveal selected text", Pdf("reveal-selection"), [];
+    "pdf-clear-selection", "PDF · Снять выделение текста", "PDF · Clear text selection", Pdf("clear-selection"), [];
+    "pdf-previous-match", "PDF · Предыдущий результат поиска", "PDF · Previous search result", Pdf("prev-hit"), [];
+    "pdf-next-match", "PDF · Следующий результат поиска", "PDF · Next search result", Pdf("next-hit"), [];
+    "pdf-search-options", "PDF · Настройки поиска", "PDF · Search options", Pdf("search-options"), [];
+    "pdf-match-case", "PDF · Учитывать регистр", "PDF · Match case", Pdf("match-case"), [];
+    "pdf-whole-words", "PDF · Слово целиком", "PDF · Whole words", Pdf("whole-words"), [];
+    "pdf-diacritics", "PDF · Учитывать диакритику", "PDF · Match diacritics", Pdf("diacritics"), [];
+    "pdf-highlight-all", "PDF · Подсветка совпадений", "PDF · Highlight matches", Pdf("highlight-all"), [];
+    "pdf-show-results", "PDF · Показать список совпадений", "PDF · Show search results", Pdf("show-results"), [];
+    "pdf-hide-results", "PDF · Скрыть список совпадений", "PDF · Hide search results", Pdf("hide-results"), [];
+    "pdf-results-previous", "PDF · Предыдущая страница списка совпадений", "PDF · Previous results page", Pdf("results-previous"), [];
+    "pdf-results-next", "PDF · Следующая страница списка совпадений", "PDF · Next results page", Pdf("results-next"), [];
+    "pdf-results-current", "PDF · Показать текущее совпадение в списке", "PDF · Show current match in results", Pdf("results-current"), [];
+    "pdf-close-search", "PDF · Закрыть текстовый слой", "PDF · Close text layer", Pdf("close-find"), [];
     "find-in-note", "Найти в заметке", "Find in note", FindInNote(false), [];
     "replace-in-note", "Найти и заменить в заметке", "Replace in note", FindInNote(true), [];
     "reveal", "Показать в проводнике", "Show in system file manager", Reveal, [];
@@ -167,6 +276,7 @@ catalog! {
     "new-folder", "Создать папку", "New folder", NewFolder, [];
     "random-note", "Открыть случайную заметку", "Open random note", RandomNote, [];
     "unique-note", "Создать уникальную заметку", "Create unique note", UniqueNote, [];
+    "daily-date", "Открыть ежедневную заметку по дате", "Open daily note by date", DailyDate, [];
     "today", "Открыть сегодняшнюю заметку", "Open today's daily note", Today, [];
     "previous-day", "Предыдущая ежедневная заметка", "Previous daily note", Nearby(false), [];
     "next-day", "Следующая ежедневная заметка", "Next daily note", Nearby(true), [];
@@ -179,6 +289,9 @@ catalog! {
     "section-select", "Выделить раздел с подразделами", "Select section", Section(SelectSection), [];
     "section-select-body", "Выделить содержимое раздела без заголовка", "Select section without heading", Section(SelectSectionBody), [];
     "section-copy", "Копировать раздел с подразделами", "Copy section with subsections", CopySection, [];
+    "rename-heading", "Переименовать заголовок и обновить ссылки в хранилище…", "Rename heading and update links in vault…", RenameHeadingAcrossNotes, [];
+    "rename-heading-local", "Переименовать заголовок из буфера и обновить ссылки в заметке", "Rename heading from clipboard and update links in this note", RenameHeading(None), [];
+    "section-copy-body", "Копировать содержимое раздела без заголовка", "Copy section without heading", CopySectionBody, [];
     "section-move-up", "Переместить раздел выше с подразделами", "Move section up", Section(SectionUp), [];
     "section-move-down", "Переместить раздел ниже с подразделами", "Move section down", Section(SectionDown), [];
     "section-promote", "Повысить уровень раздела с подразделами", "Promote section", Section(Promote), [];
@@ -197,18 +310,38 @@ catalog! {
     "select-next-occurrence", "Выделить следующее вхождение", "Select next occurrence", Occurrence(OccurrenceNext), ["Ctrl+D"];
     "select-prev-occurrence", "Выделить предыдущее вхождение", "Select previous occurrence", Occurrence(OccurrencePrevious), [];
     "skip-occurrence", "Пропустить текущее вхождение", "Skip occurrence", Occurrence(OccurrenceSkip), [];
+    "skip-prev-occurrence", "Пропустить текущее вхождение назад", "Skip occurrence backward", Occurrence(OccurrenceSkipPrevious), [];
     "select-all-occurrences", "Выделить все вхождения", "Select all occurrences", Occurrence(OccurrenceAll), ["Ctrl+Shift+L"];
+    "match-bracket", "Перейти к парной скобке", "Go to matching bracket", Occurrence(MatchBracket), [];
+    "expand-brackets", "Расширить выделение до скобок", "Expand selection to brackets", Occurrence(ExpandBrackets), [];
+    "split-selection-lines", "Разбить выделение по строкам", "Split selection into lines", Occurrence(OccurrenceSplitLines), [];
+    "cursor-line-starts", "Курсоры в начале выделенных фрагментов строк", "Add cursors at start of each selected line fragment", Occurrence(OccurrenceLineStarts), [];
+    "cursor-line-ends", "Курсоры в конце выделенных фрагментов строк", "Add cursors at end of each selected line fragment", Occurrence(OccurrenceLineEnds), [];
+    "reverse-selections", "Поменять направление выделений", "Reverse selection direction", Occurrence(OccurrenceReverseDirection), [];
     "keep-primary", "Оставить только основное выделение", "Keep only primary selection", Occurrence(OccurrencePrimary), [];
+    "undo-selection", "Отменить изменение выделения", "Undo selection change", SelectionHistory(false), [];
+    "redo-selection", "Повторить изменение выделения", "Redo selection change", SelectionHistory(true), [];
     "cursor-next", "Сделать следующий курсор основным", "Make next cursor primary", CycleCursor(true), [];
     "cursor-previous", "Сделать предыдущий курсор основным", "Make previous cursor primary", CycleCursor(false), [];
     "cursor-above", "Добавить курсор выше", "Add cursor above", CursorVertical(true), [];
     "cursor-below", "Добавить курсор ниже", "Add cursor below", CursorVertical(false), [];
     "select-line", "Выделить строки целиком", "Select entire lines", ReorderLines(SelectLines), [];
+    "copy-selection", "Копировать выделение", "Copy selection", SelectionClipboard(false), [];
+    "cut-selection", "Вырезать выделение", "Cut selection", SelectionClipboard(true), [];
     "copy-line", "Копировать строки целиком", "Copy entire lines", LineClipboard(false), [];
     "cut-line", "Вырезать строки целиком", "Cut entire lines", LineClipboard(true), [];
     "undo-link-only", "Отменить вставку ссылки только в этой заметке", "Undo link insertion in this note only", LocalLinkHistory(true), [];
     "redo-link-only", "Вернуть ссылку без создания ID в другой заметке", "Redo link without creating a block ID in the other note", LocalLinkHistory(false), [];
     "paste-lines", "Вставить строки выше", "Paste lines above", PasteLines, [];
+    "indent-lines", "Увеличить отступ выбранных строк", "Indent selected lines", IndentLines(IndentMore), [];
+    "outdent-lines", "Уменьшить отступ выбранных строк", "Outdent selected lines", IndentLines(IndentLess), [];
+    "indent-to-spaces", "Преобразовать отступы в пробелы", "Convert indentation to spaces", IndentLines(ToSpaces), [];
+    "indent-to-tabs", "Преобразовать отступы в табуляцию", "Convert indentation to tabs", IndentLines(ToTabs), [];
+    "case-upper", "В верхний регистр", "Convert to uppercase", ChangeCase(CaseUpper), [];
+    "case-lower", "В нижний регистр", "Convert to lowercase", ChangeCase(CaseLower), [];
+    "case-capitalize", "Каждое слово с прописной буквы", "Capitalize each word", ChangeCase(CapitalizeWords), [];
+    "case-invert", "Инвертировать регистр", "Invert case", ChangeCase(CaseInvert), [];
+    "reverse-lines", "Обратить порядок выделенных строк", "Reverse selected lines", ReorderLines(ReverseLines), [];
     "join-lines", "Объединить строки", "Join lines", ReorderLines(JoinLines), [];
     "sort-lines-ascending", "Сортировать выделенные строки по возрастанию", "Sort selected lines ascending", ReorderLines(SortLinesAsc), [];
     "sort-lines-descending", "Сортировать выделенные строки по убыванию", "Sort selected lines descending", ReorderLines(SortLinesDesc), [];
@@ -234,10 +367,25 @@ catalog! {
     "renumber-list", "Перенумеровать пункты списка", "Renumber list", ListEdit(Renumber), [];
     "numbered-list", "Нумерованный список", "Toggle numbered list", Lines(Numbered), [];
     "quote", "Цитата", "Toggle blockquote", Lines(Quote), [];
+    "task-complete", "Отметить выбранные задачи выполненными", "Complete selected tasks", Tasks(CompleteTask), [];
+    "task-reopen", "Вернуть выбранные задачи в работу", "Reopen selected tasks", Tasks(ReopenTask), [];
+    "task-toggle-existing", "Переключить только существующие флажки", "Toggle existing checkboxes only", Tasks(ToggleTask), [];
+    "task-next-open", "Перейти к следующей незавершённой задаче", "Go to next unfinished task", Tasks(NextOpen), [];
+    "task-previous-open", "Перейти к предыдущей незавершённой задаче", "Go to previous unfinished task", Tasks(PreviousOpen), [];
+    "task-next-done", "Перейти к следующей выполненной задаче", "Go to next completed task", Tasks(NextDone), [];
+    "task-previous-done", "Перейти к предыдущей выполненной задаче", "Go to previous completed task", Tasks(PreviousDone), [];
+    "task-select-done", "Выделить все отмеченные флажки заметки", "Select all checked boxes in note", Tasks(SelectDone), [];
+    "task-next-custom", "Перейти к следующей задаче с особым статусом", "Go to next task with custom status", Tasks(NextCustom), [];
+    "task-previous-custom", "Перейти к предыдущей задаче с особым статусом", "Go to previous task with custom status", Tasks(PreviousCustom), [];
+    "task-select-custom", "Выделить все флажки с особым статусом", "Select all custom task markers", Tasks(SelectCustom), [];
+    "task-select-statuses", "Выделить символы статуса задач в выбранных строках", "Select task status characters in selected lines", Tasks(SelectStatuses), [];
+    "task-select-open", "Выделить все незавершённые флажки заметки", "Select all unchecked boxes in note", Tasks(SelectOpen), [];
     "task", "Создать задачу или переключить отметку", "Create or toggle task", Lines(Task), ["Ctrl+L"];
     "table-duplicate-row", "Таблица · Дублировать строки", "Table · Duplicate row", Table(DuplicateRow), [];
     "table-duplicate-column", "Таблица · Дублировать столбцы", "Table · Duplicate column", Table(DuplicateColumn), [];
     "table-sort-ascending", "Таблица · Сортировать по возрастанию", "Table · Sort ascending", Table(SortAscending), [];
+    "table-sort-visible-ascending", "Таблица · По видимому тексту по возрастанию", "Table · Sort displayed values ascending", Table(SortVisibleAscending), [];
+    "table-sort-visible-descending", "Таблица · По видимому тексту по убыванию", "Table · Sort displayed values descending", Table(SortVisibleDescending), [];
     "table-sort-descending", "Таблица · Сортировать по убыванию", "Table · Sort descending", Table(SortDescending), [];
     "table-select-row", "Таблица · Выделить строки", "Table · Select row", Cells(SelectRow), [];
     "table-select-column", "Таблица · Выделить столбцы", "Table · Select column", Cells(SelectColumn), [];
@@ -248,12 +396,32 @@ catalog! {
     "table-clear-row", "Таблица · Очистить строки данных", "Table · Clear row", Table(ClearRow), [];
     "table-clear-column", "Таблица · Очистить столбцы под заголовками", "Table · Clear column", Table(ClearColumn), [];
     "table-align-default", "Таблица · Сбросить выравнивание столбцов", "Table · Reset alignment", Table(AlignDefault), [];
+    "table-copy-html", "Таблица · Копировать ячейки как HTML", "Table · Copy cells as HTML", Cells(CopyHtml), [];
+    "table-copy-row-html", "Таблица · Копировать строки как HTML", "Table · Copy rows as HTML", Cells(CopyRowHtml), [];
+    "table-copy-column-html", "Таблица · Копировать столбцы как HTML", "Table · Copy columns as HTML", Cells(CopyColumnHtml), [];
+    "table-copy-all-html", "Таблица · Копировать всю таблицу как HTML", "Table · Copy table as HTML", Cells(CopyTableHtml), [];
+    "table-copy-text", "Таблица · Копировать текст ячеек как TSV", "Table · Copy cell text as TSV", Cells(CopyText), [];
+    "table-copy-row-text", "Таблица · Копировать текст строк как TSV", "Table · Copy row text as TSV", Cells(CopyRowText), [];
+    "table-copy-column-text", "Таблица · Копировать текст столбцов как TSV", "Table · Copy column text as TSV", Cells(CopyColumnText), [];
+    "table-copy-all-text", "Таблица · Копировать текст всей таблицы как TSV", "Table · Copy all table text as TSV", Cells(CopyTableText), [];
     "table-copy-cells", "Таблица · Копировать диапазон ячеек", "Table · Copy cell range", Cells(CopyRange), [];
+    "table-fill-down", "Таблица · Заполнить вниз", "Table · Fill down", Table(FillDown), [];
+    "table-fill-up", "Таблица · Заполнить вверх", "Table · Fill up", Table(FillUp), [];
+    "table-fill-right", "Таблица · Заполнить вправо", "Table · Fill right", Table(FillRight), [];
+    "table-fill-left", "Таблица · Заполнить влево", "Table · Fill left", Table(FillLeft), [];
+    "table-cut-cells", "Таблица · Вырезать ячейки как TSV", "Table · Cut cells as TSV", Cells(CutRange), [];
+    "table-replace-text", "Таблица · Заменить текст каждой ячейки", "Table · Replace text in each cell", Cells(ReplaceCellText), [];
+    "table-prepend-text", "Таблица · Вставить текст в начало каждой ячейки", "Table · Prepend text to each cell", Cells(PrependCellText), [];
+    "table-append-text", "Таблица · Вставить текст в конец каждой ячейки", "Table · Append text to each cell", Cells(AppendCellText), [];
     "table-clear-cells", "Таблица · Очистить диапазон ячеек", "Table · Clear cells", Cells(ClearContents), [];
     "table-paste-new", "Таблица · Вставить из буфера как таблицу TSV", "Table · Paste as new table", Cells(PasteTable), [];
     "table-convert-tsv", "Таблица · Преобразовать выделенные строки TSV", "Table · Convert TSV to table", Cells(ConvertTable), [];
+    "table-repeat-cells", "Таблица · Заполнить из буфера", "Table · Fill from clipboard", Cells(RepeatBlock), [];
+    "table-paste-transposed", "Таблица · Вставить с транспонированием", "Table · Paste transposed", Cells(PasteTransposed), [];
     "table-paste-cells", "Таблица · Вставить диапазон ячеек", "Table · Paste cells", Cells(PasteBlock), [];
     "table-insert", "Вставить таблицу", "Insert table", Table(InsertTable), [];
+    "table-transpose", "Таблица · Поменять строки и столбцы местами", "Table · Transpose table", Table(Transpose), [];
+    "table-delete", "Таблица · Удалить таблицу", "Table · Delete table", Table(DeleteTable), [];
     "table-size", "Вставить таблицу заданного размера…", "Choose table size", Cells(ChooseSize), [];
     "table-next-down", "Таблица · Перейти ниже или добавить строку", "Table · Move down or add row", Table(NextCellDown), [];
     "table-cell-break", "Таблица · Перенос внутри ячейки", "Table · Insert line break in cell", Table(CellBreak), [];
@@ -283,6 +451,7 @@ catalog! {
     "insert-display-math", "Вставить блок формулы", "Insert math block", InsertMath(true), [];
     "insert-base-block", "Bases · Вставить блок базы в заметку", "Bases · Insert inline base block", InsertBaseBlock, [];
     "insert-query", "Вставить блок поиска", "Insert search query block", InsertQuery, [];
+    "insert-toc", "Вставить или обновить оглавление", "Insert or update table of contents", InsertToc, [];
     "insert-mermaid", "Вставить диаграмму Mermaid", "Insert Mermaid diagram", InsertMermaid, [];
     "toggle-code-block", "Добавить или убрать блок кода", "Toggle code block", ToggleFence, [];
     "inline-code", "Строчный код", "Toggle inline code", Format(Code), [];
@@ -316,6 +485,8 @@ catalog! {
     "local-graph-window", "Локальный граф в новом окне", "Open local graph in new window", LocalGraphWindow, [];
     "collapse-reading", "Заметка · Свернуть всё", "Fold all", FoldAll(true), [];
     "expand-reading", "Заметка · Развернуть всё", "Unfold all", FoldAll(false), [];
+    "fold-branch", "Свернуть ветки под курсорами", "Fold branches at cursors", FoldBranch(true), [];
+    "unfold-branch", "Развернуть ветки под курсорами", "Unfold branches at cursors", FoldBranch(false), [];
     "fold-more", "Свернуть блок под курсором", "Fold more", FoldCursor(true), [];
     "fold-less", "Развернуть блок под курсором", "Fold less", FoldCursor(false), [];
     "toggle-fold", "Свернуть или развернуть блок под курсором", "Toggle fold", ToggleFold, [];
@@ -341,6 +512,8 @@ catalog! {
     "export-note","Экспорт в PDF, HTML и печать…", "Export to PDF or HTML and print…",ExportNote,[];
     "record-recover","Диктофон · Восстановить прерванную запись", "Audio recorder · Recover interrupted recording",RecoverRecording,[];
     "record-start","Диктофон · Начать запись", "Start recording",StartRecording,[];
+    "record-pause","Диктофон · Приостановить запись", "Audio recorder · Pause recording",PauseRecording(true),[];
+    "record-resume","Диктофон · Продолжить запись", "Audio recorder · Resume recording",PauseRecording(false),[];
     "record-stop","Диктофон · Остановить и вставить запись", "Stop recording",StopRecording,[];
     "record-cancel","Диктофон · Отменить запись", "Cancel recording",CancelRecording,[];
     "audio-copy-time","Скопировать ссылку на текущий момент аудиозаписи", "Copy link to current audio position",CopyAudioTime,[];
@@ -361,6 +534,11 @@ catalog! {
     "tags", "Показать теги", "Tags", Tags, [];
     "visit-footnote", "Перейти от ссылки к сноске или обратно", "Go to footnote", VisitFootnote, [];
     "insert-footnote", "Вставить сноску в конце заметки", "Insert footnote", InsertFootnote(false), [];
+    "define-footnote", "Добавить недостающее определение сноски", "Add missing footnote definition", DefineFootnote, [];
+    "select-footnote-labels", "Выделить метку сноски во всех ссылках и определении", "Select footnote label in all references and definition", FootnoteLabels, [];
+    "rename-footnote", "Переименовать сноску по метке из буфера обмена", "Rename footnote using clipboard label", RenameFootnote(None), [];
+    "footnote-to-inline", "Преобразовать сноску во встроенную", "Convert footnote to inline", ConvertFootnote(true), [];
+    "footnote-to-end", "Перенести встроенную сноску в конец заметки", "Move inline footnote to end of note", ConvertFootnote(false), [];
     "inline-footnote", "Вставить встроенную сноску", "Insert inline footnote", InsertFootnote(true), [];
     "footnotes", "Показать сноски", "Footnotes", Footnotes, [];
     "outline", "Показать структуру заметки", "Outline", Outline, [];
@@ -378,6 +556,8 @@ catalog! {
     "back", "Назад", "Go back", GoBack, ["Alt+←","Ctrl+Alt+←"];
     "forward", "Вперёд", "Go forward", GoForward, ["Alt+→","Ctrl+Alt+→"];
     "files-pane", "Проводник · Показать файлы", "File explorer · Show files", FilesPane, [];
+    "toggle-ribbon", "Показать или скрыть ленту", "Toggle ribbon", ToggleRibbon, [];
+    "focus-ribbon", "Перейти к кнопкам ленты", "Focus ribbon", FocusRibbon, [];
     "left", "Панель навигации", "Toggle left sidebar", ToggleLeft, [];
     "left-next", "Панель навигации · Следующая вкладка", "Next left sidebar tab", CycleLeft(true), [];
     "left-previous", "Панель навигации · Предыдущая вкладка", "Previous left sidebar tab", CycleLeft(false), [];
@@ -400,9 +580,15 @@ impl Command {
         self.view_label(p, language, CommandView::default())
     }
     pub(crate) fn view_title(self, language: vault::UiLanguage, view: CommandView) -> &'static str {
-        view.title(self.id, language).unwrap_or_else(|| self.title_in(language))
+        view.title(self.id, language)
+            .unwrap_or_else(|| self.title_in(language))
     }
-    pub(crate) fn view_label(self, p: &Workspace, language: vault::UiLanguage, view: CommandView) -> String {
+    pub(crate) fn view_label(
+        self,
+        p: &Workspace,
+        language: vault::UiLanguage,
+        view: CommandView,
+    ) -> String {
         let title = self.view_title(language, view);
         let keys = self.keys(p);
         if keys.is_empty() {
@@ -413,8 +599,13 @@ impl Command {
     }
     pub fn bind(self, p: &mut Workspace, change: Change) -> vault::Result<()> {
         let mut keys: Vec<String> = self.keys(p).into_iter().map(str::to_owned).collect();
+        // Removing one assignment must remain possible while another still conflicts.
+        let removing = matches!(change, Change::Remove(_));
         change.apply(&mut keys, self.defaults)?;
-        for k in &keys {
+        for k in keys.iter().filter(|_| !removing) {
+            if package_owners(p, k).next().is_some() {
+                return Err(format!("Сочетание занято пакетом команд · {k}"));
+            }
             if let Some(other) = COMMANDS.iter().find(|c| c.id != self.id && c.matches(p, k)) {
                 return Err(format!("{k} уже назначено команде «{}»", other.title));
             }
@@ -467,6 +658,7 @@ impl Change {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Binding {
     Command(Command),
+    Package(String),
     Layout(String),
 }
 
@@ -476,8 +668,168 @@ pub(super) struct Transfer {
     pub target: Binding,
     pub chord: String,
     pub owner: String,
-    source_keys: Vec<String>,
-    target_keys: Vec<String>,
+    pub source_token: String,
+    pub target_token: String,
+}
+
+impl Binding {
+    pub(super) fn identity(&self) -> (&'static str, &str) {
+        match self {
+            Self::Command(c) => ("command", c.id),
+            Self::Package(id) => ("extension", id),
+            Self::Layout(name) => ("layout", name),
+        }
+    }
+
+    pub(crate) fn editable(&self, p: &Workspace) -> bool {
+        !matches!(self, Self::Layout(_)) || p.workspaces
+    }
+
+    pub(super) fn token(&self, p: &Workspace, keys: &[&str], custom: bool) -> Option<String> {
+        use serde_json::json;
+        let (kind, id) = self.identity();
+        let defaults = match self {
+            Self::Command(c) => c.defaults,
+            _ => &[][..],
+        };
+        let row = if let Self::Package(key) = self {
+            let Cmd::Extension(_, command) = crate::extensions::command(p, key)? else {
+                return None;
+            };
+            json!([kind, id, keys, custom, defaults, command])
+        } else if !self.editable(p) {
+            json!([kind, id, keys, custom, defaults, "disabledLayout"])
+        } else {
+            json!([kind, id, keys, custom, defaults])
+        };
+        Some(crate::mcp_session::digest_hex(&row.to_string()))
+    }
+
+    fn edit_workspace(
+        &self,
+        p: &mut Workspace,
+        layouts: &vault::Layouts,
+        change: Change,
+    ) -> vault::Result<()> {
+        match self {
+            Self::Command(cmd) => {
+                let removing = matches!(change, Change::Remove(_));
+                cmd.bind(p, change)?;
+                if removing {
+                    return Ok(());
+                }
+                for key in cmd.keys(p) {
+                    if let Some(name) = layout_owner(layouts, key) {
+                        return Err(format!("{key} уже назначено раскладке «{name}»"));
+                    }
+                }
+                Ok(())
+            }
+            Self::Package(id) => bind_package(p, id, change, layouts),
+            Self::Layout(_) => Err("Раскладки сохраняются отдельно".into()),
+        }
+    }
+}
+
+// Match both portable bindings and the symbols shown by the current OS.
+// Query is lowercased by the caller once for all rows.
+pub(super) const SHORTCUT_CATEGORIES: [&str; 6] = [
+    "all",
+    "assigned",
+    "custom",
+    "unassigned",
+    "conflicts",
+    "disabled",
+];
+
+impl Binding {
+    pub(crate) fn module(&self, p: &Workspace) -> Option<crate::command_modules::Owner> {
+        match self {
+            Self::Command(cmd) => cmd.action().owner_module(p),
+            Self::Layout(_) => Some(crate::command_modules::Owner::Builtin(
+                vault::editor_import::Module::Workspaces,
+            )),
+            Self::Package(_) => None,
+        }
+    }
+}
+
+pub(super) fn shortcut_in_scope(
+    disabled: bool,
+    category: &str,
+    chord: Option<&str>,
+    keys: &[&str],
+    custom: bool,
+    conflicts: &std::collections::BTreeSet<&str>,
+) -> bool {
+    if chord.is_some_and(|key| !key.is_empty() && !keys.contains(&key)) {
+        return false;
+    }
+    match category {
+        "disabled" => disabled,
+        "assigned" => !keys.is_empty(),
+        "unassigned" => keys.is_empty(),
+        "custom" => custom,
+        "conflicts" => keys.iter().any(|key| conflicts.contains(key)),
+        "all" => true,
+        _ => false,
+    }
+}
+
+fn layout_title(name: &str, language: vault::UiLanguage) -> String {
+    format!(
+        "{} «{name}»",
+        language.text("Раскладка · Открыть", "Open workspace")
+    )
+}
+
+pub(super) fn shortcut_matches(
+    workspace: &Workspace,
+    binding: &Binding,
+    title: &str,
+    keys: &[&str],
+    language: vault::UiLanguage,
+    query: &str,
+) -> bool {
+    let query = if let Some(scoped) = query.strip_prefix("module:") {
+        let (id, rest) = scoped
+            .split_once(char::is_whitespace)
+            .unwrap_or((scoped, ""));
+        if !binding
+            .module(workspace)
+            .is_some_and(|m| m.setting().eq_ignore_ascii_case(id))
+        {
+            return false;
+        }
+        rest.trim()
+    } else {
+        query
+    };
+    query.is_empty()
+        || title.to_lowercase().contains(query)
+        || match binding {
+            Binding::Command(cmd) => {
+                cmd.id.to_lowercase().contains(query)
+                    || import::matches_source(cmd.id, query, false)
+                    || cmd
+                        .title_in(language.other())
+                        .to_lowercase()
+                        .contains(query)
+            }
+            Binding::Layout(name) => {
+                layout_title(name, language.other())
+                    .to_lowercase()
+                    .contains(query)
+                    || format!("Workspaces {name}").to_lowercase().contains(query)
+                    || format!("Рабочие пространства {name}")
+                        .to_lowercase()
+                        .contains(query)
+            }
+            Binding::Package(name) => name.to_lowercase().contains(query),
+        }
+        || keys.iter().any(|key| key.to_lowercase().contains(query))
+        || display_keys(keys).to_lowercase().contains(query)
+        || keys.join(" ").to_lowercase().contains(query)
 }
 
 pub(super) fn shortcut_rows<'a>(
@@ -496,7 +848,15 @@ pub(super) fn shortcut_rows<'a>(
     let named = layouts
         .named
         .keys()
-        .filter(move |_| p.workspaces)
+        // Disabled workspaces still own their saved shortcuts. Keep those
+        // rows discoverable by chord, including conflicts with enabled modules.
+        .filter(move |name| {
+            p.workspaces
+                || layouts
+                    .shortcuts
+                    .get(*name)
+                    .is_some_and(|keys| !keys.is_empty())
+        })
         .map(move |name| {
             let keys = layouts
                 .shortcuts
@@ -507,12 +867,25 @@ pub(super) fn shortcut_rows<'a>(
                 .collect();
             (
                 Binding::Layout(name.clone()),
-                format!("{} «{name}»", language.text("Раскладка · Открыть", "Open workspace")),
+                layout_title(name, language),
                 keys,
                 layouts.shortcuts.contains_key(name),
             )
         });
-    commands.chain(named)
+    let packages = p.extensions.iter().flat_map(move |pack| {
+        pack.package.commands.iter().map(move |cmd| {
+            let id = crate::extensions::command_id(&pack.package.id, cmd);
+            let keys = p.hotkeys.get(&id);
+            let title = format!("{} · {}", pack.package.name, cmd.name);
+            (
+                Binding::Package(id),
+                title,
+                keys.into_iter().flatten().map(String::as_str).collect(),
+                keys.is_some(),
+            )
+        })
+    });
+    commands.chain(named).chain(packages)
 }
 
 fn layout_owner<'a>(layouts: &'a vault::Layouts, key: &str) -> Option<&'a String> {
@@ -575,6 +948,16 @@ pub fn chord(k: &Keystroke) -> Option<String> {
     keys::event(&k.key, k.modifiers)
 }
 
+// Non-printable gestures such as Command+Enter and Command+click
+// do not go through the configurable keyboard chord parser.
+pub(crate) fn primary(m: gpui::Modifiers) -> bool {
+    m.control || (cfg!(target_os = "macos") && m.platform)
+}
+
+pub(crate) fn close_view(k: &Keystroke) -> bool {
+    chord(k).as_deref() == Some("Ctrl+W")
+}
+
 pub(crate) fn display_chord(key: &str) -> String {
     if !cfg!(target_os = "macos") {
         return key.to_owned();
@@ -588,11 +971,32 @@ pub(crate) fn display_chord(key: &str) -> String {
         .replace("Shift+", "⇧")
 }
 
+pub(crate) fn link_inserted(lang: vault::UiLanguage, file: &str) -> String {
+    let hint = display_chord(lang.text(
+        "Ctrl+Z отменяет вставку ссылки",
+        "Ctrl+Z undoes link insertion",
+    ));
+    format!("{file} · {hint}")
+}
+
 pub(crate) fn display_keys(keys: &[impl AsRef<str>]) -> String {
     keys.iter()
         .map(|key| display_chord(key.as_ref()))
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+pub(super) fn russian_letter(ch: char) -> Option<char> {
+    let lower = ch.to_lowercase().next()?;
+    let i = "йцукенгшщзфывапролдячсмить"
+        .chars()
+        .position(|v| v == lower)?;
+    let letter = b"qwertyuiopasdfghjklzxcvbnm"[i] as char;
+    Some(if ch.is_uppercase() {
+        letter.to_ascii_uppercase()
+    } else {
+        letter
+    })
 }
 
 pub(super) fn named_chord(name: &str, m: gpui::Modifiers) -> Option<String> {
@@ -606,7 +1010,11 @@ pub(super) fn named_chord(name: &str, m: gpui::Modifiers) -> Option<String> {
         .is_some_and(|n| (1..=24).contains(&n));
     let arrow = matches!(raw.as_str(), "left" | "right" | "up" | "down");
     if !(function || m.control || m.alt)
-        || (m.control && m.alt && !arrow && !function && !matches!(raw.as_str(),"pageup"|"pagedown"))
+        || (m.control
+            && m.alt
+            && !arrow
+            && !function
+            && !matches!(raw.as_str(), "pageup" | "pagedown"))
         || (arrow && !m.alt)
     {
         return None;
@@ -640,8 +1048,7 @@ pub(super) fn named_chord(name: &str, m: gpui::Modifiers) -> Option<String> {
             if ch.is_ascii_alphanumeric() {
                 ch.to_ascii_uppercase().to_string()
             } else {
-                let i = "йцукенгшщзфывапролдячсмить".chars().position(|v| v == ch)?;
-                ("QWERTYUIOPASDFGHJKLZXCVBNM".as_bytes()[i] as char).to_string()
+                russian_letter(ch)?.to_ascii_uppercase().to_string()
             }
         }
     };
@@ -683,19 +1090,93 @@ pub(super) fn parse_chord(text: &str) -> Option<String> {
     named_chord(raw, m).filter(|s| s == text)
 }
 
+// Count each owner once, including assignments hidden by module or search filters.
+pub(super) fn conflicts<'a>(
+    p: &'a Workspace,
+    layouts: &'a vault::Layouts,
+) -> std::collections::BTreeSet<&'a str> {
+    let mut last = std::collections::BTreeMap::new();
+    let mut conflicts = std::collections::BTreeSet::new();
+    let commands = COMMANDS.iter().map(|c| c.keys(p));
+    let packages = p
+        .hotkeys
+        .iter()
+        .filter(|(id, _)| id.starts_with("package:"))
+        .map(|(_, keys)| keys.iter().map(String::as_str).collect::<Vec<_>>());
+    let named = layouts
+        .shortcuts
+        .values()
+        .map(|keys| keys.iter().map(String::as_str).collect::<Vec<_>>());
+    for (owner, keys) in commands.chain(packages).chain(named).enumerate() {
+        for key in keys {
+            if last.insert(key, owner).is_some_and(|prev| prev != owner) {
+                conflicts.insert(key);
+            }
+        }
+    }
+    conflicts
+}
+
 // Count all owners even when the settings list is filtered or the
 // workspaces module is disabled. Assignments survive module toggles.
-pub(super) fn usage(p:&Workspace,layouts:&vault::Layouts,key:&str)->&'static str {
-    if parse_chord(key).is_none(){return "unsupported"}
-    if reserved(key){return "reserved"}
-    let commands=COMMANDS.iter().filter(|cmd|cmd.matches(p,key)).count();
-    let layout=layout_owner(layouts,key).is_some();
-    match commands + usize::from(layout){
-        0=>"free",
-        1 if layout && !p.workspaces=>"disabledLayout",
-        1=>"assigned",
-        _=>"conflict",
+pub(super) fn usage(p: &Workspace, layouts: &vault::Layouts, key: &str) -> &'static str {
+    if parse_chord(key).is_none() {
+        return "unsupported";
     }
+    if reserved(key) {
+        return "reserved";
+    }
+    let commands = COMMANDS.iter().filter(|cmd| cmd.matches(p, key)).count();
+    let named = layouts
+        .shortcuts
+        .values()
+        .filter(|keys| keys.iter().any(|k| k == key))
+        .count();
+    match commands + named + package_owners(p, key).count() {
+        0 => "free",
+        1 if named == 1 && !p.workspaces => "disabledLayout",
+        1 if commands == 1
+            && COMMANDS
+                .iter()
+                .any(|c| c.matches(p, key) && c.action().disabled_module(p).is_some()) =>
+        {
+            "disabledModule"
+        }
+        1 => "assigned",
+        _ => "conflict",
+    }
+}
+
+fn package_owners<'a>(p: &'a Workspace, key: &'a str) -> impl Iterator<Item = &'a str> {
+    p.hotkeys.iter().filter_map(move |(id, keys)| {
+        (id.starts_with("package:") && keys.iter().any(|s| s == key)).then_some(id.as_str())
+    })
+}
+
+fn bind_package(
+    p: &mut Workspace,
+    id: &str,
+    change: Change,
+    layouts: &vault::Layouts,
+) -> vault::Result<()> {
+    crate::extensions::command(p, id).ok_or("Пакет недоступен")?;
+    let mut keys = p.hotkeys.get(id).cloned().unwrap_or_default();
+    let removing = matches!(change, Change::Remove(_));
+    change.apply(&mut keys, &[])?;
+    for key in keys.iter().filter(|_| !removing) {
+        if layout_owner(layouts, key).is_some()
+            || COMMANDS.iter().any(|c| c.matches(p, key))
+            || package_owners(p, key).any(|owner| owner != id)
+        {
+            return Err(format!("Сочетание уже назначено · {key}"));
+        }
+    }
+    if keys.is_empty() {
+        p.hotkeys.remove(id);
+    } else {
+        p.hotkeys.insert(id.to_owned(), keys);
+    }
+    Ok(())
 }
 
 pub fn reserved(name: &str) -> bool {
@@ -718,8 +1199,25 @@ pub fn resolve(p: &Workspace, key: &str) -> Option<Cmd> {
         return None;
     }
     let mut found = COMMANDS.iter().filter(|c| c.matches(p, key));
-    let first = found.next()?;
-    found.next().is_none().then(|| first.action())
+    let mut packs = package_owners(p, key);
+    if let Some(first) = found.next() {
+        return (found.next().is_none() && packs.next().is_none()).then(|| first.action());
+    }
+    let id = packs.next()?;
+    if packs.next().is_some() {
+        return None;
+    }
+    let command = crate::extensions::command(p, id)?;
+    match &command {
+        Cmd::Extension(pack, _)
+            if p.extensions
+                .iter()
+                .any(|e| e.enabled && e.package.id == *pack) =>
+        {
+            Some(command)
+        }
+        _ => None,
+    }
 }
 // Distinguish exact labels and shortcuts, initial letters and ordered subsequences.
 // Keep the original command order on ties.
@@ -741,7 +1239,11 @@ pub(super) fn match_score(label: &str, query: &str) -> Option<(u8, usize, usize)
 
 /// Both strings and the query must already be lowercased with ё folded to е.
 /// Unlike a command label, a heading may contain literal runs of spaces.
-pub(super) fn score_normalized(title: &str, lower: &str, query: &str) -> Option<(u8, usize, usize)> {
+pub(super) fn score_normalized(
+    title: &str,
+    lower: &str,
+    query: &str,
+) -> Option<(u8, usize, usize)> {
     if title == query || query.is_empty() {
         return Some((0, 0, 0));
     }
@@ -783,26 +1285,43 @@ pub(super) fn pin_key(k: &Keystroke) -> bool {
 }
 
 pub(super) fn row_index(rows: &[(String, Cmd)], selected: &Cmd) -> Option<usize> {
-    rows.iter().position(|(_, cmd)| match (cmd, selected) {
+    rows.iter().position(|(_, cmd)| same_row(cmd, selected))
+}
+
+pub(crate) fn same_row(cmd: &Cmd, selected: &Cmd) -> bool {
+    match (cmd, selected) {
         (Cmd::LoadLayout(a), Cmd::LoadLayout(b)) => a == b,
+        (Cmd::Extension(a, x), Cmd::Extension(b, y)) => a == b && x == y,
         _ => Command::lookup(selected).is_some_and(|id| Command::lookup(cmd) == Some(id)),
-    })
+    }
 }
 
 pub(super) fn ranked(
     p: &Workspace,
+    layouts: &vault::Layouts,
     language: vault::UiLanguage,
     query: &str,
     enabled: impl Fn(&Cmd) -> bool,
 ) -> Vec<(String, Cmd)> {
-    palette_rows(p, language, None, CommandView::default(), query, enabled)
+    palette_rows(
+        p,
+        language,
+        layouts,
+        false,
+        CommandView::default(),
+        query,
+        enabled,
+    )
 }
 
 /// Legacy layouts can be listed without writing a command ID to disk.
 pub(crate) fn layout_command_id(layouts: &vault::Layouts, name: &str) -> String {
     use sha2::{Digest, Sha256};
     layouts.command_ids.get(name).cloned().unwrap_or_else(|| {
-        let suffix: String = Sha256::digest(name.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let suffix: String = Sha256::digest(name.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         format!("workspace:{suffix}")
     })
 }
@@ -810,23 +1329,27 @@ pub(crate) fn layout_command_id(layouts: &vault::Layouts, name: &str) -> String 
 pub(super) fn palette_rows(
     p: &Workspace,
     language: vault::UiLanguage,
-    layouts: Option<&vault::Layouts>,
+    layouts: &vault::Layouts,
+    include_layouts: bool,
     view: CommandView,
     query: &str,
     enabled: impl Fn(&Cmd) -> bool,
 ) -> Vec<(String, Cmd)> {
-    let filter = CommandQuery::parse(query);
+    let mut filter = CommandQuery::parse(query);
+    filter.resolve_conflicts(p, layouts);
     let query = filter.normalized();
     let rank = |key: &str, label: &mut String, fallback: u8| {
         let priority = command_priority(p, key, fallback);
-        if priority.0 == 0 { label.insert_str(0, "★  "); }
+        if priority.0 == 0 {
+            label.insert_str(0, "★  ");
+        }
         priority
     };
     let mut rows = COMMANDS
         .iter()
         .filter_map(|c| {
             let cmd = c.action();
-            if !enabled(&cmd) {
+            if !filter.accepts_module(|| cmd.owner_module(p)) || !enabled(&cmd) {
                 return None;
             }
             let mut label = c.view_label(p, language, view);
@@ -835,28 +1358,62 @@ pub(super) fn palette_rows(
             Some(((score, rank), label, cmd))
         })
         .collect::<Vec<_>>();
-    for pack in p.extensions.iter().filter(|e| e.enabled && filter.accepts(p, None, &[] as &[String], false)) {
+    for pack in p
+        .extensions
+        .iter()
+        .filter(|e| e.enabled && filter.accepts_module(|| None))
+    {
         for command in &pack.package.commands {
-            let label = format!("{} · {}", pack.package.name, command.name);
-            if let Some(score) = match_score(&label, &query) {
+            let id = crate::extensions::command_id(&pack.package.id, command);
+            let keys = p.hotkeys.get(&id);
+            if !filter.accepts(
+                p,
+                Some(&id),
+                keys.map(Vec::as_slice).unwrap_or_default(),
+                keys.is_some(),
+            ) {
+                continue;
+            }
+            let mut label = format!("{} · {}", pack.package.name, command.name);
+            if let Some(keys) = keys {
+                label.push_str("   ");
+                label.push_str(&display_keys(keys));
+            }
+            if let Some(score) = match_score(&label, &query)
+                .into_iter()
+                .chain(keys.and_then(|k| match_score(&k.join(" · "), &query)))
+                .min()
+            {
                 let cmd = Cmd::Extension(pack.package.id.clone(), Box::new(command.clone()));
                 if enabled(&cmd) {
-                    rows.push(((score, (3, 0)), label, cmd));
+                    let priority = rank(&id, &mut label, 3);
+                    rows.push(((score, priority), label, cmd));
                 }
             }
         }
     }
     if p.workspaces
-        && let Some(layouts) = layouts
+        && include_layouts
+        && filter.accepts_module(|| {
+            Some(crate::command_modules::Owner::Builtin(
+                vault::editor_import::Module::Workspaces,
+            ))
+        })
     {
         for name in layouts.named.keys() {
             let keys = layouts.shortcuts.get(name);
             let fallback = (filter.has_id() && !layouts.command_ids.contains_key(name))
                 .then(|| layout_command_id(layouts, name));
             let id = layouts.command_ids.get(name).or(fallback.as_ref());
-            if !filter.accepts(p, id.map(String::as_str),
-                keys.map(Vec::as_slice).unwrap_or_default(), keys.is_some()) { continue; }
-            let mut label = format!("{} «{name}»", language.text("Раскладка · Открыть", "Open workspace"));
+            if !filter.accepts(
+                p,
+                id.map(String::as_str),
+                keys.map(Vec::as_slice).unwrap_or_default(),
+                keys.is_some(),
+            ) {
+                continue;
+            }
+            let mut label = layout_title(name, language);
             if let Some(keys) = layouts.shortcuts.get(name) {
                 label.push_str("   ");
                 label.push_str(&display_keys(keys));
@@ -872,6 +1429,7 @@ pub(super) fn palette_rows(
                 } else {
                     None
                 },
+                match_score(&layout_title(name, language.other()), &query),
                 match_score(&format!("Workspaces {name}"), &query),
                 match_score(&format!("Рабочие пространства {name}"), &query),
                 match_score(&format!("Раскладка {name}"), &query),
@@ -896,13 +1454,24 @@ pub(super) fn palette_rows(
 }
 impl Desk {
     pub(super) fn commands(&self, query: &str) -> Vec<(String, Cmd)> {
-        palette_rows(&self.workspace, self.appearance.language, Some(&self.layouts), self.command_view(), query, |c| {
-            self.enabled(c)
-        })
+        palette_rows(
+            &self.workspace,
+            self.appearance.language,
+            &self.layouts,
+            true,
+            self.command_view(),
+            query,
+            |c| self.enabled(c),
+        )
     }
     pub(crate) fn command_pin_state(&self, cmd: &Cmd) -> Option<bool> {
         self.v.name()?;
+        let package;
         let key = match cmd {
+            Cmd::Extension(id, command) if self.package_builtin(id, command).is_some() => {
+                package = crate::extensions::command_id(id, command);
+                Some(package.as_str())
+            }
             Cmd::LoadLayout(name) if self.can_switch_layout(name) => {
                 self.layouts.command_ids.get(name).map(String::as_str)
             }
@@ -920,6 +1489,9 @@ impl Desk {
             return Err("Для закрепления откройте хранилище".into());
         }
         let id = match cmd {
+            Cmd::Extension(id, command) if self.package_builtin(id, command).is_some() => {
+                crate::extensions::command_id(id, command)
+            }
             Cmd::LoadLayout(name) if self.can_switch_layout(name) => {
                 self.layout_command_id(name)?
             }
@@ -938,6 +1510,12 @@ impl Desk {
     }
 
     pub(super) fn remember_command(&mut self, c: &Cmd) {
+        if let Cmd::Extension(id, command) = c {
+            if self.package_builtin(id, command).is_some() {
+                self.remember_id(&crate::extensions::command_id(id, command));
+            }
+            return;
+        }
         let Some(command) = Command::lookup(c) else {
             return;
         };
@@ -981,42 +1559,48 @@ impl Desk {
             && let Some(name) = layout_owner(&self.layouts, key)
         {
             return (self.layouts.named.contains_key(name)
+                && package_owners(&self.workspace, key).next().is_none()
                 && !COMMANDS.iter().any(|c| c.matches(&self.workspace, key)))
             .then(|| Cmd::LoadLayout(name.clone()));
         }
-        resolve(&self.workspace, key)
+        resolve(&self.workspace, key).filter(|c| self.module_available(c))
     }
 
     // A transfer must fit into one revision-checked settings file.
     pub(super) fn shortcut_transfer(&self, target: &Binding, chord: &str) -> Option<Transfer> {
-        if reserved(chord) {
+        if !target.editable(&self.workspace)
+            || usage(&self.workspace, &self.layouts, chord) != "assigned"
+        {
             return None;
         }
         let mut source = None;
         let mut destination = None;
-        for (binding, title, keys, _) in shortcut_rows(&self.layouts, &self.workspace, self.appearance.language) {
+        for (binding, title, keys, custom) in
+            shortcut_rows(&self.layouts, &self.workspace, self.appearance.language)
+        {
             if &binding == target {
                 if keys.contains(&chord) {
                     return None;
                 }
-                destination = Some(keys);
+                destination = binding.token(&self.workspace, &keys, custom);
             } else if keys.contains(&chord) {
                 if source.is_some()
-                    || std::mem::discriminant(&binding) != std::mem::discriminant(target)
+                    || matches!(binding, Binding::Layout(_)) != matches!(target, Binding::Layout(_))
                 {
                     return None;
                 }
-                source = Some((binding, title, keys));
+                let token = binding.token(&self.workspace, &keys, custom)?;
+                source = Some((binding, title, token));
             }
         }
-        let (source, owner, keys) = source?;
+        let (source, owner, source_token) = source?;
         Some(Transfer {
             source,
             target: target.clone(),
             chord: chord.into(),
             owner,
-            source_keys: keys.into_iter().map(str::to_owned).collect(),
-            target_keys: destination?.into_iter().map(str::to_owned).collect(),
+            source_token,
+            target_token: destination?,
         })
     }
 
@@ -1029,13 +1613,17 @@ impl Desk {
             return Err("Назначения изменились. Нажмите сочетание заново".into());
         }
         match (&plan.source, &plan.target) {
-            (Binding::Command(source), Binding::Command(target)) => {
-                if layout_owner(&self.layouts, &plan.chord).is_some() {
-                    return Err("Сочетание занято раскладкой".into());
-                }
+            (
+                source @ (Binding::Command(_) | Binding::Package(_)),
+                target @ (Binding::Command(_) | Binding::Package(_)),
+            ) => {
                 let mut next = self.workspace.clone();
-                source.bind(&mut next, Change::Remove(plan.chord.clone()))?;
-                target.bind(&mut next, Change::Add(plan.chord.clone()))?;
+                source.edit_workspace(
+                    &mut next,
+                    &self.layouts,
+                    Change::Remove(plan.chord.clone()),
+                )?;
+                target.edit_workspace(&mut next, &self.layouts, Change::Add(plan.chord.clone()))?;
                 self.v.save_workspace(&self.workspace, &next)?;
                 self.workspace = next;
             }
@@ -1055,6 +1643,7 @@ impl Desk {
             }
             _ => return Err("Снимите сочетание с предыдущей команды или раскладки вручную".into()),
         }
+        self.refresh_palette_pins(cx);
         cx.notify();
         Ok(())
     }
@@ -1067,12 +1656,24 @@ impl Desk {
     ) -> vault::Result<()> {
         let name = match binding {
             Binding::Command(cmd) => return self.bind_key(cmd, change, cx),
+            Binding::Package(id) => {
+                let mut next = self.workspace.clone();
+                bind_package(&mut next, &id, change, &self.layouts)?;
+                self.v.save_workspace(&self.workspace, &next)?;
+                self.workspace = next;
+                self.refresh_palette_pins(cx);
+                cx.notify();
+                return Ok(());
+            }
             Binding::Layout(name) => name,
         };
         if !self.workspace.workspaces || !self.layouts.named.contains_key(&name) {
             return Err("Раскладка недоступна".into());
         }
         if let Change::Add(key) = &change {
+            if package_owners(&self.workspace, key).next().is_some() {
+                return Err(format!("Сочетание занято пакетом команд · {key}"));
+            }
             if let Some(c) = COMMANDS.iter().find(|c| c.matches(&self.workspace, key)) {
                 return Err(format!("{key} уже назначено команде «{}»", c.title));
             }
@@ -1087,6 +1688,7 @@ impl Desk {
             next.shortcuts.remove(&name);
         }
         self.commit_layouts(next)?;
+        self.refresh_palette_pins(cx);
         cx.notify();
         Ok(())
     }
@@ -1098,14 +1700,10 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
         let mut next = self.workspace.clone();
-        command.bind(&mut next, change)?;
-        for key in command.keys(&next) {
-            if let Some(name) = layout_owner(&self.layouts, key) {
-                return Err(format!("{key} уже назначено раскладке «{name}»"));
-            }
-        }
+        Binding::Command(command).edit_workspace(&mut next, &self.layouts, change)?;
         self.v.save_workspace(&self.workspace, &next)?;
         self.workspace = next;
+        self.refresh_palette_pins(cx);
         cx.notify();
         Ok(())
     }
@@ -1122,10 +1720,16 @@ mod tests {
             ..Default::default()
         };
         let ids = |p: &Workspace, q: &str| {
-            ranked(p, vault::UiLanguage::Ru, q, |_| true)
-                .into_iter()
-                .map(|(_, c)| Command::lookup(&c).unwrap().id)
-                .collect::<Vec<_>>()
+            ranked(
+                p,
+                &vault::Layouts::default(),
+                vault::UiLanguage::Ru,
+                q,
+                |_| true,
+            )
+            .into_iter()
+            .map(|(_, c)| Command::lookup(&c).unwrap().id)
+            .collect::<Vec<_>>()
         };
         assert_eq!(&ids(&p, "")[..3], &["templates", "outline", "graph"]);
         assert_eq!(ids(&p, "ВтД")[0], "date");
@@ -1133,7 +1737,16 @@ mod tests {
         assert_eq!(ids(&p, "зачеркнутый")[0], "strike");
         assert_eq!(ids(&p, "ctrl+s")[0], "save");
         assert_eq!(ids(&p, "граф")[0], "graph");
-        assert!(ranked(&p, vault::UiLanguage::Ru, "шаблон", |c| !matches!(c, Cmd::Templates)).is_empty());
+        assert!(
+            ranked(
+                &p,
+                &vault::Layouts::default(),
+                vault::UiLanguage::Ru,
+                "шаблон",
+                |c| !matches!(c, Cmd::Templates)
+            )
+            .is_empty()
+        );
         p.pinned_commands.clear();
         assert_eq!(ids(&p, "")[0], "graph");
     }
@@ -1168,7 +1781,7 @@ mod tests {
         assert!(bookmarks.bind(&mut p, Add("Ctrl+O".into())).is_err());
         assert!(quick.bind(&mut p, Add("Ctrl+C".into())).is_err());
         assert_eq!(p, Workspace::default());
-        quick.bind(&mut p, Remove(0)).unwrap();
+        quick.bind(&mut p, Remove("Ctrl+O".into())).unwrap();
         assert!(resolve(&p, "Ctrl+O").is_none());
         bookmarks.bind(&mut p, Add("Ctrl+O".into())).unwrap();
         bookmarks.bind(&mut p, Add("F6".into())).unwrap();

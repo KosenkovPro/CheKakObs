@@ -37,3 +37,33 @@ TextDecoration.line_scale in src/input/editor/decorations.rs sets a logical line
 Для переноса строк set_projected_labels принимает непересекающиеся диапазоны исходного текста с произвольными текстовыми метками или заданной шириной векторного элемента. Сброс через set_projected_elements очищает и эти метки.
 
 Редактор принимает через set_list_indents пробельные диапазоны с глубиной и через set_list_spacing номера строк пунктов с интервалом в пикселях. Ширина префикса участвует в переносах, формировании строки и направляющих. При изменении версии карты отображения список интервалов проецируется заново без скрытых пунктов. На него опираются раскладка, высота документа, прокрутка, курсор и привязка к тексту.
+
+CheKakObs сохраняет в ClipboardItem размеры непустых выделений в порядке документа. clipboard_fragments проверяет число, разделители и границы UTF-8 перед восстановлением фрагментов.
+
+После alpha.8 · Поиск в выделенных диапазонах реализован в input/editor/search.rs и search/selection_scope.rs. Приложение передаёт собственную проверку и планирование замены. При посторонней правке поиск остаётся ограниченным с пустой областью до повторного открытия.
+
+После alpha.8 · Поиск Markdown использует search_replacement_plan на уровне состояния редактора. Панель и MCP вызывают replace_planned_matches для обычного поиска и поиска в выделении. Прочие поля ввода без обработчика сохраняют штатное поведение.
+
+После alpha.8 · Shared search selection checks and application, preserving the primary match and opening intersecting folds for desktop and MCP.
+
+После alpha.8 · Optional per-editor pipe input handler adapts single-line typing across sorted selections before the shared undo transaction. Contiguous IME commits via replacement without an explicit range or unmarking use the committed rope. Rejected candidates restore the original fragment inside the composition transaction. Explicit replacements and history replay bypass adaptation. Markdown parsing stays in the application.
+
+После alpha.8 · Optional application boundary callback for body-only search. Explicit body ranges follow planned replacements, expire on unrelated edits and are recomputed when resuming from reading mode. Selection scopes remain separate.
+
+После alpha.8 · Body scopes now recompute on text changes and hidden-prefix updates. Loss of a protected boundary suspends search. Arbitrary selection scopes can recover from one shared rope snapshot on exact equality. IME unmark synchronizes active search.
+
+После alpha.8 · The search matcher scans UTF-8 windows of the requested rope spans. The overlap accounts for literal pattern length and Unicode simple case folding. A whole-word query also sees the neighboring characters outside the scope. Body boundary callbacks read the rope directly. Closing scoped search discards scoped matches and defers the next scan to navigation or reopening.
+
+После alpha.8 · Read-only replacement summary based on the configured application edit plan, including changed hits, line bounds and byte counts.
+
+После alpha.8 · Optional paint-only selection fragments for rectangular Markdown table ranges. The application supplies visible row spans. Linear text selections, IME, masked input, token presentation and multiple selections keep their standard painting. The callback leaves editing and clipboard data unchanged.
+
+После alpha.8 · P0/P2/P4 · Для одиночного выделения явный диапазон системного ввода UTF-16 поддерживает typing_target и pipe_input. Подтверждение IME с явным диапазоном проходит проверку отмеченного текста. Команды форматирования используют replace_command_range с атомарным намерением для замены всего переданного диапазона.
+
+После alpha.8 · P2/P4 · replace_rectangular_selection_edit сохраняет две необязательные горизонтальные координаты начального угла в атомарном шаге UndoManager. replayed_anchor_right использует только шаг последней отмены или повтора и сверяет границы и направление одиночного выделения. Метаданные освобождаются вместе с шагом истории.
+
+После alpha.8 · laid_out_buffer_lines возвращает без копирования физические строки последней раскладки для подсветки повторов выделения в редакторе.
+
+После alpha.8 · Input уведомляет наблюдателей при смене набора visible_buffer_lines даже при неизменных размерах редактора и невидимой каретке. Это обновляет декорации после прокрутки и свёртки.
+
+После alpha.8 · selection_history хранит историю позиций отдельно от UndoManager. Подключается вызовом record_selection_step при наблюдении редактора. Завершение выделения мышью фиксируется при отпускании кнопки. История привязана к document_revision, версия selection_epoch используется для проверки актуальности действий меню и MCP.

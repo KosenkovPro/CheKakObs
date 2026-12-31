@@ -1,13 +1,25 @@
 use super::Action;
 use vault::{TableCopy, UiLanguage};
 
-pub(crate) const PARTS: [(&str, TableCopy, bool); 6] = [
-    ("selectRow", TableCopy::Row, false),
-    ("selectColumn", TableCopy::Column, false),
-    ("selectTable", TableCopy::Table, false),
-    ("copyRow", TableCopy::Row, true),
-    ("copyColumn", TableCopy::Column, true),
-    ("copyTable", TableCopy::Table, true),
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Output {
+    Select,
+    Tsv,
+    Html,
+}
+use Output::*;
+
+pub(crate) const OUTPUTS: [Output; 3] = [Select, Tsv, Html];
+pub(crate) const PARTS: [(&str, TableCopy, Output); 9] = [
+    ("selectRow", TableCopy::Row, Select),
+    ("selectColumn", TableCopy::Column, Select),
+    ("selectTable", TableCopy::Table, Select),
+    ("copyRow", TableCopy::Row, Tsv),
+    ("copyColumn", TableCopy::Column, Tsv),
+    ("copyTable", TableCopy::Table, Tsv),
+    ("copyRowHtml", TableCopy::Row, Html),
+    ("copyColumnHtml", TableCopy::Column, Html),
+    ("copyTableHtml", TableCopy::Table, Html),
 ];
 
 pub(crate) fn actions(t: &vault::ReadingRow) -> impl Iterator<Item = &'static str> {
@@ -32,8 +44,13 @@ pub(crate) fn part_action(
     Some(Action::TablePart(c.start, c.end, scope, copy))
 }
 
-pub(crate) fn title(lang: UiLanguage, copy: bool) -> &'static str {
-    if copy {
+pub(crate) fn title(lang: UiLanguage, copy: Output) -> &'static str {
+    if copy == Html {
+        lang.text(
+            "Копировать из исходной таблицы (HTML)",
+            "Copy from source table (HTML)",
+        )
+    } else if copy == Tsv {
         lang.text(
             "Копировать из исходной таблицы (TSV)",
             "Copy from source table (TSV)",

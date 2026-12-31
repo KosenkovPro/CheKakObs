@@ -25,23 +25,38 @@ pub(super) fn list_indents(
         let mut base = 0;
         let mut quotes = 0;
         let prefix = loop {
-            let white = line[base..].bytes().take_while(|b| matches!(b, b' ' | b'\t')).count();
-            if line.as_bytes().get(base + white) != Some(&b'>') { break white; }
+            let white = line[base..]
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count();
+            if line.as_bytes().get(base + white) != Some(&b'>') {
+                break white;
+            }
             quotes += 1;
             base += white + 1;
-            if matches!(line.as_bytes().get(base), Some(b' ' | b'\t')) { base += 1; }
+            if matches!(line.as_bytes().get(base), Some(b' ' | b'\t')) {
+                base += 1;
+            }
         };
         let mut marker = false;
         while let Some(item) = pending.next_if(|item| item.marker.start < end) {
-            if marker { continue; }
+            if marker {
+                continue;
+            }
             marker = true;
             let levels = item.depth.saturating_sub(1).min(16);
-            let bytes = if item.marker.start == start + base + prefix { prefix } else { 0 };
+            let bytes = if item.marker.start == start + base + prefix {
+                prefix
+            } else {
+                0
+            };
             stack.push((item.end, bytes, levels, quotes));
         }
         if let Some(&(_, bytes, levels, depth)) = stack.last()
             && quotes == depth
-            && levels > 0 && bytes > 0 && prefix >= bytes
+            && levels > 0
+            && bytes > 0
+            && prefix >= bytes
         {
             runs.push((start + base..start + base + bytes, levels));
         }
@@ -62,17 +77,52 @@ pub(super) struct ListLabel {
 
 impl ListLabel {
     pub fn width(&self) -> Option<Pixels> {
-        if self.text.is_empty() { Some(px(0.)) } else { self.dot.as_ref().map(|b| b.side + b.pad) }
+        if self.text.is_empty() {
+            Some(px(0.))
+        } else {
+            self.dot.as_ref().map(|b| b.side + b.pad)
+        }
     }
 }
 
 /// Reserve an em for the vector control, independent of symbol font fallback.
 pub(super) fn measure_as(ch: char) -> char {
-    if matches!(ch, '☐' | '☑') { '\u{2003}' } else { ch }
+    if matches!(ch, '☐' | '☑') {
+        '\u{2003}'
+    } else {
+        ch
+    }
 }
 
 /// Project a shaped fragment in one pass. Keep UTF-8 indices in the original
 /// document so layout, pointer placement and selections use the same positions.
+/// A standalone preview owns the embed. Collapse a verified trailing block
+/// marker with it without extending the editable source range of the embed.
+pub(super) fn project_block(
+    header: &Range<usize>,
+    parts: &Parts,
+    line: &mut ShapedLine,
+    w: &mut Window,
+) {
+    let start = header.start;
+    let mut end = header.end;
+    let next = parts.partition_point(|(r, _)| r.start < end);
+    if let Some((id, None)) = parts.get(next)
+        && id.end <= start + line.len()
+        && line
+            .text
+            .get(end - start..id.start - start)
+            .is_some_and(|s| s.trim().is_empty())
+        && line
+            .text
+            .get(id.start - start..id.end - start)
+            .is_some_and(|s| s.starts_with('^'))
+    {
+        end = id.end;
+    }
+    project(&[(start..end, Some(' '))], &[], None, start, line, w);
+}
+
 pub(super) fn project(
     parts: &[(Range<usize>, Option<char>)],
     images: &[live_media::InlineImage],
@@ -122,7 +172,11 @@ pub(super) fn project_lists(
                 .get(images.partition_point(|i| i.range.end <= r.start))
                 .is_none_or(|i| i.range.start >= r.end)
         });
-        merged.retain(|(range, _)| markers.binary_search_by_key(&range.start, |m| m.range.start).is_err());
+        merged.retain(|(range, _)| {
+            markers
+                .binary_search_by_key(&range.start, |m| m.range.start)
+                .is_err()
+        });
         merged.extend(markers.iter().map(|m| (m.range.clone(), Some(' '))));
         merged.extend(images.iter().map(|i| (i.range.clone(), Some(' '))));
         merged.sort_by_key(|(r, _)| r.start);
@@ -167,15 +221,28 @@ pub(super) fn project_lists(
                 if skipped.is_none() {
                     skipped = Some(g.position.x);
                     if let Some(ch) = replacement {
-                        let marker = markers.binary_search_by_key(&r.start, |m| m.range.start)
-                            .ok().map(|index| &markers[index]);
+                        let marker = markers
+                            .binary_search_by_key(&r.start, |m| m.range.start)
+                            .ok()
+                            .map(|index| &markers[index]);
                         let symbol = match properties_label {
                             // Shape a blank even for a hidden label to retain a caret boundary.
-                            _ if let Some(m) = marker => if m.text.is_empty() { " ".to_owned() } else { m.text.to_string() },
+                            _ if let Some(m) = marker => {
+                                if m.text.is_empty() {
+                                    " ".to_owned()
+                                } else {
+                                    m.text.to_string()
+                                }
+                            }
                             Some(label) if *ch == '⚙' && *r == (1..3) => label.to_owned(),
                             _ if matches!(ch, '☐' | '☑')
-                                && matches!(line.text.get(r.start-start..r.end-start), Some("[ ]" | "[x]" | "[X]"))
-                                => "\u{2003}".to_owned(),
+                                && matches!(
+                                    line.text.get(r.start - start..r.end - start),
+                                    Some("[ ]" | "[x]" | "[X]")
+                                ) =>
+                            {
+                                "\u{2003}".to_owned()
+                            }
                             _ => ch.to_string(),
                         };
                         let shape = w.text_system().shape_line(
@@ -200,7 +267,11 @@ pub(super) fn project_lists(
                                 )
                                 .width
                         };
-                        let inset = if marker.is_some() { px(0.) } else { (advance - shape.width) / 2. };
+                        let inset = if marker.is_some() {
+                            px(0.)
+                        } else {
+                            (advance - shape.width) / 2.
+                        };
                         for icons in &shape.runs {
                             for icon in &icons.glyphs {
                                 let mut icon = icon.clone();

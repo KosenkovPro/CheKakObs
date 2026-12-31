@@ -20,6 +20,7 @@ impl Desk {
         }
         let order = self.linked_group_order();
         let visible = self.visible_linked();
+        let maximized = self.maximized_slot();
         let mut rows = Vec::new();
         let mut identities = Vec::new();
         for (index, l) in self.linked_backlinks.iter().enumerate() {
@@ -37,7 +38,8 @@ impl Desk {
             let range = dock.range();
             identities.push(format!("{:?}/{:?}/{:?}", l.id(), l.note, l.anchor));
             rows.push(json!({"panel":index, "path":t.n.path,"visible":visible.contains(&l.id()),
-                "dock":place, "group":group,"assignedGroup":l.slot.and_then(position),"window":window,
+                "dock":place, "group":group,
+                "hiddenByZoom":matches!(dock, Dock::Group(slot) if maximized.is_some_and(|s| slot != s)),"assignedGroup":l.slot.and_then(position),"window":window,
                 "size":dock.preference(&mut sizes),"unit":if dock==Dock::Right {"px"} else {"permille"},
                 "minimum":range.start(),"maximum":range.end()}));
         }
@@ -46,8 +48,9 @@ impl Desk {
             .iter()
             .map(|g| format!("{:p}", Arc::as_ptr(g)))
             .collect::<Vec<_>>();
-        let token =
-            digest_hex(&json!([identities, rows, order, groups, self.web.active]).to_string());
+        let token = digest_hex(
+            &json!([identities, rows, order, groups, self.web.active, maximized]).to_string(),
+        );
         if name == "desktop_linked_panels" {
             let offset = a["offset"].as_u64().unwrap_or(0) as usize;
             if offset > rows.len()

@@ -42,7 +42,7 @@ impl Desk {
             Ok(None)
         ) || (matches!(kind, SelectionKind::Nodes)
             && results.matched_preview
-            && v.cards.changed(&self.v))
+            && v.stale_sources(&self.v))
         {
             return Err("Холст или предпросмотр изменился. Обновите результаты поиска");
         }
@@ -153,7 +153,7 @@ impl Desk {
                 "text" => lang.text("Текст", "Text"),
                 "file" => lang.text("Файл", "File"),
                 "subpath" => lang.text("Раздел", "Section"),
-                "preview" => lang.text("Просмотр", "Preview"),
+                "preview" | "rendered" => lang.text("Просмотр", "Preview"),
                 "url" => "URL",
                 "group" => lang.text("Группа", "Group"),
                 "background" => lang.text("Фон", "Background"),

@@ -21,6 +21,9 @@ pub(crate) enum EditIntent {
 struct UndoTransaction {
     // Lives exactly as long as this step, including moves between stacks.
     key: Option<std::sync::Arc<()>>,
+    // Optional horizontal direction for a rectangular selection, independent
+    // of the vertical direction in CursorSelection. Indexed by before/after.
+    anchor_right: [Option<bool>; 2],
     intent: EditIntent,
     changes: Vec<Change>,
     /// How many changes the most recently appended batch contributed. A batch
@@ -70,6 +73,7 @@ pub(crate) struct Replay {
 #[derive(Debug)]
 pub(crate) struct UndoManager {
     revision: u64,
+    last_replay_undo: Option<bool>,
     undo_transactions: Vec<UndoTransaction>,
     redo_transactions: Vec<UndoTransaction>,
     enabled: bool,
@@ -86,6 +90,7 @@ impl UndoManager {
     pub(super) fn new() -> Self {
         Self {
             revision: 0,
+            last_replay_undo: None,
             undo_transactions: Vec::new(),
             redo_transactions: Vec::new(),
             enabled: true,
@@ -204,6 +209,7 @@ impl UndoManager {
 
         // Also invalidate snapshots for edits coalesced into an existing step.
         self.revision = self.revision.wrapping_add(1);
+        self.last_replay_undo = None;
         self.redo_transactions.clear();
         let group_interval_elapsed = self.group_interval.is_some_and(|interval| {
             self.last_changed_at
@@ -249,6 +255,7 @@ impl UndoManager {
         }
         self.undo_transactions.push(UndoTransaction {
             key: None,
+            anchor_right: [None; 2],
             intent,
             last_batch_len: changes.len(),
             recorded_changes: changes.len(),
@@ -368,6 +375,7 @@ impl UndoManager {
     }
 
     pub(super) fn clear(&mut self) {
+        self.last_replay_undo = None;
         self.revision = self.revision.wrapping_add(1);
         self.undo_transactions.clear();
         self.redo_transactions.clear();
@@ -380,6 +388,33 @@ impl UndoManager {
 
     pub(super) fn can_mark_step(&self) -> bool {
         self.transaction_depth == 0 && !self.is_ignoring()
+    }
+
+    pub(super) fn record_anchor_directions(&mut self, previous_revision: u64, sides: [Option<bool>; 2]) {
+        if self.revision != previous_revision && self.can_mark_step()
+            && let Some(step) = self.undo_transactions.last_mut()
+            && step.intent == EditIntent::Atomic
+        {
+            step.anchor_right = sides;
+        }
+    }
+
+    pub(super) fn selection_moved(&mut self) {
+        if !self.is_ignoring() {
+            self.last_replay_undo = None;
+        }
+    }
+
+    pub(super) fn replayed_anchor_right(&self, current: &CursorSelection) -> Option<bool> {
+        // After undo the source step is on the redo stack and vice versa.
+        // Looking at the other adjacent step would lose selection-only moves.
+        let undo = self.last_replay_undo?;
+        let step = if undo { self.redo_transactions.last()? } else { self.undo_transactions.last()? };
+        let right = step.anchor_right[usize::from(!undo)]?;
+        let saved = if undo { &step.selections_before } else { &step.selections_after };
+        let [saved] = saved.as_deref()? else { return None };
+        (!current.is_empty() && saved.start == current.start && saved.end == current.end
+            && saved.reversed == current.reversed).then_some(right)
     }
 
     pub(super) fn mark_step(&mut self) -> Option<std::sync::Weak<()>> {
@@ -410,6 +445,7 @@ impl UndoManager {
     pub(super) fn undo(&mut self) -> Option<Replay> {
         self.commit_all_transactions();
         let transaction = self.undo_transactions.pop()?;
+        self.last_replay_undo = Some(true);
         self.revision = self.revision.wrapping_add(1);
         let replay = Replay {
             changes: transaction.changes.iter().rev().cloned().collect(),
@@ -425,6 +461,7 @@ impl UndoManager {
     pub(super) fn redo(&mut self) -> Option<Replay> {
         self.commit_all_transactions();
         let transaction = self.redo_transactions.pop()?;
+        self.last_replay_undo = Some(false);
         self.revision = self.revision.wrapping_add(1);
         let replay = Replay {
             changes: transaction.changes.clone(),

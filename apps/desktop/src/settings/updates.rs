@@ -21,6 +21,8 @@ pub(crate) enum Task {
     CopyName,
     CopyDigest,
     Verify,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    InspectInstall,
 }
 #[derive(Default)]
 pub(crate) struct Panel {
@@ -28,6 +30,8 @@ pub(crate) struct Panel {
     preview: Option<bool>,
     phase: Phase,
     verification: Option<Value>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(super) installation: Option<updates::installation::Installation>,
     pub report: Option<Report>,
     pub busy: bool,
     pub message: String,
@@ -36,6 +40,10 @@ pub(crate) struct Panel {
 enum Phase {
     #[default]
     Idle,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    InspectingInstall,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    InstallReport,
     Checking,
     Ready,
     Failed,
@@ -47,12 +55,37 @@ enum Phase {
 }
 
 impl Panel {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(super) fn inspecting_install(&self) -> bool {
+        matches!(self.phase, Phase::InspectingInstall)
+    }
+
     pub(super) fn update_task(&mut self, task: Task, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         self.revision = self.revision.wrapping_add(1);
         match task {
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            Task::InspectInstall => {
+                self.busy = true;
+                self.installation = None;
+                self.phase = Phase::InspectingInstall;
+                cx.notify();
+                let job = cx
+                    .background_executor()
+                    .spawn(async { updates::installation::inspect() });
+                cx.spawn(async move |this, cx| {
+                    let result = job.await;
+                    let _ = this.update(cx, |panel, cx| {
+                        panel.busy = false;
+                        panel.installation = Some(result);
+                        panel.phase = Phase::InstallReport;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             Task::CopyName | Task::CopyDigest => {
                 if let Some(asset) = self
                     .report

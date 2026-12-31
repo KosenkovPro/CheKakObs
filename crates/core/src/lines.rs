@@ -30,7 +30,7 @@ impl<'a> Row<'a> {
     fn parse(number: usize, start: usize, text: &'a str) -> Self {
         static PREFIX: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(
-            r"^([ \t]*)((?:>[ \t]*)*)((?:#{1,6}|[-+*]|[0-9]{1,9}[.)])(?:[ \t]|$))?(\[[^]\n]\](?:[ \t]|$))?"
+            r"^([ \t]*)((?:>[ \t]*)*)(#{1,6}(?:[ \t]|$)|(?:[-+*]|[0-9]{1,9}[.)])(?:[ \t]+|$))?(\[[^]\n]\](?:[ \t]|$))?"
         ).unwrap()
         });
         let c = PREFIX.captures(text).unwrap();
@@ -236,6 +236,27 @@ pub fn format_lines(
         }
     }
     let multiple = selected.len() > 1;
+    let line = |row: usize| {
+        src[offsets[row]..offsets.get(row + 1).copied().unwrap_or(src.len())]
+            .trim_end_matches(['\r', '\n'])
+    };
+    let mut layout = if matches!(
+        style,
+        LineStyle::Bullet | LineStyle::Numbered | LineStyle::Task
+    ) {
+        if selected.iter().any(|row| blocked.contains(row)) {
+            return Err("Выделение затрагивает блок кода".into());
+        }
+        Some(crate::list_edit::conversion::Layout::new(
+            src,
+            base,
+            &offsets,
+            &mut selected,
+            line,
+        )?)
+    } else {
+        None
+    };
     let mut setext = Vec::new();
     if matches!(
         style,
@@ -286,8 +307,6 @@ pub fn format_lines(
         let level = if remove { 0 } else { style.heading().len() };
         setext_changes(src, &offsets, heading, level, &mut changes)?;
     }
-    let mut last = None;
-    let mut count = 0;
     for row in rows {
         let mut pos = row.start + row.indent;
         if style == LineStyle::Quote {
@@ -335,18 +354,22 @@ pub fn format_lines(
         } else {
             match style {
                 LineStyle::Numbered => {
-                    if last != row.number.checked_sub(1) {
-                        count = 0;
-                    }
-                    last = Some(row.number);
-                    count += 1;
+                    let depth = src[row.start..pos].matches('>').count();
+                    let count = layout
+                        .as_mut()
+                        .ok_or("Нет структуры списка")?
+                        .number(row.number, depth);
                     format!("{count}. ")
                 }
                 LineStyle::Bullet => "- ".into(),
                 _ => format!("{} ", style.heading()),
             }
         };
-        if row.marker.starts_with('#') {
+        if let Some(layout) = &mut layout
+            && let Some(change) = layout.change_marker(row.number, row.start, &prefix, line)
+        {
+            changes.push(change);
+        } else if row.marker.starts_with('#') {
             let level = row.marker.trim_end().len();
             if remove || matches!(style, LineStyle::Bullet | LineStyle::Numbered) {
                 let end = offsets.get(row.number + 1).copied().unwrap_or(src.len());
@@ -359,6 +382,15 @@ pub fn format_lines(
         } else {
             changes.push((pos..marker_end, prefix));
         }
+    }
+    if let Some(mut layout) = layout {
+        layout.finish(&offsets, line, &mut changes)?;
+        let edit = apply_prefixes(src, selections, changes, first == 0 && remove)?;
+        if !edit.body_only(src) {
+            return Err("Правка затрагивает свойства заметки".into());
+        }
+        layout.validate(src, &edit)?;
+        return Ok(edit);
     }
     if setext.is_empty() {
         return apply_prefixes(src, selections, changes, first == 0 && remove);

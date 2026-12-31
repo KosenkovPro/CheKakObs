@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchOrder {
     #[default]
+    Relevance,
     Name,
     NameDescending,
     ModifiedNewest,
@@ -16,6 +17,16 @@ pub enum SearchOrder {
     CreatedOldest,
 }
 impl SearchOrder {
+    pub const SEARCH: [Self; 7] = [
+        Self::Relevance,
+        Self::Name,
+        Self::NameDescending,
+        Self::ModifiedNewest,
+        Self::ModifiedOldest,
+        Self::CreatedNewest,
+        Self::CreatedOldest,
+    ];
+    // Backlinks only sort by file metadata.
     pub const ALL: [Self; 6] = [
         Self::Name,
         Self::NameDescending,
@@ -28,6 +39,7 @@ impl SearchOrder {
         lang.text(
             self.label(),
             match self {
+                Self::Relevance => "Relevance",
                 Self::Name => "Name · A → Z",
                 Self::NameDescending => "Name · Z → A",
                 Self::ModifiedNewest => "Modified · Newest first",
@@ -40,6 +52,7 @@ impl SearchOrder {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Relevance => "По релевантности",
             Self::Name => "Имя · А → Я",
             Self::NameDescending => "Имя · Я → А",
             Self::ModifiedNewest => "Изменены · новые сверху",
@@ -54,8 +67,17 @@ impl SearchOrder {
         paths: impl Iterator<Item = &'a String>,
         cancel: &impl Fn() -> bool,
     ) -> Vec<&'a str> {
-        let mut scan = Scan::default();
-        let by_name = matches!(self, Self::Name | Self::NameDescending);
+        self.sorted_with_scan(v, paths, cancel, &mut Scan::default())
+    }
+
+    pub(super) fn sorted_with_scan<'a>(
+        self,
+        v: &'a Vault,
+        paths: impl Iterator<Item = &'a String>,
+        cancel: &impl Fn() -> bool,
+        scan: &mut Scan,
+    ) -> Vec<&'a str> {
+        let by_name = matches!(self, Self::Relevance | Self::Name | Self::NameDescending);
         let descending = matches!(
             self,
             Self::NameDescending | Self::ModifiedNewest | Self::CreatedNewest
@@ -103,16 +125,36 @@ pub struct SearchPreferences {
     pub history_off: bool,
     pub excluded: String,
     pub recent: Vec<String>,
+    // Parallel prefix only. Older entries without a saved mode use the
+    // receiving panel's current setting. Never store another copy of a query.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_case: Vec<bool>,
 }
 impl SearchPreferences {
     pub fn remember(&mut self, query: &str) {
+        self.remember_with_case(query, false);
+    }
+    pub fn forget_recent(&mut self, query: &str) {
+        self.recent_case.truncate(self.recent.len());
+        for i in (0..self.recent.len()).rev() {
+            if self.recent[i] == query {
+                self.recent.remove(i);
+                if i < self.recent_case.len() {
+                    self.recent_case.remove(i);
+                }
+            }
+        }
+    }
+    pub fn remember_with_case(&mut self, query: &str, case: bool) {
         let s = query.trim();
         if self.history_off || s.is_empty() || s.len() > 4096 || s.contains(['\n', '\r']) {
             return;
         }
-        self.recent.retain(|entry| entry != s);
+        self.forget_recent(s);
         self.recent.insert(0, s.to_owned());
-        self.recent.truncate(20)
+        self.recent_case.insert(0, case);
+        self.recent.truncate(20);
+        self.recent_case.truncate(20);
     }
 }
 #[derive(Clone, Copy)]
@@ -125,6 +167,7 @@ pub struct SearchRequest<'a> {
     pub embedded: bool,
     pub excluded: &'a str,
     pub position: Option<&'a super::SearchPosition>,
+    pub viewport: Option<&'a crate::SearchViewport>,
 }
 impl<'a> SearchRequest<'a> {
     pub fn new(query: &'a str, offset: usize, case: bool) -> Self {
@@ -137,10 +180,15 @@ impl<'a> SearchRequest<'a> {
             embedded: false,
             excluded: "",
             position: None,
+            viewport: None,
         }
     }
     pub fn with_position(mut self, position: Option<&'a super::SearchPosition>) -> Self {
         self.position = position;
+        self
+    }
+    pub fn with_viewport(mut self, viewport: Option<&'a crate::SearchViewport>) -> Self {
+        self.viewport = viewport;
         self
     }
     pub const BLOCK_SIZE: usize = 10;
@@ -166,6 +214,7 @@ impl<'a> SearchRequest<'a> {
             embedded: false,
             excluded: &settings.excluded,
             position: None,
+            viewport: None,
         }
     }
 }
@@ -272,6 +321,7 @@ impl Expr {
             Self::Exists => lang.text("любое содержимое", "any content").into(),
             Self::Null => lang.text("без значения", "no value").into(),
             Self::Compare(op, n) => format!("{op} {n}"),
+            Self::Calendar(op, _, date) => format!("{op} {date}"),
         }
     }
 }

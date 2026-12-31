@@ -6,7 +6,7 @@ pub const OPACITY: &str = "--callout-border-opacity";
 pub const ICON: &str = "--callout-icon";
 pub const CALLOUT_STYLE_KEYS: [&str; 3] = [WIDTH, OPACITY, ICON];
 
-fn icon(name: &str) -> Option<LucideIcon> {
+pub(crate) fn icon(name: &str) -> Option<LucideIcon> {
     let name = name.strip_prefix("lucide-").unwrap_or(name);
     LucideIcon::from_name(match name {
         "alert-circle" => "circle-alert",
@@ -159,26 +159,17 @@ impl CalloutStyles {
             parser.expect_exhausted().map_err(|_| "unsupportedIcon")?;
             parsed
         } else if key.ends_with(WIDTH) {
-            let lengths = text
-                .split_ascii_whitespace()
-                .take(5)
-                .map(|s| Length::parse(WIDTH, s))
-                .collect::<Option<Vec<_>>>()
-                .ok_or("unsupportedLength")?;
-            if !(1..=4).contains(&lengths.len()) {
+            let mut parser = Parser::new(text);
+            let mut lengths = Vec::new();
+            while !parser.is_exhausted() && lengths.len() < 4 {
+                lengths.push(Length::next(WIDTH, &mut parser).ok_or("unsupportedLength")?);
+            }
+            if lengths.is_empty() || !parser.is_exhausted() {
                 return Err("unsupportedLength");
             }
             Value::Width(lengths)
         } else {
-            let mut parser = Parser::new(text);
-            let v = match parser.next() {
-                Ok(cssparser::Token::Number { value, .. }) => *value,
-                Ok(cssparser::Token::Percentage { unit_value, .. }) => *unit_value,
-                _ => return Err("unsupportedOpacity"),
-            };
-            if !(0.0..=1.0).contains(&v) || parser.expect_exhausted().is_err() {
-                return Err("unsupportedOpacity");
-            }
+            let v = tasks::calculation::opacity(text).ok_or("unsupportedOpacity")?;
             Value::Opacity((v * 1000.).round() as u16)
         };
         self.0.insert(key.to_owned(), value);

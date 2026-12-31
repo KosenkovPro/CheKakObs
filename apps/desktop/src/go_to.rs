@@ -1,7 +1,10 @@
 use super::*;
 mod blocks;
-mod headings;
+mod comments;
 mod editor_index;
+mod headings;
+mod picker_page;
+pub(crate) use picker_page::JumpPage;
 
 enum JumpIndex {
     Headings(headings::Index),
@@ -35,8 +38,8 @@ impl JumpIndex {
     }
 }
 
-use gpui_component::input::{Position, Rope};
 pub(crate) use editor_index::EditorIndexSession;
+use gpui_component::input::{Position, Rope};
 use ropey::{LineType, extra::esoterica::ropes_are_instances};
 
 // Coordinates use the same one-based UTF-16 columns as the status bar.
@@ -109,7 +112,7 @@ impl Target {
                 .spawn(async move {
                     let text = source.to_string();
                     let index = if blocks {
-                        JumpIndex::Blocks(blocks::Index::new(&text))
+                        JumpIndex::Blocks(blocks::Index::new(&text, reading))
                     } else {
                         JumpIndex::Headings(headings::Index::new(&text))
                     };
@@ -144,10 +147,15 @@ impl Target {
         self.loading.is_some()
     }
     pub(crate) fn placeholder(&self, lang: vault::UiLanguage) -> &'static str {
-        if self.blocks {
+        if self.blocks && !self.reading {
             lang.text(
-                "^id, текст, :строка, code:rust, is:duplicate или is:orphan",
-                "^id, text, :line, code:rust, is:duplicate or is:orphan",
+                "^id, text:фраза, :строка, %%комментарий, code:rust, is:duplicate или is:orphan",
+                "^id, text:phrase, :line, %%comment, code:rust, is:duplicate or is:orphan",
+            )
+        } else if self.blocks {
+            lang.text(
+                "^id, text:фраза, :строка, code:rust, is:duplicate или is:orphan",
+                "^id, text:phrase, :line, code:rust, is:duplicate or is:orphan",
             )
         } else if self.is_indexed() {
             lang.text(
@@ -184,8 +192,8 @@ impl Target {
     pub(crate) fn footer(&self, lang: vault::UiLanguage) -> &'static str {
         if self.is_indexed() {
             lang.text(
-                "↑ ↓  Выбор      Enter  Перейти      Esc  Отмена",
-                "↑ ↓  Select      Enter  Go to      Esc  Cancel",
+                "PgUp/PgDn  Листать    Ctrl+PgUp/PgDn  Страница    Enter  Перейти    Esc  Отмена",
+                "PgUp/PgDn  Scroll    Ctrl+PgUp/PgDn  Page    Enter  Go to    Esc  Cancel",
             )
         } else if self.reading {
             lang.text(
@@ -204,17 +212,27 @@ impl Target {
             .byte_to_line_idx(self.source.len(), LineType::LF)
             + 1
     }
-    fn resolve(&self, input: &str) -> Result<Location, String> {
+    fn resolve(&self, input: &str, lang: vault::UiLanguage) -> Result<Location, String> {
         let input = input.trim();
         let total = self.lines();
         if input.is_empty() {
             return Err(format!(
-                "Текущая строка {} из {total} · Введите номер строки или смещение",
-                self.row
+                "{} {} / {total} · {}",
+                lang.text("Текущая строка", "Current line"),
+                self.row,
+                lang.text(
+                    "Введите номер строки или смещение",
+                    "Enter a line number or offset"
+                )
             ));
         }
         if self.reading && input.contains(':') {
-            return Err("В режиме чтения укажите только строку".into());
+            return Err(lang
+                .text(
+                    "В режиме чтения укажите только строку",
+                    "Enter only a line number in Reading view",
+                )
+                .into());
         }
         let (raw, col) = input.split_once(':').unwrap_or((input, "1"));
         let number = |s: &str| {
@@ -230,7 +248,7 @@ impl Target {
             number(raw)
         }
         .filter(|i| (1..=total).contains(i))
-        .ok_or_else(|| format!("Укажите строку от 1 до {total}"))?;
+        .ok_or_else(|| format!("{} 1–{total}", lang.text("Укажите строку", "Choose a line")))?;
         let source = &self.source;
         let start = source.line_to_byte_idx(line - 1, LineType::LF);
         let mut end = if line == total {
@@ -245,11 +263,22 @@ impl Target {
         let max = source.byte_to_utf16_idx(end) - first + 1;
         let column = number(col)
             .filter(|n| (1..=max).contains(n))
-            .ok_or_else(|| format!("Строка {line} · Укажите столбец от 1 до {max}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "{} {line} · {} 1–{max}",
+                    lang.text("Строка", "Line"),
+                    lang.text("Укажите столбец", "Choose a column")
+                )
+            })?;
         let offset = first + column - 1;
         let byte = source.utf16_to_byte_idx(offset);
         if source.byte_to_utf16_idx(byte) != offset {
-            return Err("Столбец внутри символа UTF-16. Выберите соседний столбец".into());
+            return Err(lang
+                .text(
+                    "Столбец внутри символа UTF-16. Выберите соседний столбец",
+                    "This column splits a UTF-16 character. Choose an adjacent column.",
+                )
+                .into());
         }
         Ok(Location {
             line,
@@ -266,7 +295,7 @@ impl Target {
                 .index()
                 .map_or_else(Vec::new, |index| index.rows(input, lang));
         }
-        let Ok(at) = self.resolve(input) else {
+        let Ok(at) = self.resolve(input, lang) else {
             return vec![];
         };
         let start = self.source.line_to_byte_idx(at.line - 1, LineType::LF);
@@ -318,11 +347,13 @@ impl Target {
                     "Заметка изменилась. Откройте переход заново",
                     "Note changed. Reopen the picker",
                 )
-            } else if self.blocks {
+            } else if self.blocks && self.reading && input.trim().starts_with("%%") {
                 lang.text(
-                    "Нет подходящих блоков",
-                    "No matching blocks",
+                    "Для поиска комментариев откройте редактор",
+                    "Open the editor to find comments",
                 )
+            } else if self.blocks {
+                lang.text("Нет подходящих блоков", "No matching blocks")
             } else {
                 lang.text("Подходящих заголовков нет", "No matching headings")
             }
@@ -346,36 +377,45 @@ impl Target {
                 format!("{} 1–{total}", lang.text("Укажите строку", "Choose a line"))
             };
         }
-        self.resolve(input)
-            .err()
-            .unwrap_or_else(|| format!("Всего строк · {}", self.lines()))
+        self.resolve(input, lang).err().unwrap_or_else(|| {
+            format!(
+                "{} · {}",
+                lang.text("Всего строк", "Total lines"),
+                self.lines()
+            )
+        })
     }
     pub(crate) fn prepare(
         &self,
         editor: &Entity<EditorState>,
         input: &str,
         selected: usize,
+        lang: vault::UiLanguage,
         cx: &App,
     ) -> Result<Location, String> {
-        let state = editor.read(cx);
-        if editor.entity_id() != self.id
-            || state.is_composing()
-            || !ropes_are_instances(&self.source, state.text())
-        {
-            return Err("Заметка изменилась. Откройте переход заново".into());
+        if !self.matches_editor(editor, cx) {
+            return Err(lang
+                .text(
+                    "Заметка изменилась. Откройте переход заново",
+                    "Note changed. Reopen Go to.",
+                )
+                .into());
         }
         if self.is_indexed() {
             let line = self
                 .index()
                 .and_then(|index| index.line(input, selected))
                 .ok_or(if self.blocks {
-                    "Блок не найден"
+                    lang.text("Блок не найден", "Block not found")
                 } else {
-                    "Заголовок не найден"
+                    lang.text("Заголовок не найден", "Heading not found")
                 })?;
-            return self.resolve(&line.to_string());
+            if let Some(column) = self.comment_column(selected) {
+                return self.resolve(&format!("{line}:{column}"), lang);
+            }
+            return self.resolve(&line.to_string(), lang);
         }
-        self.resolve(input)
+        self.resolve(input, lang)
     }
 }
 
@@ -393,11 +433,19 @@ impl Location {
         self.apply_in_view(editor, true, w, cx);
     }
 
-    pub(crate) fn apply_in_view(&self, editor: &Entity<EditorState>, focus: bool, w: &mut Window, cx: &mut App) {
+    pub(crate) fn apply_in_view(
+        &self,
+        editor: &Entity<EditorState>,
+        focus: bool,
+        w: &mut Window,
+        cx: &mut App,
+    ) {
         editor.update(cx, |field, cx| {
             field.unfold_at(Position::new((self.line - 1) as u32, 0), cx);
             field.set_selected_range(self.byte..self.byte, cx);
-            if focus { field.focus(w, cx); }
+            if focus {
+                field.focus(w, cx);
+            }
         });
         w.refresh();
     }
@@ -487,7 +535,7 @@ impl Desk {
         None
     }
 
-    fn jump_source(&self, reading: bool, cx: &App) -> Option<Entity<EditorState>> {
+    pub(crate) fn jump_source(&self, reading: bool, cx: &App) -> Option<Entity<EditorState>> {
         if !reading {
             return self.navigation_editor(cx);
         }
@@ -520,7 +568,13 @@ impl Desk {
         let picker::Mode::GoTo(target) = &p.mode else {
             return;
         };
-        match target.prepare(&editor, &p.input.read(cx).value(), selected, cx) {
+        match target.prepare(
+            &editor,
+            &p.input.read(cx).value(),
+            selected,
+            self.appearance.language,
+            cx,
+        ) {
             Ok(location) if reading => {
                 let Some(index) = location.reading_index(&self.page).filter(|_| ready) else {
                     p.error = self
@@ -543,7 +597,9 @@ impl Desk {
                     self.ahead.clear();
                 }
                 Self::reveal_reading_row(&mut self.page, index);
-                self.tabs[self.active].reading_scroll.remember_folds(&self.page);
+                self.tabs[self.active]
+                    .reading_scroll
+                    .remember_folds(&self.page);
                 scroll.scroll_to_top_of_item(index);
                 self.view_focus.focus(w, cx);
                 cx.notify();

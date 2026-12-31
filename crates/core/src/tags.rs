@@ -29,7 +29,9 @@ fn tag_name(value: &str) -> Option<&str> {
 
 /// Same normalized spelling used for indexing YAML, without a leading hash.
 pub fn property_tag<'a>(key: &str, value: &'a str) -> Option<&'a str> {
-    if !tag_key(key) { return None; }
+    if !tag_key(key) {
+        return None;
+    }
     tag_name(value)
 }
 
@@ -75,13 +77,21 @@ pub(super) fn inline_tags(body: &str, visible: &str, offset: usize, found: &mut 
     if !visible.contains('#') {
         return;
     }
+    let comments = crate::delimiters::comments(visible, 0);
     static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-        r"(?s)%%.*?%%|<!--.*?-->|\[\[[^\]\n]*\]\]|\]\([^\n)]*\)|(?:^|[\s(\[{>])(?P<tag>#[\pL\pM\pN\p{So}\p{Sk}\x{200D}_/-]+)"
+        r"(?s)<!--.*?-->|\[\[[^\]\n]*\]\]|\]\([^\n)]*\)|(?:^|[\s(\[{>])(?P<tag>#[\pL\pM\pN\p{So}\p{Sk}\x{200D}_/-]+)"
     ).unwrap()
     });
     for cap in TOKEN.captures_iter(visible) {
         let Some(m) = cap.name("tag") else { continue };
+        let next = comments.partition_point(|range| range.end <= m.start());
+        if comments
+            .get(next)
+            .is_some_and(|range| range.start < m.end())
+        {
+            continue;
+        }
         let name = &m.as_str()[1..];
         if valid(name) && body.get(m.range()) == Some(m.as_str()) {
             found.push(Tag {
@@ -115,12 +125,21 @@ pub struct Row {
     pub key: String,
     pub name: String,
     pub count: usize,
+    pub direct_count: usize,
+    pub branch_count: usize,
     pub branch: bool,
     pub depth: usize,
 }
 #[derive(Default, PartialEq, Eq)]
 pub struct NoteTags(BTreeMap<String, (String, bool, bool)>);
 impl NoteTags {
+    /// Match an indexed tag without the leading hash, optionally including descendants.
+    pub fn contains(&self, name: &str, descendants: bool) -> bool {
+        self.0
+            .get(&name.to_lowercase())
+            .is_some_and(|(_, direct, nested)| *direct || (descendants && *nested))
+    }
+
     pub fn parse(text: &str) -> Self {
         let mut names = Self::default();
         for tag in occurrences(text) {
@@ -219,6 +238,8 @@ impl Catalog {
                 branch,
                 depth: if tree { key.matches('/').count() } else { 0 },
                 count: if tree { entry.sources.len() } else { entry.own },
+                direct_count: entry.own,
+                branch_count: entry.sources.len(),
             });
         }
         let mut out = vec![];
@@ -270,6 +291,15 @@ impl TagDelta {
 }
 impl TagWatch {
     pub fn refresh(&self, v: &Vault, cancel: impl Fn() -> bool) -> Option<TagDelta> {
+        self.refresh_after_writes(v, &Default::default(), cancel)
+    }
+
+    pub fn refresh_after_writes(
+        &self,
+        v: &Vault,
+        paths: &std::collections::BTreeSet<String>,
+        cancel: impl Fn() -> bool,
+    ) -> Option<TagDelta> {
         let mut scan = super::index::Scan::default();
         let mut next = Vec::with_capacity(v.paths.len());
         let mut changes = Vec::new();
@@ -279,7 +309,10 @@ impl TagWatch {
                 return None;
             }
             let stamp = scan.stamp(&v.root, path);
-            let failed = if stamp.is_some() && self.0.get(i) == Some(&(stamp, false)) {
+            let failed = if stamp.is_some()
+                && self.0.get(i) == Some(&(stamp, false))
+                && !paths.contains(path)
+            {
                 false
             } else {
                 let tags = v.tags_for_file(path);
@@ -337,6 +370,18 @@ impl Vault {
         }
         Some((catalog, stamps))
     }
+}
+
+#[test]
+fn comment_boundaries_do_not_hide_public_tags_or_index_private_ones() {
+    let source =
+        "---\ntags: [front]\n---\n\\%% #открыто %% #private %% \\%%\n\x60%% #code\x60 #end";
+    let tags = occurrences(source);
+    assert_eq!(
+        tags.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        ["front", "открыто", "end"],
+    );
+    assert_eq!(&source[tags[1].span.clone()], "#открыто");
 }
 
 #[test]

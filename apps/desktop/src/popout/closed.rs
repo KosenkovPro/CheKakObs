@@ -110,7 +110,7 @@ impl Desk {
                 let _ = h.update(cx, |_, w, cx| {
                     if let Ok(p) = Root::read(w, cx).view().clone().downcast::<Popout>() {
                         p.update(cx, |s, cx| {
-                            s.relocate_quick_input(&moves,w,cx);
+                            s.relocate_quick_input(&moves, w, cx);
                             for (old, new) in moves.iter() {
                                 s.trail.relocate(old, new);
                                 if let Some((_, view)) = &mut s.pending_reopen
@@ -374,6 +374,7 @@ impl Popout {
                             return;
                         }
                     }
+                    let new_writer = existing.is_none();
                     let main_position =
                         existing.map(|t| (t.capture(&t.e, cx), t.e.read(cx).text().clone()));
                     let path = existing.map_or_else(|| view.path.clone(), |t| t.n.path.clone());
@@ -413,12 +414,18 @@ impl Popout {
                         .map(|t| t.e.entity_id());
                     d.reorder_window(h, id, before, cx);
                     if exact {
-                        if let Some(t) = d.tabs.iter().find(|t| t.e == editor) { t.live.queue_folds(view, editor.read(cx)); }
+                        if let Some(t) = d.tabs.iter().find(|t| t.e == editor) {
+                            t.live.queue_folds(view, editor.read(cx));
+                        }
                         groups::restore_editor(&editor, view, cx);
                     }
                     if let Some(t) = d.tabs.iter_mut().find(|t| t.e == editor) {
                         if exact && id == *original {
                             t.main_position = main_position;
+                        }
+                        if new_writer {
+                            t.live_override = view.live_override;
+                            t.e.update(cx, |_, cx| cx.notify());
                         }
                         t.popout_pin = Some(view.pinned);
                     }
@@ -512,10 +519,14 @@ impl Popout {
                         {
                             match action {
                                 Action::Preview(target) => {
-                                    let _ = owner.update(cx, |d, cx| d.preview_visit(target, Some(w.window_handle()), w, cx));
+                                    let _ = owner.update(cx, |d, cx| {
+                                        d.preview_visit(target, Some(w.window_handle()), w, cx)
+                                    });
                                     cx.notify();
                                 }
-                                Action::Restore(index) => { p.reopen_index(index, true, w, cx); }
+                                Action::Restore(index) => {
+                                    p.reopen_index(index, true, w, cx);
+                                }
                                 Action::Forget(index) => {
                                     forget(&mut p.closed.stack, &mut p.closed.epoch, index);
                                     cx.notify();
@@ -544,32 +555,53 @@ impl Popout {
         let h = w.window_handle();
         let owner = self.desk.upgrade().ok_or("Workspace closed")?;
         let d = owner.read(cx);
-        if d.jump_busy(cx) || d.mcp_dialog_open() || cx.has_active_drag()
-            || d.window_move_pending() || d.window_slides.contains_key(&h.window_id())
+        if d.jump_busy(cx)
+            || d.mcp_dialog_open()
+            || cx.has_active_drag()
+            || d.window_move_pending()
+            || d.window_slides.contains_key(&h.window_id())
             || self.blank.input.read(cx).is_composing()
-            || self.palette.is_some() || self.blank.quick.is_some()
-            || self.field_sheet.is_some() || self.picture.is_some() || self.link_choice.is_some()
+            || self.palette.is_some()
+            || self.blank.quick.is_some()
+            || self.field_sheet.is_some()
+            || self.picture.is_some()
+            || self.link_choice.is_some()
             || d.window_tabs(h).iter().any(|t| t.e.read(cx).is_composing())
-            || d.window_rows.get(&h.window_id()).is_none_or(|r| r.links.values()
-                .any(|l| l.editor().is_some_and(|e| e.read(cx).is_composing())))
+            || d.window_rows.get(&h.window_id()).is_none_or(|r| {
+                r.links
+                    .values()
+                    .any(|l| l.editor().is_some_and(|e| e.read(cx).is_composing()))
+            })
         {
             return Err("Finish current operation first");
         }
         let target = views.close_window_target(d, args, h)?;
         match target {
             WindowTab::Editor(id) => {
-                let t = d.window_tabs(h).into_iter().find(|t| t.e.entity_id() == id)
+                let t = d
+                    .window_tabs(h)
+                    .into_iter()
+                    .find(|t| t.e.entity_id() == id)
                     .ok_or("Editor closed")?;
                 if t.opening || t.conflict.is_some() {
                     return Err("Wait for loading or resolve the note conflict first");
                 }
                 self.close_note_tab(id, w, cx);
-                if !owner.read(cx).tabs.iter().any(|t| t.e.entity_id() == id && t.popout.is_none()) {
+                if !owner
+                    .read(cx)
+                    .tabs
+                    .iter()
+                    .any(|t| t.e.entity_id() == id && t.popout.is_none())
+                {
                     return Err("Note could not be returned to the main window");
                 }
             }
             WindowTab::Blank(i) => {
-                let count = d.window_blanks.get(&h.window_id()).ok_or("Tab closed")?.len();
+                let count = d
+                    .window_blanks
+                    .get(&h.window_id())
+                    .ok_or("Tab closed")?
+                    .len();
                 let identity = linked::SlotIdentity::detached(d, h, i);
                 let epoch = self.closed.epoch;
                 self.close_blank_at(Some((i, count, identity)), false, w, cx);
@@ -601,8 +633,11 @@ impl Popout {
             Action::Preview(target) => {
                 if d.window_slides.contains_key(&h.window_id())
                     || self.blank.input.read(cx).is_composing()
-                    || self.palette.is_some() || self.blank.quick.is_some()
-                    || self.field_sheet.is_some() || self.picture.is_some() || self.link_choice.is_some()
+                    || self.palette.is_some()
+                    || self.blank.quick.is_some()
+                    || self.field_sheet.is_some()
+                    || self.picture.is_some()
+                    || self.link_choice.is_some()
                 {
                     return Err("Finish current operation first");
                 }
@@ -611,8 +646,12 @@ impl Popout {
                 reply
             }
             Action::Forget(index) => {
-                if d.jump_busy(cx) || d.mcp_dialog_open() || cx.has_active_drag()
-                    || d.window_slides.contains_key(&h.window_id()) || self.palette.is_some() {
+                if d.jump_busy(cx)
+                    || d.mcp_dialog_open()
+                    || cx.has_active_drag()
+                    || d.window_slides.contains_key(&h.window_id())
+                    || self.palette.is_some()
+                {
                     return Err("Finish current operation first");
                 }
                 let removed = forget(&mut self.closed.stack, &mut self.closed.epoch, index);

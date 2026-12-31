@@ -5,12 +5,38 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Suggestions {
     pub items: Vec<(String, Mention)>,
     pub skipped: usize,
+    pub incomplete_headers: usize,
+    pub first_incomplete: Option<String>,
     pub truncated: bool,
 }
 
 const LIMIT: usize = 2000;
 
 impl Suggestions {
+    /// Items are sorted by start and then decreasing length. Exclude every
+    /// overlapping occurrence, including alternatives spanning a page boundary.
+    pub fn repeated(&self, index: usize) -> Option<Vec<usize>> {
+        if self.truncated || self.skipped != 0 {
+            return None;
+        }
+        let (target, hit) = self.items.get(index)?;
+        let spelling = hit.spelling();
+        let mut end = 0;
+        let mut matches = Vec::new();
+        for (i, (path, item)) in self.items.iter().enumerate() {
+            let overlaps = end > item.span.start
+                || self
+                    .items
+                    .get(i + 1)
+                    .is_some_and(|(_, next)| next.span.start < item.span.end);
+            end = end.max(item.span.end);
+            if !overlaps && item.can_link() && path == target && item.spelling() == spelling {
+                matches.push(i);
+            }
+        }
+        (matches.len() > 1 && matches.contains(&index)).then_some(matches)
+    }
+
     /// All alternatives for the same source occurrence, including adjacent pages.
     pub fn alternatives(&self, index: usize) -> Option<Range<usize>> {
         let span = &self.items.get(index)?.1.span;
@@ -32,7 +58,7 @@ impl Suggestions {
 }
 
 impl Vault {
-    /// Candidate aliases come from the bounded quick-switcher reader. Only
+    /// Candidate aliases come from bounded headers. Only
     /// authoritative names from the full, revision-bound note allow an edit.
     pub fn outgoing_mentions(
         &self,
@@ -53,12 +79,8 @@ impl Vault {
         let blocked: Vec<_> = crate::defined_links::occurrences(&note.text)
             .map(|(r, ..)| r)
             .collect();
-        let lower = |text: &str| {
-            text.chars()
-                .flat_map(char::to_lowercase)
-                .collect::<String>()
-        };
-        let haystack = lower(properties::body(&note.text));
+        let mut fold = crate::index::Fold::default();
+        let haystack = fold.text(properties::body(&note.text));
         let plain = PlainText::new(&note.text, blocked);
         if plain.spans.is_empty() {
             if self.changed(path, rev) {
@@ -75,6 +97,7 @@ impl Vault {
             .filter(|p| p.as_str() != path && !excluded.matches(p));
         loop {
             let mut candidates = BTreeMap::<String, Vec<&str>>::new();
+            let mut incomplete = BTreeSet::new();
             let mut bytes = 0;
             for p in paths.by_ref().take(2048) {
                 if cancel() {
@@ -82,8 +105,19 @@ impl Vault {
                 }
                 let filename = p.rsplit('/').next().unwrap();
                 let stem = filename.rsplit_once('.').map_or(filename, |(s, _)| s);
-                for name in std::iter::once(stem.to_owned()).chain(crate::quick::aliases(self, p)) {
-                    let key = lower(name.trim());
+                let aliases = self
+                    .open_indexed_input(p)
+                    .ok()
+                    .and_then(|file| {
+                        properties::read_mention_aliases(&mut std::io::BufReader::new(file))
+                    })
+                    .unwrap_or_else(|| {
+                        incomplete.insert(p.as_str());
+                        result.incomplete_headers += 1;
+                        Vec::new()
+                    });
+                for name in std::iter::once(stem.to_owned()).chain(aliases) {
+                    let key = fold.text(name.trim());
                     if key.is_empty() {
                         continue;
                     }
@@ -117,11 +151,11 @@ impl Vault {
                     return Err("Поиск отменён".into());
                 }
                 let Ok(target) = self.read(p) else {
-                    result.skipped += 1;
+                    incomplete.insert(p);
                     continue;
                 };
                 let Ok(re) = names(&target) else {
-                    result.skipped += 1;
+                    incomplete.insert(p);
                     continue;
                 };
                 let revision: std::sync::Arc<str> = target.rev.into();
@@ -140,6 +174,10 @@ impl Vault {
                     choices.insert(key, revision.clone());
                 }
             }
+            if result.first_incomplete.is_none() {
+                result.first_incomplete = incomplete.first().map(|path| (*path).to_owned());
+            }
+            result.skipped += incomplete.len();
         }
         if cancel() {
             return Err("Поиск отменён".into());
@@ -154,7 +192,7 @@ impl Vault {
                 &note,
                 blake3::hash(note.text.as_bytes()),
                 ranges,
-                true,
+                Some(&mut LongNames::new()),
                 false,
             );
             result.items = choices

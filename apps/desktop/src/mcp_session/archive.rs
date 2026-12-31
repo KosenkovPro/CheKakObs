@@ -140,7 +140,7 @@ impl Browser {
                     return Err("Invalid version offset");
                 }
                 let rows = self.versions.iter().enumerate().skip(offset).take(limit)
-                    .map(|(index,item)| json!({"index":index,"kind":item.kind(),"modified":item.timestamp(),"label":item.label(),"path":item.path()}));
+                    .map(|(index,item)| json!({"index":index,"kind":item.kind(),"interrupted":item.interrupted(),"modified":item.timestamp(),"label":item.label(),"path":item.path()}));
                 let (items, next) = record_page(a, offset, total, rows)?;
                 json!({"items":items,"total":total,"nextOffset":next,"skipped":self.skipped,"path":path,
                     "renamedTo":self.catalog.as_ref().and_then(|c| c.renamed_to(path))})
@@ -184,7 +184,8 @@ impl Browser {
                     std::iter::once(json!({"text":&p.text[from..to]})),
                 )?;
                 json!({"path":path,"index":index,"items":items,"total":total,"nextOffset":next,
-                    "attachment":p.attachment(),"originalFolder":p.original_folder(),"folder":p.folder_path().unwrap_or("")})
+                    "interrupted":self.versions.get(index).is_some_and(|item| item.interrupted()),
+                    "attachment":p.attachment(),"canRestoreAttachment":p.can_restore_attachment(),"originalFolder":p.original_folder(),"folder":p.folder_path().unwrap_or("")})
             }
             _ => return Err("Unknown archive operation"),
         };
@@ -208,22 +209,47 @@ impl Browser {
         {
             return Err(STALE);
         }
+        use crate::recovery_panel::ArchiveTarget;
+        if a["operation"] != "restoreCopyAs" && a.get("destination").is_some() {
+            return Err("Only restoreCopyAs accepts a destination");
+        }
         match a["operation"].as_str() {
             Some("copy") if a.get("reviewed").is_none() => {
                 cx.write_to_clipboard(ClipboardItem::new_string(preview.text.clone()));
                 Ok(json!({"copied":true}))
             }
-            Some("restoreCopy") if a["reviewed"] == true => {
+            Some(op @ ("restoreCopy" | "restoreAttachment" | "restoreCopyAs"))
+                if a["reviewed"] == true =>
+            {
+                let target = match op {
+                    "restoreAttachment" if preview.can_restore_attachment() => {
+                        ArchiveTarget::OriginalAttachment
+                    }
+                    "restoreAttachment" => return Err("Original attachment path unavailable"),
+                    "restoreCopyAs" => {
+                        let path = a["destination"]
+                            .as_str()
+                            .ok_or("Pass the reviewed destination")?;
+                        d.v.validate_preview_copy(preview, path).map_err(
+                            |_| "Use an unused vault-relative path with the original extension",
+                        )?;
+                        ArchiveTarget::Exact(path.to_owned())
+                    }
+                    _ => ArchiveTarget::Numbered,
+                };
                 if d.mcp_dialog_open() || d.jump_busy(cx) {
                     return Err("Finish current operation first");
                 }
-                let mut result = history.archive_restore(d, preview.clone(), &self.token, cx)?;
+                let mut result =
+                    history.archive_restore(d, preview.clone(), target, &self.token, cx)?;
                 self.preview = None;
                 self.advance("versions");
                 result["versionsToken"] = json!(self.token);
                 Ok(result)
             }
-            _ => Err("Use copy or restoreCopy after reviewing the preview"),
+            _ => Err(
+                "Use copy, restoreCopy, restoreCopyAs or restoreAttachment after reviewing the preview",
+            ),
         }
     }
 }

@@ -1,18 +1,46 @@
 use super::*;
 mod lists;
 mod recovery;
+mod typed;
 pub use recovery::RangeHistory;
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RangeMode {
     Values,
+    RepeatValues,
+    TypedValues,
+    FillDown,
+    FillUp,
+    FillRight,
+    FillLeft,
     AppendLists,
     ReplaceLists,
     DeleteProperties,
     ToggleCheckbox,
     EditCursor,
 }
+impl RangeMode {
+    pub fn takes_selection_only(self) -> bool {
+        matches!(
+            self,
+            Self::DeleteProperties
+                | Self::ToggleCheckbox
+                | Self::FillDown
+                | Self::FillUp
+                | Self::FillRight
+                | Self::FillLeft
+        )
+    }
+    fn source_column(self, count: usize) -> Option<usize> {
+        match self {
+            Self::FillRight => Some(0),
+            Self::FillLeft => count.checked_sub(1),
+            _ => None,
+        }
+    }
+}
+
 use crate::{Claims, Workspace};
 use recovery::{Recovery, Undo};
 use std::collections::BTreeSet;
@@ -34,7 +62,20 @@ pub struct RangeOutcome {
     pub unresolved: Vec<String>,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasteArea {
+    pub source_rows: usize,
+    pub source_columns: usize,
+    pub rows: Vec<usize>,
+    pub row_paths: Vec<String>,
+    pub first_column: usize,
+    pub column_keys: Vec<String>,
+    pub expanded: bool,
+}
+
 pub struct RangePlan {
+    paste_area: Option<PasteArea>,
     definition: Option<String>,
     owners: std::collections::BTreeMap<String, String>,
     mode: RangeMode,
@@ -46,9 +87,85 @@ pub struct RangePlan {
     rows: Vec<RowPatch>,
 }
 
+fn fill_value(
+    fields: &[Field],
+    key: &str,
+    declared: Option<Format>,
+    path: &str,
+) -> Result<(String, Option<Format>)> {
+    let folded = key.to_lowercase();
+    let mut candidates = fields.iter().filter(|f| f.key.to_lowercase() == folded);
+    let field = candidates
+        .next()
+        .filter(|f| f.key == key && !f.read_only && f.format().is_some())
+        .ok_or_else(|| format!("Проверьте исходное значение · {path} · {key}"))?;
+    if candidates.next().is_some() {
+        return Err(format!("Неоднозначное свойство · {key}"));
+    }
+    editable_value(Some(field), declared).map_err(|e| format!("{path} · {key} · {e}"))
+}
+
+fn editable_value(
+    field: Option<&Field>,
+    declared: Option<Format>,
+) -> Result<(String, Option<Format>)> {
+    let actual = field.and_then(Field::format);
+    if actual.zip(declared).is_some_and(|(a, b)| a != b) {
+        return Err("Проверьте назначенный тип свойства".into());
+    }
+    let values = field.map_or(&[][..], |f| f.values.as_slice());
+    let kind = actual.or(declared);
+    let text = if kind == Some(Format::List) {
+        if values.len() > 128
+            || values
+                .iter()
+                .any(|v| v.kind != properties::Kind::Text || v.text.chars().any(char::is_control))
+        {
+            return Err("Поддерживаются только однострочные текстовые элементы списка".into());
+        }
+        serde_json::to_string(&values.iter().map(|v| &v.text).collect::<Vec<_>>())
+            .map_err(crate::err)?
+    } else {
+        values.first().map(|v| v.text.clone()).unwrap_or_default()
+    };
+    if text.len() > 8192 || text.chars().any(char::is_control) {
+        return Err("Для одной ячейки нужна одна строка до 8192 байт".into());
+    }
+    Ok((text, kind))
+}
+
 impl Vault {
     /// Obtain the editable representation from the saved Markdown, never
     /// from a formatted table label or a clipboard export.
+    pub fn base_cursor_text(
+        &self,
+        base: &str,
+        doc: &Document,
+        row: usize,
+        column: usize,
+        workspace: &Workspace,
+    ) -> Result<CellDraft> {
+        let revision = self.range_revision(base, doc)?;
+        let draft = self.read_base_cell(doc.range_request(base, &revision, row, column)?)?;
+        draft.check_closed_note(self)?;
+        let shown = doc
+            .table
+            .as_ref()
+            .map_err(Clone::clone)?
+            .rows
+            .get(row)
+            .and_then(|r| r.cells.get(column))
+            .ok_or("Ячейка недоступна")?;
+        if draft.exact_cell_text(shown).is_none()
+            || workspace
+                .property_type(&draft.key)
+                .is_some_and(|kind| kind != Format::Text)
+        {
+            return Err("Выберите текстовое свойство без преобразования значения".into());
+        }
+        Ok(draft)
+    }
+
     pub fn base_cursor_value(
         &self,
         base: &str,
@@ -61,31 +178,7 @@ impl Vault {
         let draft = self.read_base_cell(doc.range_request(base, &revision, row, column)?)?;
         draft.check_closed_note(self)?;
         let declared = workspace.property_type(&draft.key);
-        let actual = draft.field.as_ref().and_then(Field::format);
-        if actual.zip(declared).is_some_and(|(a, b)| a != b) {
-            return Err("Проверьте назначенный тип свойства".into());
-        }
-        let values = draft
-            .field
-            .as_ref()
-            .map_or(&[][..], |f| f.values.as_slice());
-        let kind = actual.or(declared);
-        let text = if kind == Some(Format::List) {
-            if values.len() > 128
-                || values.iter().any(|v| {
-                    v.kind != properties::Kind::Text || v.text.chars().any(char::is_control)
-                })
-            {
-                return Err("Поддерживаются только однострочные текстовые элементы списка".into());
-            }
-            serde_json::to_string(&values.iter().map(|v| &v.text).collect::<Vec<_>>())
-                .map_err(crate::err)?
-        } else {
-            values.first().map(|v| v.text.clone()).unwrap_or_default()
-        };
-        if text.len() > 8192 || text.chars().any(char::is_control) {
-            return Err("Для одной ячейки нужна одна строка до 8192 байт".into());
-        }
+        let (text, kind) = editable_value(draft.field.as_ref(), declared)?;
         Ok((draft.note.path, draft.note.rev, text, kind))
     }
 
@@ -102,6 +195,10 @@ impl Vault {
     ) -> Result<RangePlan> {
         self.plan_base_range_mode(base, doc, rows, columns, tsv, workspace, RangeMode::Values)
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the document snapshot, target coordinates and edit parameters separate in the Bases API"
+    )]
     pub fn plan_base_range_mode(
         &self,
         base: &str,
@@ -111,6 +208,28 @@ impl Vault {
         tsv: &str,
         workspace: &Workspace,
         mode: RangeMode,
+    ) -> Result<RangePlan> {
+        // Callers without a visible-order snapshot may only write their
+        // explicitly supplied rows and columns.
+        self.plan_visible_range(base, doc, rows, columns, tsv, workspace, mode, None)
+    }
+
+    /// The continuation starts immediately after a single selected cell in
+    /// expanded result order. It may cross pages, never collapsed groups.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the document snapshot, target coordinates and edit parameters separate in the Bases API"
+    )]
+    pub fn plan_visible_range(
+        &self,
+        base: &str,
+        doc: &Document,
+        rows: &[usize],
+        columns: std::ops::RangeInclusive<usize>,
+        tsv: &str,
+        workspace: &Workspace,
+        mode: RangeMode,
+        following: Option<&mut dyn Iterator<Item = usize>>,
     ) -> Result<RangePlan> {
         if self.pending_base_range()? {
             return Err("Проверьте прерванную правку диапазона в Bases".into());
@@ -128,7 +247,12 @@ impl Vault {
         if columns.end() - columns.start() >= 64 {
             return Err("За один раз выберите не более 64 столбцов".into());
         }
-        let data = if mode == RangeMode::EditCursor {
+        let mut formats = Vec::new();
+        let data = if mode == RangeMode::TypedValues {
+            let (cells, types) = typed::parse(tsv)?;
+            formats = types;
+            Some(cells)
+        } else if mode == RangeMode::EditCursor {
             if rows.len() != 1
                 || columns.start() != columns.end()
                 || tsv.len() > 8192
@@ -137,10 +261,7 @@ impl Vault {
                 return Err("Для одной ячейки нужна одна строка до 8192 байт".into());
             }
             Some(vec![vec![tsv.to_owned()]])
-        } else if matches!(
-            mode,
-            RangeMode::DeleteProperties | RangeMode::ToggleCheckbox
-        ) {
+        } else if mode.takes_selection_only() {
             if mode == RangeMode::ToggleCheckbox
                 && (rows.len() != 1 || columns.start() != columns.end())
             {
@@ -153,6 +274,37 @@ impl Vault {
         } else {
             Some(crate::table_edit::parse_properties(tsv)?)
         };
+        let mut expanded_rows = Vec::new();
+        let mut columns = columns;
+        if let (Some(next), Some(cells)) = (following, &data)
+            && mode != RangeMode::RepeatValues
+            && rows.len() == 1
+            && columns.start() == columns.end()
+            && (cells.len() > 1 || cells[0].len() > 1)
+        {
+            let first = *columns.start();
+            let end = first + cells[0].len() - 1;
+            if end >= table.headers.len() {
+                return Err("Для вставки не хватает столбцов справа".into());
+            }
+            columns = first..=end;
+            expanded_rows.push(rows[0]);
+            for _ in 1..cells.len() {
+                let row = next
+                    .next()
+                    .ok_or("Для вставки не хватает раскрытых строк ниже")?;
+                if row <= *expanded_rows.last().unwrap() || row >= table.rows.len() {
+                    return Err("Изменился порядок строк. Обновите таблицу".into());
+                }
+                expanded_rows.push(row);
+            }
+        }
+        let expanded = !expanded_rows.is_empty();
+        let rows = if expanded {
+            expanded_rows.as_slice()
+        } else {
+            rows
+        };
         let mut keys = Vec::new();
         let mut unique = BTreeSet::new();
         for col in columns.clone() {
@@ -164,7 +316,12 @@ impl Vault {
             }
             keys.push((key.to_owned(), workspace.property_type(key)));
         }
-        if let Some(data) = &data
+        if mode == RangeMode::RepeatValues {
+            let cells = data.as_ref().ok_or("Нет образца для заполнения")?;
+            if rows.len() % cells.len() != 0 || keys.len() % cells[0].len() != 0 {
+                return Err("Размеры выделения должны быть кратны размерам образца".into());
+            }
+        } else if let Some(data) = &data
             && !(data.len() == 1 && data[0].len() == 1)
             && (data.len() != rows.len() || data[0].len() != keys.len())
         {
@@ -181,7 +338,34 @@ impl Vault {
         let mut unchanged = Vec::new();
         let mut paths = BTreeSet::new();
         let mut size = 0usize;
+        let source = match mode {
+            RangeMode::FillDown => rows.first().copied(),
+            RangeMode::FillUp => rows.last().copied(),
+            _ => None,
+        };
+        let source_column = mode.source_column(keys.len());
+        if source_column.is_some() && keys.len() < 2 {
+            return Err("Для заполнения выберите не менее двух столбцов свойств".into());
+        }
+        let mut values = Vec::new();
+        if let Some(row) = source {
+            if rows.len() < 2 {
+                return Err("Для заполнения выберите не менее двух раскрытых строк".into());
+            }
+            let draft =
+                self.read_base_cell(doc.range_request(base, &revision, row, *columns.start())?)?;
+            draft.check_closed_note(self)?;
+            let fields = properties::fields(&draft.note.text)?;
+            for (key, declared) in &keys {
+                values.push(fill_value(&fields, key, *declared, &draft.note.path)?);
+            }
+            paths.insert(draft.note.path.clone());
+            unchanged.push((draft.note.path, draft.note.rev));
+        }
         for (i, &row) in rows.iter().enumerate() {
+            if Some(row) == source {
+                continue;
+            }
             let mut draft =
                 self.read_base_cell(doc.range_request(base, &revision, row, *columns.start())?)?;
             draft.check_closed_note(self)?;
@@ -190,16 +374,55 @@ impl Vault {
                 return Err(format!("Повторная строка · {path}"));
             }
             let original = draft.note.text.clone();
+            // Read the edge property once, before staging any edit to this note.
+            let across = source_column
+                .map(|col| {
+                    let (key, declared) = &keys[col];
+                    fill_value(&properties::fields(&original)?, key, *declared, &path)
+                })
+                .transpose()?;
             let mut review = Vec::new();
             let mut undo = Vec::new();
             for (j, (key, expected)) in keys.iter().enumerate() {
+                if source_column == Some(j) {
+                    continue;
+                }
+                if let Some((_, kind)) = &across
+                    && expected.is_some()
+                    && expected != kind
+                {
+                    return Err(format!(
+                        "{path} · {key} · Типы исходного и целевого свойств различаются"
+                    ));
+                }
                 let input = match &data {
                     None => "",
-                    Some(data) if data.len() == 1 && data[0].len() == 1 => &data[0][0],
-                    Some(data) => &data[i][j],
+                    // Only a scalar, exact rectangle or an explicitly
+                    // requested whole number of tiles passed the checks above.
+                    Some(data) => &data[i % data.len()][j % data[0].len()],
+                };
+                let typed = formats
+                    .get(i)
+                    .or_else(|| formats.first())
+                    .and_then(|row| row.get(j).or_else(|| row.first()))
+                    .copied();
+                if let Some(kind) = typed
+                    && expected.is_some_and(|t| t != kind)
+                {
+                    return Err(format!(
+                        "{path} · {key} · Типы исходного и целевого свойств различаются"
+                    ));
+                }
+                let (input, kind, edit_mode) = match across.as_ref().or_else(|| values.get(j)) {
+                    _ if typed.is_some() => (input, typed, RangeMode::Values),
+                    Some((text, kind)) => (text.as_str(), *kind, RangeMode::Values),
+                    None if mode == RangeMode::RepeatValues => {
+                        (input, *expected, RangeMode::Values)
+                    }
+                    None => (input, *expected, mode),
                 };
                 let patch = draft
-                    .stage(key, *expected, input, mode)
+                    .stage(key, kind, input, edit_mode)
                     .map_err(|e| format!("{path} · {key} · {e}"))?;
                 if let Some((start, before, after)) = patch {
                     undo.push(Undo {
@@ -208,7 +431,38 @@ impl Vault {
                         length: after.len(),
                         key: key.clone(),
                     });
-                    review.push(serde_json::json!({"key":key,"before":before,"after":after}));
+                    let mut change = serde_json::json!({"key":key,"before":before,"after":after});
+                    if let Some(format) = typed {
+                        change["type"] = serde_json::json!(format);
+                    }
+                    review.push(change);
+                }
+            }
+            // Re-read the complete staged row. Later YAML edits must not
+            // alter the source column or any previously filled destination.
+            if mode == RangeMode::TypedValues {
+                let fields = properties::fields(&draft.note.text)?;
+                let cells = data.as_ref().ok_or("Нет данных")?;
+                let r = i % cells.len();
+                for (j, (key, declared)) in keys.iter().enumerate() {
+                    let col = j % cells[0].len();
+                    let (value, kind) = fill_value(&fields, key, *declared, &path)?;
+                    if value != cells[r][col] || kind != Some(formats[r][col]) {
+                        return Err(format!(
+                            "{path} · {key} · Значение или тип изменились при вставке"
+                        ));
+                    }
+                }
+            }
+            if across.is_some() || !values.is_empty() {
+                let fields = properties::fields(&draft.note.text)?;
+                for (j, (key, declared)) in keys.iter().enumerate() {
+                    let wanted = across.as_ref().unwrap_or_else(|| &values[j]);
+                    if &fill_value(&fields, key, *declared, &path)? != wanted {
+                        return Err(format!(
+                            "{path} · {key} · Значение или тип изменились при заполнении"
+                        ));
+                    }
                 }
             }
             if properties::body(&original) != properties::body(&draft.note.text) {
@@ -243,7 +497,21 @@ impl Vault {
         if doc.file_revision().is_none() {
             staged.sort_by_key(|r| r.path == base)
         }
+        let paste_area = data
+            .as_ref()
+            .filter(|_| mode != RangeMode::EditCursor)
+            .map(|cells| PasteArea {
+                source_rows: cells.len(),
+                source_columns: cells[0].len(),
+                rows: rows.to_vec(),
+                // Keep display order even when owners are committed last.
+                row_paths: rows.iter().map(|&i| table.rows[i].path.clone()).collect(),
+                first_column: *columns.start(),
+                column_keys: keys.iter().map(|(key, _)| key.clone()).collect(),
+                expanded,
+            });
         Ok(RangePlan {
+            paste_area,
             definition: doc.origin.is_none().then(|| doc.revision.clone()),
             owners: doc
                 .file_revision()
@@ -368,6 +636,21 @@ impl RangePlan {
     pub fn mode(&self) -> Option<RangeMode> {
         self.recovery.is_none().then_some(self.mode)
     }
+    pub fn paste_area(&self) -> Option<&PasteArea> {
+        self.paste_area.as_ref()
+    }
+    pub fn fill_source_key(&self) -> Option<&str> {
+        let i = self.mode()?.source_column(self.keys.len())?;
+        self.keys.get(i).map(|(key, _)| key.as_str())
+    }
+    pub fn fill_source(&self) -> Option<(&str, &str)> {
+        if !matches!(self.mode(), Some(RangeMode::FillDown | RangeMode::FillUp)) {
+            return None;
+        }
+        self.unchanged
+            .first()
+            .map(|(p, r)| (p.as_str(), r.as_str()))
+    }
     pub fn targets(&self) -> impl Iterator<Item = (&str, &str)> {
         self.rows.iter().map(|r| (r.path.as_str(), r.rev.as_str()))
     }
@@ -375,13 +658,16 @@ impl RangePlan {
         self.targets()
             .chain(self.unchanged.iter().map(|(p, r)| (p.as_str(), r.as_str())))
     }
+    pub fn change_count(&self) -> usize {
+        self.rows.iter().map(|r| r.review.len()).sum()
+    }
     pub fn changes(&self) -> impl Iterator<Item = (&str, &[serde_json::Value])> {
         self.rows
             .iter()
             .map(|r| (r.path.as_str(), r.review.as_slice()))
     }
     pub fn review(&self) -> serde_json::Value {
-        serde_json::json!({"mode":self.mode(),"recovery":self.recovery_info().map(|(_,keep,states)|serde_json::json!({"action":if keep{"keep"}else{"restore"},"states":states})),"base":self.base,"revision":self.revision,"unchanged":self.unchanged,"notes":self.rows.iter().map(|r|serde_json::json!({
+        serde_json::json!({"mode":self.mode(),"changeCount":self.change_count(),"targetCount":self.rows.len(),"pasteArea":self.paste_area(),"fillSourceKey":self.fill_source_key(),"fillSource":self.fill_source().map(|(path,revision)|serde_json::json!({"path":path,"revision":revision})),"recovery":self.recovery_info().map(|(_,keep,states)|serde_json::json!({"action":if keep{"keep"}else{"restore"},"states":states})),"base":self.base,"revision":self.revision,"unchanged":self.unchanged,"notes":self.rows.iter().map(|r|serde_json::json!({
             "path":r.path,"revision":r.rev,"changes":r.review
         })).collect::<Vec<_>>()})
     }
@@ -435,6 +721,11 @@ impl RangePlan {
                         .any(|(p, r)| p != &self.base && v.changed(p, r))
                 {
                     return Err("База изменилась".into());
+                }
+                if let Some((path, rev)) = self.fill_source()
+                    && (v.changed(path, rev) || crate::pair::has_draft(v, path)?)
+                {
+                    return Err("Исходная строка изменилась".into());
                 }
                 let lock = claims.get_mut(&row.path).ok_or("Нет блокировки заметки")?;
                 v.save_claimed(&row.path, &row.rev, &row.next, lock)?;

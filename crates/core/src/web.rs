@@ -1,5 +1,9 @@
 use super::{Result, Vault};
+mod clip_images;
+mod clip_pdf;
+mod clip_table;
 pub mod reader;
+use clip_images::Images;
 mod paste;
 pub use paste::{HtmlPaste, html_to_markdown};
 
@@ -173,14 +177,16 @@ impl Vault {
         clip: &Clip,
         template: Option<(&super::Journal, &str)>,
     ) -> Result<ClipDraft> {
-        self.prepare_web_note(
+        let mut draft = self.prepare_web_note(
             folder,
             &clip.url,
             title,
             clip.preview(),
             clip.is_structured(),
             template,
-        )
+        )?;
+        draft.attach(self, clip)?;
+        Ok(draft)
     }
     fn prepare_web_note(
         &self,
@@ -226,7 +232,8 @@ impl Vault {
                 format!("{folder}/{path}")
             };
             if self.contains_note(&path)
-                || self.destination(&path)?.try_exists().map_err(super::err)?
+                || !crate::new_vault::windows_name(path.rsplit('/').next().unwrap())
+                || !self.recovery_name_free(&path)?
             {
                 continue;
             }
@@ -241,6 +248,7 @@ impl Vault {
                 (format!("# {name}\n\n{source}\n\n{content}\n"), None)
             };
             return Ok(ClipDraft {
+                images: Vec::new(),
                 template: revision,
                 path,
                 body,
@@ -253,12 +261,13 @@ impl Vault {
         if self.root != draft.root {
             return Err("Хранилище изменилось".into());
         }
-        if let Some((path, rev)) = &draft.template {
-            if self.review_revision(path).as_ref() != Ok(rev) {
-                return Err("Шаблон изменился или недоступен. Проверьте вырезку заново".into());
-            }
-        }
-        self.create(&draft.path, &draft.body)?;
+        let _template = draft
+            .template
+            .as_ref()
+            .map(|(path, rev)| self.pin_template(path, rev))
+            .transpose()
+            .map_err(|_| "Шаблон изменился или недоступен. Проверьте вырезку заново")?;
+        self.create_clip_files(&draft)?;
         Ok(draft.path)
     }
 }
@@ -332,6 +341,8 @@ fn fenced(text: &str, language: &str) -> Result<String> {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Article {
+    #[serde(default)]
+    images: Images,
     title: String,
     url: String,
     blocks: Vec<Block>,
@@ -343,8 +354,15 @@ struct Block {
     text: String,
     #[serde(default)]
     depth: usize,
+    ordinal: Option<u32>,
+    checked: Option<bool>,
     #[serde(default)]
     links: Vec<ClipLink>,
+    #[serde(default)]
+    align: Vec<Option<clip_table::Align>>,
+    header: Option<bool>,
+    #[serde(default)]
+    csv: bool,
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -394,6 +412,7 @@ fn markdown_destination(url: &str) -> String {
     format!("{}{suffix}", &url[..at])
         .replace('<', "%3C")
         .replace('>', "%3E")
+        .replace('|', "%7C")
         .replace('&', "&amp;")
 }
 
@@ -432,10 +451,14 @@ enum Kind {
     Bullet,
     Number,
     Code,
+    Table,
 }
 
 // Only local prefixes supply Markdown syntax. Clipboard strings never become raw markup.
-fn render_blocks(blocks: Vec<Block>) -> Result<(String, String)> {
+fn render_blocks(
+    blocks: Vec<Block>,
+    tables: &mut Vec<std::sync::Arc<[u8]>>,
+) -> Result<(String, String)> {
     use Kind::*;
     if blocks.is_empty() || blocks.len() > 10_000 {
         return Err("Вырезка должна содержать от 1 до 10 000 блоков".into());
@@ -448,14 +471,28 @@ fn render_blocks(blocks: Vec<Block>) -> Result<(String, String)> {
         kind,
         text,
         depth,
+        ordinal,
+        checked,
         links,
+        align,
+        header,
+        csv,
     } in blocks
     {
+        if kind != Table && (csv || !align.is_empty() || header.is_some()) {
+            return Err("Параметры таблицы недоступны для этого блока".into());
+        }
         link_count += links.len();
         if link_count > 2048 || (kind == Code && !links.is_empty()) {
             return Err("Проверьте количество и расположение ссылок в вырезке".into());
         }
         let list = matches!(kind, Bullet | Number);
+        if checked.is_some() && !list {
+            return Err("Флажок задачи допустим только в пункте списка".into());
+        }
+        if ordinal.is_some_and(|n| kind != Number || n > 999_999_999) {
+            return Err("Неверный номер пункта списка в вырезке".into());
+        }
         if depth > 12 || depth > widths.len() || (!list && depth != 0) {
             return Err("Неверная вложенность списка в вырезке".into());
         }
@@ -467,7 +504,13 @@ fn render_blocks(blocks: Vec<Block>) -> Result<(String, String)> {
         {
             return Err("Пустой блок или скрытые управляющие символы в статье".into());
         }
-        if !links.is_empty() && (text.contains(['\n', '\r']) || text.trim() != text) {
+        if kind == Table && text.contains('\r') {
+            return Err("В строках таблицы нужен разделитель LF".into());
+        }
+        if kind != Table
+            && !links.is_empty()
+            && (text.contains(['\n', '\r']) || text.trim() != text)
+        {
             return Err("Некорректные границы текста со ссылками".into());
         }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -482,10 +525,27 @@ fn render_blocks(blocks: Vec<Block>) -> Result<(String, String)> {
         widths.truncate(depth);
         if list {
             md.push_str(&" ".repeat(widths.iter().sum()));
-            widths.push(if kind == Number { 3 } else { 2 });
+            let marker = if kind == Number {
+                format!("{}. ", ordinal.unwrap_or(1))
+            } else {
+                "- ".into()
+            };
+            widths.push(marker.len());
+            md.push_str(&marker);
+            if let Some(done) = checked {
+                md.push_str(if done { "[x] " } else { "[ ] " });
+            }
         }
         plain.push_str(&text);
-        if kind == Code {
+        if kind == Table {
+            clip_table::render(&text, links, &align, header.unwrap_or(true), &mut md)?;
+            if csv {
+                if tables.len() >= 8 {
+                    return Err("Выберите до 8 таблиц для CSV".into());
+                }
+                tables.push(clip_table::csv(&text));
+            }
+        } else if kind == Code {
             md.push_str(&fenced(&text, "")?);
         } else {
             md.push_str(match kind {
@@ -497,9 +557,8 @@ fn render_blocks(blocks: Vec<Block>) -> Result<(String, String)> {
                 H5 => "##### ",
                 H6 => "###### ",
                 Quote => "> ",
-                Bullet => "- ",
-                Number => "1. ",
-                Code => unreachable!(),
+                Bullet | Number => "",
+                Code | Table => unreachable!(),
             });
             inline_clip(&text, links, &mut md)?;
         }
@@ -535,7 +594,11 @@ impl ClipRule {
     }
 
     pub fn relocated(&self, moves: &[(String, String)]) -> Option<Self> {
-        self.mapped(|path| moves.iter().find_map(|(old, new)| super::relocated(path, old, new)))
+        self.mapped(|path| {
+            moves
+                .iter()
+                .find_map(|(old, new)| super::relocated(path, old, new))
+        })
     }
 
     pub fn planned(&self, plan: &super::RenamePlan) -> Option<Self> {
@@ -580,28 +643,34 @@ impl Vault {
         if !rule.folder.is_empty() && !self.folders.contains(&format!("{}/", rule.folder)) {
             return Err("Папка сайта недоступна".into());
         }
-        if let Some(path) = &rule.template {
-            if !journal.templates
+        if let Some(path) = &rule.template
+            && (!journal.templates
                 || journal.library.is_empty()
                 || !path.starts_with(&super::templates::prefix(&journal.library))
-                || !self.contains_note(path)
-            {
-                return Err(
-                    "Шаблон сайта недоступен. Проверьте папку шаблонов и состояние модуля".into(),
-                );
-            }
+                || !self.contains_note(path))
+        {
+            return Err(
+                "Шаблон сайта недоступен. Проверьте папку шаблонов и состояние модуля".into(),
+            );
         }
         Ok(())
     }
 }
 
 pub struct ClipDraft {
+    images: Vec<(String, std::sync::Arc<[u8]>)>,
     template: Option<(String, String)>,
     path: String,
     body: String,
     root: std::path::PathBuf,
 }
 impl ClipDraft {
+    pub fn template_source(&self) -> Option<(&str, &str)> {
+        self.template
+            .as_ref()
+            .map(|(path, rev)| (path.as_str(), rev.as_str()))
+    }
+
     pub fn rule(&self) -> ClipRule {
         ClipRule {
             folder: self
@@ -622,11 +691,17 @@ impl ClipDraft {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Clip {
+    #[serde(default)]
+    images: Images,
     pub title: String,
     pub url: String,
     pub text: String,
     #[serde(skip)]
     structured: Option<String>,
+    #[serde(skip)]
+    tasks: (usize, usize),
+    #[serde(skip)]
+    tables: Vec<std::sync::Arc<[u8]>>,
 }
 impl Clip {
     pub fn origin(&self) -> Result<String> {
@@ -646,11 +721,18 @@ impl Clip {
                 .take(240)
                 .collect(),
             text: text.to_owned(),
+            images: Images::default(),
             structured: None,
+            tasks: (0, 0),
+            tables: Vec::new(),
         })
     }
     pub fn preview(&self) -> &str {
         self.structured.as_deref().unwrap_or(&self.text)
+    }
+    /// Completed and total tasks explicitly marked by the clipper.
+    pub fn task_counts(&self) -> (usize, usize) {
+        self.tasks
     }
     pub fn is_structured(&self) -> bool {
         self.structured.is_some()
@@ -665,8 +747,19 @@ impl Clip {
             "CheKakObs-Clip/1" => serde_json::from_str(payload).map_err(|_| bad)?,
             "CheKakObs-Clip/2" => {
                 let data: Article = serde_json::from_str(payload).map_err(|_| bad)?;
-                let (text, markdown) = render_blocks(data.blocks)?;
+                let mut tables = Vec::new();
+                let tasks = data
+                    .blocks
+                    .iter()
+                    .filter_map(|b| b.checked)
+                    .fold((0, 0), |(done, total), checked| {
+                        (done + usize::from(checked), total + 1)
+                    });
+                let (text, markdown) = render_blocks(data.blocks, &mut tables)?;
                 Self {
+                    tasks,
+                    tables,
+                    images: data.images,
                     title: data.title,
                     url: data.url,
                     text,
@@ -690,6 +783,66 @@ impl Clip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clip_tasks_and_ordered_markers_keep_utf8_link_offsets() {
+        let decode = |blocks: serde_json::Value| {
+            let data =
+                serde_json::json!({"title":"Tasks","url":"https://example.org/","blocks":blocks});
+            Clip::decode(&format!("CheKakObs-Clip/2\n{data}"))
+        };
+        let clip = decode(serde_json::json!([
+            {"kind":"number","ordinal":123,"checked":true,"text":"План",
+             "links":[{"start":0,"end":8,"url":"https://example.org/"}]},
+            {"kind":"bullet","depth":1,"checked":false,"text":"Подзадача"},
+            {"kind":"number","text":"Следующий"},
+            {"kind":"bullet","text":"[x] не задача"}
+        ]))
+        .unwrap();
+        assert_eq!(clip.task_counts(), (1, 2));
+        assert_eq!(
+            clip.preview(),
+            "123. [x] [План](<https://example.org/>)\n     - [ ] Подзадача\n1. Следующий\n- \\[x\\] не задача"
+        );
+        for block in [
+            serde_json::json!({"kind":"paragraph","text":"a","checked":false}),
+            serde_json::json!({"kind":"bullet","text":"a","ordinal":1}),
+            serde_json::json!({"kind":"number","text":"a","ordinal":1000000000}),
+            serde_json::json!({"kind":"number","text":"a","ordinal":-1}),
+        ] {
+            assert!(decode(serde_json::json!([block])).is_err());
+        }
+    }
+
+    #[test]
+    fn clip_csv_is_optional_and_uses_edited_cells() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        let payload = serde_json::json!({
+            "title":"Table","url":"https://example.org/article",
+            "blocks":[
+                {"kind":"table","text":"А\tБ\n=1+2\t\"да\"","csv":true},
+                {"kind":"table","text":"Skip\n123"}
+            ]
+        });
+        let clip = Clip::decode(&format!("CheKakObs-Clip/2\n{payload}")).unwrap();
+        assert_eq!(clip.csv_count(), 1);
+        assert_eq!(clip.image_count(), 0);
+        let draft = v.prepare_clip("", "Table", &clip).unwrap();
+        let path = draft.csv_paths().next().unwrap().to_owned();
+        assert!(draft.markdown().contains(&format!("]({path})")));
+        assert!(!d.path().join(&path).exists());
+        v.save_clip(draft).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.path().join(&path)).unwrap(),
+            "\u{feff}\"А\",\"Б\"\r\n\"'=1+2\",\"\"\"да\"\"\""
+        );
+        assert!(v.is_other_file(&path));
+        assert!(
+            matches!(v.file_target("Table.md", &path), Some(Ok(crate::FileTarget::Csv(p))) if p == path)
+        );
+        assert!(v.file_target("Folder/Table.md", &path).is_none());
+    }
+
     #[test]
     fn block_subresources() {
         assert!(blocked_resource("https://x.doubleclick.net/a"));

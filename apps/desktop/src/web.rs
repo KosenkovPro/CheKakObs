@@ -2,16 +2,16 @@ use super::*;
 use std::{rc::Rc, sync::mpsc};
 mod detached;
 mod session;
-pub(crate) use session::RestorePage;
+pub(crate) use session::{PagePlan, RestorePage};
+mod find;
 mod inline;
 #[cfg(windows)]
 mod keyboard;
 mod mcp;
 mod page_agent;
+mod portable;
 mod reader;
 mod selection;
-mod find;
-mod portable;
 #[cfg(windows)]
 mod site;
 #[cfg(not(windows))]
@@ -118,8 +118,8 @@ pub(super) struct Page {
     reader_pending: bool,
     text_only: bool,
     nav: reader::Navigation,
-    selection:selection::Selection,
-    find:Option<find::Find>,
+    selection: selection::Selection,
+    find: Option<find::Find>,
     browser: Option<Rc<Browser>>,
     portable: Option<portable::Player>,
     events: mpsc::Receiver<Event>,
@@ -130,7 +130,7 @@ pub(super) struct Page {
     #[cfg(windows)]
     shortcuts: Option<Rc<std::cell::Cell<Option<AnyWindowHandle>>>>,
     opening: bool,
-    detach_when_ready: Option<AnyWindowHandle>,
+    detach_when_ready: Option<(AnyWindowHandle, std::time::Instant)>,
     failed: bool,
 }
 fn page_shortcut(cmd: &Cmd) -> Option<Op> {
@@ -143,13 +143,12 @@ fn page_shortcut(cmd: &Cmd) -> Option<Op> {
 }
 
 impl Page {
-    pub(super) fn closed(&self) -> reopen::Closed {
-        if self.suspended {
-            return reopen::Closed::Suspended(self.session_state(1, true), self.remembered());
-        }
-        match &self.video {
-            Some(path) => reopen::Closed::Video(path.clone(), self.time, self.pinned),
-            None => reopen::Closed::Web(self.url.clone(), self.pinned),
+    pub(super) fn closed(&self, place: reopen::Place) -> reopen::Closed {
+        reopen::Closed::Page {
+            state: self.session_state(1, true),
+            suspended: self.suspended,
+            remember: self.remembered(),
+            place,
         }
     }
     #[cfg(all(test, windows))]
@@ -184,8 +183,9 @@ impl Page {
                 Event::VideoReady => self.message.clear(),
                 Event::Blocked => self.blocked += 1,
                 Event::Loading => {
-                    self.find=None;
-                    self.selection=Default::default();
+                    self.failed = false;
+                    self.find = None;
+                    self.selection = Default::default();
                     self.reader_pending = false;
                     self.blocked = 0;
                     self.loaded = false;
@@ -194,8 +194,11 @@ impl Page {
                     self.message = "Загрузка…".into();
                 }
                 Event::Loaded(url, title) => {
+                    self.failed = false;
                     self.loaded = true;
-                    if self.url != url { self.remembered = None; }
+                    if self.url != url {
+                        self.remembered = None;
+                    }
                     self.url = url;
                     self.title = title
                         .chars()
@@ -205,10 +208,9 @@ impl Page {
                     self.message.clear()
                 }
                 Event::Failed(s) => {
-                    self.find=None;
-                    self.selection=Default::default();
+                    self.find = None;
+                    self.selection = Default::default();
                     self.reader_pending = false;
-                    self.detach_when_ready = None;
                     self.failed = true;
                     self.loaded = false;
                     self.message = s;
@@ -216,10 +218,10 @@ impl Page {
                 }
                 Event::Text(g, text) if g == self.generation && self.loaded => {
                     self.reader_pending = false;
-                    self.find=None;
-                    self.selection=Default::default();
-                    self.nav=Default::default();
-                    self.generation=self.generation.wrapping_add(1);
+                    self.find = None;
+                    self.selection = Default::default();
+                    self.nav = Default::default();
+                    self.generation = self.generation.wrapping_add(1);
                     let (selection, too_long, body) = text.unwrap_or_default();
                     self.text = (!body.trim().is_empty()).then_some(body);
                     self.message = if too_long {
@@ -246,7 +248,9 @@ impl Desk {
             for row in std::iter::once(&self.main_links[1])
                 .chain(self.grid.branches.iter().map(|(_, p)| &p.branch_links))
             {
-                if owner.ptr_eq(&Arc::downgrade(&row.group)) { return &row.group; }
+                if owner.ptr_eq(&Arc::downgrade(&row.group)) {
+                    return &row.group;
+                }
             }
         }
         &self.main_links[0].group
@@ -262,7 +266,9 @@ impl Desk {
     // Resolve ownership directly rather than treating all pages as active.
     pub(super) fn resume_peer_page(&mut self) {
         let row = &self.main_links[1];
-        if self.row_web(row).is_some() || self.row_graph(row).is_some() { return; }
+        if self.row_web(row).is_some() || self.row_graph(row).is_some() {
+            return;
+        }
         let group = Arc::downgrade(&row.group);
         if let Some(i) = self.web.items.iter().position(|p| p.group.ptr_eq(&group)) {
             self.main_links[1].web = self.web.key(i);
@@ -304,6 +310,105 @@ impl Desk {
     pub(super) fn current_web_key(&self) -> Option<std::rc::Weak<()>> {
         self.web.key(self.web.active?)
     }
+    pub(crate) fn network_page_count(&self) -> (usize, usize) {
+        self.web
+            .items
+            .iter()
+            .filter(|p| p.video.is_none())
+            .fold((0, 0), |(pages, windows), p| {
+                (pages + 1, windows + usize::from(p.host.is_some()))
+            })
+    }
+
+    pub(crate) fn network_page_stamp(&self) -> String {
+        let pages = self
+            .web
+            .items
+            .iter()
+            .filter(|p| p.video.is_none())
+            .map(|p| {
+                (
+                    p.player_id,
+                    p.generation,
+                    p.destination(),
+                    p.remembered(),
+                    p.pinned,
+                    p.suspended,
+                    p.opening,
+                    p.detach_when_ready.is_some(),
+                    p.host.map(|h| h.window_id()),
+                )
+            })
+            .collect::<Vec<_>>();
+        crate::mcp_session::digest_hex(&format!("{pages:?}"))
+    }
+
+    /// Drop network controllers only. Group selections, pending native callbacks,
+    /// embedded players and detached video windows follow identity, not indices.
+    pub(super) fn disable_web_viewer(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.web.items.iter().all(|p| p.video.is_some()) {
+            return;
+        }
+        let replacement = |i: usize| {
+            let item = self.web.items.get(i)?;
+            if item.video.is_some() {
+                return self.web.key(i);
+            }
+            let owner = self.page_owner(i);
+            (i + 1..self.web.items.len())
+                .chain((0..i).rev())
+                .find(|&j| {
+                    self.web.items[j].video.is_some() && Arc::ptr_eq(self.page_owner(j), owner)
+                })
+                .and_then(|j| self.web.key(j))
+        };
+        let active = self.web.active.and_then(replacement);
+        let lost_active = self.web.active.is_some() && active.is_none();
+        let parked = std::iter::once(&self.main_links[1])
+            .chain(
+                self.grid
+                    .branches
+                    .iter()
+                    .map(|(_, pane)| &pane.branch_links),
+            )
+            .map(|row| self.row_web(row).and_then(replacement))
+            .collect::<Vec<_>>();
+        let mut lost_peer = false;
+        for (row, next) in std::iter::once(&mut self.main_links[1])
+            .chain(
+                self.grid
+                    .branches
+                    .iter_mut()
+                    .map(|(_, pane)| &mut pane.branch_links),
+            )
+            .zip(parked)
+        {
+            lost_peer |= row.web.is_some() && next.is_none();
+            row.web = next;
+        }
+        self.web.items.retain_mut(|page| {
+            if page.video.is_some() {
+                return true;
+            }
+            if let Some(host) = page.host.take() {
+                cx.defer(move |cx| {
+                    let _ = host.update(cx, |_, w, _| w.remove_window());
+                });
+            }
+            page.hide();
+            false
+        });
+        self.web.active = active.and_then(|key| self.web.locate(&key));
+        self.update_web_visibility();
+        if lost_peer || lost_active {
+            self.settle_groups(w, cx);
+        }
+        if lost_active {
+            self.focus_document(w, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn update_web_visibility(&mut self) {
         // A merged or closed group hands its remaining tabs to the current row.
         for i in 0..self.web.items.len() {
@@ -329,7 +434,9 @@ impl Desk {
     }
     pub(super) fn peer_web_view(&self, i: usize, target: PaneTarget, cx: &Context<Self>) -> Div {
         let p = &self.web.items[i];
-        if p.suspended { return self.suspended_page(i, cx); }
+        if p.suspended {
+            return self.suspended_page(i, cx);
+        }
         let title = if p.title.is_empty() { &p.url } else { &p.title };
         let key = Rc::downgrade(&p.life);
         let area = div().flex().flex_col().flex_1().min_h_0().min_w_0().child(
@@ -356,7 +463,16 @@ impl Desk {
         if p.host.is_some() {
             return area.child("Открыто в отдельном окне");
         }
-        p.content(area, i, self.web_obscured(), &self.workspace.web_folder, cx.weak_entity(),self.accent(),self.view_focus.clone(),self.appearance.language)
+        p.content(
+            area,
+            i,
+            self.web_obscured(),
+            &self.workspace.web_folder,
+            cx.weak_entity(),
+            self.accent(),
+            self.view_focus.clone(),
+            self.appearance.language,
+        )
     }
     pub(super) fn web_obscured(&self) -> bool {
         self.tab_menu
@@ -397,21 +513,32 @@ impl Desk {
                 return Err("Домен заблокирован в настройках".into());
             }
             use rfd::MessageDialogResult as Answer;
-            let lang=self.appearance.language;
-            let inside=lang.text("Читать здесь","Read here");
-            let outside=lang.text("В браузере","Open in browser");
+            let lang = self.appearance.language;
+            let inside = lang.text("Читать здесь", "Read here");
+            let outside = lang.text("В браузере", "Open in browser");
             let note=lang.text("Загрузить только текст страницы? В системном браузере фильтр CheKakObs не действует.",
                 "Load page text only? The system browser does not apply the CheKakObs filter.");
-            let answer=rfd::MessageDialog::new()
-                .set_title(lang.text("Открыть ссылку","Open link"))
+            let answer = rfd::MessageDialog::new()
+                .set_title(lang.text("Открыть ссылку", "Open link"))
                 .set_description(format!("{note}\n{url}"))
-                .set_buttons(rfd::MessageButtons::YesNoCancelCustom(inside.into(),outside.into(),lang.text("Отмена","Cancel").into())).show();
+                .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                    inside.into(),
+                    outside.into(),
+                    lang.text("Отмена", "Cancel").into(),
+                ))
+                .show();
             match answer {
-                Answer::Yes=>{},
-                Answer::Custom(label) if label==inside=>{},
-                Answer::No=>{cx.open_url(&url);return Ok(());}
-                Answer::Custom(label) if label==outside=>{cx.open_url(&url);return Ok(());}
-                _=>return Err("Открытие страницы отменено".into()),
+                Answer::Yes => {}
+                Answer::Custom(label) if label == inside => {}
+                Answer::No => {
+                    cx.open_url(&url);
+                    return Ok(());
+                }
+                Answer::Custom(label) if label == outside => {
+                    cx.open_url(&url);
+                    return Ok(());
+                }
+                _ => return Err("Открытие страницы отменено".into()),
             }
         }
         let count = self.web.items.len();
@@ -421,18 +548,58 @@ impl Desk {
         }
         Ok(())
     }
+    pub(super) fn video_launch_result(
+        &self,
+        path: &str,
+        time: vault::MediaTime,
+    ) -> vault::Result<()> {
+        let i = self
+            .video_index(path, time)
+            .ok_or_else(|| self.status.clone())?;
+        let page = &self.web.items[i];
+        if page.failed {
+            Err(page.message.clone())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn video_launch_state(
+        &self,
+        path: &str,
+        time: vault::MediaTime,
+        window: bool,
+    ) -> (bool, bool) {
+        let page = self.video_index(path, time).map(|i| &self.web.items[i]);
+        let suspended = page.is_some_and(|p| p.suspended);
+        let detached = page.is_some_and(|p| p.host.is_some() || p.detach_when_ready.is_some())
+            || (window && !suspended);
+        (detached, suspended)
+    }
+
     pub(super) fn video_window(&self, path: &str) -> Option<AnyWindowHandle> {
-        self.web
-            .items
-            .iter()
-            .find(|page| {
-                page.video.as_deref() == Some(path) && page.time == vault::MediaTime::default()
-            })
-            .and_then(|page| page.host)
+        self.video_window_at(path, Default::default())
+    }
+
+    pub(super) fn video_window_at(
+        &self,
+        path: &str,
+        time: vault::MediaTime,
+    ) -> Option<AnyWindowHandle> {
+        self.web.items[self.video_index(path, time)?].host
     }
 
     pub(super) fn video_in_window(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
-        let time = vault::MediaTime::default();
+        self.video_in_window_at(path, Default::default(), w, cx)
+    }
+
+    pub(super) fn video_in_window_at(
+        &mut self,
+        path: String,
+        time: vault::MediaTime,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let index = if let Some(i) = self
             .web
             .items
@@ -460,12 +627,19 @@ impl Desk {
         if page.browser.is_some() || page.portable.is_some() {
             self.detach_page(index, w, cx);
         } else if !page.failed {
-            page.detach_when_ready = Some(w.window_handle());
+            page.detach_when_ready = Some((w.window_handle(), std::time::Instant::now()));
         } else {
             self.status = page.message.clone();
             cx.notify();
         }
     }
+    pub(super) fn has_video_path(&self, path: &str) -> bool {
+        self.web
+            .items
+            .iter()
+            .any(|page| page.video.as_deref() == Some(path))
+    }
+
     pub(super) fn video_index(&self, path: &str, time: vault::MediaTime) -> Option<usize> {
         self.web
             .items
@@ -485,7 +659,7 @@ impl Desk {
         }
         self.open_view(String::new(), Some(path), time, w, cx)
     }
-    fn open_view(
+    pub(super) fn open_view(
         &mut self,
         url: String,
         video: Option<String>,
@@ -493,7 +667,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.guard_file_edit(cx) {
+        if (video.is_none() && !self.workspace.web) || !self.guard_file_edit(cx) {
             return;
         }
         if !self.sync(w, cx) {
@@ -515,13 +689,24 @@ impl Desk {
         self.make_page(url, video, time, false, Rc::new(()), w, cx)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     fn make_page(
-        &self, url: String, video: Option<String>, time: vault::MediaTime,
-        suspended: bool, life: Rc<()>, w: &mut Window, cx: &mut Context<Self>,
+        &self,
+        url: String,
+        video: Option<String>,
+        time: vault::MediaTime,
+        suspended: bool,
+        life: Rc<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Page {
         let (tx, events) = mpsc::channel();
-        let portable =
-            !suspended && video.is_some() && (!cfg!(windows) || std::env::var_os("CK_FFMPEG").is_some());
+        let portable = !suspended
+            && video.is_some()
+            && (!cfg!(windows) || std::env::var_os("CK_FFMPEG").is_some());
         let filter = SharedFilter::default();
         #[cfg(windows)]
         let network = filter.clone();
@@ -573,7 +758,7 @@ impl Desk {
                 let _ = tx.send(Event::Failed(message));
             }
         }
-        let text_only=!cfg!(windows) && video.is_none();
+        let text_only = !cfg!(windows) && video.is_none();
         let weak = Rc::downgrade(&life);
         let (wake, commands) = async_channel::bounded(1);
         let mut player = portable.then(|| portable::Player::new(wake, time));
@@ -588,7 +773,7 @@ impl Desk {
             text_only,
             nav: Default::default(),
             selection: Default::default(),
-            find:None,
+            find: None,
             pinned: false,
             player_id: NEXT_PLAYER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             presented: Default::default(),
@@ -630,10 +815,16 @@ impl Desk {
             return page;
         }
         if text_only {
-            page.title=page.url.chars().take(100).collect();
+            page.title = page.url.chars().take(100).collect();
             match vault::web::Filter::parse(&self.workspace.web_domains) {
-                Ok(filter)=>{page.filter.replace(filter);page.load_text(cx);}
-                Err(error)=>{page.failed=true;page.message=error;}
+                Ok(filter) => {
+                    page.filter.replace(filter);
+                    page.load_text(cx);
+                }
+                Err(error) => {
+                    page.failed = true;
+                    page.message = error;
+                }
             }
             return page;
         }
@@ -668,8 +859,23 @@ impl Desk {
                                 cx.notify()
                             }
                             running = p.portable.as_ref().is_some_and(portable::Player::running);
+                            if let Some((_, since)) = p.detach_when_ready
+                                && p.browser.is_none()
+                                && (p.failed || since.elapsed() >= std::time::Duration::from_secs(30))
+                            {
+                                p.detach_when_ready = None;
+                                s.status = if p.failed {
+                                    p.message.clone()
+                                } else {
+                                    s.appearance.language.text(
+                                        "Окно не открылось за 30 секунд. Страница оставлена во вкладке.",
+                                        "Window did not open within 30 seconds. Page kept in a tab.",
+                                    ).into()
+                                };
+                                cx.notify();
+                            }
                             if p.browser.is_some()
-                                && let Some(owner) = p.detach_when_ready.take()
+                                && let Some((owner, _)) = p.detach_when_ready.take()
                             {
                                 let key = Rc::downgrade(&life);
                                 cx.spawn(async move |desk, cx| {
@@ -697,16 +903,23 @@ impl Desk {
         page
     }
     pub(super) fn focus_web_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if i >= self.web.items.len() { return; }
+        if i >= self.web.items.len() {
+            return;
+        }
         let owner = self.page_owner(i).clone();
         let _ = self.place_page(i, &owner, w, cx);
     }
 
     pub(super) fn place_page(
-        &mut self, i: usize, group: &Arc<()>, w: &mut Window, cx: &mut Context<Self>,
+        &mut self,
+        i: usize,
+        group: &Arc<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
         let key = self.web.key(i).ok_or("Page closed")?;
-        if self.review.is_some() || self.move_progress.is_some()
+        if self.review.is_some()
+            || self.move_progress.is_some()
             || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
         {
             return Err("Finish editing before changing pages");
@@ -715,7 +928,10 @@ impl Desk {
             let target = if self.split.is_some() && Arc::ptr_eq(group, &self.main_links[1].group) {
                 PaneTarget::Secondary
             } else {
-                let (_, pane) = self.grid.branches.iter()
+                let (_, pane) = self
+                    .grid
+                    .branches
+                    .iter()
                     .find(|(_, p)| Arc::ptr_eq(group, &p.branch_links.group))
                     .ok_or("Group closed")?;
                 PaneTarget::Branch(pane.mirror.entity_id())
@@ -759,11 +975,19 @@ impl Desk {
         let Some(i) = self.web.active else { return };
         self.page_op(i, op, w, cx)
     }
-    fn save_reader_copy(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+    fn save_reader_copy(
+        &mut self,
+        i: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
         let p = self.web.items.get_mut(i)?;
         let text = p.copy_source()?;
         let path = match Arc::make_mut(&mut self.v).save_page_in(
-            &self.workspace.web_folder, &p.url, &p.title, text,
+            &self.workspace.web_folder,
+            &p.url,
+            &p.title,
+            text,
         ) {
             Ok(path) => path,
             Err(error) => {
@@ -783,7 +1007,9 @@ impl Desk {
 
     pub(super) fn page_op(&mut self, i: usize, op: Op, w: &mut Window, cx: &mut Context<Self>) {
         let p = &mut self.web.items[i];
-        if p.suspended && !matches!(op, Op::Pin | Op::Close) { return; }
+        if p.suspended && !matches!(op, Op::Pin | Op::Close) {
+            return;
+        }
         match op {
             Op::Pin => {
                 p.pinned = !p.pinned;
@@ -804,7 +1030,7 @@ impl Desk {
                         let _ = host.update(cx, |_, w, _| w.remove_window());
                     });
                 }
-                let closed = p.closed();
+                let closed = self.web.items[i].closed(reopen::Place::page(self, i));
                 self.remember_closed(closed);
                 self.unpark_page(i);
                 if self.web.active != Some(i) {
@@ -831,12 +1057,12 @@ impl Desk {
             }
             _ if p.video.is_some() => return,
             Op::Reload if p.text_only => p.load_text(cx),
-            Op::Back | Op::Forward if p.text_only => p.history(op,cx),
-            Op::Reader if p.text_only=>return,
+            Op::Back | Op::Forward if p.text_only => p.history(op, cx),
+            Op::Reader if p.text_only => return,
             Op::Reader if p.text.is_some() => {
                 p.text = None;
-                p.find=None;
-                p.selection=Default::default();
+                p.find = None;
+                p.selection = Default::default();
                 p.message.clear()
             }
             Op::Clip => {
@@ -848,7 +1074,7 @@ impl Desk {
                 }
             }
             Op::Save => {
-                self.save_reader_copy(i,w,cx);
+                self.save_reader_copy(i, w, cx);
             }
             #[cfg(windows)]
             _ => {
@@ -870,8 +1096,11 @@ impl Desk {
         cx.notify()
     }
     pub(super) fn web_view(&self, i: usize, cx: &Context<Self>) -> Div {
+        let lang = self.appearance.language;
         let p = &self.web.items[i];
-        if p.suspended { return self.suspended_page(i, cx); }
+        if p.suspended {
+            return self.suspended_page(i, cx);
+        }
         if p.host.is_some() {
             return div()
                 .flex_1()
@@ -880,28 +1109,47 @@ impl Desk {
                 .items_center()
                 .justify_center()
                 .child(p.title.clone())
-                .child(self.btn(140008, "Перейти в отдельное окно ↗".into(), Cmd::Popout, cx))
-                .child(self.btn(140009, "Вернуть вкладку".into(), Cmd::WebOp(Op::Dock), cx));
+                .child(
+                    self.btn(
+                        140008,
+                        lang.text("Перейти в отдельное окно ↗", "Go to window ↗")
+                            .into(),
+                        Cmd::Popout,
+                        cx,
+                    ),
+                )
+                .child(self.btn(
+                    140009,
+                    lang.text("Вернуть вкладку", "Dock tab").into(),
+                    Cmd::WebOp(Op::Dock),
+                    cx,
+                ));
         }
         let mut bar = div().flex().items_center().gap_1().px_2().bg(self.panel());
         let button = |id, label: &str, op| self.btn(id, label.to_owned(), Cmd::WebOp(op), cx);
         if let Some(path) = &p.video {
             bar = bar
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("Видео · {path}{}", p.time.fragment())),
-                )
-                .children(p.timestamp_button(cx.weak_entity()))
+                .child(div().flex_1().min_w_0().truncate().child(format!(
+                    "{} · {path}{}",
+                    lang.text("Видео", "Video"),
+                    p.time.fragment()
+                )))
+                .children(p.timestamp_button(cx.weak_entity(), lang))
                 .when(p.portable.is_some() || p.browser.is_some(), |b| {
-                    b.child(button(140010, "На весь экран", Op::Fullscreen))
+                    b.child(button(
+                        140010,
+                        lang.text("На весь экран", "Full screen"),
+                        Op::Fullscreen,
+                    ))
                 });
         } else {
             bar = bar
-                .when(p.can_move(Op::Back), |b|b.child(button(140001, "←", Op::Back)))
-                .when(p.can_move(Op::Forward), |b|b.child(button(140002, "→", Op::Forward)))
+                .when(p.can_move(Op::Back), |b| {
+                    b.child(button(140001, "←", Op::Back))
+                })
+                .when(p.can_move(Op::Forward), |b| {
+                    b.child(button(140002, "→", Op::Forward))
+                })
                 .child(button(140003, "↻", Op::Reload))
                 .child(
                     div()
@@ -913,15 +1161,17 @@ impl Desk {
                         .child(p.url.clone())
                         .on_click(cx.listener(|s, _, w, cx| s.action(Cmd::Web, w, cx))),
                 )
-                .when(!p.text_only,|b|b.child(button(
-                    140004,
-                    if p.text.is_some() {
-                        "Страница"
-                    } else {
-                        "Чтение"
-                    },
-                    Op::Reader,
-                )));
+                .when(!p.text_only, |b| {
+                    b.child(button(
+                        140004,
+                        if p.text.is_some() {
+                            lang.text("Страница", "Page")
+                        } else {
+                            lang.text("Чтение", "Reader")
+                        },
+                        Op::Reader,
+                    ))
+                });
         }
         if self.workspace.bookmarks_enabled && p.loaded {
             let button = self.tool(140007, Icon::Bookmark, Cmd::Bookmark, cx);
@@ -940,15 +1190,31 @@ impl Desk {
         }
         if p.text.is_some() {
             bar = bar
-                .child(button(140005, if p.selected().is_some() {"Сохранить выделение"}else{"Сохранить копию"}, Op::Save))
-                .child(button(140008, if p.selected().is_some() {"Вырезка выделения…"}else{"Вырезка…"}, Op::Clip))
+                .child(button(
+                    140005,
+                    if p.selected().is_some() {
+                        lang.text("Сохранить выделение", "Save selection")
+                    } else {
+                        lang.text("Сохранить копию", "Save copy")
+                    },
+                    Op::Save,
+                ))
+                .child(button(
+                    140008,
+                    if p.selected().is_some() {
+                        lang.text("Вырезка выделения…", "Clip selection…")
+                    } else {
+                        lang.text("Вырезка…", "Clip…")
+                    },
+                    Op::Clip,
+                ))
         }
         if p.blocked > 0 {
-            bar = bar.child(
-                div()
-                    .text_xs()
-                    .child(format!("Блокировано · {}", p.blocked)),
-            )
+            bar = bar.child(div().text_xs().child(format!(
+                "{} · {}",
+                lang.text("Блокировано", "Blocked"),
+                p.blocked
+            )))
         }
         bar = bar.child(button(140006, "×", Op::Close));
         let area = div()
@@ -958,11 +1224,34 @@ impl Desk {
             .min_w_0()
             .h_full()
             .child(bar);
-        p.content(area, i, self.web_obscured(), &self.workspace.web_folder, cx.weak_entity(),self.accent(),self.view_focus.clone(),self.appearance.language)
+        p.content(
+            area,
+            i,
+            self.web_obscured(),
+            &self.workspace.web_folder,
+            cx.weak_entity(),
+            self.accent(),
+            self.view_focus.clone(),
+            self.appearance.language,
+        )
     }
 }
 impl Page {
-    fn content(&self, mut area: Div, i: usize, hidden: bool, folder: &str,desk:WeakEntity<Desk>,accent:Rgba,focus:FocusHandle,lang:vault::UiLanguage) -> Div {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep layout inputs separate from the state of the rendered view"
+    )]
+    fn content(
+        &self,
+        mut area: Div,
+        i: usize,
+        hidden: bool,
+        folder: &str,
+        desk: WeakEntity<Desk>,
+        accent: Rgba,
+        focus: FocusHandle,
+        lang: vault::UiLanguage,
+    ) -> Div {
         let p = self;
         p.presented.set(!hidden);
         if !p.message.is_empty() {
@@ -996,9 +1285,18 @@ impl Page {
             } else {
                 folder
             };
-            let caption=p.nav.focus.and_then(|index|p.nav.links.get(index))
-                .map(|link|link.url.clone()).unwrap_or_else(||format!("{} · {destination}",lang.text("Папка для копии","Copy folder")));
-            area=area.child(p.find_bar(desk.clone(),lang,caption));
+            let caption = p
+                .nav
+                .focus
+                .and_then(|index| p.nav.links.get(index))
+                .map(|link| link.url.clone())
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} · {destination}",
+                        lang.text("Папка для копии", "Copy folder")
+                    )
+                });
+            area = area.child(p.find_bar(desk.clone(), lang, caption));
             area = area.child(
                 div()
                     .id(("web-text", i))
@@ -1010,7 +1308,7 @@ impl Page {
                     .text_size(px(18.))
                     .line_height(px(29.))
                     .child(div().text_2xl().mb_4().child(p.title.clone()))
-                    .child(p.body(text,desk,accent,focus)),
+                    .child(p.body(text, desk, accent, focus)),
             )
         }
         #[cfg(windows)]

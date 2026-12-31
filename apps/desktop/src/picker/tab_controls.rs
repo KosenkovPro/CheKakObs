@@ -25,6 +25,55 @@ impl Picker {
         }
     }
 
+    // Search relevance and visit order can interleave groups. Cycle in order
+    // of first appearance so that no matching window becomes unreachable.
+    pub(crate) fn tab_locations(&self) -> Option<(usize, usize)> {
+        let active = self.tab_hit()?.picker_location();
+        let mut seen = std::collections::HashSet::new();
+        let mut first = Vec::new();
+        let mut current = None;
+        for (index, (_, cmd)) in self.rows.iter().enumerate() {
+            let Cmd::TabHit(hit) = cmd else { continue };
+            let location = hit.picker_location();
+            if seen.insert(location) {
+                if active == location {
+                    current = Some(first.len());
+                }
+                first.push(index);
+            }
+        }
+        let current = current?;
+        let n = first.len();
+        if n < 2 {
+            return None;
+        }
+        Some((first[(current + n - 1) % n], first[(current + 1) % n]))
+    }
+
+    pub(crate) fn tab_viewport(&self) -> Value {
+        let mut viewport = self.picker_viewport().describe();
+        let locations = self.tab_locations();
+        viewport["previousGroup"] = json!(locations.map(|(i, _)| i));
+        viewport["nextGroup"] = json!(locations.map(|(_, i)| i));
+        viewport
+    }
+
+    pub(crate) fn tab_destination(&self, direction: &str) -> Result<usize, &'static str> {
+        match direction {
+            "previousGroup" | "nextGroup" => {
+                let (previous, next) = self
+                    .tab_locations()
+                    .ok_or("No other matching group or window")?;
+                Ok(if direction == "nextGroup" {
+                    next
+                } else {
+                    previous
+                })
+            }
+            _ => self.picker_viewport().destination(direction),
+        }
+    }
+
     fn restore_tab_highlight(&mut self, old: &tab_search::Hit) {
         let mut fallback = None;
         let mut ambiguous = false;
@@ -44,12 +93,36 @@ impl Picker {
     }
 
     pub(crate) fn tab_input_pending(&self, cx: &App) -> bool {
-        matches!(self.mode, Mode::OpenTabs(_) | Mode::Palette | Mode::Slash(_)) && self.input.read(cx).value().as_ref() != self.query
+        matches!(
+            self.mode,
+            Mode::Destination { .. }
+                | Mode::OpenTabs(_)
+                | Mode::Palette
+                | Mode::Slash(_)
+                | Mode::Links { .. }
+                | Mode::GoTo(_)
+                | Mode::Daily(..)
+                | Mode::Templates { .. }
+        ) && self.input.read(cx).value().as_ref() != self.query
     }
 }
 
 impl Desk {
     pub(crate) fn cancel_picker_from_origin(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(Picker::choosing_creation_folder)
+        {
+            let _ = self.return_to_creation(None, w, cx);
+            return;
+        }
+        if let Some(Mode::Daily(_, Some(source))) = self.picker.as_ref().map(|p| &p.mode) {
+            let source = source.clone();
+            self.dismiss_picker(w, cx);
+            source.restore_focus(self, cx);
+            return;
+        }
         let origin = self.picker.as_ref().and_then(|p| p.tab_origin);
         self.dismiss_picker(w, cx);
         if let Some(h) = origin
@@ -93,6 +166,21 @@ impl Desk {
                 action: "refresh",
             },
         ];
+        if self.workspace.files_enabled
+            && p.tab_hit()
+                .and_then(|hit| hit.reference_path(self))
+                .is_some()
+        {
+            buttons.push(TabButton {
+                label: lang
+                    .text("В дереве файлов · F4", "Reveal in files · F4")
+                    .into(),
+                active: false,
+                query: p.query.clone(),
+                recent,
+                action: "revealFile",
+            });
+        }
         buttons.extend(
             tab_search::TabQuery::parse(&p.query)
                 .controls(
@@ -112,6 +200,17 @@ impl Desk {
                 }),
         );
         buttons
+    }
+
+    pub(super) fn reveal_picker_file(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &self.picker
+            && let Some(button) = self
+                .tab_buttons(p)
+                .into_iter()
+                .find(|b| b.action == "revealFile")
+        {
+            let _ = self.apply_tab_button(&button, w, cx);
+        }
     }
 
     pub(super) fn refresh_tab_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -142,6 +241,24 @@ impl Desk {
         }
         let previous = p.tab_hit().cloned();
         p.cancel_enter();
+        if button.action == "revealFile" {
+            let hit = previous.ok_or("Select a document tab")?;
+            let mut picker = self.picker.take().ok_or("Picker closed")?;
+            if !self.tab_still_open(&hit) || self.reveal_tab_file(&hit, w, cx).is_err() {
+                picker.error = self
+                    .appearance
+                    .language
+                    .text(
+                        "Не удалось показать файл. Обновите список вкладок клавишей F5.",
+                        "Cannot reveal file. Refresh tabs with F5.",
+                    )
+                    .into();
+                self.picker = Some(picker);
+                cx.notify();
+                return Err("Cannot reveal file. Refresh the tab list");
+            }
+            return Ok(());
+        }
         p.mode = Mode::OpenTabs(button.recent);
         p.input.update(cx, |field, cx| {
             if field.value().as_ref() != button.query {
@@ -175,6 +292,7 @@ impl Desk {
             .overflow_y_scroll();
         for (i, button) in self.tab_buttons(p).into_iter().enumerate() {
             let request = p.cancel.clone();
+            let index = p.index;
             let hint = if button.active {
                 format!(
                     "{} · {}",
@@ -208,6 +326,7 @@ impl Desk {
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if let Some(p) = &s.picker
                             && Arc::ptr_eq(&request, &p.cancel)
+                            && (button.action != "revealFile" || index == p.index)
                             && s.tab_buttons(p).get(i) == Some(&button)
                         {
                             let _ = s.apply_tab_button(&button, w, cx);

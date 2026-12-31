@@ -9,9 +9,9 @@ pub use suggestions::ValueSuggestions;
 mod usage;
 pub use batch::PropertyRename;
 mod changes;
-pub mod type_import;
-mod merge;
 mod links;
+mod merge;
+pub mod type_import;
 pub use links::PropertyLink;
 pub(crate) use merge::merge_header;
 mod located;
@@ -21,8 +21,8 @@ pub use catalog::{Catalog, CatalogKey, preview_fields};
 pub use changes::{Action, Format, change, change_staged};
 pub use changes::{fill_blank, removal};
 pub(crate) use located::{Node as LocatedNode, located_fields};
-pub use read::property_values;
-pub(crate) use read::{MAX_HEADER, alias_header, aliases, nested};
+pub(crate) use read::{MAX_HEADER, alias_header, mention_aliases, nested, read_mention_aliases};
+pub use read::{aliases, property_values};
 
 pub(crate) fn body(text: &str) -> &str {
     let mut lines = text.split_inclusive('\n');
@@ -83,7 +83,11 @@ impl Value {
         let base = self.span.start + usize::from(self.quote.is_some());
         let end = base + raw.len();
         if raw == self.text {
-            return Some(ScalarSource { start: base, end, escaped: None });
+            return Some(ScalarSource {
+                start: base,
+                end,
+                escaped: None,
+            });
         }
         let mut offsets = vec![0; self.text.len() + 1];
         let mut pos = 0;
@@ -94,11 +98,15 @@ impl Value {
                 Some('\'') if rest.starts_with("''") && ch == '\'' => 2,
                 Some('"') if rest.starts_with('\\') => {
                     let len = if rest.starts_with("\\u") {
-                        if ch.len_utf16() == 2 {12} else {6}
-                    } else {2};
+                        if ch.len_utf16() == 2 { 12 } else { 6 }
+                    } else {
+                        2
+                    };
                     let escape = rest.get(..len)?;
                     let decoded = serde_json::from_str::<String>(&format!("\"{escape}\"")).ok()?;
-                    if !decoded.chars().eq([ch]) {return None}
+                    if !decoded.chars().eq([ch]) {
+                        return None;
+                    }
                     len
                 }
                 _ if rest.starts_with(ch) => ch.len_utf8(),
@@ -167,6 +175,41 @@ pub fn search_query(key: &str, value: Option<&str>) -> Option<String> {
     }
     query.push(']');
     Some(query)
+}
+
+/// Expand a relative range once at insertion so saved searches retain the
+/// same bounds when opened on a different device.
+pub fn current_date_bounds(period: &str) -> Option<(Date, Date)> {
+    date_bounds(period, crate::templates::now().ok()?.date())
+}
+
+fn date_bounds(period: &str, today: Date) -> Option<(Date, Date)> {
+    let shift = |day: Date, days: i32| day.checked_add(jiff::Span::new().days(days)).ok();
+    let (first, length) = match period {
+        "yesterday" => (shift(today, -1)?, 1),
+        "today" => (today, 1),
+        "tomorrow" => (shift(today, 1)?, 1),
+        "lastWeek" | "thisWeek" | "nextWeek" => {
+            let monday = -i32::from(today.weekday().to_monday_zero_offset());
+            let offset = match period {
+                "lastWeek" => -7,
+                "nextWeek" => 7,
+                _ => 0,
+            };
+            (shift(today, monday + offset)?, 7)
+        }
+        "lastMonth" | "thisMonth" | "nextMonth" => {
+            let first = today.first_of_month();
+            let month = match period {
+                "lastMonth" => shift(first, -1)?.first_of_month(),
+                "nextMonth" => shift(first, i32::from(first.days_in_month()))?,
+                _ => first,
+            };
+            (month, i32::from(month.days_in_month()))
+        }
+        _ => return None,
+    };
+    Some((first, shift(first, length - 1)?))
 }
 
 impl Field {
@@ -405,6 +448,15 @@ pub fn step_time(value: &str, minutes: i32) -> Result<String> {
     Ok(next.strftime(pattern).to_string())
 }
 
+pub fn shift_calendar_day(value: &str, days: i32) -> Option<String> {
+    let date = value.parse::<Date>().ok()?;
+    if date.to_string() != value {
+        return None;
+    }
+    let next = date.checked_add(jiff::Span::new().days(days)).ok()?;
+    (next.year() >= 0).then(|| next.to_string())
+}
+
 pub fn month(value: &str, step: i32) -> Option<Month> {
     let date = value
         .parse::<Date>()
@@ -425,6 +477,27 @@ pub fn month(value: &str, step: i32) -> Option<Month> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn calendar_presets_cross_years_and_leap_days() {
+        for (day, period, start, end) in [
+            ("2024-03-01", "yesterday", "2024-02-29", "2024-02-29"),
+            ("2024-12-31", "tomorrow", "2025-01-01", "2025-01-01"),
+            ("2024-01-01", "lastWeek", "2023-12-25", "2023-12-31"),
+            ("2024-12-29", "nextWeek", "2024-12-30", "2025-01-05"),
+            ("2024-03-31", "lastMonth", "2024-02-01", "2024-02-29"),
+            ("2023-01-31", "nextMonth", "2023-02-01", "2023-02-28"),
+            ("2024-12-31", "nextMonth", "2025-01-01", "2025-01-31"),
+        ] {
+            let bounds = date_bounds(period, day.parse().unwrap()).unwrap();
+            assert_eq!(
+                bounds,
+                (start.parse::<Date>().unwrap(), end.parse::<Date>().unwrap())
+            );
+        }
+        assert!(date_bounds("yesterday", Date::MIN).is_none());
+        assert!(date_bounds("nextMonth", Date::MAX).is_none());
+    }
+
     #[test]
     fn lists_dates_and_escaping() {
         let mut src="---\naliases: [Карта, 'А, Б', \"#код\"]  # комментарий\ntags:\n  - город/тест\n  - 'it''s'\ndate: 2026-12-15\nactive: true\nn: -12.7\n---\n# Тело".to_string();

@@ -31,6 +31,8 @@ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED 
 pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_DISPLAYS_CHANGED + 1;
 
+const WM_GPUI_RECOVER_DISPLAY: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
+pub(crate) const WM_GPUI_ZOOM: u32 = WM_GPUI_RECOVER_DISPLAY + 1;
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
 /// Coordinates window draws on the UI thread. Owned by the platform and
@@ -98,14 +100,62 @@ impl WindowsWindowInner {
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
-            WM_SIZE => self.handle_size_msg(wparam, lparam),
+            WM_SIZE => {
+                if wparam.0 != SIZE_MINIMIZED as usize && self.state.recover_on_restore.replace(false) {
+                    self.queue_display_recovery(handle);
+                }
+                self.handle_size_msg(wparam, lparam)
+            }
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
             WM_NCCALCSIZE => self.handle_calc_client_size(handle, wparam, lparam),
-            WM_DPICHANGED => self.handle_dpi_changed_msg(handle, wparam, lparam),
-            WM_DISPLAYCHANGE => self.handle_display_change_msg(handle),
+            WM_DPICHANGED => {
+                let result = self.handle_dpi_changed_msg(handle, wparam, lparam);
+                self.handle_display_change_msg(handle);
+                if self.state.is_fullscreen() {
+                    self.queue_display_recovery(handle);
+                }
+                result
+            }
+            WM_DISPLAYCHANGE => {
+                self.queue_display_recovery(handle);
+                self.handle_display_change_msg(handle)
+            }
+            WM_GPUI_ZOOM if wparam.0 == self.validation_number => {
+                let scale = self.state.monitor_scale.get() * crate::window::interface_zoom();
+                if !self.destroyed.get() && scale != self.state.scale_factor.get() {
+                    let mut rect = RECT::default();
+                    // SAFETY: own live window and stack-local output. Restoring
+                    // a minimized window supplies its size through WM_SIZE.
+                    if unsafe { GetClientRect(handle, &mut rect) }.is_ok() {
+                        self.state.scale_factor.set(scale);
+                        self.state.direct_manipulation.set_scale_factor(scale);
+                        if rect.right > 0 && rect.bottom > 0 && !unsafe { IsIconic(handle) }.as_bool() {
+                            let device = size(DevicePixels(rect.right), DevicePixels(rect.bottom));
+                            self.handle_size_change(device, scale, false);
+                        }
+                    }
+                }
+                Some(0)
+            }
+            WM_GPUI_RECOVER_DISPLAY if wparam.0 == self.validation_number => {
+                if !self.destroyed.get() {
+                    if unsafe { IsIconic(handle) }.as_bool() {
+                        self.state.recover_on_restore.set(true);
+                    } else {
+                        // A maximized window may still have an inaccessible
+                        // normal placement. Recheck it when the user restores it.
+                        if unsafe { IsZoomed(handle) }.as_bool() {
+                            self.state.recover_on_restore.set(true);
+                        }
+                        recover_display(handle, self.is_resizable, self.state.is_fullscreen()).log_err();
+                        self.handle_display_change_msg(handle);
+                    }
+                }
+                Some(0)
+            }
             WM_NCHITTEST => self.handle_hit_test_msg(handle, lparam),
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
@@ -175,30 +225,28 @@ impl WindowsWindowInner {
     }
 
     fn handle_move_msg(self: &Rc<Self>, handle: HWND, lparam: LPARAM) -> Option<isize> {
-        let origin = logical_point(
-            lparam.signed_loword() as f32,
-            lparam.signed_hiword() as f32,
-            self.state.scale_factor.get(),
-        );
-        self.state.origin.set(origin);
-        let size = self.state.logical_size.get();
-        let center_x = origin.x.as_f32() + size.width.as_f32() / 2.;
-        let center_y = origin.y.as_f32() + size.height.as_f32() / 2.;
-        let monitor_bounds = self.state.display.get().bounds();
-        if center_x < monitor_bounds.left().as_f32()
-            || center_x > monitor_bounds.right().as_f32()
-            || center_y < monitor_bounds.top().as_f32()
-            || center_y > monitor_bounds.bottom().as_f32()
+        // CheKakObs: different DPI scales can overlap in logical coordinates.
+        // Query the physical monitor and the full-width client origin directly.
+        if unsafe { IsIconic(handle) }.as_bool() {
+            return Some(0);
+        }
+        let mut client = POINT::default();
+        if !unsafe { ClientToScreen(handle, &mut client) }.as_bool() {
+            client.x = lparam.signed_loword().into();
+            client.y = lparam.signed_hiword().into();
+        }
+        self.state.origin.set(logical_point(
+            client.x as f32,
+            client.y as f32,
+            self.state.monitor_scale.get(),
+        ));
+        let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
+        if !monitor.is_invalid() && self.state.display.get().handle != monitor
+            && let Some(display) = WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(monitor))
         {
-            // center of the window may have moved to another monitor
-            let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
-            // minimize the window can trigger this event too, in this case,
-            // monitor is invalid, we do nothing.
-            if !monitor.is_invalid() && self.state.display.get().handle != monitor {
-                // we will get the same monitor if we only have one
-                self.set_display(WindowsDisplay::new(
-                    WindowsDisplay::display_id_for_monitor(monitor),
-                )?);
+            self.set_display(display);
+            if self.state.is_fullscreen() {
+                self.queue_display_recovery(handle);
             }
         }
         if let Some(mut callback) = self.state.callbacks.moved.take() {
@@ -210,7 +258,8 @@ impl WindowsWindowInner {
 
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
         let min_size = self.state.min_size?;
-        let scale_factor = self.state.scale_factor.get();
+        // A larger font must not force a restored window past the work area.
+        let scale_factor = self.state.monitor_scale.get();
         let boarder_offset = &self.state.border_offset;
 
         unsafe {
@@ -262,6 +311,7 @@ impl WindowsWindowInner {
         scale_factor: f32,
         should_resize_renderer: bool,
     ) {
+        self.state.resize_serial.set(self.state.resize_serial.get().wrapping_add(1));
         let new_logical_size = device_size.to_pixels(scale_factor);
 
         self.state.logical_size.set(new_logical_size);
@@ -881,9 +931,16 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         let new_dpi = wparam.loword() as f32;
-
+        if new_dpi == 0. || lparam.0 == 0 {
+            return None;
+        }
+        // SAFETY: Windows supplies a RECT for the duration of WM_DPICHANGED.
+        // Copy it before dispatching synchronous window messages.
+        let mut rect = unsafe { *(lparam.0 as *const RECT) };
         let is_maximized = self.state.is_maximized();
-        let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
+        let monitor_scale = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
+        self.state.monitor_scale.set(monitor_scale);
+        let new_scale_factor = monitor_scale * crate::window::interface_zoom();
         self.state.scale_factor.set(new_scale_factor);
         self.state.border_offset.update(handle).log_err();
 
@@ -891,67 +948,72 @@ impl WindowsWindowInner {
             .direct_manipulation
             .set_scale_factor(new_scale_factor);
 
-        if is_maximized {
-            // Get the monitor and its work area at the new DPI
-            let monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONEAREST) };
-            let mut monitor_info: MONITORINFO = unsafe { std::mem::zeroed() };
-            monitor_info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            if unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool() {
-                let work_area = monitor_info.rcWork;
-                let width = work_area.right - work_area.left;
-                let height = work_area.bottom - work_area.top;
+        if unsafe { IsIconic(handle) }.as_bool() {
+            self.state.recover_on_restore.set(true);
+            return Some(0);
+        }
 
-                // Update the window size to match the new monitor work area
-                // This will trigger WM_SIZE which will handle the size change
-                unsafe {
-                    SetWindowPos(
-                        handle,
-                        None,
-                        work_area.left,
-                        work_area.top,
-                        width,
-                        height,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    )
-                    .context("unable to set maximized window position after dpi has changed")
-                    .log_err();
-                }
-
-                // SetWindowPos may not send WM_SIZE for maximized windows in some cases,
-                // so we manually update the size to ensure proper rendering
-                let device_size = size(DevicePixels(width), DevicePixels(height));
-                self.handle_size_change(device_size, new_scale_factor, true);
+        // CheKakObs: the window may still be on the source monitor. Use the
+        // destination rectangle for the new work area, including negative origins.
+        let fullscreen = self.state.is_fullscreen();
+        if fullscreen || is_maximized {
+            let monitor = unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) };
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+                rect = if fullscreen { info.rcMonitor } else { info.rcWork };
             }
-        } else {
-            // For non-maximized windows, use the suggested RECT from the system
-            let rect = unsafe { &*(lparam.0 as *const RECT) };
-            let width = rect.right - rect.left;
-            let height = rect.bottom - rect.top;
-            // this will emit `WM_SIZE` and `WM_MOVE` right here
-            // even before this function returns
-            // the new size is handled in `WM_SIZE`
-            unsafe {
-                SetWindowPos(
-                    handle,
-                    None,
-                    rect.left,
-                    rect.top,
-                    width,
-                    height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-                .context("unable to set window position after dpi has changed")
+        }
+        let serial = self.state.resize_serial.get();
+        let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if is_maximized {
+            flags |= SWP_FRAMECHANGED;
+        }
+        unsafe {
+            SetWindowPos(handle, None, rect.left, rect.top,
+                (rect.right - rect.left).max(1), (rect.bottom - rect.top).max(1), flags)
+                .context("unable to set window position after DPI change")
                 .log_err();
+        }
+        // A monitor change can leave the physical client size unchanged. In
+        // that case Windows may omit WM_SIZE but GPUI still needs the new scale.
+        if self.destroyed.get() || self.state.scale_factor.get() != new_scale_factor {
+            return Some(0);
+        }
+        let mut origin = POINT::default();
+        if unsafe { ClientToScreen(handle, &mut origin) }.as_bool() {
+            self.state.origin.set(logical_point(origin.x as f32, origin.y as f32, monitor_scale));
+        }
+        if self.state.resize_serial.get() == serial {
+            let mut client = RECT::default();
+            if unsafe { GetClientRect(handle, &mut client) }.is_ok() {
+                let device_size = size(
+                    DevicePixels((client.right - client.left).max(1)),
+                    DevicePixels((client.bottom - client.top).max(1)),
+                );
+                self.handle_size_change(device_size, new_scale_factor, true);
             }
         }
 
         Some(0)
     }
 
+    fn queue_display_recovery(&self, handle: HWND) {
+        if self.is_movable && !self.destroyed.get() {
+            // Defer SetWindowPos until the broadcast has returned. A recycled
+            // HWND cannot consume the old owner's message.
+            unsafe {
+                PostMessageW(Some(handle), WM_GPUI_RECOVER_DISPLAY,
+                    WPARAM(self.validation_number), LPARAM(0)).log_err();
+            }
+        }
+    }
+
     fn handle_display_change_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
         if new_monitor.is_invalid() {
-            log::error!("No monitor detected!");
             return None;
         }
         let new_display = WindowsDisplay::new(WindowsDisplay::display_id_for_monitor(new_monitor))?;
@@ -1229,6 +1291,9 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         if wparam.0 != 0 {
+            if wparam.0 == SPI_SETWORKAREA.0 as usize {
+                self.queue_display_recovery(handle);
+            }
             self.state.click_state.system_update(wparam.0);
             self.state.border_offset.update(handle).log_err();
             // system settings may emit a window message which wants to take the refcell self.state, so drop it

@@ -1,9 +1,11 @@
+type FieldPreview = (Op, vault::Result<(String, String)>);
+
 use super::*;
 use crate::properties::reorder;
 mod form_mcp;
 mod list_mcp;
-mod main_list;
 mod list_navigation;
+mod main_list;
 use crate::properties::{
     DraftAction, TYPES, preview_yaml, removal_action, removal_label, replace_property_token,
 };
@@ -24,16 +26,17 @@ pub(crate) struct Snapshot {
     pub(super) text: Rope,
     pub(super) fields: vault::Result<Vec<yaml::Field>>,
     rail: Option<Arc<()>>,
-    pub(super) reading:bool,
+    pub(super) reading: bool,
 }
 use crate::properties::{copy_field_input, parse_fields, yaml_prefix};
 impl Snapshot {
     fn capture(t: &Tab, cx: &App) -> Rc<Self> {
-        Self::capture_mode(t,t.reading,cx)
+        Self::capture_mode(t, t.reading, cx)
     }
-    fn capture_mode(t:&Tab,reading:bool,cx:&App)->Rc<Self>{
+    fn capture_mode(t: &Tab, reading: bool, cx: &App) -> Rc<Self> {
         let editor = t.e.read(cx);
-        let source = Rc::new(Snapshot {
+
+        Rc::new(Snapshot {
             reading,
             identity: next_identity(),
             id: t.e.entity_id(),
@@ -42,8 +45,7 @@ impl Snapshot {
             text: editor.text().clone(),
             fields: parse_fields(editor.text()),
             rail: None,
-        });
-        source
+        })
     }
 
     pub(super) fn from_rail(
@@ -62,7 +64,7 @@ impl Snapshot {
             text,
             fields,
             rail: Some(token),
-            reading:false,
+            reading: false,
         })
     }
     fn valid_origin(&self, d: &Desk, h: AnyWindowHandle, cx: &App) -> bool {
@@ -102,7 +104,7 @@ struct Form {
     value: Entity<InputState>,
     kind: Option<Format>,
     month: Option<String>,
-    preview: std::cell::RefCell<Option<(Op, vault::Result<(String, String)>)>>,
+    preview: std::cell::RefCell<Option<FieldPreview>>,
 }
 fn preview_only(op: Op) -> bool {
     op.is_move() || matches!(op, Op::Delete | Op::RemoveItem(_) | Op::Convert(_))
@@ -114,7 +116,12 @@ impl Form {
         match self.action {
             Op::Add(kind) => Some(kind),
             Op::Value(i) if self.kind == Some(Format::List) => {
-                let field = source.fields.as_ref().ok()?.iter().find(|f| f.key == self.key)?;
+                let field = source
+                    .fields
+                    .as_ref()
+                    .ok()?
+                    .iter()
+                    .find(|f| f.key == self.key)?;
                 Some(match field.values.get(i)?.kind {
                     yaml::Kind::Boolean => Format::Boolean,
                     yaml::Kind::Date => Format::Date,
@@ -184,7 +191,9 @@ impl Pick {
                 Pick::Edit(_, Op::Value(i)) => Some(*i),
                 _ => return Some(self.clone()),
             };
-            let Pick::Edit(key, _) = self else { return None };
+            let Pick::Edit(key, _) = self else {
+                return None;
+            };
             let field = src.fields.as_ref().ok()?.iter().find(|f| f.key == *key)?;
             return field.search_query(item).map(Pick::SearchProperty);
         }
@@ -193,18 +202,49 @@ impl Pick {
 }
 
 impl Popout {
-    pub(super) fn sync_field_completion(&self,parent:&Entity<Desk>,cx:&mut Context<Self>) {
-        if let Some(sheet) = &self.field_sheet && let Some(f) = &sheet.edit
-            && matches!(f.action, Op::Add(Format::Text | Format::List) | Op::Value(_) | Op::Append) {
+    pub(super) fn sync_field_completion(&self, parent: &Entity<Desk>, cx: &mut Context<Self>) {
+        if let Some(sheet) = &self.field_sheet
+            && let Some(f) = &sheet.edit
+            && matches!(
+                f.action,
+                Op::Add(Format::Text | Format::List) | Op::Value(_) | Op::Append
+            )
+        {
             let d = parent.read(cx);
-            let (vault,format,excluded) = (d.v.clone(),d.workspace.links,d.workspace.search.excluded.clone());
+            let (vault, format, excluded) = (
+                d.v.clone(),
+                d.workspace.links,
+                d.workspace.search.excluded.clone(),
+            );
             let cache = d.wiki.cache.clone();
             let catalog = d.sidebar.catalog.names(&vault).cloned();
             let pending = d.sidebar.catalog.name_coverage(&vault).is_none();
-            f.completion.sync(vault,format,excluded,&sheet.source.path,&sheet.source.text,
-                &f.key,matches!(f.action,Op::Add(_)).then_some(&f.name),cache,&f.draft,f._names.is_some(),
-                catalog,pending,&f.value,cx);
+            f.completion.sync(
+                vault,
+                format,
+                excluded,
+                &sheet.source.path,
+                &sheet.source.text,
+                &f.key,
+                matches!(f.action, Op::Add(_)).then_some(&f.name),
+                cache,
+                &f.draft,
+                f._names.is_some(),
+                catalog,
+                pending,
+                &f.value,
+                cx,
+            );
         }
+    }
+
+    pub(crate) fn pending_field_path(&self, cx: &App) -> Option<&str> {
+        let sheet = self.field_sheet.as_ref()?;
+        sheet
+            .edit
+            .as_ref()?
+            .pending(cx)
+            .then_some(sheet.source.path.as_str())
     }
 
     pub(super) fn retain_field_input(&mut self, cx: &App) {
@@ -234,24 +274,48 @@ impl Popout {
 
     fn field_snapshot(&self, t: &Tab, cx: &App) -> Rc<Snapshot> {
         let mut cache = self.field_cache.borrow_mut();
-        let reading=self.readers.contains_key(&t.e.entity_id());
+        let reading = self.readers.contains_key(&t.e.entity_id());
         if let Some(s) = &*cache
-            && s.reading==reading && s.current(t, cx)
+            && s.reading == reading
+            && s.current(t, cx)
         {
             return s.clone();
         }
-        let source = Snapshot::capture_mode(t,reading,cx);
+        let source = Snapshot::capture_mode(t, reading, cx);
         *cache = Some(source.clone());
         source
     }
 
-    pub(super) fn check_reading_field(&mut self, id: EntityId, key: String, item: usize,
-        checked: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.field_sheet.is_some() { return; }
+    pub(super) fn check_reading_field(
+        &mut self,
+        id: EntityId,
+        key: String,
+        item: usize,
+        checked: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.field_sheet.is_some() {
+            return;
+        }
         self.edit_reading_field(id, key, Op::Value(item), w, cx);
+        self.toggle_field_value(item, checked, w, cx);
+    }
+
+    fn toggle_field_value(
+        &mut self,
+        item: usize,
+        checked: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(sheet) = &self.field_sheet
             && let Some(form) = &sheet.edit
-            && sheet.source.fields.as_ref().ok()
+            && sheet
+                .source
+                .fields
+                .as_ref()
+                .ok()
                 .and_then(|fs| fs.iter().find(|f| f.key == form.key && !f.read_only))
                 .and_then(|f| f.values.get(item))
                 .is_some_and(|v| v.kind == yaml::Kind::Boolean && v.text == checked.to_string())
@@ -262,17 +326,33 @@ impl Popout {
         }
     }
 
-    pub(super) fn edit_reading_field(&mut self,id:EntityId,key:String,op:Op,w:&mut Window,cx:&mut Context<Self>){
-        let Ok(Some(src))=self.desk.read_with(cx,|d,cx|{
-            let t=d.window_tab(w.window_handle())?;
-            if t.e.entity_id()!=id || t.conflict.is_some() || !t.e.read(cx).is_editable()
-                || !self.readers.get(&id)?.current_for(t,cx) {return None;}
-            let src=Snapshot::capture_mode(t,true,cx);
-            let fields=src.fields.as_ref().ok()?;
-            if !matches!(op,Op::Add(_)) && !fields.iter().any(|f| f.key==key && !f.read_only){return None;}
+    pub(super) fn edit_reading_field(
+        &mut self,
+        id: EntityId,
+        key: String,
+        op: Op,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(Some(src)) = self.desk.read_with(cx, |d, cx| {
+            let t = d.window_tab(w.window_handle())?;
+            if t.e.entity_id() != id
+                || t.conflict.is_some()
+                || !t.e.read(cx).is_editable()
+                || !self.readers.get(&id)?.current_for(t, cx)
+            {
+                return None;
+            }
+            let src = Snapshot::capture_mode(t, true, cx);
+            let fields = src.fields.as_ref().ok()?;
+            if !matches!(op, Op::Add(_)) && !fields.iter().any(|f| f.key == key && !f.read_only) {
+                return None;
+            }
             Some(src)
-        })else{return};
-        self.pick_field(src,Pick::Edit(key,op),w,cx);
+        }) else {
+            return;
+        };
+        self.pick_field(src, Pick::Edit(key, op), w, cx);
     }
 
     pub(super) fn resume_linked_property(
@@ -281,15 +361,25 @@ impl Popout {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.blank.active.is_some() || !self.can_transfer(cx) { return; }
-        let Ok(Some((source, key, op))) = self.desk.read_with(cx, |d,cx| {
+        if self.blank.active.is_some() || !self.can_transfer(cx) {
+            return;
+        }
+        let Ok(Some((source, key, op))) = self.desk.read_with(cx, |d, cx| {
             let t = d.window_tab(w.window_handle())?;
-            if self.id != Some(t.e.entity_id()) || self.readers.contains_key(&t.e.entity_id())
-                || !d.workspace.properties || d.mcp_dialog_open() || d.jump_busy(cx) { return None; }
-            let (key, op) = jump.writer_edit(t,cx)?;
-            Some((Snapshot::capture_mode(t,false,cx), key, op))
-        }) else { return };
-        self.pick_field(source, Pick::Edit(key,op), w, cx);
+            if self.id != Some(t.e.entity_id())
+                || self.readers.contains_key(&t.e.entity_id())
+                || !d.workspace.properties
+                || d.mcp_dialog_open()
+                || d.jump_busy(cx)
+            {
+                return None;
+            }
+            let (key, op) = jump.writer_edit(t, cx)?;
+            Some((Snapshot::capture_mode(t, false, cx), key, op))
+        }) else {
+            return;
+        };
+        self.pick_field(source, Pick::Edit(key, op), w, cx);
     }
 
     pub(super) fn edit_rail_property(
@@ -297,6 +387,7 @@ impl Popout {
         src: Rc<Snapshot>,
         key: String,
         op: Op,
+        check: Option<bool>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -325,6 +416,9 @@ impl Popout {
             return;
         };
         self.pick_field(src, Pick::Edit(key, op), w, cx);
+        if let (Op::Value(item), Some(on)) = (op, check) {
+            self.toggle_field_value(item, on, w, cx);
+        }
     }
 
     fn pick_field(
@@ -350,7 +444,7 @@ impl Popout {
             || t.e.read(cx).is_composing()
             || self.id != Some(source.id)
             || self.blank.active.is_some()
-            || self.readers.contains_key(&source.id)!=source.reading
+            || self.readers.contains_key(&source.id) != source.reading
         {
             self.field_sheet = None;
             self.format_error = Some("Заметка изменилась. Откройте свойства ещё раз".into());
@@ -363,7 +457,11 @@ impl Popout {
         let focus = cx.focus_handle();
         let edit = match pick {
             Pick::SearchProperty(query) => {
-                if !d.workspace.search_enabled || t.opening || t.conflict.is_some() || d.jump_busy(cx) {
+                if !d.workspace.search_enabled
+                    || t.opening
+                    || t.conflict.is_some()
+                    || d.jump_busy(cx)
+                {
                     return;
                 }
                 let previous = self.field_sheet.take();
@@ -374,7 +472,11 @@ impl Popout {
                 return;
             }
             Pick::SearchTag(name, toggle) => {
-                if !d.workspace.search_enabled || t.opening || t.conflict.is_some() || d.jump_busy(cx) {
+                if !d.workspace.search_enabled
+                    || t.opening
+                    || t.conflict.is_some()
+                    || d.jump_busy(cx)
+                {
                     return;
                 }
                 let previous = self.field_sheet.take();
@@ -384,18 +486,31 @@ impl Popout {
                 cx.notify();
                 return;
             }
-            Pick::Web(url)=>{
-                if !d.workspace.web || t.opening || t.conflict.is_some() || d.jump_busy(cx){return;}
-                self.field_sheet=None;
-                self.route_link(Cmd::Link(source.path.clone(),url),w,cx);
+            Pick::Web(url) => {
+                if !d.workspace.web || t.opening || t.conflict.is_some() || d.jump_busy(cx) {
+                    return;
+                }
+                self.field_sheet = None;
+                self.route_link(Cmd::Link(source.path.clone(), url), w, cx);
                 cx.notify();
                 return;
             }
-            Pick::Follow(link,modifiers)=>{
-                if !d.v.journal_link_current(&d.workspace.journal,&source.path,&link)
-                    || t.opening || t.conflict.is_some() || d.jump_busy(cx){return;}
-                self.field_sheet=None;
-                self.route_link(Cmd::property_link(source.path.clone(),link,modifiers),w,cx);
+            Pick::Follow(link, modifiers) => {
+                if !d
+                    .v
+                    .journal_link_current(&d.workspace.journal, &source.path, &link)
+                    || t.opening
+                    || t.conflict.is_some()
+                    || d.jump_busy(cx)
+                {
+                    return;
+                }
+                self.field_sheet = None;
+                self.route_link(
+                    Cmd::property_link(source.path.clone(), link, modifiers),
+                    w,
+                    cx,
+                );
                 cx.notify();
                 return;
             }
@@ -403,7 +518,7 @@ impl Popout {
                 self.field_sheet = None;
                 if source.reading {
                     self.readers.remove(&source.id);
-                    self.reader_find=None;
+                    self.reader_find = None;
                 }
                 editor.update(cx, |e, cx| {
                     e.set_folded(0, false, cx);
@@ -425,7 +540,7 @@ impl Popout {
                     .and_then(|fs| fs.iter().find(|f| f.key == key));
                 let names = (matches!(action, Op::Add(_))
                     || current.is_some_and(|field| field.suggests_values(action)))
-                    .then(|| d.sidebar.catalog.keep_names());
+                .then(|| d.sidebar.catalog.keep_names());
                 let initial = match action {
                     Op::Value(i) => current
                         .and_then(|f| f.values.get(i))
@@ -461,7 +576,10 @@ impl Popout {
                             {
                                 let name = input.read(cx).value();
                                 let d = desk.read(cx);
-                                let kind = d.sidebar.catalog.new_type(&d.v, &d.workspace, &name)
+                                let kind = d
+                                    .sidebar
+                                    .catalog
+                                    .new_type(&d.v, &d.workspace, &name)
                                     .unwrap_or(Format::Text);
                                 form.action = Op::Add(kind);
                                 sheet.error = None;
@@ -477,11 +595,21 @@ impl Popout {
                     _ => value.update(cx, |v, cx| v.focus(w, cx)),
                 }
                 Some(Form {
-                    draft: crate::properties::ListDraft {append: current.is_some_and(|f| f.list), ..Default::default()},
+                    draft: crate::properties::ListDraft {
+                        append: current.is_some_and(|f| f.list),
+                        ..Default::default()
+                    },
                     _names: names,
                     existing: if matches!(action, Op::Add(_)) {
-                        source.fields.iter().flatten().map(|f| f.key.to_lowercase()).collect()
-                    } else { Default::default() },
+                        source
+                            .fields
+                            .iter()
+                            .flatten()
+                            .map(|f| f.key.to_lowercase())
+                            .collect()
+                    } else {
+                        Default::default()
+                    },
                     completion: Default::default(),
                     preview: Default::default(),
                     initial,
@@ -526,12 +654,18 @@ impl Popout {
         cx.notify();
     }
 
-    fn stage_field(&mut self, action:DraftAction,w:&mut Window,cx:&mut Context<Self>) {
-        let Some(sheet) = &mut self.field_sheet else {return};
+    fn stage_field(&mut self, action: DraftAction, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = &mut self.field_sheet else {
+            return;
+        };
         let Some(f) = &mut sheet.edit else { return };
-        if f.composing(cx) {return;}
-        if f.draft.update(f.action,&f.value,action,w,cx) {
-            if matches!(f.action,Op::Add(_)) { f.manual_type = true; }
+        if f.composing(cx) {
+            return;
+        }
+        if f.draft.update(f.action, &f.value, action, w, cx) {
+            if matches!(f.action, Op::Add(_)) {
+                f.manual_type = true;
+            }
             sheet.error = None;
         } else {
             sheet.error = Some("Проверьте значение и размер списка".into());
@@ -539,14 +673,21 @@ impl Popout {
         cx.notify();
     }
 
-    fn choose_field_link(&mut self, text:&str, w:&mut Window,cx:&mut Context<Self>) {
-        let Some(sheet) = &self.field_sheet else {return};
+    fn choose_field_link(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(sheet) = &self.field_sheet else {
+            return;
+        };
         let Some(f) = &sheet.edit else { return };
-        if self.desk.read_with(cx,|d,cx| {
-            d.window_tab(w.window_handle()).is_some_and(|t|sheet.source.current(t,cx))
-                && f.completion.accepts(d,&f.value,text,cx)
-        }).unwrap_or(false) {
-            self.choose_field_value(text,w,cx);
+        if self
+            .desk
+            .read_with(cx, |d, cx| {
+                d.window_tab(w.window_handle())
+                    .is_some_and(|t| sheet.source.current(t, cx))
+                    && f.completion.accepts(d, &f.value, text, cx)
+            })
+            .unwrap_or(false)
+        {
+            self.choose_field_value(text, w, cx);
         } else {
             cx.notify();
         }
@@ -580,8 +721,12 @@ impl Popout {
             && let Some(desk) = self.desk.upgrade()
         {
             let d = desk.read(cx);
-            form.action = Op::Add(d.sidebar.catalog.new_type(&d.v, &d.workspace, &name)
-                .unwrap_or(Format::Text));
+            form.action = Op::Add(
+                d.sidebar
+                    .catalog
+                    .new_type(&d.v, &d.workspace, &name)
+                    .unwrap_or(Format::Text),
+            );
         }
         form.completion.highlight_name(&form.name, None, cx);
         form.name.update(cx, |v, cx| v.replace_all(name, w, cx));
@@ -650,7 +795,7 @@ impl Popout {
                 || !e.is_editable()
                 || self.id != Some(src.id)
                 || self.blank.active.is_some()
-                || self.readers.contains_key(&src.id)!=src.reading
+                || self.readers.contains_key(&src.id) != src.reading
                 || d.v.changed(&src.path, &t.n.rev)
             {
                 return Err("Закройте свойства и проверьте актуальную версию заметки".into());
@@ -693,53 +838,87 @@ impl Popout {
             return;
         }
         let key = e.keystroke.key.as_str();
-        let m=e.keystroke.modifiers;
-        if let Some(f) = &sheet.edit && let Some(action) = f.draft.shortcut(f.action,&f.value,e,w,cx) {
-            if !e.is_held {self.stage_field(action,w,cx);}
+        let m = e.keystroke.modifiers;
+        if let Some(f) = &sheet.edit
+            && let Some(action) = f.draft.shortcut(f.action, &f.value, e, w, cx)
+        {
+            if !e.is_held {
+                self.stage_field(action, w, cx);
+            }
             w.prevent_default();
             cx.stop_propagation();
             return;
         }
         if let Some(f) = &sheet.edit
             && matches!(f.action, Op::Add(_))
-            && let Ok(Some(choice)) = self.desk.read_with(cx, |d,cx|
-                f.completion.name_key(d, &f.existing, &f.name, e, w, cx)) {
-            if let Some(name) = choice { self.set_field_name(name, w, cx); }
+            && let Ok(Some(choice)) = self.desk.read_with(cx, |d, cx| {
+                f.completion.name_key(d, &f.existing, &f.name, e, w, cx)
+            })
+        {
+            if let Some(name) = choice {
+                self.set_field_name(name, w, cx);
+            }
             w.prevent_default();
             cx.stop_propagation();
             cx.notify();
             return;
         }
         if let Some(f) = &sheet.edit
-            && matches!(f.action,Op::Add(Format::Text|Format::List)|Op::Value(_)|Op::Append)
-            && let Ok(Some(value)) = self.desk.read_with(cx,|d,cx| f.completion.key(d,&f.value,e,w,cx)) {
-            if let Some(text) = value {self.choose_field_link(&text,w,cx);}
+            && matches!(
+                f.action,
+                Op::Add(Format::Text | Format::List) | Op::Value(_) | Op::Append
+            )
+            && let Ok(Some(value)) = self
+                .desk
+                .read_with(cx, |d, cx| f.completion.key(d, &f.value, e, w, cx))
+        {
+            if let Some(text) = value {
+                self.choose_field_link(&text, w, cx);
+            }
             w.prevent_default();
             cx.stop_propagation();
             cx.notify();
             return;
         }
-        if key == "escape" && sheet.edit.as_ref().is_some_and(|f| f.draft.editing.is_some()) {
-            if !e.is_held { self.stage_field(DraftAction::CancelEdit,w,cx); }
+        if key == "escape"
+            && sheet
+                .edit
+                .as_ref()
+                .is_some_and(|f| f.draft.editing.is_some())
+        {
+            if !e.is_held {
+                self.stage_field(DraftAction::CancelEdit, w, cx);
+            }
             w.prevent_default();
             cx.stop_propagation();
             return;
         }
-        if sheet.edit.is_none() && let Some(pick)=sheet.reorder_key(e) {
-            self.pick_field(sheet.source.clone(),pick,w,cx);
+        if sheet.edit.is_none()
+            && let Some(pick) = sheet.reorder_key(e)
+        {
+            self.pick_field(sheet.source.clone(), pick, w, cx);
             w.prevent_default();
             cx.stop_propagation();
             return;
         }
-        if sheet.edit.is_none() && key=="enter" && (m.control||m.platform) && !e.is_held {
-            if let Ok(Some(pick))=self.desk.read_with(cx,|d,_|sheet.selected_link(&d.v,&d.workspace,m)){
-                self.pick_field(sheet.source.clone(),pick,w,cx);
+        if sheet.edit.is_none() && key == "enter" && (m.control || m.platform) && !e.is_held {
+            if let Ok(Some(pick)) = self
+                .desk
+                .read_with(cx, |d, _| sheet.selected_link(&d.v, &d.workspace, m))
+            {
+                self.pick_field(sheet.source.clone(), pick, w, cx);
             }
             cx.stop_propagation();
             w.prevent_default();
             return;
         }
-        if sheet.edit.is_none() && !e.keystroke.modifiers.modified() && matches!(key, "up" | "down" | "left" | "right" | "home" | "end" | "enter") {
+        if sheet.edit.is_none()
+            && !e.keystroke.modifiers.modified()
+            && matches!(
+                key,
+                "up" | "down" | "left" | "right" | "home" | "end" | "enter"
+            )
+        {
             if key != "enter" || !e.is_held {
                 self.navigate_fields(key, w, cx);
             }
@@ -786,7 +965,13 @@ impl Popout {
         }
     }
 
-    fn render_fields<T: 'static>(dispatch: fn(&mut T, Rc<Snapshot>, Pick, &mut Window, &mut Context<T>), src: Rc<Snapshot>, d: &Desk, cursor: Option<(usize, usize)>, cx: &Context<T>) -> Div {
+    fn render_fields<T: 'static>(
+        dispatch: fn(&mut T, Rc<Snapshot>, Pick, &mut Window, &mut Context<T>),
+        src: Rc<Snapshot>,
+        d: &Desk,
+        cursor: Option<(usize, usize)>,
+        cx: &Context<T>,
+    ) -> Div {
         let lang = d.appearance.language;
         let hover = d.selected();
         let mut n = 0usize;
@@ -841,20 +1026,26 @@ impl Popout {
                     if let Some(kind) = f.conversion_target(&d.workspace) {
                         let source = src.clone();
                         let pick = edit(Op::Convert(kind));
-                        row = row.child(d.inline_type_button(f).when(cursor == Some((index,0)), |el| el.bg(hover)).on_click(cx.listener(
-                            move |p, _, w, cx| {
-                                cx.stop_propagation();
-                                dispatch(p, source.clone(), pick.clone(), w, cx);
-                            },
-                        )));
+                        row = row.child(
+                            d.inline_type_button(f)
+                                .when(cursor == Some((index, 0)), |el| el.bg(hover))
+                                .on_click(cx.listener(move |p, _, w, cx| {
+                                    cx.stop_propagation();
+                                    dispatch(p, source.clone(), pick.clone(), w, cx);
+                                })),
+                        );
                     }
                     row = row.child(
                         target.bind(
                             button(f.key.clone(), edit(Op::Rename))
-                                .when(cursor == Some((index,1)), |el| el.bg(hover))
+                                .when(cursor == Some((index, 1)), |el| el.bg(hover))
                                 .w(relative(0.28))
                                 .role(Role::Button)
-                                .aria_label(format!("{} «{}»", lang.text("Переименовать свойство", "Rename property"), f.key))
+                                .aria_label(format!(
+                                    "{} «{}»",
+                                    lang.text("Переименовать свойство", "Rename property"),
+                                    f.key
+                                ))
                                 .tooltip({
                                     let key = d.property_search_hint(f.key.clone(), &f.key, None);
                                     move |w, cx| {
@@ -873,42 +1064,81 @@ impl Popout {
                         item_id += 1;
                         let source = src.clone();
                         let pick = edit(Op::Value(i));
-                        let value =
-                            {
-                                let link=d.rendered_property_link(&src.path,v);
-                                let web=if d.workspace.web {v.web_destination()}else{None};
-                                let tag = d.property_tag_button(item_id, &f.key, v).map(|(name, button)| {
-                                    let origin = src.clone();
-                                    button.on_click(cx.listener(move |p, event: &ClickEvent, w, cx| {
-                                        cx.stop_propagation();
-                                        dispatch(p, origin.clone(), Pick::SearchTag(name.clone(), event.modifiers().shift), w, cx);
-                                    }))
-                                });
-                                d.inline_value_button(item_id, &f.key, v,link.as_ref(),web.as_ref(),tag)
-                                    .when_some(web,|button,(url,_)|{
-                                        let open=d.property_web_button(item_id,&url);
-                                        let origin=src.clone();
-                                        button.child(open.on_click(cx.listener(move|p,_,w,cx|{
-                                            cx.stop_propagation();
-                                            dispatch(p,origin.clone(),Pick::Web(url.clone()),w,cx);
-                                        })))
-                                    })
-                                    .when_some(link,|button,link|{
-                                        let origin=src.clone();
-                                        button.child(d.property_link_button(item_id,&link)
-                                            .on_click(cx.listener(move|p,event:&ClickEvent,w,cx|{
+                        let value = {
+                            let link = d.rendered_property_link(&src.path, v);
+                            let web = if d.workspace.web {
+                                v.web_destination()
+                            } else {
+                                None
+                            };
+                            let tag =
+                                d.property_tag_button(item_id, &f.key, v)
+                                    .map(|(name, button)| {
+                                        let origin = src.clone();
+                                        button.on_click(cx.listener(
+                                            move |p, event: &ClickEvent, w, cx| {
                                                 cx.stop_propagation();
-                                                dispatch(p,origin.clone(),Pick::Follow(link.clone(),event.modifiers()),w,cx);
-                                            })))
-                                    })
-                            }
-                                .when(cursor == Some((index,i+2)), |el| el.bg(hover))
-                                .on_click(cx.listener(move |p, e: &ClickEvent, w, cx| {
+                                                dispatch(
+                                                    p,
+                                                    origin.clone(),
+                                                    Pick::SearchTag(
+                                                        name.clone(),
+                                                        event.modifiers().shift,
+                                                    ),
+                                                    w,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                    });
+                            d.inline_value_button(
+                                item_id,
+                                &f.key,
+                                v,
+                                link.as_ref(),
+                                web.as_ref(),
+                                tag,
+                            )
+                            .when_some(web, |button, (url, _)| {
+                                let open = d.property_web_button(item_id, &url);
+                                let origin = src.clone();
+                                button.child(open.on_click(cx.listener(move |p, _, w, cx| {
                                     cx.stop_propagation();
-                                    if let Some(action) = pick.clicked(&source, e.modifiers()) {
-                                        dispatch(p, source.clone(), action, w, cx);
-                                    }
-                                }));
+                                    dispatch(p, origin.clone(), Pick::Web(url.clone()), w, cx);
+                                })))
+                            })
+                            .when_some(link, |button, link| {
+                                let origin = src.clone();
+                                button.child(
+                                    d.property_link_control(
+                                        item_id,
+                                        &link,
+                                        v.kind == vault::properties::Kind::DateTime,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |p, event: &ClickEvent, w, cx| {
+                                            cx.stop_propagation();
+                                            dispatch(
+                                                p,
+                                                origin.clone(),
+                                                Pick::Follow(link.clone(), event.modifiers()),
+                                                w,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            })
+                        }
+                        .when(cursor == Some((index, i + 2)), |el| el.bg(hover))
+                        .on_click(cx.listener(
+                            move |p, e: &ClickEvent, w, cx| {
+                                cx.stop_propagation();
+                                if let Some(action) = pick.clicked(&source, e.modifiers()) {
+                                    dispatch(p, source.clone(), action, w, cx);
+                                }
+                            },
+                        ));
                         if f.list && !f.read_only {
                             let value = target.bind(value, Some(i), cx, drop_field.clone());
                             let source = src.clone();
@@ -928,7 +1158,12 @@ impl Popout {
                         }
                     }
                     if f.list || f.values.is_empty() {
-                        values = values.child(button(lang.text("+ Значение", "+ Value").into(), edit(Op::Append)).when(cursor == Some((index,f.values.len()+2)), |el| el.bg(hover)));
+                        values = values.child(
+                            button(lang.text("+ Значение", "+ Value").into(), edit(Op::Append))
+                                .when(cursor == Some((index, f.values.len() + 2)), |el| {
+                                    el.bg(hover)
+                                }),
+                        );
                     }
                     list = list.child(row.child(values));
                 }
@@ -937,18 +1172,24 @@ impl Popout {
                         lang.text("+ Добавить свойство", "+ Add property").into(),
                         Pick::Edit(String::new(), Op::Add(Format::Text)),
                     )
-                    .when(cursor == Some((fields.len(),1)), |el| el.bg(hover))
+                    .when(cursor == Some((fields.len(), 1)), |el| el.bg(hover))
                     .text_color(d.accent()),
                 );
             }
         }
-        let source_row = src.fields.as_ref().map_or(1, |fields| fields.len()+1);
-        list.child(button(lang.text("Открыть YAML", "Open YAML").into(), Pick::Source)
-            .when(cursor == Some((source_row,1)), |el| el.bg(hover)).text_xs())
+        let source_row = src.fields.as_ref().map_or(1, |fields| fields.len() + 1);
+        list.child(
+            button(lang.text("Открыть YAML", "Open YAML").into(), Pick::Source)
+                .when(cursor == Some((source_row, 1)), |el| el.bg(hover))
+                .text_xs(),
+        )
     }
 
     pub(super) fn inline_fields(&self, t: &Tab, d: &Desk, cx: &Context<Self>) -> impl IntoElement {
-        Desk::property_layer(t, Self::render_fields(Self::pick_field, self.field_snapshot(t, cx), d, None, cx))
+        Desk::property_layer(
+            t,
+            Self::render_fields(Self::pick_field, self.field_snapshot(t, cx), d, None, cx),
+        )
     }
 
     pub(super) fn detached_field_form(
@@ -995,24 +1236,51 @@ impl Popout {
             let title = match f.action {
                 Op::Add(_) => lang.text("Новое свойство", "New property").to_string(),
                 Op::Rename => format!("{} «{}»", lang.text("Переименовать", "Rename"), f.key),
-                Op::RemoveItem(i) => format!("{} {} {} «{}»?", lang.text("Удалить элемент", "Delete item"), i + 1, lang.text("из списка", "from list"), f.key),
-                Op::MoveProperty(_) | Op::MoveItem { .. } => reorder::title(f.action, &f.key, lang)?,
-                Op::Delete => format!("{} «{}» {}", lang.text("Удалить", "Delete"), f.key, lang.text("со всеми значениями?", "and all its values?")),
-                Op::Convert(_) => format!("{} · {}", lang.text("Изменить тип", "Change type"), f.key),
+                Op::RemoveItem(i) => format!(
+                    "{} {} {} «{}»?",
+                    lang.text("Удалить элемент", "Delete item"),
+                    i + 1,
+                    lang.text("из списка", "from list"),
+                    f.key
+                ),
+                Op::MoveProperty(_) | Op::MoveItem { .. } => {
+                    reorder::title(f.action, &f.key, lang)?
+                }
+                Op::Delete => format!(
+                    "{} «{}» {}",
+                    lang.text("Удалить", "Delete"),
+                    f.key,
+                    lang.text("со всеми значениями?", "and all its values?")
+                ),
+                Op::Convert(_) => {
+                    format!("{} · {}", lang.text("Изменить тип", "Change type"), f.key)
+                }
                 Op::Value(_) => f.key.clone(),
-                Op::Append => format!("{} · {}", lang.text("Добавить значение", "Add value"), f.key),
+                Op::Append => format!(
+                    "{} · {}",
+                    lang.text("Добавить значение", "Add value"),
+                    f.key
+                ),
             };
             body = body.child(div().font_weight(FontWeight::SEMIBOLD).child(title));
             if matches!(f.action, Op::Add(_) | Op::Rename) {
                 body = body.child(Input::new(&f.name));
             }
             if matches!(f.action, Op::Add(_)) {
-                body = body.children(d.property_suggestions(&f.existing, &f.completion, &f.name, cx, Self::set_field_name));
+                body = body.children(d.property_suggestions(
+                    &f.existing,
+                    &f.completion,
+                    &f.name,
+                    cx,
+                    Self::set_field_name,
+                ));
             }
             if matches!(f.action, Op::Add(_) | Op::Convert(_)) {
                 let mut types = div().flex().flex_wrap().gap_1();
                 for (i, (kind, _)) in TYPES.into_iter().enumerate() {
-                    if !f.draft.items.is_empty() && kind != Format::List {continue;}
+                    if !f.draft.items.is_empty() && kind != Format::List {
+                        continue;
+                    }
                     let label = crate::properties::type_label(kind, lang);
                     let op = if matches!(f.action, Op::Add(_)) {
                         Op::Add(kind)
@@ -1046,10 +1314,26 @@ impl Popout {
             if matches!(f.action, Op::Add(_) | Op::Value(_) | Op::Append) {
                 body = body.child(Input::new(&f.value));
                 if attached {
-                    body = body.children(f.draft.controls(d,f.action,&f.value,cx,Self::stage_field));
+                    body = body.children(f.draft.controls(
+                        d,
+                        f.action,
+                        &f.value,
+                        cx,
+                        Self::stage_field,
+                    ));
                 }
-                if attached && matches!(f.action, Op::Add(Format::Text | Format::List) | Op::Value(_) | Op::Append) {
-                    body = body.children(f.completion.buttons(d,&f.value,cx,Self::choose_field_link));
+                if attached
+                    && matches!(
+                        f.action,
+                        Op::Add(Format::Text | Format::List) | Op::Value(_) | Op::Append
+                    )
+                {
+                    body = body.children(f.completion.buttons(
+                        d,
+                        &f.value,
+                        cx,
+                        Self::choose_field_link,
+                    ));
                 }
                 let kind = f.input_kind(&sheet.source);
                 if matches!(kind, Some(Format::Date | Format::DateTime)) {
@@ -1063,6 +1347,7 @@ impl Popout {
                         datetime,
                         month.as_deref(),
                         &f.value.read(cx).value(),
+                        None,
                         cx,
                         Self::pick_field_date,
                     );
@@ -1079,15 +1364,15 @@ impl Popout {
                 && d.workspace.properties
                 && self.blank.active.is_none()
                 && self.id == Some(sheet.source.id)
-                && self.readers.contains_key(&sheet.source.id)==sheet.source.reading
+                && self.readers.contains_key(&sheet.source.id) == sheet.source.reading
                 && d.tabs
                     .iter()
                     .any(|t| sheet.source.current(t, cx) && t.conflict.is_none());
             if !current {
-                body =
-                    body.child(div().text_sm().child(
-                        lang.text("Источник изменился или недоступен. Скопируйте ввод перед отменой.", "Source changed or unavailable. Copy your input before cancelling."),
-                    ));
+                body = body.child(div().text_sm().child(lang.text(
+                    "Источник изменился или недоступен. Скопируйте ввод перед отменой.",
+                    "Source changed or unavailable. Copy your input before cancelling.",
+                )));
             }
             let mut can_apply = current;
             if preview_only(f.action) {
@@ -1114,13 +1399,24 @@ impl Popout {
                     }
                 }
             }
-            let mut actions = div().flex().flex_wrap().items_center().gap_2()
-                .children(f.draft.copy_button(lang)).children(f.draft.pending_button(lang));
+            let mut actions = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(f.draft.copy_button(lang))
+                .children(f.draft.pending_button(lang));
             if matches!(f.action, Op::Rename | Op::Add(_)) {
-                actions = actions.child(copy_field_input(&f.name, lang.text("Копировать имя", "Copy name")));
+                actions = actions.child(copy_field_input(
+                    &f.name,
+                    lang.text("Копировать имя", "Copy name"),
+                ));
             }
             if matches!(f.action, Op::Add(_) | Op::Value(_) | Op::Append) {
-                actions = actions.child(copy_field_input(&f.value, lang.text("Копировать значение", "Copy value")));
+                actions = actions.child(copy_field_input(
+                    &f.value,
+                    lang.text("Копировать значение", "Copy value"),
+                ));
             }
             if current && let Some(removal) = removal_action(f.action, f.kind == Some(Format::List))
             {
@@ -1189,13 +1485,21 @@ impl Popout {
                             .truncate()
                             .text_xs()
                             .text_color(d.accent())
-                            .child(format!("{} · {}", lang.text("СВОЙСТВА", "PROPERTIES"), sheet.source.path)),
+                            .child(format!(
+                                "{} · {}",
+                                lang.text("СВОЙСТВА", "PROPERTIES"),
+                                sheet.source.path
+                            )),
                     )
                     .child(
                         div()
                             .id("field-close")
                             .role(Role::Button)
-                            .aria_label(if sheet.edit.is_some() { lang.text("Отменить", "Cancel") } else { lang.text("Закрыть", "Close") })
+                            .aria_label(if sheet.edit.is_some() {
+                                lang.text("Отменить", "Cancel")
+                            } else {
+                                lang.text("Закрыть", "Close")
+                            })
                             .cursor_pointer()
                             .px_2()
                             .py_1()
@@ -1213,7 +1517,9 @@ impl Popout {
                     .track_scroll(&sheet.scroll)
                     .overflow_y_scroll(),
             )
-            .when(sheet.edit.is_none(), |panel| panel.child(sheet.navigation_hint(d)));
+            .when(sheet.edit.is_none(), |panel| {
+                panel.child(sheet.navigation_hint(d))
+            });
         Some(
             div()
                 .absolute()

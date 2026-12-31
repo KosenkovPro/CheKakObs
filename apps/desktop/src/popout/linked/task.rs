@@ -116,7 +116,7 @@ impl Linked {
 
 impl Intent {
     fn current(&self, link: &Linked, d: &Desk, cx: &App) -> bool {
-        if !d.workspace.live
+        if !d.live_for(link.source)
             || d.jump_busy(cx)
             || d.mcp_dialog_open()
             || cx.has_active_drag()
@@ -157,16 +157,18 @@ impl Intent {
             || tab.e.read(cx).committed_text() != &self.source
             || !tab.e.read(cx).is_editable()
             || tab.opening
+            || tab.conflict.is_some()
+            || tab.e.read(cx).is_composing()
+            || d.v.changed(&tab.n.path, &tab.n.rev)
             || tab.picture_paste.pending()
         {
             return Err(STALE.into());
         }
-        if let Change::Embedded(page, task) = &self.action {
-            if !tab.has_live_card(page, cx)
-                || !d.current_link_origin(&tab.n.path, &task.path, &page.sources, cx)
-            {
-                return Err(STALE.into());
-            }
+        if let Change::Embedded(page, task) = &self.action
+            && (!tab.has_live_card(page, cx)
+                || !d.current_link_origin(&tab.n.path, &task.path, &page.sources, cx))
+        {
+            return Err(STALE.into());
         }
         Ok(())
     }
@@ -209,8 +211,10 @@ impl Popout {
         task: Intent,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(i) = self.blank.active else { return };
+    ) -> bool {
+        let Some(i) = self.blank.active else {
+            return false;
+        };
         let h = w.window_handle();
         if !self.can_transfer(cx)
             || self.search.input.read(cx).is_composing()
@@ -222,17 +226,18 @@ impl Popout {
                 })
                 .unwrap_or(false)
         {
-            return;
+            return false;
         }
         if !self.promote_link_for_action(i, task.writer, w, cx) {
-            return;
+            return false;
         }
         let valid = self
             .desk
             .update(cx, |d, cx| task.verify(d, Some(h), cx))
             .is_ok_and(|r| r.is_ok());
-        if !valid {
+        let applied = if !valid {
             self.format_error = Some(STALE.into());
+            false
         } else {
             match task.action {
                 Change::Text(mark) => {
@@ -240,13 +245,15 @@ impl Popout {
                         .desk
                         .update(cx, |d, cx| d.toggle_live(task.writer, mark, w, cx))
                         .unwrap_or_else(|_| Err(STALE.into()))
-                        .err()
+                        .err();
+                    self.format_error.is_none()
                 }
                 Change::Embedded(page, embedded) => {
-                    self.card_task(task.writer, embedded, Some(page), None, w, cx);
+                    self.card_task(task.writer, embedded, Some(page), None, w, cx)
                 }
             }
-        }
+        };
         cx.notify();
+        applied
     }
 }

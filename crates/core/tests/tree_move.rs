@@ -190,3 +190,196 @@ fn queued_note_plan_rejects_replaced_source_and_new_edits() {
     assert!(!d.path().join("A/Y.md").exists());
     assert_eq!(fs::read_to_string(d.path().join("Home.md")).unwrap(), RAW);
 }
+
+#[test]
+fn mixed_folder_moves_documents_verbatim_and_undo_checks_revisions() {
+    let (d, _) = sample();
+    let r = d.path();
+    let canvas = "\u{feff}{\"nodes\": [], \"edges\": []}\r\n";
+    let base = "\u{feff}# saved\r\nviews:\r\n  - type: table\r\n    name: List\r\n";
+    fs::write(r.join("A/Map.canvas"), canvas).unwrap();
+    fs::write(r.join("A/List.base"), base).unwrap();
+    fs::write(r.join("Links.md"), "![[A/Map.canvas]]\n![[A/List.base]]").unwrap();
+    let mut v = Vault::open(r).unwrap();
+    let plan = v.plan_rename("A/", "Z/B").unwrap();
+    v.apply_rename(plan, LinkPolicy::Once).unwrap();
+    assert_eq!(
+        fs::read_to_string(r.join("Z/B/Map.canvas")).unwrap(),
+        canvas
+    );
+    assert_eq!(fs::read_to_string(r.join("Z/B/List.base")).unwrap(), base);
+    assert_eq!(
+        v.read("Links.md").unwrap().text,
+        "![[Z/B/Map.canvas]]\n![[Z/B/List.base]]"
+    );
+    fs::write(r.join("Z/B/List.base"), format!("{base}# changed\r\n")).unwrap();
+    assert!(v.undo_moves().is_err());
+    assert!(!r.join("A").exists());
+    fs::write(r.join("Z/B/List.base"), base).unwrap();
+    v.undo_moves().unwrap();
+    assert_eq!(fs::read_to_string(r.join("A/List.base")).unwrap(), base);
+    assert_eq!(fs::read_to_string(r.join("A/Map.canvas")).unwrap(), canvas);
+    assert_eq!(
+        v.read("Links.md").unwrap().text,
+        "![[A/Map.canvas]]\n![[A/List.base]]"
+    );
+}
+
+#[test]
+fn unknown_fields_block_direct_and_parent_moves_before_writing() {
+    for (name, raw) in [
+        ("Map.canvas", r#"{"nodes":[],"edges":[],"custom":true}"#),
+        (
+            "List.base",
+            "views:\n  - type: table\n    name: List\n    custom: true\n",
+        ),
+    ] {
+        let (d, _) = sample();
+        let r = d.path();
+        let source = format!("A/{name}");
+        fs::write(r.join(&source), raw).unwrap();
+        let v = Vault::open(r).unwrap();
+        assert!(v.plan_rename(&source, &format!("Z/{name}")).is_err());
+        assert!(v.plan_rename("A/", "Z/B").is_err());
+        assert_eq!(fs::read_to_string(r.join(source)).unwrap(), raw);
+        assert!(!r.join("Z/B").exists());
+    }
+}
+
+#[test]
+fn historical_documents_follow_moves_but_cannot_restore_from_a_reused_name() {
+    let (d, _) = sample();
+    let r = d.path();
+    let canvas =
+        r#"{"nodes":[{"id":"a","x":0,"y":0,"width":80,"height":90,"type":"text","text":"old"}]}"#;
+    let base = "views:\r\n  - type: table\r\n    name: First\r\n";
+    fs::write(r.join("A/Map.canvas"), canvas).unwrap();
+    fs::write(r.join("A/List.base"), base).unwrap();
+    let mut v = Vault::open(r).unwrap();
+    let board = v.board("A/Map.canvas").unwrap();
+    let draft = board.card_draft("A/Map.canvas", "a").unwrap();
+    v.apply_card(&v.plan_card_text(&draft, "new").unwrap(), true)
+        .unwrap();
+    let doc = v.base("A/List.base", 0, || false).unwrap();
+    let plan = v.plan_base_rename("A/List.base", &doc, "Second").unwrap();
+    v.apply_base_rename(&plan, true).unwrap();
+
+    for (from, to) in [("A/", "Z/B"), ("Z/B/", "Z/C")] {
+        let plan = v.plan_rename(from, to).unwrap();
+        v.apply_rename(plan, LinkPolicy::Once).unwrap();
+    }
+    let v = Vault::open(r).unwrap();
+    let key = v.board("Z/C/Map.canvas").unwrap().history("Z/C/Map.canvas");
+    let snapshots = v.canvas_history(&key).unwrap();
+    assert_eq!(snapshots[0].origin(), "A/Map.canvas");
+    let restore = v.plan_canvas_restore(&snapshots[0]).unwrap();
+    let path = "Z/C/List.base";
+    let doc = v.base(path, 0, || false).unwrap();
+    let rev = doc.file_revision().unwrap();
+    let versions = v.base_history(path, rev, || false).unwrap();
+    assert_eq!(versions[0].origin(), "A/List.base");
+    let restore_base = v.plan_base_restore(path, rev, &versions[0]).unwrap();
+    let current = fs::read_to_string(r.join(path)).unwrap();
+    assert_eq!(
+        v.previous_base_name(path, 0, &current).unwrap().as_deref(),
+        Some("First")
+    );
+
+    // Reuse both names without refreshing the in-memory file index.
+    fs::create_dir(r.join("A")).unwrap();
+    fs::write(r.join("A/Map.canvas"), canvas).unwrap();
+    fs::write(r.join("A/List.base"), base).unwrap();
+    assert!(v.canvas_history(&key).unwrap().is_empty());
+    assert!(v.base_history(path, rev, || false).unwrap().is_empty());
+    assert!(v.restore_canvas(&restore, true).is_err());
+    assert!(v.apply_base_rename(&restore_base, true).is_err());
+    assert_eq!(fs::read_to_string(r.join(path)).unwrap(), current);
+    assert_eq!(
+        fs::read_to_string(r.join("Z/C/Map.canvas")).unwrap(),
+        canvas.replace("old", "new")
+    );
+    fs::rename(r.join("A"), r.join("Other")).unwrap();
+    let restore = v.plan_canvas_restore(&snapshots[0]).unwrap();
+    v.restore_canvas(&restore, true).unwrap();
+    v.apply_base_rename(&v.plan_base_restore(path, rev, &versions[0]).unwrap(), true)
+        .unwrap();
+    assert_eq!(fs::read_to_string(r.join(path)).unwrap(), base);
+    assert_eq!(
+        fs::read_to_string(r.join("Z/C/Map.canvas")).unwrap(),
+        canvas
+    );
+}
+
+#[test]
+fn canvas_undo_checks_original_content_after_move_and_redo_checks_the_new_path() {
+    let (d, _) = sample();
+    let r = d.path();
+    let raw =
+        r#"{"nodes":[{"id":"a","x":0,"y":0,"width":80,"height":90,"type":"text","text":"old"}]}"#;
+    let original = "A/Map.canvas";
+    let moved = "Z/Map.canvas";
+    fs::write(r.join(original), raw).unwrap();
+    let mut v = Vault::open(r).unwrap();
+    let draft = v
+        .board(original)
+        .unwrap()
+        .card_draft(original, "a")
+        .unwrap();
+    let edit = v.plan_card_text(&draft, "new").unwrap();
+    let mut step = v.apply_card_with_undo(&edit, true).unwrap().unwrap();
+    let plan = v.plan_rename(original, moved).unwrap();
+    v.apply_rename(plan, LinkPolicy::Once).unwrap();
+    assert!(v.plan_canvas_step(&step).is_err());
+    step.relocate(original, moved);
+    assert!(step.matches(moved, &v.board(moved).unwrap()));
+    let undo = v.plan_canvas_step(&step).unwrap();
+    fs::write(r.join(moved), raw.replace("old", "ext")).unwrap();
+    assert!(!step.matches(moved, &v.board(moved).unwrap()));
+    assert!(v.plan_canvas_step(&step).is_err());
+    assert!(v.restore_canvas(&undo, true).is_err());
+    fs::write(r.join(moved), raw.replace("old", "new")).unwrap();
+    let inverse = v.restore_canvas_with_undo(&undo, true).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(r.join(moved)).unwrap(), raw);
+    v.restore_canvas(&v.plan_canvas_step(&inverse).unwrap(), true)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(r.join(moved)).unwrap(),
+        raw.replace("old", "new")
+    );
+    assert!(!r.join(original).exists());
+}
+
+#[test]
+fn rewrite_and_undo_expire_link_sources_in_search_and_graph() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path();
+    fs::write(r.join("North.md"), "plain").unwrap();
+    fs::write(r.join("Index.md"), "[[North]]").unwrap();
+    fs::write(r.join("Stable.md"), "unrelated").unwrap();
+    let mut v = Vault::open(r).unwrap();
+    let search = vault::SearchIndex::default();
+    let (_, mut graph) = v.graph_snapshot(None, || false).unwrap();
+    assert_eq!(search.find(&v, "South", 0, true, || false, |_| {}).files, 0);
+    let plan = v.plan_rename("North.md", "South.md").unwrap();
+    let changed = plan.rewritten_paths();
+    assert!(changed.contains("Index.md"));
+    v.apply_rename(plan, LinkPolicy::Once).unwrap();
+    let search = search.after_rewrite(&changed);
+    graph.forget_rewritten(&changed);
+    let (_, mut next) = v.graph_snapshot(Some(&graph), || false).unwrap();
+    assert_eq!(next.reused, 1);
+    assert_eq!(
+        search.find(&v, "South", 0, true, || false, |_| {}),
+        v.find("South", 0, true, || false)
+    );
+    let (_, restored) = v.undo_moves_with_changes(None).unwrap();
+    assert_eq!(changed, restored);
+    let search = search.after_rewrite(&restored);
+    next.forget_rewritten(&restored);
+    let (_, again) = v.graph_snapshot(Some(&next), || false).unwrap();
+    assert_eq!(again.reused, 1);
+    assert_eq!(
+        search.find(&v, "North", 0, true, || false, |_| {}),
+        v.find("North", 0, true, || false)
+    );
+}

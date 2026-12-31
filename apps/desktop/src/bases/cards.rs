@@ -26,6 +26,27 @@ pub(super) struct Layout {
 }
 pub(super) type Shared = Rc<RefCell<Layout>>;
 
+const THUMBNAILS: usize = 4;
+
+pub(super) fn queue_images(row: &vault::bases::Row, paths: &mut Vec<String>) {
+    let cover = match &row.cover {
+        Some(Cover::Image(p)) => Some(p),
+        _ => None,
+    };
+    for p in cover.into_iter().chain(
+        row.image_cells
+            .values()
+            .flat_map(|v| v.iter().take(THUMBNAILS)),
+    ) {
+        if paths.len() >= 32 {
+            break;
+        }
+        if !paths.contains(p) {
+            paths.push(p.clone());
+        }
+    }
+}
+
 impl View {
     pub(crate) fn accepts_cover_return(&self, path: &str) -> bool {
         self.path == path && self.mcp_idle() && !self.interrupted_range
@@ -52,14 +73,18 @@ impl View {
         table: &Table,
         cx: &Context<Desk>,
     ) -> (Div, Option<f32>) {
-        let Presentation::Cards {
-            width: preferred, ..
-        } = table.presentation
-        else {
-            return (grid, None);
+        let is_table = table.presentation == Presentation::Table;
+        let preferred = match table.presentation {
+            Presentation::Cards { width, .. } => Some(width),
+            _ => None,
         };
+        let rendered_x = self.scroll.offset().x;
+        let revealing = self.revealing_row.clone();
+        let font = self.table_font.clone();
         let scroll = self.scroll.clone();
-        let (columns, width) = fit(f32::from(scroll.bounds().size.width), preferred);
+        let (columns, width) = preferred
+            .map(|p| fit(f32::from(scroll.bounds().size.width), p))
+            .unwrap_or_default();
         let layout = self.cards.clone();
         let targets = self.page_targets(table, self.offset);
         let found = self.found.as_ref().and_then(|path| {
@@ -68,13 +93,41 @@ impl View {
                 .position(|row| row.is_some_and(|i| &table.rows[i].path == path))
         });
         let desk = cx.weak_entity();
+        let track = preferred.is_some()
+            || targets
+                .iter()
+                .flatten()
+                .any(|&i| !table.rows[i].image_cells.is_empty());
         let grid = grid
-            .flex()
-            .flex_wrap()
-            .content_start()
-            .items_start()
-            .gap(px(GAP))
+            .when(preferred.is_some(), |g| {
+                g.flex()
+                    .flex_wrap()
+                    .content_start()
+                    .items_start()
+                    .gap(px(GAP))
+            })
             .on_children_prepainted(move |_, w, cx| {
+                if is_table {
+                    font.replace(Some((w.text_style(), w.rem_size())));
+                    // GPUI aligns oversized items on both axes. A row jump
+                    // should only move vertically, even on a very wide table.
+                    if revealing.replace(false) {
+                        let pos = scroll.offset();
+                        let x = rendered_x.clamp(-scroll.max_offset().x, px(0.));
+                        if pos.x != x {
+                            scroll.set_offset(point(x, pos.y));
+                            w.request_animation_frame();
+                        }
+                    }
+                    // Cell reveal and viewport changes can adjust the scroll
+                    // offset during prepaint, after the header was laid out.
+                    if scroll.offset().x != rendered_x {
+                        w.request_animation_frame();
+                    }
+                }
+                if !track {
+                    return;
+                }
                 let bounds = scroll.bounds();
                 if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
                     return;
@@ -115,7 +168,8 @@ impl View {
                 }
                 let changed = state.visible != visible;
                 state.visible = visible;
-                let resize = fit(f32::from(bounds.size.width), preferred) != (columns, width);
+                let resize = preferred
+                    .is_some_and(|p| fit(f32::from(bounds.size.width), p) != (columns, width));
                 // The first frame after a resize still uses the previous
                 // width. Do not lose the old anchor to this temporary wrap.
                 if !resize || state.anchor.is_none() {
@@ -144,7 +198,7 @@ impl View {
                     });
                 }
             });
-        (grid, Some(width))
+        (grid, preferred.map(|_| width))
     }
 
     fn prioritize_covers(&mut self) -> bool {
@@ -171,20 +225,14 @@ impl View {
             .chain(start..end)
             .chain((self.offset..start).rev())
         {
-            if !self.folds.hidden(table, i)
-                && let Some(Cover::Image(path)) = &table.rows[i].cover
-                && !paths.contains(path)
-            {
-                paths.push(path.clone());
+            if !self.folds.hidden(table, i) {
+                queue_images(&table.rows[i], &mut paths);
                 if paths.len() == 32 {
                     break;
                 }
             }
         }
-        let missing = layout.visible.iter().any(|&i| {
-            matches!(&table.rows[i].cover, Some(Cover::Image(path))
-                if paths.contains(path) && !self.images.contains(path))
-        });
+        let missing = paths.iter().any(|path| !self.images.contains(path));
         // Other panes share the image budget. Move the current region up
         // even on short pages where all paths fit in this panel's queue.
         let near = paths
@@ -209,6 +257,70 @@ pub(super) fn describe_cover(row: &vault::bases::Row) -> serde_json::Value {
 }
 
 impl Desk {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
+    pub(super) fn formula_images(
+        &self,
+        view: &View,
+        at: Option<(Host, usize)>,
+        index: usize,
+        column: usize,
+        row: &vault::bases::Row,
+        images: &[String],
+        cx: &Context<Self>,
+    ) -> Div {
+        let mut strip = div().flex().flex_wrap().gap_1().max_w_full().items_center();
+        for (n, path) in images.iter().take(THUMBNAILS).enumerate() {
+            let mut tile = div()
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(self.selected())
+                .rounded_md()
+                .overflow_hidden()
+                .max_w_full()
+                .w(px(if images.len() == 1 { 108. } else { 64. }))
+                .h(px(64.));
+            if let Some((data, _)) = self.pictures.board_image(path) {
+                tile = tile.child(img(data).size_full().object_fit(ObjectFit::Contain));
+            } else {
+                tile = tile.child(
+                    div()
+                        .text_xs()
+                        .truncate()
+                        .child(self.pictures.board_error(path).unwrap_or(path).to_owned()),
+                );
+            }
+            if view.selection.is_none() {
+                tile = tile.child(self.cover_button(
+                    view,
+                    at,
+                    index,
+                    &row.path,
+                    path,
+                    Some((column, n)),
+                    cx,
+                ));
+            }
+            strip = strip.child(tile);
+        }
+        if images.len() > THUMBNAILS {
+            strip = strip.child(
+                div()
+                    .text_sm()
+                    .child(format!("+{}", images.len() - THUMBNAILS)),
+            );
+        }
+        strip
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(super) fn cover_button(
         &self,
         view: &View,
@@ -216,6 +328,7 @@ impl Desk {
         index: usize,
         row: &str,
         image: &str,
+        cell: Option<(usize, usize)>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let generation = Arc::downgrade(&view.generation);
@@ -224,8 +337,14 @@ impl Desk {
         let label = self
             .appearance
             .language
-            .text("Увеличить обложку", "Enlarge cover");
-        self.base_icon(div().id(("base-cover", index)), Icon::ExpandPreview, label)
+            .text("Увеличить изображение", "Enlarge image");
+        let button = match cell {
+            None => div().id(("base-cover", index)),
+            Some((column, n)) => div().id(SharedString::from(format!(
+                "base-image-{index}-{column}-{n}"
+            ))),
+        };
+        self.base_icon(button, Icon::ExpandPreview, label)
             .absolute()
             .top_1()
             .right_1()
@@ -237,6 +356,10 @@ impl Desk {
             }))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPUI window and entity contexts are passed separately from view state"
+    )]
     pub(super) fn open_card_cover(
         &mut self,
         at: Option<(Host, usize)>,
@@ -267,17 +390,18 @@ impl Desk {
             .and_then(|d| d.as_ref().ok())
             .ok_or("Base unavailable")?;
         let table = doc.table.as_ref().map_err(|_| "Cards unavailable")?;
-        if !matches!(table.presentation, Presentation::Cards { .. })
-            || !(view.offset..view.offset + PAGE).contains(&index)
+        if !(view.offset..view.offset + PAGE).contains(&index)
             || !table.rows.get(index).is_some_and(|r| {
-                r.path == row && matches!(&r.cover,Some(Cover::Image(path)) if path==image)
+                r.path == row
+                    && (matches!(&r.cover,Some(Cover::Image(path)) if path==image)
+                        || r.image_cells.values().flatten().any(|path| path == image))
             })
             || view.folds.hidden(table, index)
             || doc
                 .file_revision()
                 .is_some_and(|rev| self.v.base_changed(&view.path, rev))
         {
-            return Err("Refresh the Base and reveal the exact card first");
+            return Err("Refresh the Base and reveal the exact row first");
         }
         let path = image.to_owned();
         match at {
@@ -303,11 +427,15 @@ impl Desk {
                                 && !d.jump_busy(cx)
                                 && (d.window_tab(w.window_handle()).is_some_and(|t| {
                                     t.e.entity_id() == id && !t.e.read(cx).is_composing()
-                                }) || d.linked_block_host(Host::Window(id), cx).is_some_and(|(t, field)| {
-                                    d.window_blocks.get(&id).is_some_and(|v| v.window == w.window_handle())
-                                        && t.visible_base_defs_for(usize::MAX, Some(&field), cx)
-                                            .is_ok_and(|defs| defs.contains_key(&block))
-                                }))
+                                }) || d.linked_block_host(Host::Window(id), cx).is_some_and(
+                                    |(t, field)| {
+                                        d.window_blocks
+                                            .get(&id)
+                                            .is_some_and(|v| v.window == w.window_handle())
+                                            && t.visible_base_defs_for(usize::MAX, Some(&field), cx)
+                                                .is_ok_and(|defs| defs.contains_key(&block))
+                                    },
+                                ))
                                 && d.range_blocks(Host::Window(id))
                                     .and_then(|b| b.get(block))
                                     .is_some_and(|v| {

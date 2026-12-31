@@ -51,6 +51,8 @@ impl EditorDisplay {
             .tab_size(self.tab_size())
             .soft_wrap(self.wrap)
             .searchable(true)
+            .search_replacement_plan(vault::proposal::replace_hits)
+            .search_body_start(|text| vault::note_body_start_chars(text.chars()))
     }
 
     pub(crate) fn update(

@@ -75,6 +75,7 @@ pub(super) fn choices<'a>(
                     alias: None,
                     fragment: Some(fragment),
                     anchor: None,
+                    target_rows: None,
                     rev: Some(revision.clone()),
                 },
                 from,
