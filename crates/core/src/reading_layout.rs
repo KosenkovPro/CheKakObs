@@ -7,14 +7,20 @@ use std::ops::Range;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReadingLayout {
     pub quotes: usize,
+    /// Number of source blanks sharing a single gap between prose paragraphs.
+    pub paragraph_gap_rows: u32,
     /// First title line and first body line in the original note (zero-based).
     pub heading_rows: Option<(u32, u32)>,
     /// Last source row of a joined paragraph, inclusive.
     pub last_source_row: Option<u32>,
+    /// Synthetic continuation notice at the reading limit, not a document row.
+    pub truncated: bool,
     pub soft_break: bool,
     /// Inline code continues on the next source row. True inserts a space,
     /// false denotes padding removed by the Markdown parser.
     pub code_break: Option<bool>,
+    /// An inline link caption continues past this source row.
+    pub link_break: bool,
     pub list_depth: usize,
     /// Original visual column of a plain indentation tree member, including leaves.
     pub indent_columns: Option<usize>,
@@ -207,6 +213,32 @@ impl Structure {
         self.entries.push(Entry { span, kind });
     }
 
+    /// Consume item spans in physical row order. Skipped code, front matter
+    /// and table rows never require a second Markdown pass for card layout.
+    pub(crate) fn card_lists(
+        self,
+    ) -> impl FnMut(Range<usize>) -> (usize, Option<(ListMarker, usize)>) {
+        let mut entries = self.entries.into_iter().peekable();
+        let mut ends = Vec::new();
+        move |line| {
+            while ends.last().is_some_and(|end| *end <= line.start) {
+                ends.pop();
+            }
+            let mut marker = None;
+            while let Some(entry) = entries.next_if(|e| e.span.start < line.end) {
+                if entry.span.end > line.start
+                    && let Kind::Item(kind) = entry.kind
+                {
+                    ends.push(entry.span.end);
+                    if entry.span.start >= line.start {
+                        marker = Some((kind, entry.span.end));
+                    }
+                }
+            }
+            (ends.len(), marker)
+        }
+    }
+
     pub(crate) fn apply(self, text: &str, rows: &mut [ReadingLine], first: usize, depth: usize) {
         if self.entries.is_empty() {
             return;
@@ -241,7 +273,10 @@ impl Structure {
                 quotes.pop();
             }
             let mut style = ReadingLayout {
+                paragraph_gap_rows: rows[index].layout.paragraph_gap_rows,
                 heading_rows: rows[index].layout.heading_rows,
+                link_break: rows[index].layout.link_break,
+                truncated: rows[index].layout.truncated,
                 ..Default::default()
             };
             while let Some(entry) = entries.next_if(|e| e.span.start < end) {
@@ -299,6 +334,44 @@ impl Structure {
     }
 }
 
+// Keep a row for every source blank so navigation, folding and selections
+// retain their indices. Never span separate embeds or hidden source lines.
+pub(crate) fn paragraph_gaps(rows: &mut [ReadingLine], depth: usize) {
+    let prose = |line: &ReadingLine| {
+        line.depth == depth
+            && line.paragraph_text()
+            && line.task.is_none()
+            && line.parent_callout.is_none()
+            && line.layout.quotes == 0
+            && line.layout.list_depth == 0
+            && line.layout.indent_columns.is_none()
+    };
+    let blank = |line: &ReadingLine| line.depth == depth && line.layout.paragraph_gap_rows != 0;
+    let mut i = 0;
+    while i < rows.len() {
+        if !blank(&rows[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < rows.len() && blank(&rows[i]) {
+            i += 1;
+        }
+        let between = start > 0
+            && i < rows.len()
+            && !rows[start - 1].text.trim().is_empty()
+            && !rows[i].text.trim().is_empty()
+            && rows[start - 1..=i].iter().all(prose)
+            && rows[start - 1..=i]
+                .windows(2)
+                .all(|pair| pair[0].source_row.checked_add(1) == Some(pair[1].source_row));
+        let count = if between { (i - start) as u32 } else { 0 };
+        for row in &mut rows[start..i] {
+            row.layout.paragraph_gap_rows = count;
+        }
+    }
+}
+
 impl ReadingLayout {
     fn prefix(&self, text: &str) -> usize {
         if self.quotes == 0 && self.list_depth == 0 {
@@ -338,6 +411,7 @@ impl ReadingLine {
 
     fn paragraph_text(&self) -> bool {
         !self.heading
+            && !self.layout.truncated
             && !self.layout.rule
             && self.layout.footnote_start.is_none()
             && self.table.is_none()
@@ -403,6 +477,7 @@ pub(crate) fn paragraphs(
                     .min(line.text.len() - body.trim_start_matches([' ', '\t']).len())
             };
             if skip < line.text.len() || code.is_some() {
+                let previous_end = prev.text.len();
                 if let Some(space) = code {
                     if space {
                         let at = prev.text.len();
@@ -424,8 +499,29 @@ pub(crate) fn paragraphs(
                         let start = r.start.max(skip);
                         Some((shift(start..r.end), at + (start - r.start)))
                     }));
-                prev.spans
-                    .extend(line.spans.into_iter().map(|(r, a)| (shift(r), a)));
+                let mut next_spans = line.spans.into_iter().peekable();
+                // Only join an interrupted caption. Two independent links
+                // with identical addresses must keep separate actions.
+                if prev.layout.link_break
+                    && let Some((left, crate::Inline::Link { from, target })) =
+                        prev.spans.last_mut()
+                    && let Some((
+                        right,
+                        crate::Inline::Link {
+                            from: other,
+                            target: dest,
+                        },
+                    )) = next_spans.peek()
+                    && left.end == previous_end
+                    && right.start == skip
+                    && from == other
+                    && target == dest
+                {
+                    left.end = base + (right.end - skip);
+                    next_spans.next();
+                }
+                prev.spans.extend(next_spans.map(|(r, a)| (shift(r), a)));
+                prev.layout.link_break = line.layout.link_break;
                 prev.formats
                     .extend(line.formats.into_iter().map(|(r, f)| (shift(r), f)));
                 prev.layout.last_source_row = Some(line.source_row);

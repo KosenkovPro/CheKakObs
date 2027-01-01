@@ -78,16 +78,11 @@ impl Sheet {
                 )
                 .to_owned(),
         };
-        let row = self
-            .cursor
-            .and_then(|(i, _)| self.source.fields.as_ref().ok()?.get(i));
-        let can_move = row.is_some_and(|f| {
-            !f.read_only
-                && self
-                    .source
-                    .fields
-                    .as_ref()
-                    .is_ok_and(|fields| fields.len() > 1)
+        let can_move = self.cursor.is_some_and(|(index, _)| {
+            self.source
+                .fields
+                .as_ref()
+                .is_ok_and(|fields| reorder::has_neighbor(fields, index))
         });
         let item = self
             .selected_value()
@@ -207,11 +202,12 @@ impl Sheet {
         let Ok(fields) = &self.source.fields else {
             return Some(Pick::Source);
         };
-        if row == fields.len() {
-            return Some(Pick::Edit(String::new(), Op::Add(Format::Text)));
-        }
+        let only = yaml::values_only(fields);
         if row == fields.len() + 1 {
             return Some(Pick::Source);
+        }
+        if row == fields.len() {
+            return Some(Pick::Edit(String::new(), Op::Add(Format::Text)));
         }
         let field = fields.get(row)?;
         if field.read_only {
@@ -224,6 +220,9 @@ impl Sheet {
             _ if field.list || field.values.is_empty() => Op::Append,
             _ => return None,
         };
+        if only && !field.allows_nested_edit(op) {
+            return None;
+        }
         Some(Pick::Edit(field.key.clone(), op))
     }
 }

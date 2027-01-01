@@ -7,7 +7,210 @@ pub enum Embed {
     File { from: String, link: String },
     Block { from: String, source: Arc<str> },
 }
+/// A named preview must not evaluate an arbitrary view when the anchor
+/// is stale or ambiguous. The caller can present the catalog for selection.
+pub enum EmbedPreview {
+    Loaded(Option<String>, usize, Box<Document>),
+    Unresolved {
+        path: String,
+        revision: String,
+        requested: String,
+        issue: super::ViewIssue,
+        views: Vec<super::ViewInfo>,
+    },
+}
+
+/// Keep an explicit index request separate from restoring an older layout.
+/// Legacy position hashes include the slot, display hashes cover the YAML.
+#[derive(Clone)]
+pub enum TabRequest {
+    Named(String),
+    Numbered(String),
+    Explicit,
+    Legacy {
+        position: Option<String>,
+        display: Option<String>,
+    },
+}
+
+impl TabRequest {
+    pub fn saved(state: &crate::BaseState) -> Option<Self> {
+        if let Some(name) = &state.view_name {
+            return Some(Self::Named(name.clone()));
+        }
+        if let Some(revision) = &state.view_revision {
+            return Some(Self::Numbered(revision.clone()));
+        }
+        let position = state.position.as_ref().map(|pos| pos.revision.clone());
+        let display = state.display.as_ref().map(|saved| saved.revision.clone());
+        (position.is_some() || display.is_some()).then_some(Self::Legacy { position, display })
+    }
+
+    pub(super) fn matches_source(&self, source: &str, index: usize, revision: &str) -> bool {
+        match self {
+            Self::Numbered(expected) => expected == revision,
+            Self::Legacy { position, display } => {
+                position
+                    .as_ref()
+                    .is_none_or(|p| *p == super::position_revision(source, index))
+                    && display
+                        .as_ref()
+                        .is_none_or(|d| *d == blake3::hash(source.as_bytes()).to_hex().as_str())
+            }
+            Self::Explicit | Self::Named(_) => true,
+        }
+    }
+}
+
+impl Vault {
+    /// Resolve a standalone tab from one snapshot. A numeric catalog choice
+    /// belongs to the revision that was shown, even if its label is duplicated.
+    pub fn preview_base(
+        &self,
+        path: &str,
+        index: usize,
+        request: Option<&TabRequest>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<EmbedPreview> {
+        let source = self.read_definition(path)?;
+        if cancelled() {
+            return Err("Загрузка отменена".into());
+        }
+        if let Some(TabRequest::Named(name)) = request {
+            return self.named_preview(path, source, name.clone(), path, cancelled);
+        }
+        if let Some(expected) = request {
+            let revision = self.base_source_revision(path, &source);
+            if !expected.matches_source(&source, index, &revision) {
+                return Ok(EmbedPreview::Unresolved {
+                    path: path.to_owned(),
+                    revision,
+                    requested: String::new(),
+                    issue: super::ViewIssue::new(
+                        "views".into(),
+                        "changedView",
+                        "Список представлений изменился. Выберите представление заново",
+                    ),
+                    views: Self::base_view_catalog(&source)?,
+                });
+            }
+        }
+        let (_, doc) = self.base_snapshot(path, source, index, path, cancelled)?;
+        Ok(EmbedPreview::Loaded(
+            Some(path.to_owned()),
+            index,
+            Box::new(doc),
+        ))
+    }
+
+    fn named_preview(
+        &self,
+        path: &str,
+        source: String,
+        requested: String,
+        from: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<EmbedPreview> {
+        let views = Vault::base_view_catalog(&source)?;
+        if cancelled() {
+            return Err("Загрузка отменена".into());
+        }
+        let mut matching = views
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.name.as_deref() == Some(requested.as_str()));
+        let issue = match (matching.next(), matching.next()) {
+            (Some((index, _)), None) => {
+                let (_, doc) = self.base_snapshot(path, source, index, from, cancelled)?;
+                return Ok(EmbedPreview::Loaded(
+                    Some(path.to_owned()),
+                    index,
+                    Box::new(doc),
+                ));
+            }
+            (None, _) => super::ViewIssue::new(
+                "views".into(),
+                "missingView",
+                format!("Представление «{requested}» не найдено"),
+            ),
+            _ => super::ViewIssue::new(
+                "views".into(),
+                "ambiguousView",
+                format!("Несколько представлений с именем «{requested}»"),
+            ),
+        };
+        let revision = self.base_source_revision(path, &source);
+        Ok(EmbedPreview::Unresolved {
+            path: path.to_owned(),
+            revision,
+            requested,
+            issue,
+            views,
+        })
+    }
+}
+
 impl Embed {
+    pub fn preview(
+        &self,
+        vault: &Vault,
+        selected: Option<usize>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<EmbedPreview> {
+        if cancelled() {
+            return Err("Загрузка отменена".into());
+        }
+        if selected.is_none()
+            && let Self::File { from, link } = self
+            && let Some(requested) = view_fragment(link)?
+        {
+            let path = vault.base_target(from, link).ok_or("База не найдена")??;
+            return vault.named_preview(
+                &path,
+                vault.read_definition(&path)?,
+                requested,
+                from,
+                cancelled,
+            );
+        }
+        let (file, index, doc) = self.load(vault, selected, cancelled)?;
+        Ok(EmbedPreview::Loaded(file, index, Box::new(doc)))
+    }
+
+    /// Bind an explicit choice to the catalog that supplied its index.
+    /// Check the exact bytes before evaluating any expression in that slot.
+    pub fn preview_choice(
+        &self,
+        vault: &Vault,
+        path: &str,
+        revision: &str,
+        index: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<EmbedPreview> {
+        let Self::File { from, link } = self else {
+            return Err("Нет файла базы".into());
+        };
+        if cancelled()
+            || vault
+                .base_target(from, link)
+                .and_then(Result::ok)
+                .as_deref()
+                != Some(path)
+        {
+            return Err("Ссылка на базу изменилась".into());
+        }
+        let source = vault.read_definition(path)?;
+        if vault.revision(path, source.as_bytes()) != revision || cancelled() {
+            return Err("Представления базы изменились. Обновите список".into());
+        }
+        let (_, doc) = vault.base_snapshot(path, source, index, from, cancelled)?;
+        Ok(EmbedPreview::Loaded(
+            Some(path.to_owned()),
+            index,
+            Box::new(doc),
+        ))
+    }
+
     pub(crate) fn file(from: &str, link: &str) -> Option<Self> {
         let name = crate::references::path_part(link).trim();
         if name.contains("://")
@@ -334,4 +537,154 @@ pub fn live_blocks(text: &str) -> (Vec<LiveBase>, Vec<LiveQuery>) {
         }
     }
     (result, queries)
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn legacy_tab_checks_position_and_display_before_reusing_an_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "Tabs.base";
+        let file = dir.path().join(path);
+        let table = "  - {type: table, name: Notes, order: [file.name]}\n";
+        let list = "  - {type: list, name: Notes}\n";
+        fs::write(&file, format!("views:\n{table}{list}")).unwrap();
+        fs::write(dir.path().join("Row.md"), "row").unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let doc = vault.base(path, 0, || false).unwrap();
+        let mut state: crate::BaseState = serde_json::from_value(serde_json::json!({
+            "path":path,"view":0,"active":true
+        }))
+        .unwrap();
+        assert!(TabRequest::saved(&state).is_none());
+        state.position = doc.position(None, 0, [0, 15]);
+        doc.capture_csv_display(
+            &mut state,
+            crate::bases::CsvSeparator::Semicolon,
+            false,
+            |_| crate::bases::CellFormat::Original,
+        );
+        assert!(state.position.is_some() && state.display.is_some());
+        let mut position_only = state.clone();
+        position_only.display = None;
+        let mut display_only = state.clone();
+        display_only.position = None;
+        let read = |s: &crate::BaseState| {
+            vault
+                .preview_base(path, s.view, TabRequest::saved(s).as_ref(), || false)
+                .unwrap()
+        };
+        for saved in [&state, &position_only, &display_only] {
+            assert!(matches!(read(saved), EmbedPreview::Loaded(_, 0, _)));
+        }
+        fs::write(&file, format!("views:\n{list}{table}")).unwrap();
+        for saved in [&state, &position_only, &display_only] {
+            assert!(matches!(read(saved), EmbedPreview::Unresolved { issue, .. }
+                if issue.code == "changedView"));
+        }
+        assert!(matches!(
+            vault
+                .preview_base(path, 0, Some(&TabRequest::Explicit), || false)
+                .unwrap(),
+            EmbedPreview::Loaded(_, 0, _)
+        ));
+    }
+
+    #[test]
+    fn standalone_view_never_falls_through_to_an_unrelated_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "Tabs.base";
+        let file = dir.path().join(path);
+        let first = "  - {type: table, name: 'A | B'}\n";
+        let other = "  - {type: list, name: Other}\n";
+        fs::write(&file, format!("views:\n{first}{other}")).unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let read = |request: TabRequest| {
+            vault
+                .preview_base(path, 0, Some(&request), || false)
+                .unwrap()
+        };
+        let EmbedPreview::Loaded(_, 0, initial) = read(TabRequest::Named("A | B".into())) else {
+            panic!("literal saved name was not resolved")
+        };
+        let original = initial.file_revision().unwrap();
+        fs::write(&file, format!("views:\n{other}{first}")).unwrap();
+        assert!(matches!(
+            read(TabRequest::Named("A | B".into())),
+            EmbedPreview::Loaded(_, 1, _)
+        ));
+        let EmbedPreview::Unresolved {
+            revision, issue, ..
+        } = read(TabRequest::Numbered(original.into()))
+        else {
+            panic!("old slot was reused after reordering")
+        };
+        assert_eq!(issue.code, "changedView");
+        assert!(matches!(
+            read(TabRequest::Numbered(revision)),
+            EmbedPreview::Loaded(_, 0, _)
+        ));
+        for (views, code) in [
+            (other.to_owned(), "missingView"),
+            (first.repeat(2), "ambiguousView"),
+        ] {
+            let text = format!("views:\n{views}");
+            fs::write(&file, &text).unwrap();
+            let EmbedPreview::Unresolved { issue, .. } = read(TabRequest::Named("A | B".into()))
+            else {
+                panic!("unexpected fallback")
+            };
+            assert_eq!(issue.code, code);
+            assert!(
+                vault
+                    .refresh_base(path, 0, Some("A | B"), || false)
+                    .is_err()
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn inline_view_choice_rejects_reordered_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Data.base");
+        let text = "views:\n  - {type: map, name: Map}\n  - {type: table, name: Notes}\n";
+        fs::write(&file, text).unwrap();
+        fs::write(dir.path().join("A.md"), "![[Data.base#Old]]").unwrap();
+        let vault = Vault::open(dir.path()).unwrap();
+        let def = Embed::File {
+            from: "A.md".into(),
+            link: "Data.base#Old".into(),
+        };
+        let EmbedPreview::Unresolved {
+            path,
+            revision,
+            views,
+            ..
+        } = def.preview(&vault, None, || false).unwrap()
+        else {
+            panic!("missing anchor was silently redirected")
+        };
+        assert!(views[0].issue.is_some());
+        assert!(views[1].issue.is_none());
+        let load = || def.preview_choice(&vault, &path, &revision, 1, || false);
+        let EmbedPreview::Loaded(_, 1, doc) = load().unwrap() else {
+            panic!("expected Notes")
+        };
+        assert_eq!(doc.views[1], "Notes");
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        fs::write(
+            &file,
+            "views:\n  - {type: table, name: Notes}\n  - {type: list, name: Other}\n",
+        )
+        .unwrap();
+        assert!(load().is_err());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("A.md")).unwrap(),
+            "![[Data.base#Old]]"
+        );
+    }
 }

@@ -287,6 +287,101 @@ fn incoming_repeats_are_exact_and_limited_to_the_loaded_page() {
 }
 
 #[test]
+fn outgoing_draft_uses_live_offsets_and_cannot_authorize_disk_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let saved = "\u{feff}Свет\r\n";
+    fs::write(root.join("Текст.md"), saved).unwrap();
+    fs::write(root.join("Цель.md"), "---\naliases: [Свет]\n---\n").unwrap();
+    let v = Vault::open(root).unwrap();
+    let note = v.read("Текст.md").unwrap();
+    let draft = "Свет\n✨ Свет [[Цель]]";
+    let search = |rules: &str| {
+        v.outgoing_mentions_in(
+            &note.path,
+            &note.rev,
+            rules,
+            Some(draft.to_string()),
+            || false,
+        )
+    };
+    let results = search("").unwrap();
+    assert_eq!(results.items.len(), 2);
+    for (target, hit) in &results.items {
+        assert_eq!(target, "Цель.md");
+        let range = hit.navigation().selection_in(draft).unwrap();
+        assert_eq!(&draft[range.clone()], "Свет");
+        assert!(hit.navigation().selection_in(&note.text).is_none());
+        assert!(hit.can_link_draft());
+        let edit = v
+            .draft_mention_edit(&note, draft, hit, Default::default())
+            .unwrap();
+        assert_eq!(edit.range, range);
+        assert_eq!(edit.text, "[[Цель|Свет]]");
+        assert!(
+            v.draft_mention_edit(&note, &format!("{draft}!"), hit, Default::default())
+                .is_err()
+        );
+        assert!(v.mention_preview(&note, hit, Default::default()).is_err());
+        assert!(!hit.can_link());
+        assert!(
+            v.link_mentions_with(std::slice::from_ref(hit), Default::default())
+                .is_err()
+        );
+    }
+    assert!(search("Цель.md").unwrap().items.is_empty());
+    let first = &results.items[0].1;
+    fs::write(root.join("Цель.md"), "changed").unwrap();
+    assert!(
+        v.draft_mention_edit(&note, draft, first, Default::default())
+            .is_err()
+    );
+    fs::write(root.join("Цель.md"), "---\naliases: [Свет]\n---\n").unwrap();
+    assert_eq!(fs::read_to_string(root.join("Текст.md")).unwrap(), saved);
+    fs::write(root.join("Текст.md"), "changed").unwrap();
+    assert!(search("").is_err());
+    assert!(
+        v.draft_mention_edit(&note, draft, first, Default::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn draft_mention_keeps_table_aliases_and_fenced_examples_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("Текст.md"), "До").unwrap();
+    fs::write(root.join("Цель.md"), "---\naliases: [Свет]\n---\n").unwrap();
+    let v = Vault::open(root).unwrap();
+    let note = v.read("Текст.md").unwrap();
+    let draft = "| Имя | Год |\n| --- | --- |\n| Свет | 2025 |\n\n```text\nСвет\n```\n";
+    let hits = v
+        .outgoing_mentions_in(&note.path, &note.rev, "", Some(draft.into()), || false)
+        .unwrap();
+    assert_eq!(hits.items.len(), 2);
+    assert!(hits.repeated(0).is_none());
+    for (i, (_, hit)) in hits.items.iter().enumerate() {
+        let edit = v
+            .draft_mention_edit(&note, draft, hit, Default::default())
+            .unwrap();
+        assert_eq!(hit.in_table(), i == 0);
+        assert_eq!(hit.in_code_block(), i == 1);
+        assert_eq!(
+            edit.text,
+            if i == 0 {
+                "[[Цель\\|Свет]]"
+            } else {
+                "[[Цель|Свет]]"
+            }
+        );
+        let mut next = draft.to_owned();
+        next.replace_range(edit.range, &edit.text);
+        assert_eq!(&next[edit.selections[0].0.clone()], edit.text);
+    }
+    assert_eq!(fs::read_to_string(root.join("Текст.md")).unwrap(), "До");
+}
+
+#[test]
 fn repeated_mentions_share_one_revision_and_keep_table_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -383,6 +478,40 @@ fn unreadable_alias_headers_prevent_batch_links_but_keep_explicit_choices() {
 }
 
 #[test]
+fn outgoing_issues_keep_all_paths_across_pages_and_exclude_filtered_notes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("Source.md"), "Sea, Sea.").unwrap();
+    fs::write(root.join("Sea.md"), "").unwrap();
+    for i in 0..12 {
+        fs::write(
+            root.join(format!("Missing{i:02}.md")),
+            "---\naliases: [Sea]\n",
+        )
+        .unwrap();
+    }
+    let v = Vault::open(root).unwrap();
+    let note = v.read("Source.md").unwrap();
+    let hits = v
+        .outgoing_mentions(&note.path, &note.rev, "Missing11.md", || false)
+        .unwrap();
+    assert_eq!(hits.skipped, 11);
+    assert_eq!(hits.incomplete_headers, 11);
+    assert_eq!(hits.first_incomplete.as_deref(), Some("Missing00.md"));
+    assert_eq!(hits.incomplete_targets.len(), 11);
+    for (i, (path, reason)) in hits.incomplete_targets.iter().enumerate() {
+        assert_eq!(path, &format!("Missing{i:02}.md"));
+        assert_eq!(reason.code(), "aliasHeader");
+    }
+    assert_eq!(hits.items.len(), 2);
+    assert!(hits.repeated(0).is_none());
+    assert_eq!(
+        fs::read_to_string(root.join("Source.md")).unwrap(),
+        "Sea, Sea."
+    );
+}
+
+#[test]
 fn canvas_backlink_filters_observe_independent_markdown_fields() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("Полотно.canvas");
@@ -413,4 +542,242 @@ fn canvas_backlink_filters_observe_independent_markdown_fields() {
         assert_eq!(vault.find(filter, 0, false, || false).files, count);
     }
     assert_eq!(fs::read_to_string(file).unwrap(), body);
+}
+
+#[test]
+fn canonical_mentions_preserve_original_alias_bytes_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let target = "Target.md";
+    let source = "Source.md";
+    fs::write(
+        root.join(target),
+        "---\naliases: [Май, Cafe\u{301}, Конец]\n---\n",
+    )
+    .unwrap();
+    let raw = "\u{feff}---\r\nkey: Маи\u{306}\r\n---\r\nÉ 🚀 Маи\u{306}, CAFÉ, Май, Конец.\r\n\x60Маи\u{306}\x60 #Маи\u{306} [[Target|Маи\u{306}]] %% CAFÉ %%\r\n";
+    fs::write(root.join(source), raw).unwrap();
+    let v = Vault::open(root).unwrap();
+    let n = v.read(source).unwrap();
+    let incoming = v.mentions(target, &Options::default(), || false).unwrap();
+    let outgoing = v.outgoing_mentions(source, &n.rev, "", || false).unwrap();
+    let expected = ["Маи\u{306}", "CAFÉ", "Май", "Конец"];
+    assert_eq!(incoming.plain.len(), 1);
+    assert_eq!(incoming.plain[0].hits.len(), expected.len());
+    assert_eq!(outgoing.items.len(), expected.len());
+    for (i, label) in expected.iter().enumerate() {
+        let (path, hit) = &outgoing.items[i];
+        assert_eq!(path, target);
+        assert_eq!(hit.source_span(), incoming.plain[0].hits[i].source_span());
+        assert_eq!(&n.text[hit.source_span()], *label);
+    }
+    // Batch operations still require the exact same captured spelling.
+    assert!(outgoing.repeated(0).is_none());
+    v.link_mention(&outgoing.items[0].1).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join(source)).unwrap(),
+        raw.replacen("Маи\u{306},", "[[Target|Маи\u{306}]],", 1)
+    );
+}
+
+#[test]
+fn overlapping_aliases_stay_individually_selectable_across_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let text = format!(
+        "{}Red Sea Star. Sea Star. Sea Star. Red Seaside.",
+        "Red. ".repeat(63)
+    );
+    fs::write(root.join("Source.md"), &text).unwrap();
+    fs::write(
+        root.join("A.md"),
+        "---\naliases: [Red, Red Sea, Sea Star]\n---\n",
+    )
+    .unwrap();
+    fs::write(root.join("Star.md"), "").unwrap();
+    let v = Vault::open(root).unwrap();
+    let n = v.read("Source.md").unwrap();
+    let hits = v.outgoing_mentions(&n.path, &n.rev, "", || false).unwrap();
+    assert_eq!(hits.items[63].1.text, "Red Sea");
+    assert_eq!(hits.items[64].1.text, "Sea Star");
+    assert_eq!(hits.items[65].1.text, "Star");
+    assert_eq!(hits.items.last().unwrap().1.text, "Red");
+    for i in 63..=65 {
+        assert!(hits.overlapping_occurrence(i));
+        assert!(hits.items[i].1.can_link());
+        assert!(hits.repeated(i).is_none());
+    }
+    let options = Options::default();
+    let report = v.mentions("A.md", &options, || false).unwrap();
+    let first = &report.plain[0];
+    assert!(first.hits[63].individual_only());
+    let request = first.page(true, 64).unwrap();
+    let page = v.mention_page("A.md", &options, request, || false).unwrap();
+    assert!(page.hits[0].individual_only());
+    assert!(page.repeated(0).is_none());
+    assert_eq!(page.repeated(1), Some(vec![1, 2]));
+    assert!(
+        v.link_mentions_with(&page.hits[..2], Default::default())
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(root.join("Source.md")).unwrap(), text);
+    v.link_mention(&page.hits[0]).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("Source.md")).unwrap(),
+        text.replacen("Sea Star", "[[A|Sea Star]]", 1)
+    );
+}
+
+#[test]
+fn footer_pages_require_fresh_sources_and_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = "Маяк.md";
+    fs::write(root.join(path), "Цель").unwrap();
+    let linked = "[[Маяк]]\n".repeat(85);
+    fs::write(root.join("Links.md"), &linked).unwrap();
+    fs::write(root.join("Plain.md"), "Маяк.\n".repeat(140)).unwrap();
+    let v = Vault::open(root).unwrap();
+    let target = v.read(path).unwrap();
+    let opts = Options::default();
+    let report = v.mentions(path, &opts, || false).unwrap();
+    let capture = |group: &vault::mentions::Source, plain, offset| {
+        let request = group.page(plain, offset).unwrap();
+        let page = v.mention_page(path, &opts, request, || false).unwrap();
+        Some(page.excerpt_position(&target.rev).unwrap())
+    };
+    let saved = [
+        capture(&report.linked[0], false, 64),
+        capture(&report.plain[0], true, 128),
+    ];
+    let encoded = serde_json::to_string(&saved).unwrap();
+    assert!(!encoded.contains("Маяк"));
+    let saved = serde_json::from_str(&encoded).unwrap();
+    let restore = |report: &vault::mentions::Report| {
+        v.restore_mention_pages((path, &target.rev), &opts, report, &saved, || false)
+    };
+    let [a, b] = restore(&report);
+    assert_eq!(a.unwrap().1.offset, 64);
+    assert_eq!(b.unwrap().1.offset, 128);
+    assert!(
+        v.restore_mention_pages((path, &target.rev), &opts, &report, &saved, || true)
+            .iter()
+            .all(Option::is_none)
+    );
+    fs::write(root.join("Links.md"), format!("Вводная\n{linked}")).unwrap();
+    let [a, b] = restore(&report);
+    assert!(a.is_none() && b.is_some());
+    let fresh = v.mentions(path, &opts, || false).unwrap();
+    let [a, b] = restore(&fresh);
+    assert!(a.is_none() && b.is_some());
+    fs::write(root.join(path), "Изменённая цель").unwrap();
+    assert!(restore(&fresh).iter().all(Option::is_none));
+}
+
+#[test]
+fn outgoing_code_examples_are_literal_and_never_part_of_a_batch() {
+    for markdown in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("Source.md");
+        let target = root.join("Target.md");
+        let raw = "\u{feff}---\r\nkey: Маяк\r\n---\r\nМаяк. Маяк.\r\n\r\n~~~text\r\n[[Target|Маяк]] [Маяк](Target.md) Маяк!\r\n~~~\r\n\r\n~~~base\r\nМаяк\r\n~~~\r\n";
+        fs::write(&source, raw).unwrap();
+        fs::write(&target, "---\naliases: [Маяк]\n---\n").unwrap();
+        let vault = Vault::open(root).unwrap();
+        let note = vault.read("Source.md").unwrap();
+        let suggestions = vault
+            .outgoing_mentions(&note.path, &note.rev, "", || false)
+            .unwrap();
+        assert_eq!(suggestions.items.len(), 3);
+        assert_eq!(suggestions.repeated(0), Some(vec![0, 1]));
+        let hit = &suggestions.items[2].1;
+        assert!(hit.in_code_block() && hit.individual_only());
+        assert!(suggestions.repeated(2).is_none());
+        let format = vault::LinkFormat {
+            markdown,
+            ..Default::default()
+        };
+        let markup = vault.mention_preview(&note, hit, format).unwrap();
+        let batch = [suggestions.items[0].1.clone(), hit.clone()];
+        assert!(vault.link_mentions_with(&batch, format).is_err());
+        assert_eq!(fs::read_to_string(&source).unwrap(), raw);
+        let saved = vault.link_mention_with(hit, format).unwrap();
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            raw.replace("Маяк!", &format!("{markup}!"))
+        );
+        assert!(saved.links.is_empty());
+        let after = vault
+            .outgoing_mentions(&saved.path, &saved.rev, "", || false)
+            .unwrap();
+        assert_eq!(after.items.len(), 2);
+        assert!(vault.link_mention_with(hit, format).is_err());
+    }
+}
+
+#[test]
+fn expanded_backlinks_preserve_block_boundaries_and_verify_full_paragraphs() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Source.md");
+    let paragraph = format!("{} [[Target]]\ncontinued", "🌿".repeat(1500));
+    fs::write(dir.path().join("Target.md"), "Target").unwrap();
+    fs::write(
+        &source,
+        format!("# Heading\n{paragraph}\n# Next\n- one\n- Target here\n- three"),
+    )
+    .unwrap();
+    let canvas = dir.path().join("Cards.canvas");
+    let cards = serde_json::json!({"nodes":[
+        {"id":"a","x":0,"y":0,"width":200,"height":120,"type":"text","text":"Unrelated"},
+        {"id":"b","x":250,"y":0,"width":200,"height":120,"type":"text","text":"# Heading\r\nFirst\r\n[[Target]]"}
+    ],"edges":[]});
+    fs::write(&canvas, cards.to_string()).unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let options = Options {
+        expanded: true,
+        ..Default::default()
+    };
+    let report = v.mentions("Target.md", &options, || false).unwrap();
+    let note = report
+        .linked
+        .iter()
+        .find(|g| g.path == "Source.md")
+        .unwrap();
+    let hit = &note.hits[0];
+    assert!(hit.context_clipped);
+    assert!(!hit.after.contains("# Next"));
+    let saved = hit.navigation();
+    let full = v
+        .with_checked_paragraph(&note.path, &saved, str::to_owned)
+        .unwrap();
+    assert_eq!(full.trim_end(), paragraph);
+    let list = &report
+        .plain
+        .iter()
+        .find(|g| g.path == "Source.md")
+        .unwrap()
+        .hits[0];
+    assert!(!list.before.contains("one") && !list.after.contains("three"));
+    let card = report
+        .linked
+        .iter()
+        .find(|g| g.path == "Cards.canvas")
+        .unwrap();
+    let marked = card.hits[0].navigation();
+    assert_eq!(
+        v.with_checked_paragraph(&card.path, &marked, str::to_owned)
+            .unwrap(),
+        "First\n[[Target]]"
+    );
+    fs::write(source, "Changed [[Target]]").unwrap();
+    fs::write(canvas, cards.to_string().replace("First", "Other")).unwrap();
+    assert!(
+        v.with_checked_paragraph(&note.path, &saved, str::to_owned)
+            .is_none()
+    );
+    assert!(
+        v.with_checked_paragraph(&card.path, &marked, str::to_owned)
+            .is_none()
+    );
 }

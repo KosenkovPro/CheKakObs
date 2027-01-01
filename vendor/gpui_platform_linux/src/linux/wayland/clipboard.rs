@@ -226,8 +226,15 @@ impl Clipboard {
             return Some(cached);
         }
 
-        let item = offer
-            .read_text(&self.connection)
+        let files = ["text/uri-list", "x-special/gnome-copied-files"]
+            .into_iter()
+            .find(|mime| offer.has_mime_type(mime))
+            .and_then(|mime| {
+                let bytes = offer.read_bytes(&self.connection, mime)?;
+                crate::linux::clipboard_files::decode(&bytes, mime != "text/uri-list")
+            });
+        let item = files
+            .or_else(|| offer.read_text(&self.connection))
             .or_else(|| offer.read_image(&self.connection))?;
 
         self.cached_read = Some(item.clone());

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, PartialEq)]
 enum Choice {
     Theme(Scheme),
-    Font(u8),
+    Font(u8, bool),
     Wheel(bool),
     Accent(String),
     Ribbon(bool),
@@ -18,7 +18,7 @@ impl Choice {
         match self {
             Self::Theme(_) => l.text("Тема", "Theme"),
             Self::Wheel(_) => l.text("Размер текста колесом", "Adjust font size with mouse wheel"),
-            Self::Font(_) => l.text("Размер текста", "Font size"),
+            Self::Font(..) => l.text("Размер текста", "Font size"),
             Self::Accent(_) => l.text("Акцент", "Accent"),
             Self::Family(f, ..) => f.label(l),
             Self::Ribbon(_) => l.text("Лента", "Ribbon"),
@@ -27,7 +27,8 @@ impl Choice {
     fn value(&self, l: vault::UiLanguage) -> String {
         match self {
             Self::Theme(mode) => mode.label(l).into(),
-            Self::Font(n) => format!("{n} px"),
+            Self::Font(n, true) => format!("{} · {n} px", l.text("Авто", "Auto")),
+            Self::Font(n, false) => format!("{n} px"),
             Self::Accent(id) if id.is_empty() => l.text("По умолчанию", "Default").into(),
             Self::Accent(id) => id.clone(),
             Self::Family(_, _, true, _) => {
@@ -77,7 +78,10 @@ impl Plan {
         let mut rows = Vec::new();
         for (key, before) in [
             ("theme", Choice::Theme(Scheme::current(a))),
-            ("baseFontSize", Choice::Font(a.font)),
+            (
+                "baseFontSize",
+                Choice::Font(a.note_font(), a.manual_font().is_none()),
+            ),
             ("baseFontSizeAction", Choice::Wheel(a.font_wheel)),
             ("accentColor", Choice::Accent(a.accent.clone())),
             ("showRibbon", Choice::Ribbon(a.ribbon)),
@@ -104,10 +108,10 @@ impl Plan {
                     Some("system") => Some(Choice::Theme(Scheme::System)),
                     _ => None,
                 },
-                Choice::Font(_) => v
+                Choice::Font(..) => v
                     .as_u64()
                     .filter(|n| (10..=32).contains(n))
-                    .map(|n| Choice::Font(n as u8)),
+                    .map(|n| Choice::Font(n as u8, false)),
                 Choice::Accent(_) => match v.as_str() {
                     Some("") => Some(Choice::Accent(String::new())),
                     Some(s) => accent::hex(s).map(|c| Choice::Accent(format!("#{c:06x}"))),
@@ -211,7 +215,7 @@ impl Plan {
         for row in self.rows.iter().filter(|r| r.selected) {
             match row.after.as_ref().ok_or("Unsupported appearance setting")? {
                 Choice::Theme(mode) => mode.set(a),
-                Choice::Font(v) => a.font = *v,
+                Choice::Font(v, _) => a.set_note_font(Some(*v)),
                 Choice::Wheel(v) => a.font_wheel = *v,
                 Choice::Accent(v) => a.accent.clone_from(v),
                 Choice::Family(f, name, _, order) => f.import(a, name, order),

@@ -154,7 +154,15 @@ pub(super) fn supplement<'a>(
     comments: &[Range<usize>],
     simple: Vec<Link<'a>>,
 ) -> Vec<Link<'a>> {
-    if !visible.contains("](") || !visible.lines().any(complex) {
+    if !visible.contains("](")
+        || !visible.lines().any(|line| {
+            complex(line)
+                || (line.contains('[') && !line.contains("]("))
+                || line
+                    .split_once("](")
+                    .is_some_and(|(before, _)| !before.contains('['))
+        })
+    {
         return simple;
     }
     let mut extra = Vec::new();
@@ -184,7 +192,8 @@ pub(super) fn supplement<'a>(
         // An image's exclamation mark is outside the stored link range.
         outer.start += usize::from(image);
         let raw = &text[outer.clone()];
-        if raw.contains(['\r', '\n'])
+        let continued = raw.contains('\n');
+        if (continued && image)
             || target.is_empty()
             || raw.starts_with("[[")
             || (raw.contains("![") && (image || images(raw).is_empty()))
@@ -205,12 +214,19 @@ pub(super) fn supplement<'a>(
             continue;
         }
         let Some(label) = caption(raw) else { continue };
+        if continued
+            && (!raw[label.clone()].contains('\n')
+                || raw[label.end..].contains(['\r', '\n'])
+                || simple.get(j).is_some_and(|(r, ..)| r.start < outer.end))
+        {
+            continue;
+        }
         // Reserve the complete parsed span even when decoding changed its
         // destination. An internal regex hit cannot safely stand in for it.
         until = outer.end;
-        let tail = &raw[label.end + 2..];
+        let tail = raw[label.end + 2..].trim_start_matches([' ', '\t']);
         let angle = tail.starts_with('<');
-        let at = outer.start + label.end + 2 + usize::from(angle);
+        let at = outer.end - tail.len() + usize::from(angle);
         let end = at + target.len();
         // Never derive an edit position by searching for the target in the
         // entire link. The caption and title may contain identical text.

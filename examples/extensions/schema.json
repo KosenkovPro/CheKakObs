@@ -79,7 +79,24 @@
                       "footnotes",
                       "globalGraph",
                       "allProperties",
-                      "tags"
+                      "tags",
+                      "randomNote",
+                      "workspaces",
+                      "templates",
+                      "history",
+                      "slides",
+                      "fileExplorer",
+                      "findTabs",
+                      "recentTabs",
+                      "findInView",
+                      "toggleReading",
+                      "goBack",
+                      "goForward",
+                      "nextTab",
+                      "previousTab",
+                      "reopenTab",
+                      "newTab",
+                      "unlinkedMentions"
                     ]
                   }
                 }
@@ -152,6 +169,10 @@
     "event": {
       "enum": [
         "activeNote",
+        "activeViewChanged",
+        "layoutChanged",
+        "appearanceChanged",
+        "modulesChanged",
         "documentChanged",
         "selectionChanged",
         "saveStateChanged",
@@ -178,6 +199,10 @@
             "type": {
               "enum": [
                 "note",
+                "activeView",
+                "workspace",
+                "appearance",
+                "modules",
                 "metrics",
                 "selection",
                 "saveState"
@@ -244,7 +269,7 @@
                 "$ref": "#/$defs/event"
               },
               "minItems": 1,
-              "maxItems": 13,
+              "maxItems": 17,
               "uniqueItems": true
             }
           }

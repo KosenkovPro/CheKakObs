@@ -81,8 +81,8 @@ pub(super) fn capture(desk: WeakEntity<Desk>, owner: Option<AnyWindowHandle>) ->
                         }
                         let step = d.font_wheel.step(source, e.delta);
                         if step == 0
-                            || (step < 0 && d.appearance.font <= 10)
-                            || (step > 0 && d.appearance.font >= 32)
+                            || (step < 0 && d.appearance.note_font() <= 10)
+                            || (step > 0 && d.appearance.note_font() >= 32)
                         {
                             return;
                         }

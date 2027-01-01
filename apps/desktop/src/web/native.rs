@@ -8,7 +8,12 @@ use windows::{
     core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result},
 };
 type Tx = std::sync::mpsc::Sender<Event>;
-pub struct Browser(ICoreWebView2Controller);
+pub struct Browser(
+    ICoreWebView2Controller,
+    std::cell::Cell<u16>,
+    pub(super) std::cell::Cell<u64>,
+    super::video::TrackHints,
+);
 impl Drop for Browser {
     fn drop(&mut self) {
         // SAFETY: the controller belongs to this UI thread and is closed once.
@@ -22,7 +27,7 @@ pub(super) const PREVIEW: &str = "https://publication.invalid/index.html";
 pub(super) enum Source {
     Network(super::SharedFilter),
     Video(Rc<super::video::Source>),
-    Site(std::sync::Arc<vault::publish::Edition>),
+    Site(std::sync::Arc<crate::publish::PrintDocument>),
 }
 pub(super) fn start(
     w: &gpui::Window,
@@ -66,10 +71,20 @@ pub(super) fn start(
                         &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                             move |hr, ctrl| {
                                 let Some(ctrl) = ctrl else {
-                                    let _ = tx.send(Event::Failed(format!("WebView2 · {hr:?}")));
+                                    let _ =
+                                        tx.send(Event::EngineFailed(format!("WebView2 · {hr:?}")));
                                     return Ok(());
                                 };
-                                let browser = Browser(ctrl);
+                                let hints = match &source {
+                                    Source::Video(source) => source.hints,
+                                    _ => Default::default(),
+                                };
+                                let browser = Browser(
+                                    ctrl,
+                                    std::cell::Cell::new(100),
+                                    Default::default(),
+                                    hints,
+                                );
                                 if alive.upgrade().is_none() {
                                     return Ok(());
                                 }
@@ -80,7 +95,7 @@ pub(super) fn start(
                                         let _ = tx.send(Event::Ready(browser));
                                     }
                                     Err(e) => {
-                                        let _ = tx.send(Event::Failed(e.to_string()));
+                                        let _ = tx.send(Event::EngineFailed(e.to_string()));
                                     }
                                 }
                                 Ok(())
@@ -89,7 +104,7 @@ pub(super) fn start(
                     )
                 })();
                 if let Err(e) = result {
-                    let _ = events.send(Event::Failed(e.to_string()));
+                    let _ = events.send(Event::EngineFailed(e.to_string()));
                 }
                 Ok(())
             })),
@@ -100,9 +115,23 @@ impl Browser {
     fn setup(&self, events: Tx, url: &str, source: Source) -> Result<()> {
         let site = matches!(source, Source::Site(_));
         let local = matches!(source, Source::Video(_));
-        let fragment = match &source {
-            Source::Video(v) => v.time.fragment(),
-            _ => String::new(),
+        let navigation_filter = match &source {
+            Source::Network(filter) => Some(filter.clone()),
+            _ => None,
+        };
+        let (fragment, resume) = match &source {
+            Source::Video(v) => (
+                v.time.fragment(),
+                v.playback
+                    .map(|p| {
+                        format!(
+                            "data-at=\"{}\" data-speed=\"{}\" data-volume=\"{}\" data-muted=\"{}\"",
+                            p.position_ms, p.speed_percent, p.volume_percent, p.muted
+                        )
+                    })
+                    .unwrap_or_default(),
+            ),
+            _ => (String::new(), String::new()),
         };
         // SAFETY: register handlers before the first navigation. No host objects,
         // script bridge, file drops or extension hooks are exposed to the page.
@@ -154,7 +183,7 @@ impl Browser {
                         a.ResourceContext(&mut context)?;
                         let blocked_request=match &source{
                             Source::Video(_)=>unreachable!(),
-                            Source::Network(filter)=>context!=COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && filter.borrow().blocks(&url),
+                            Source::Network(filter)=>filter.borrow().blocks(&url),
                             Source::Site(edition)=>{
                                 // Respond from the reviewed in-memory edition only. Never
                                 // fall through to a network load for a preview request.
@@ -244,11 +273,16 @@ impl Browser {
                             } else if local {
                                 target == "about:blank"
                             } else {
-                                vault::web::address(&target).is_ok()
+                                vault::web::address(&target).is_ok_and(|address| {
+                                    navigation_filter
+                                        .as_ref()
+                                        .is_some_and(|filter| !filter.borrow().blocks(&address))
+                                })
                             }
                         };
                         if !allowed {
                             a.SetCancel(true)?;
+                            let _ = tx.send(Event::Blocked);
                             let _ = tx.send(Event::Failed("Переход заблокирован".into()));
                         } else {
                             let _ = tx.send(Event::Loading);
@@ -283,7 +317,8 @@ impl Browser {
                 web.Navigate(&HSTRING::from(PREVIEW))
             } else if local {
                 web.NavigateToString(&HSTRING::from(
-                    super::video::HTML.replace("/stream\"", &format!("/stream{fragment}\"")),
+                    super::video::HTML
+                        .replace("/stream\"", &format!("/stream{fragment}\" {resume}")),
                 ))
             } else {
                 web.Navigate(&HSTRING::from(url))
@@ -384,6 +419,11 @@ impl Browser {
         }
         visible.as_bool() && rect.right > rect.left && rect.bottom > rect.top
     }
+    pub(super) fn video_visible(&self) -> bool {
+        let mut visible = BOOL::default();
+        // SAFETY: queried on the owning STA with a live output pointer.
+        unsafe { self.0.IsVisible(&mut visible).is_ok() && visible.as_bool() }
+    }
     pub fn pause_video(&self) {
         // SAFETY: this command is constant, issued only on the local video controller.
         unsafe {
@@ -432,6 +472,31 @@ impl Browser {
                         }
                         return Ok(());
                     }
+                    if modifiers == gpui::Modifiers::default() {
+                        if (0x30..=0x39).contains(&code) || (0x60..=0x69).contains(&code) {
+                            if handle((code & 15).to_string(), status.WasKeyDown.as_bool()) {
+                                args.SetHandled(true)?;
+                            }
+                            return Ok(());
+                        }
+                        let key = match code {
+                            0x20 => Some("space"),
+                            0x23 => Some("end"),
+                            0x24 => Some("home"),
+                            0x25 => Some("left"),
+                            0x26 => Some("up"),
+                            0x27 => Some("right"),
+                            0x28 => Some("down"),
+                            0x4d => Some("m"),
+                            _ => None,
+                        };
+                        if let Some(key) = key {
+                            if handle(key.into(), status.WasKeyDown.as_bool()) {
+                                args.SetHandled(true)?;
+                            }
+                            return Ok(());
+                        }
+                    }
                     let key = match code {
                         0x09 => "tab".to_owned(),
                         0x0d => "enter".to_owned(),
@@ -475,6 +540,10 @@ impl Browser {
         // SAFETY: coordinates are relative to the parent client area in pixels.
         unsafe {
             if let Some([left, top, right, bottom]) = rect {
+                let zoom = super::WEB_ZOOM.get();
+                if self.1.get() != zoom && self.0.SetZoomFactor(f64::from(zoom) / 100.).is_ok() {
+                    self.1.set(zoom);
+                }
                 let _ = self.0.SetBounds(RECT {
                     left,
                     top,
@@ -485,21 +554,64 @@ impl Browser {
             let _ = self.0.SetIsVisible(rect.is_some());
         }
     }
-    pub fn run(&self, op: Op, tx: Tx, generation: u64) -> Result<()> {
+    pub(super) fn can_move(&self, op: Op) -> bool {
+        let mut available = BOOL::default();
+        // SAFETY: GPUI reads the controller on its owning STA.
+        unsafe {
+            let Ok(web) = self.0.CoreWebView2() else {
+                return false;
+            };
+            let result = match op {
+                Op::Back => web.CanGoBack(&mut available),
+                Op::Forward => web.CanGoForward(&mut available),
+                _ => return false,
+            };
+            result.is_ok() && available.as_bool()
+        }
+    }
+
+    pub(super) fn navigate_reader(&self, url: &str) -> Result<()> {
+        // SAFETY: GPUI owns the controller on the STA. The same navigation
+        // filter as for ordinary clicks also checks every redirect.
+        unsafe { self.0.CoreWebView2()?.Navigate(&HSTRING::from(url)) }
+    }
+
+    pub(super) fn run(
+        &self,
+        op: Op,
+        tx: Tx,
+        generation: u64,
+        find_host: Option<super::FindRequest>,
+    ) -> Result<()> {
         // SAFETY: the extraction script is constant. Treat the response as plain data.
         unsafe {
             let web = self.0.CoreWebView2()?;
-            match op{
-                Op::Back=>web.GoBack(),
-                Op::Forward=>web.GoForward(),
-                Op::Reload=>web.Reload(),
-                Op::Reader=>web.ExecuteScript(&HSTRING::from("(()=>{const s=window.getSelection()?.toString().trim();const n=document.querySelector('article,main,[role=main]')||document.body;const t=s||n.innerText;return [!!s,t.length>500000,t.length>500000?'':t]})()"),
-                    &ExecuteScriptCompletedHandler::create(Box::new(move|hr,json|{
-                        let value=hr.ok().and_then(|_|serde_json::from_str::<(bool,bool,String)>(&json).ok());
-                        let _=tx.send(Event::Text(generation,value));
-                        Ok(())
-                    }))),
-                _=>Ok(())
+            match op {
+                Op::Back => web.GoBack(),
+                Op::Forward => web.GoForward(),
+                Op::Reload => web.Reload(),
+                Op::Reader | Op::Find => {
+                    // Find searches the page even when a short selection exists.
+                    let script = format!(
+                        "{}({}, {})",
+                        include_str!("reader_snapshot.js"),
+                        matches!(op, Op::Find),
+                        include_str!("reader_selection.js")
+                    );
+                    web.ExecuteScript(
+                        &HSTRING::from(script.as_str()),
+                        &ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+                            let raw = if hr.is_ok() && json.len() <= 12_000_000 {
+                                json
+                            } else {
+                                String::new()
+                            };
+                            let _ = tx.send(Event::Markup(generation, raw, find_host));
+                            Ok(())
+                        })),
+                    )
+                }
+                _ => Ok(()),
             }
         }
     }
@@ -512,41 +624,126 @@ impl Browser {
         time: vault::MediaTime,
         complete: impl FnOnce(chekakobs_mcp::Reply) + 'static,
     ) -> Result<()> {
-        use super::mcp::Action;
+        use super::{controls::Op as Button, mcp::Action};
+        if !matches!(action, Action::Inspect | Action::CopyTime) {
+            self.2.set(self.2.get().wrapping_add(1));
+        }
         // Only numeric literals and fixed expressions enter this script.
         let command = match action {
             Action::Inspect | Action::CopyTime => String::new(),
-            Action::Play => "v.play().catch(()=>{});".into(),
+            Action::Control(button) => match button {
+                Button::Toggle => "toggle();",
+                Button::Mute => "v.muted=!v.muted;if(!v.muted&&!v.volume)v.volume=0.5;",
+                Button::Louder => {
+                    "v.muted=false;v.volume=Math.min(100,Math.round(v.volume*100)+10)/100;"
+                }
+                Button::Quieter => {
+                    "v.muted=false;v.volume=Math.max(0,Math.round(v.volume*100)-10)/100;"
+                }
+                Button::Speed => "v.playbackRate=v.playbackRate>=2?0.5:v.playbackRate+0.25;",
+                _ => "return null;",
+            }
+            .into(),
+            Action::Play => "if(!play(false))return null;".into(),
             Action::Pause => "v.pause();".into(),
-            Action::Restart => format!(
-                "v.currentTime={}/1000;v.play().catch(()=>{{}});",
-                time.milliseconds().0
-            ),
+            Action::Restart => "if(!play(true))return null;".into(),
             Action::Seek(ms) => format!(
-                "if(v.readyState<1 || {ms}/1000>=v.duration)return null;v.currentTime={ms}/1000;"
+                "if(v.readyState<1 || !({ms}>=start && {ms}<stop()))return null;v.currentTime={ms}/1000;"
+            ),
+            Action::Percent(percent) => format!(
+                "const end=stop();
+                 if(v.readyState<1 || !Number.isFinite(end) || !(end>start))return null;
+                 v.currentTime=Math.min(last(end),start+Math.floor((end-start)*{percent}/100))/1000;"
             ),
             Action::Jump { forward } => {
-                let (start, end) = time.milliseconds();
-                let limit = end.map_or_else(|| "Infinity".to_owned(), |ms| ms.to_string());
                 let delta = if forward { 10_000 } else { -10_000 };
                 format!(
                     "if(v.readyState<1 || !Number.isFinite(v.currentTime))return null;
-                     const stop=Math.min(v.duration*1000,{limit});
-                     if(!(stop>{start}))return null;
-                     v.currentTime=Math.max({start},Math.min(stop-1,v.currentTime*1000+({delta})))/1000;"
+                     const end=stop();
+                     if(!(end>start))return null;
+                     const at=Math.round(v.currentTime*1000);
+                     const ceiling=Math.max(last(end),Math.min(at,end-1));
+                     v.currentTime=Math.max(start,Math.min(ceiling,at+({delta})))/1000;"
                 )
             }
             Action::Speed(percent) => format!("v.playbackRate={percent}/100;"),
             Action::Volume(percent) => format!("v.volume={percent}/100;"),
             Action::Mute(muted) => format!("v.muted={muted};"),
         };
+        let (start, end) = time.milliseconds();
+        let limit = end.map_or_else(|| "Infinity".to_owned(), |ms| ms.to_string());
+        let duration = self
+            .3
+            .duration
+            .map_or_else(|| "Infinity".to_owned(), |ms| ms.to_string());
+        // Relative actions operate on the live element, not a previous poll's
+        // speed. Only these commands need the table of frame intervals.
+        let seek = if matches!(action, Action::Percent(_) | Action::Jump { .. }) {
+            let tail = [50, 75, 100, 125, 150, 175, 200]
+                .map(|speed| super::controls::seek_tail_ms(self.3.fps, speed));
+            format!(
+                "const last=end=>Math.max(start,end-({tail:?}[Math.round(v.playbackRate*4)-2]??{}));",
+                tail[2]
+            )
+        } else {
+            String::new()
+        };
         let script=r#"(()=>{const v=document.querySelector('video');
             if(!v || v.src.split('#')[0]!=='https://chekakobs-video.invalid/stream')return null;
+            const start=START_MS, limit=END_MS;
+            const stop=()=>Math.min(Number.isFinite(v.duration)&&v.duration>0?Math.round(v.duration*1000):HINT_MS,limit);
+            SEEK_HELPER
+            const play=restart=>{
+                if(v.readyState<1 || !(stop()>start))return false;
+                const at=Math.round(v.currentTime*1000);
+                if(restart || v.ended || at<start || at>=stop())v.currentTime=start/1000;
+                v.play().catch(()=>{});
+                return true;
+            };
+            const toggle=()=>{if(v.paused || v.ended)play(false);else v.pause()};
+            if(v.controls){
+                v.controls=false;
+                v.style.cursor='pointer';
+                v.onclick=toggle;
+                if(v.dataset.at!==undefined){
+                    v.muted=v.dataset.muted==='true';
+                    v.volume=Number(v.dataset.volume)/100;
+                    v.defaultPlaybackRate=v.playbackRate=Number(v.dataset.speed)/100;
+                    const restore=()=>{
+                        const at=Number(v.dataset.at);
+                        if(v.paused && at>=start && at<stop())v.currentTime=at/1000;
+                    };
+                    if(v.readyState>=1)restore();
+                    else v.addEventListener('loadedmetadata',restore,{once:true});
+                }
+                // A manual seek can cancel the browser's media fragment end.
+                // Keep the segment bound after a seek or a second playback.
+                if(Number.isFinite(limit)){
+                    let timer;
+                    const enforce=()=>{
+                        clearTimeout(timer);
+                        if(v.seeking)return;
+                        const remaining=limit-v.currentTime*1000;
+                        if(remaining<=0){
+                            if(!v.paused)v.pause();
+                            if(remaining < -0.5)v.currentTime=limit/1000;
+                        }else if(!v.paused && v.playbackRate>0){
+                            timer=setTimeout(enforce,Math.max(4,Math.min(60000,remaining/v.playbackRate)));
+                        }
+                    };
+                    for(const event of ['timeupdate','seeked','playing','ratechange','pause','seeking'])
+                        v.addEventListener(event,enforce);
+                    enforce();
+                }
+            }
             COMMAND
-            return {playing:!v.paused&&!v.ended,ended:v.ended,positionMs:Math.round(v.currentTime*1000),
-                durationMs:Number.isFinite(v.duration)?Math.round(v.duration*1000):null,
+            const hasAudioTrack = v.readyState >= 1 && v.audioTracks != null ? v.audioTracks.length > 0 : null;
+            return {backend:'webview2',hasAudioTrack,audioOutputActive:null,audioBackend:hasAudioTrack===false?null:'webview2',playing:!v.paused&&!v.ended,ended:v.ended,positionMs:Math.round(v.currentTime*1000),
+                durationMs:Number.isFinite(v.duration)&&v.duration>0?Math.round(v.duration*1000):null,
                 speedPercent:Math.round(v.playbackRate*100),volumePercent:Math.round(v.volume*100),muted:v.muted,seeking:v.seeking,
-                readyState:v.readyState,error:v.error?.code??null};})()"#.replace("COMMAND",&command);
+                outputFrame:v.readyState>=2?{width:v.videoWidth,height:v.videoHeight,fps:null,adaptive:null,headerHint:null}:null,
+                readyState:v.readyState,error:v.error?.code??null};})()"#.replace("START_MS", &start.to_string()).replace("END_MS", &limit).replace("HINT_MS", &duration).replace("SEEK_HELPER", &seek).replace("COMMAND",&command);
+        let hints = self.3;
         // SAFETY: this controller belongs to the GPUI thread. The completion
         // handler forwards the result without borrowing the window.
         unsafe {
@@ -558,8 +755,53 @@ impl Browser {
                         .and_then(|_| serde_json::from_str::<serde_json::Value>(&json).ok())
                         .filter(|value| value.is_object())
                         .map(|mut state| {
+                            if state["hasAudioTrack"].is_null() {
+                                state["hasAudioTrack"] = serde_json::json!(hints.audio);
+                            }
+                            if state["hasAudioTrack"] == false {
+                                state["audioBackend"] = serde_json::Value::Null;
+                            }
+                            state["audioStatus"] = if state["hasAudioTrack"] == false
+                                && state["playing"] == true
+                                && state["seeking"] == false
+                            {
+                                "noTrack".into()
+                            } else {
+                                serde_json::Value::Null
+                            };
+                            if state["durationMs"].is_null() {
+                                state["durationMs"] = serde_json::json!(hints.duration);
+                            }
+                            let end = super::controls::timeline_end(
+                                time.milliseconds(),
+                                state["durationMs"].as_u64(),
+                            );
+                            let speed = state["speedPercent"].as_u64().unwrap_or(100) as u32;
+                            let last = end.map(|stop| {
+                                super::controls::last_seek_position(start, stop, hints.fps, speed)
+                            });
+                            state["sourceFps"] = serde_json::json!(hints.fps);
+                            state["lastSeekMs"] = serde_json::json!(last);
                             let timestamp = video_timestamp(&state, time);
                             state["timestampMs"] = serde_json::json!(timestamp);
+                            state["timelineEndMs"] = serde_json::json!(end);
+                            state["durationPending"] = serde_json::json!(
+                                state["durationMs"].is_null() && state["error"].is_null()
+                            );
+                            state["previewPending"] = serde_json::json!(
+                                state["seeking"] == true && state["playing"] == false
+                            );
+                            state["message"] = serde_json::json!(if state["error"].is_null() {
+                                ""
+                            } else {
+                                "Video playback failed"
+                            });
+                            if end.is_some_and(|limit| {
+                                state["positionMs"].as_u64().is_some_and(|at| at >= limit)
+                            }) {
+                                state["ended"] = true.into();
+                                state["playing"] = false.into();
+                            }
                             state
                         })
                         .ok_or("Video not ready or position unavailable");
@@ -585,8 +827,34 @@ fn video_timestamp(state: &serde_json::Value, time: vault::MediaTime) -> Option<
             return None;
         }
         if at == stop {
-            at = stop.checked_sub(1)?;
+            at = state["lastSeekMs"].as_u64().filter(|&last| last < stop)?;
         }
     }
     (at >= start).then_some(at)
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::video_timestamp;
+    use serde_json::json;
+
+    #[test]
+    fn stopped_segment_copies_a_seekable_frame_and_rejects_stale_positions() {
+        let segment = vault::MediaTime::parse("clip.mp4#t=1,2").unwrap();
+        let mut state = json!({
+            "readyState":2,"seeking":false,"error":null,
+            "positionMs":2000,"durationMs":5000,"lastSeekMs":1960
+        });
+        assert_eq!(video_timestamp(&state, segment), Some(1960));
+        state["positionMs"] = json!(1983);
+        assert_eq!(video_timestamp(&state, segment), Some(1983));
+        state["positionMs"] = json!(2001);
+        assert_eq!(video_timestamp(&state, segment), None);
+        state["positionMs"] = json!(2000);
+        state["lastSeekMs"] = json!(999);
+        assert_eq!(video_timestamp(&state, segment), None);
+        state["lastSeekMs"] = json!(1960);
+        state["seeking"] = json!(true);
+        assert_eq!(video_timestamp(&state, segment), None);
+    }
 }

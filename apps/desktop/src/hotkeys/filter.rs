@@ -35,7 +35,7 @@ impl CommandQuery {
             if let Some(i) = OPTIONS.iter().position(|(key, ..)| *key == lower) {
                 result.flags[i] = true;
             } else if let Some(key) = lower.strip_prefix("key:").filter(|s| !s.is_empty()) {
-                result.key = Some(key.into());
+                result.key = Some(super::search_chord(key));
             } else if let Some(module) = lower.strip_prefix("module:").filter(|s| !s.is_empty()) {
                 result.module = Some(module.into());
             } else if let Some(id) = lower.strip_prefix("id:").filter(|s| !s.is_empty()) {
@@ -62,9 +62,9 @@ impl CommandQuery {
         &self,
         owner: impl FnOnce() -> Option<crate::command_modules::Owner>,
     ) -> bool {
-        self.module.as_deref().is_none_or(|key| {
-            owner().is_some_and(|module| module.setting().eq_ignore_ascii_case(key))
-        })
+        self.module
+            .as_deref()
+            .is_none_or(|key| owner().is_some_and(|module| module.matches_key(key)))
     }
 
     pub(super) fn has_id(&self) -> bool {

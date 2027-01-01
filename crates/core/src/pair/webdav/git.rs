@@ -1,4 +1,4 @@
-//! Optional Git for Windows transport. Keep the remote tree out of the vault.
+//! Optional Git HTTPS transport. Keep the remote tree out of the vault.
 //! No checkout, filters, submodules, hooks or repository-supplied commands.
 use super::*;
 use base64::Engine;
@@ -41,11 +41,25 @@ fn oid(value: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
+// No PATH lookup or system launcher that could prompt to install developer tools.
+#[cfg(windows)]
+const EXECUTABLES: &[&str] = &[r"C:\Program Files\Git\mingw64\bin\git.exe"];
+#[cfg(target_os = "macos")]
+const EXECUTABLES: &[&str] = &[
+    "/Library/Developer/CommandLineTools/usr/bin/git",
+    "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
+];
+#[cfg(not(any(windows, target_os = "macos")))]
+const EXECUTABLES: &[&str] = &["/usr/bin/git"];
+
 impl Git {
+    fn executable() -> Option<PathBuf> {
+        EXECUTABLES.iter().map(PathBuf::from).find(|p| p.is_file())
+    }
+    pub fn installed() -> bool {
+        Self::executable().is_some()
+    }
     pub fn connect(endpoint: &Endpoint, branch: &str, login: &str, password: &str) -> Result<Self> {
-        if !cfg!(windows) {
-            return Err("Требуется Git for Windows".into());
-        }
         if branch.is_empty()
             || branch.len() > 200
             || branch.starts_with('-')
@@ -59,10 +73,8 @@ impl Git {
         {
             return Err("Укажите имя существующей ветки Git".into());
         }
-        let exe = PathBuf::from(r"C:\Program Files\Git\mingw64\bin\git.exe");
-        if !exe.is_file() {
-            return Err("Нужен Git for Windows x64 в C:\\Program Files\\Git".into());
-        }
+        let exe = Self::executable()
+            .ok_or_else(|| format!("Установите Git · {}", EXECUTABLES.join(" / ")))?;
         let auth = if login.is_empty() && password.is_empty() {
             None
         } else {
@@ -81,10 +93,13 @@ impl Git {
         if endpoint.root.path() == "/" {
             return Err("Нужен HTTPS-адрес репозитория".into());
         }
-        let dir = tempfile::Builder::new()
-            .prefix("ckobs-git-")
-            .tempdir()
-            .map_err(crate::err)?;
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.prefix("ckobs-git-").tempdir().map_err(crate::err)?;
         std::fs::create_dir(dir.path().join("no-hooks")).map_err(crate::err)?;
         let git = Self {
             exe,
@@ -128,46 +143,60 @@ impl Git {
         let network = matches!(args.first(), Some(&"fetch" | &"ls-remote" | &"push"));
         let mut cmd = Command::new(&self.exe);
         cmd.env_clear().current_dir(self.dir.path());
-        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "SystemDrive"] {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
+        #[cfg(windows)]
+        {
+            for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "SystemDrive"] {
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
             }
-        }
-        cmd.env(
+            cmd.env(
             "PATH",
             r"C:\Program Files\Git\mingw64\bin;C:\Program Files\Git\usr\bin;C:\Windows\System32",
-        )
-        .env("HOME", self.dir.path())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "NUL")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ALLOW_PROTOCOL", "https")
-        .env("GIT_ATTR_NOSYSTEM", "1")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .args([
-            "-c",
-            "credential.helper=",
-            "-c",
-            "http.followRedirects=false",
-            "-c",
-            "http.sslVerify=true",
-            "-c",
-            "core.hooksPath=no-hooks",
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.protectNTFS=true",
-            "-c",
-            "fetch.fsckObjects=true",
-            "-c",
-            "user.name=CheKakObs",
-            "-c",
-            "user.email=sync@chekakobs.invalid",
-        ])
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0)
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", "C")
+                .env("TMPDIR", self.dir.path());
+        }
+        cmd.env("HOME", self.dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ALLOW_PROTOCOL", "https")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .args([
+                "-c",
+                "credential.helper=",
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "http.sslVerify=true",
+                "-c",
+                "core.hooksPath=no-hooks",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.protectNTFS=true",
+                "-c",
+                "fetch.fsckObjects=true",
+                "-c",
+                "user.name=CheKakObs",
+                "-c",
+                "user.email=sync@chekakobs.invalid",
+            ])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         if network && let Some(auth) = &self.auth {
             cmd.env("GIT_CONFIG_COUNT", "1")
                 .env("GIT_CONFIG_KEY_0", "http.extraHeader")
@@ -178,9 +207,7 @@ impl Git {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|_| "Не удалось запустить Git for Windows")?;
+        let mut child = cmd.spawn().map_err(|_| "Не удалось запустить Git")?;
         let mut stdin = child.stdin.take().ok_or(FAILED)?;
         let stdout = child.stdout.take().ok_or(FAILED)?;
         let input = input.to_vec();
@@ -207,6 +234,11 @@ impl Git {
                     std::thread::sleep(Duration::from_millis(8))
                 }
                 _ => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    {
+                        use rustix::process::{Pid, Signal, kill_process_group};
+                        let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err("Git не завершил операцию вовремя. Повторите сравнение".into());

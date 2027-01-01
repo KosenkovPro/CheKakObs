@@ -1,38 +1,41 @@
 use super::*;
 use std::ops::Range;
 
-// The outline filter matches literal substrings of the entire lowercased
-// heading. Preserve contextual casing and map expansions back to whole chars.
 pub(super) fn ranges(title: &str, query: &str) -> Vec<Range<usize>> {
+    heading_ranges(title, query, false)
+}
+
+// Match against the same key as the resolver, then map hits to the original
+// graphemes. In particular a composed accent can occupy several source bytes.
+// Lowercase the whole string to retain contextual forms such as final sigma.
+pub(crate) fn heading_ranges(title: &str, query: &str, fuzzy: bool) -> Vec<Range<usize>> {
     if query.is_empty() {
-        return Vec::new();
+        return vec![];
     }
-    let lower = title.to_lowercase();
-    let mut hits = lower.match_indices(query).peekable();
-    let mut lowered = lower.char_indices();
-    let mut marks: Vec<Range<usize>> = Vec::new();
-    for (start, ch) in title.char_indices() {
-        if hits.peek().is_none() {
-            break;
-        }
-        let mut matched = false;
-        for _ in ch.to_lowercase() {
-            let Some((at, _)) = lowered.next() else { break };
-            if hits.peek().is_some_and(|(i, _)| at >= i + query.len()) {
-                hits.next();
-            }
-            matched |= hits.peek().is_some_and(|(i, _)| at >= *i);
-        }
-        if matched {
-            let end = start + ch.len_utf8();
-            if let Some(last) = marks.last_mut().filter(|r| r.end == start) {
-                last.end = end;
-            } else {
-                marks.push(start..end);
-            }
-        }
+    let fold = |s: &str| {
+        let key = vault::heading_key(s);
+        if fuzzy { key.replace('ё', "е") } else { key }
+    };
+    let lower = fold(title);
+    let query = fold(query);
+    let mut hits = lower
+        .match_indices(query.as_str())
+        .map(|(i, _)| i..i + query.len());
+    if !fuzzy {
+        return vault::quick::source_spans(title, 0, hits);
     }
-    marks
+    if let Some(first) = hits.next() {
+        return vault::quick::source_spans(title, 0, [first]);
+    }
+    let mut chars = lower.char_indices();
+    let mut marks = Vec::new();
+    for wanted in query.chars().filter(|ch| !ch.is_whitespace()) {
+        let Some((at, ch)) = chars.find(|(_, ch)| *ch == wanted) else {
+            return vec![];
+        };
+        marks.push(at..at + ch.len_utf8());
+    }
+    vault::quick::source_spans(title, 0, marks)
 }
 
 impl Desk {

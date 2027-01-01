@@ -19,6 +19,7 @@ fn selection(
     op: &str,
     a: &Value,
 ) -> Result<Pick, &'static str> {
+    let only = yaml::values_only(fields);
     if op == "add" {
         return Ok(Pick::Edit(String::new(), Op::Add(Format::Text)));
     }
@@ -26,6 +27,7 @@ fn selection(
     let field = fields.get(i).filter(|f| !f.read_only).ok_or(INVALID)?;
     let action = match op {
         "rename" => Op::Rename,
+        "removeProperty" if yaml::can_delete_field(fields,&field.key) => Op::Delete,
         "convert" => Op::Convert(field.conversion_target(workspace).ok_or(INVALID)?),
         "append" if field.list || field.values.is_empty() => Op::Append,
         "moveProperty" => {
@@ -49,6 +51,9 @@ fn selection(
         }
         _ => return Err(INVALID),
     };
+    if only && !field.allows_nested_edit(action) {
+        return Err(INVALID);
+    }
     Ok(Pick::Edit(field.key.clone(), action))
 }
 
@@ -213,6 +218,9 @@ fn list_request(
         let Ok(fields) = &src.fields else {
             return Ok(ListAction::Read(out));
         };
+        let only = yaml::values_only(fields);
+        out["valuesOnly"] = json!(only);
+        out["canAddProperty"] = json!(writable);
         let (total, (items, next)) = if a.get("field").is_some() {
             let i = index(a, "field")?;
             let f = fields.get(i).ok_or(INVALID)?;
@@ -234,6 +242,7 @@ fn list_request(
                         "searchQuery":f.search_query(Some(item)),
                         "tagName":vault::tags::property_tag(&f.key, &v.text),
                         "webLink":(current && can_follow && workspace.web).then(||v.web_link()).flatten(),
+                        "canOpenTab":can_follow && link.as_ref().is_some_and(|l| desk.can_open_document_tab(&l.path)),
                         "canOpenWindow":can_follow && link.as_ref().is_some_and(|l|
                             desk.can_window_document(l.kind, &l.path)),
                         "canSplit":can_follow && link.as_ref().is_some_and(|l|
@@ -249,8 +258,10 @@ fn list_request(
             )
         } else {
             let items=fields.iter().enumerate().skip(offset).take(limit).map(|(i,f)|json!({
-                    "field":i,"name":f.key,"searchQuery":f.search_query(None),"format":f.format(),"suggestedFormat":workspace.property_type(&f.key),"typeMismatch":f.type_mismatch(workspace).is_some(),"list":f.list,"readOnly":f.read_only,
-                    "values":f.values.len(),"canAppend":!f.read_only&&(f.list||f.values.is_empty())
+                    "field":i,"name":f.key,"conversionTarget":f.conversion_target(workspace),"searchQuery":f.search_query(None),"format":f.format(),"suggestedFormat":workspace.property_type(&f.key),"typeMismatch":f.type_mismatch(workspace).is_some(),"list":f.list,"readOnly":f.read_only,
+                    "values":f.values.len(),"canRemoveProperty":writable&&yaml::can_delete_field(fields,&f.key),"canRename":writable&&!f.read_only,"canAppend":writable&&!f.read_only&&(f.list||f.values.is_empty()),
+                    "canRemoveItem":writable&&!f.read_only&&f.list&&!f.values.is_empty(),
+                    "canMoveProperty":writable&&reorder::has_neighbor(fields,i),"canMoveItem":writable&&!f.read_only&&f.list&&f.values.len()>1
                 }));
             (fields.len(), record_page(a, offset, fields.len(), items)?)
         };
@@ -272,7 +283,7 @@ fn list_request(
             "searchProperty" => &["view", "field", "item", "query"],
             "searchTag" => &["view", "field", "item", "tagName", "toggle"],
             "prepareNote" => &["view", "field", "item", "destination"],
-            "rename" | "convert" | "append" => &["view", "field"],
+            "rename" | "convert" | "append" | "removeProperty" => &["view", "field"],
             "moveProperty" => &["view", "field", "to"],
             "editValue" | "removeItem" => &["view", "field", "item"],
             "moveItem" => &["view", "field", "item", "to"],
@@ -357,6 +368,9 @@ fn list_request(
         "source" if open => (Pick::Source, "source"),
         "activate" if open => match sheet.and_then(|s| s.selected_pick(workspace)) {
             Some(Pick::Source) => (Pick::Source, "source"),
+            Some(pick @ Pick::SearchProperty(_)) if can_follow && search.is_some() => {
+                (pick, "search")
+            }
             Some(pick @ Pick::Edit(..)) if writable => (pick, "form"),
             _ => return Err(INVALID),
         },

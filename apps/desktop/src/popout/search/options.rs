@@ -1,6 +1,51 @@
 use super::*;
 use crate::search_panel::{Action, Tool};
 impl Popout {
+    pub(super) fn window_search_display(
+        &mut self,
+        action: Action,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let parent = self.desk.upgrade().ok_or("Workspace closed")?;
+        let d = parent.read(cx);
+        if !d.workspace.search_enabled {
+            return Err("Search disabled");
+        }
+        let mut local = self.search.display;
+        let before = d.search_view_for(Some(local));
+        let fold = matches!(action, Action::Collapse | Action::FoldAll(_));
+        match action {
+            Action::Order(order) => local.order = Some(order),
+            Action::Explain => local.explain = Some(!before.explain),
+            Action::Collapse => local.collapsed = Some(!before.collapsed),
+            Action::FoldAll(value) => local.collapsed = Some(value),
+            Action::More => local.extended = Some(!before.extended),
+            Action::InheritDisplay => local = Default::default(),
+            _ => return Err("Not a search presentation setting"),
+        }
+        let after = d.search_view_for(Some(local));
+        self.search.display = local;
+        self.search.menu = None;
+        if fold || before.collapsed != after.collapsed {
+            self.search.groups.collapsed = after.collapsed;
+            self.search.groups.exceptions.clear();
+            self.search.regroup();
+        }
+        if before.order != after.order || before.extended != after.extended {
+            if self.search.visible {
+                self.start_search(0, true, cx);
+            } else {
+                self.search.stop();
+                self.search.page = 0;
+            }
+        } else if let Some(scope) = &mut self.search.scope {
+            // The same effective order can now come from a different layer.
+            scope.display = local;
+        }
+        cx.notify();
+        Ok(())
+    }
+
     pub(super) fn option(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         let s = &mut self.search;
         let old = s.menu.take();
@@ -74,17 +119,10 @@ impl Popout {
             | Action::Collapse
             | Action::FoldAll(_)
             | Action::More
+            | Action::InheritDisplay
             | Action::Explain => {
-                let saved = self
-                    .desk
-                    .update(cx, |d, cx| {
-                        let ok = d.search_display(action, cx);
-                        cx.notify();
-                        ok
-                    })
-                    .unwrap_or(false);
-                if !saved {
-                    s.message = Some("Не удалось сохранить настройки поиска".into());
+                if self.window_search_display(action, cx).is_err() {
+                    self.search.message = Some("Не удалось изменить настройки поиска".into());
                 }
             }
             Action::History | Action::Forget | Action::ForgetOne(_) => {
@@ -114,6 +152,7 @@ impl Popout {
                 .as_ref()
                 .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
         d.search_toolbar(
+            Some(panel.display),
             &term,
             panel.case,
             panel.menu,

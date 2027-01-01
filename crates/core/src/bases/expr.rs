@@ -2,6 +2,8 @@
 //! Only values and explicit operations are available. Linked reads use the same watched inputs as rows.
 mod collections;
 mod linked;
+mod numeric;
+pub(super) mod order;
 mod patterns;
 use super::{BTreeMap, File, Result, Value, label, tags};
 use super::{computed, temporal};
@@ -10,7 +12,7 @@ use std::{cmp::Ordering, collections::BTreeSet, sync::LazyLock};
 #[derive(Debug)]
 pub(super) enum Expr {
     Const(Value),
-    Pattern(patterns::Pattern),
+    Pattern(std::sync::Arc<patterns::Pattern>),
     Key(String),
     Call(String, Vec<Expr>),
 }
@@ -32,6 +34,15 @@ fn identifier(s: &str) -> bool {
     s.starts_with(|c: char| c.is_alphabetic() || c == '_')
 }
 impl<'a> Parser<'a> {
+    pub(super) fn replacement_keys(token: &str) -> Vec<String> {
+        if !token.starts_with('/') {
+            return Vec::new();
+        }
+        patterns::Pattern::compile(token)
+            .map(|pattern| pattern.replacement_keys())
+            .unwrap_or_default()
+    }
+
     pub(super) fn tokens(source: &'a str) -> Result<Vec<&'a str>> {
         static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(
@@ -95,8 +106,11 @@ impl<'a> Parser<'a> {
                 text.push_str(new);
             } else {
                 let end = root.as_ptr() as usize - source.as_ptr() as usize + root.len();
-                text.push_str(&source[cursor..end]);
+                // Keep physical line breaks and indentation in YAML block scalars.
+                let dot = source[end..at].find('.').ok_or("Ожидалась точка")? + end;
+                text.push_str(&source[cursor..dot]);
                 text.push('[');
+                text.push_str(&source[dot + 1..at]);
                 text.push_str(&serde_json::to_string(new).map_err(super::err)?);
                 text.push(']');
             }
@@ -144,18 +158,9 @@ impl<'a> Parser<'a> {
                 self.expect(",")?;
             }
         }
-        // A file argument denotes its path only in a link predicate.
-        if matches!(op, "file.hasLink" | "this.file.hasLink")
-            && let [Expr::Key(key)] = args.as_mut_slice()
-            && matches!(key.as_str(), "file" | "this.file")
-        {
-            key.push_str(".path");
-        }
         match (op, args.len()) {
-            ("matches", 2) if matches!(args.first(), Some(Expr::Pattern(_))) => {
-                Ok(Expr::Call(op.into(), args))
-            }
-            ("file" | "asFile", 1)
+            ("matches", 2)
+            | ("file" | "asFile", 1)
             | ("asLink", 1 | 2)
             | ("linksTo" | "hasProperty" | "hasLink" | "inFolder", 2)
             | ("hasTag", 2..)
@@ -201,7 +206,9 @@ impl<'a> Parser<'a> {
         }
         let t = self.next()?;
         let mut lhs = match t {
-            _ if t.starts_with('/') && t.len() > 1 => Expr::Pattern(patterns::Pattern::compile(t)?),
+            _ if t.starts_with('/') && t.len() > 1 => {
+                Expr::Pattern(patterns::Pattern::compile(t)?.into())
+            }
             "[" => {
                 let mut entries = vec![];
                 if !self.eat("]") {
@@ -252,7 +259,7 @@ impl<'a> Parser<'a> {
                         return Err(format!("Не поддерживается функция · {t}"));
                     }
                     self.call(t, vec![], depth)?
-                } else if matches!(t, "file" | "note" | "formula" | "this") && self.eat("[") {
+                } else if matches!(t, "formula" | "this") && self.eat("[") {
                     let token = self.next()?;
                     let k = string(token)?;
                     if t == "formula"
@@ -286,17 +293,25 @@ impl<'a> Parser<'a> {
         };
         loop {
             if self.eat("[") {
-                if let Expr::Key(k) = &lhs
-                    && matches!(k.as_str(), "this.file" | "this.note")
-                {
-                    let field = string(self.next()?)?;
-                    self.expect("]")?;
-                    lhs = Expr::Key(format!("{k}.{field}"));
-                    continue;
-                }
                 let index = self.expression(0, depth + 1)?;
                 self.expect("]")?;
-                lhs = Expr::Call("index".into(), vec![lhs, index]);
+                lhs = match (&lhs, &index) {
+                    // Keep exact dependencies for literals, including note["file.name"].
+                    (Expr::Key(k), Expr::Const(Value::String(field)))
+                        if matches!(k.as_str(), "file" | "this.file" | "note" | "this.note") =>
+                    {
+                        Expr::Key(format!("{k}.{field}"))
+                    }
+                    (Expr::Key(k), _) if matches!(k.as_str(), "note" | "this.note") => {
+                        let owner = if k == "note" {
+                            "file.properties"
+                        } else {
+                            "this.file.properties"
+                        };
+                        Expr::Call("index".into(), vec![Expr::Key(owner.into()), index])
+                    }
+                    _ => Expr::Call("index".into(), vec![lhs, index]),
+                };
                 continue;
             }
             if self.eat(".") {
@@ -359,15 +374,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let Some(&op) = self.tokens.peek() else { break };
-            let prec = match op {
-                "||" => 1,
-                "&&" => 2,
-                "==" | "!=" => 3,
-                "<" | "<=" | ">" | ">=" => 4,
-                "+" | "-" => 5,
-                "*" | "/" | "%" => 6,
-                _ => break,
-            };
+            let Some(prec) = precedence(op) else { break };
             if prec < min {
                 break;
             }
@@ -379,14 +386,48 @@ impl<'a> Parser<'a> {
     }
 }
 
+pub(super) fn precedence(op: &str) -> Option<u8> {
+    Some(match op {
+        "||" => 1,
+        "&&" => 2,
+        "==" | "!=" => 3,
+        "<" | "<=" | ">" | ">=" => 4,
+        "+" | "-" => 5,
+        "*" | "/" | "%" => 6,
+        _ => return None,
+    })
+}
+
 impl Expr {
+    /// Enumerate literal property names without running selectors or resolving links.
+    /// A partial result still includes known branches of nested conditionals.
+    pub(super) fn property_keys(&self, visit: &mut impl FnMut(&str)) -> bool {
+        match self {
+            Self::Const(Value::String(name)) => {
+                visit(name);
+                true
+            }
+            Self::Call(op, args) if op == "if" => {
+                let mut complete = args.len() == 3;
+                for branch in args.iter().skip(1) {
+                    complete &= branch.property_keys(visit);
+                }
+                complete
+            }
+            _ => false,
+        }
+    }
+
     pub fn filter(v: &Value, depth: usize) -> Result<Self> {
         if depth > 20 {
             return Err("Слишком глубокий фильтр".into());
         }
         match v {
             Value::Null if depth == 0 => Ok(Self::Const(true.into())),
-            Value::String(s) => Parser::parse(s),
+            Value::String(s) => match Parser::parse(s)? {
+                Expr::Pattern(_) => Err("В фильтре укажите вызов matches".into()),
+                expr => Ok(expr),
+            },
             Value::Object(m) if m.len() == 1 => {
                 let (op, values) = m.iter().next().unwrap();
                 let args = values
@@ -408,8 +449,16 @@ impl Expr {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Callback {
+    MapOrFilter,
+    Reduce,
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
+    pub language: crate::UiLanguage,
+    pub localized: bool,
     formulas: BTreeMap<String, Expr>,
     visiting: BTreeSet<String>,
     pub context: bool,
@@ -429,14 +478,48 @@ pub(super) struct Plan {
     linked: std::cell::RefCell<linked::Cache>,
     nodes: usize,
     patterns: usize,
+    compiled: BTreeMap<String, std::sync::Arc<patterns::Pattern>>,
 }
 impl Plan {
+    fn pattern(&self, value: &Value) -> Option<&patterns::Pattern> {
+        // Values only select already compiled literals. Never compile data
+        // read from the vault or a string produced during row evaluation.
+        self.compiled
+            .get(computed::regexp(value)?)
+            .map(AsRef::as_ref)
+    }
+
+    fn can_be_pattern<'a>(&'a self, mut expr: &'a Expr) -> bool {
+        for _ in 0..=self.formulas.len() {
+            match expr {
+                Expr::Pattern(_) => return true,
+                Expr::Call(op, _) => return matches!(op.as_str(), "if" | "index" | "reduce"),
+                Expr::Key(key) if matches!(key.as_str(), "value" | "acc") => return true,
+                Expr::Key(key) => {
+                    let Some(def) = self.formulas.get(key) else {
+                        return false;
+                    };
+                    expr = def;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    pub(super) fn with_language(language: crate::UiLanguage) -> Self {
+        Self {
+            language,
+            ..Self::default()
+        }
+    }
+
     pub fn check(&mut self, e: &Expr, defs: &BTreeMap<String, Value>, depth: usize) -> Result<()> {
-        self.check_in(e, defs, depth, false, false)
+        self.check_in(e, defs, depth, None, false)
     }
     pub(super) fn summary(&mut self, source: &str) -> Result<Expr> {
         let expr = Parser::parse(source)?;
-        self.check_in(&expr, &BTreeMap::new(), 0, false, true)?;
+        self.check_in(&expr, &BTreeMap::new(), 0, None, true)?;
         Ok(expr)
     }
     fn check_in(
@@ -444,7 +527,7 @@ impl Plan {
         e: &Expr,
         defs: &BTreeMap<String, Value>,
         depth: usize,
-        local: bool,
+        local: Option<Callback>,
         summary: bool,
     ) -> Result<()> {
         self.nodes += 1;
@@ -456,10 +539,16 @@ impl Plan {
                 if summary && k == "values" {
                     return Ok(());
                 }
-                if summary
-                    && !k.starts_with("this.")
-                    && !(local && matches!(k.as_str(), "value" | "index" | "acc"))
-                {
+                if let Some(frame) = local {
+                    match k.as_str() {
+                        "acc" if frame != Callback::Reduce => {
+                            return Err("acc доступен только в reduce".into());
+                        }
+                        "acc" | "value" | "index" => return Ok(()),
+                        _ => {}
+                    }
+                }
+                if summary && !k.starts_with("this.") {
                     return Err(format!("В сводке нет текущей строки · {k}"));
                 }
                 self.metadata |= matches!(k.as_str(), "file.size" | "file.ctime" | "file.mtime");
@@ -474,9 +563,6 @@ impl Plan {
                 self.links |= k == "file.links";
                 self.context_links |= k == "this.file.links";
                 self.context_tags |= k == "this.file.tags";
-                if local && matches!(k.as_str(), "value" | "index" | "acc") {
-                    return Ok(());
-                }
                 if let Some(name) = k.strip_prefix("formula.") {
                     if self.formulas.contains_key(k) {
                         return Ok(());
@@ -512,16 +598,9 @@ impl Plan {
                     return Err(format!("В сводке нет текущего файла · {op}"));
                 }
                 self.minute |= matches!(op.as_str(), "now" | "relative");
+                self.localized |= matches!(op.as_str(), "relative" | "format");
                 self.daily |= op == "today";
                 self.randomized |= op == "random";
-                if matches!(op.as_str(), "field" | "index")
-                    && args.get(1).is_some_and(
-                        |arg| matches!(arg, Expr::Const(Value::String(s)) if s == "backlinks"),
-                    )
-                {
-                    self.backlinks = true;
-                    self.linked.get_mut().need_incoming = true;
-                }
                 self.tags |= op == "file.hasTag";
                 self.links |= op == "file.hasLink";
                 self.context_links |= op == "this.file.hasLink";
@@ -530,30 +609,45 @@ impl Plan {
                 self.context_tags |= op == "this.file.hasTag";
                 self.context_fields |= op == "this.file.hasProperty";
                 for (i, a) in args.iter().enumerate() {
-                    if matches!(a, Expr::Pattern(_))
-                        && matches!((op.as_str(), i), ("matches", 0) | ("replace" | "split", 1))
-                    {
-                        self.patterns += 1;
-                        if self.patterns > 32 {
-                            return Err("Слишком много регулярных выражений".into());
-                        }
-                        continue;
+                    // The initial value of reduce is evaluated before its own
+                    // frame exists. Only the body shadows the enclosing frame.
+                    let frame = match (op.as_str(), i) {
+                        ("map" | "filter", 1) => Some(Callback::MapOrFilter),
+                        ("reduce", 1) => Some(Callback::Reduce),
+                        _ => local,
+                    };
+                    self.check_in(a, defs, depth + 1, frame, summary)?;
+                    if op == "matches" && i == 0 && !self.can_be_pattern(a) {
+                        return Err("Для matches требуется регулярное выражение".into());
                     }
-                    let callback = i == 1 && matches!(op.as_str(), "map" | "filter" | "reduce");
-                    self.check_in(a, defs, depth + 1, local || callback, summary)?
                 }
             }
-            Expr::Pattern(_) => {
-                return Err("Регулярное выражение допустимо в matches, replace или split".into());
+            Expr::Pattern(pattern) => {
+                self.patterns += 1;
+                if self.patterns > 32 {
+                    return Err("Слишком много регулярных выражений".into());
+                }
+                self.compiled
+                    .entry(pattern.source.clone())
+                    .or_insert_with(|| pattern.clone());
             }
             Expr::Const(_) => (),
         }
         Ok(())
     }
+}
+
+/// A single view shares its incoming-link lookup between filters, cells and summaries.
+pub(super) struct Query<'a> {
+    pub plan: &'a Plan,
+    pub incoming: &'a dyn Fn(&str) -> Result<Value>,
+}
+impl Query<'_> {
     pub fn evaluator<'a>(&'a self, file: &'a File<'a>, context: Option<&'a File<'a>>) -> Eval<'a> {
         Eval {
             context,
-            plan: self,
+            plan: self.plan,
+            incoming: self.incoming,
             file,
             memo: BTreeMap::new(),
             values: None,
@@ -564,6 +658,7 @@ impl Plan {
     }
 }
 pub(super) struct Eval<'a> {
+    incoming: &'a dyn Fn(&str) -> Result<Value>,
     context: Option<&'a File<'a>>,
     plan: &'a Plan,
     file: &'a File<'a>,
@@ -573,6 +668,14 @@ pub(super) struct Eval<'a> {
     remaining: usize,
     pattern_work: usize,
 }
+pub(super) fn is_empty(v: &Value) -> bool {
+    v.is_null()
+        || v.as_str() == Some("")
+        || super::html::text(v) == Some("")
+        || v.as_object().is_some_and(|m| m.is_empty())
+        || v.as_array().is_some_and(Vec::is_empty)
+}
+
 fn truth(v: &Value) -> bool {
     match v {
         Value::Bool(b) => *b,
@@ -593,6 +696,24 @@ pub(super) fn number(x: f64) -> Result<Value> {
     })
 }
 fn equal(a: &Value, b: &Value) -> bool {
+    if let (Value::Object(left), Value::Object(right)) = (a, b)
+        && order::plain_object(a)
+        && order::plain_object(b)
+    {
+        return left.len() == right.len()
+            && left
+                .iter()
+                .all(|(name, value)| right.get(name).is_some_and(|other| equal(value, other)));
+    }
+    if let (Value::Array(left), Value::Array(right)) = (a, b) {
+        return left.len() == right.len() && left.iter().zip(right).all(|(x, y)| equal(x, y));
+    }
+    if let (Some(raw), Some(address)) = (a.as_str(), computed::indexed_address(b)) {
+        return raw == address;
+    }
+    if let (Some(address), Some(raw)) = (computed::indexed_address(a), b.as_str()) {
+        return raw == address;
+    }
     if computed::url(a).is_some() || computed::url(b).is_some() {
         return computed::string_ref(a) == computed::string_ref(b);
     }
@@ -651,6 +772,15 @@ impl Eval<'_> {
         })
     }
     fn key(&mut self, k: &str, depth: usize) -> Result<Value> {
+        // Use the same allocation limit as backlinks reached through asFile().
+        if matches!(k, "file.backlinks" | "this.file.backlinks") {
+            let file = if k.starts_with("this.") {
+                self.context.ok_or("Нет контекста базы")?
+            } else {
+                self.file
+            };
+            return (self.incoming)(file.path);
+        }
         if matches!(k, "file" | "this.file") {
             let file = if k == "file" {
                 self.file
@@ -701,7 +831,7 @@ impl Eval<'_> {
         }
         let v = match e {
             Expr::Key(k) => self.key(k, depth)?,
-            Expr::Pattern(_) => return Err("Ожидался вызов метода регулярного выражения".into()),
+            Expr::Pattern(pattern) => serde_json::json!({"$regexp": {"source": &pattern.source}}),
             Expr::Const(v) => v.clone(),
             Expr::Call(op, args) => self.call(op, args, depth + 1)?,
         };
@@ -712,47 +842,57 @@ impl Eval<'_> {
         Ok(v)
     }
     fn call(&mut self, op: &str, args: &[Expr], depth: usize) -> Result<Value> {
-        if let [Expr::Pattern(pattern), input] = args
-            && op == "matches"
+        // Avoid cloning the entire property map on each iteration of map/reduce.
+        if matches!(op, "index" | "field" | "contains")
+            && let [Expr::Key(owner), key] = args
+            && matches!(owner.as_str(), "file.properties" | "this.file.properties")
         {
-            return pattern.matches(
-                computed::string_value(self.eval(input, depth)?),
-                &mut self.pattern_work,
-            );
-        }
-        if let [input, Expr::Pattern(pattern), rest @ ..] = args
-            && matches!(op, "replace" | "split")
-        {
-            let text = computed::string_value(self.eval(input, depth)?);
-            let extra = rest.first().map(|arg| self.eval(arg, depth)).transpose()?;
-            return pattern.apply(op, text, extra, self.remaining, &mut self.pattern_work);
+            let file = if owner == "file.properties" {
+                self.file
+            } else {
+                self.context.ok_or("Нет контекста базы")?
+            };
+            let name = self.eval(key, depth)?;
+            let name = name.as_str().ok_or("Имя свойства должно быть строкой")?;
+            let value = file.props.get(name);
+            return Ok(if op == "contains" {
+                value.is_some().into()
+            } else {
+                value.cloned().unwrap_or_default()
+            });
         }
         if matches!(op, "link" | "file.asLink" | "this.file.asLink") {
-            let mut values = Vec::new();
-            for arg in args {
-                match self.eval(arg, depth)? {
-                    Value::String(s) => values.push(s),
-                    Value::Null if op == "link" && values.is_empty() => return Ok(Value::Null),
-                    Value::Null => values.push(String::new()),
-                    value if !values.is_empty() || op != "link" => {
-                        values.push(collections::text(&value))
-                    }
-                    value => values.push(
-                        computed::file_path(&value)
-                            .or_else(|| computed::url(&value))
-                            .ok_or("link ожидает строку или файл")?
-                            .to_owned(),
-                    ),
+            let mut args = args.iter();
+            let target = if op == "link" {
+                let value = self.eval(args.next().ok_or("Нет адреса ссылки")?, depth)?;
+                if value.is_null() {
+                    return Ok(Value::Null);
                 }
+                Some(value)
+            } else {
+                None
+            };
+            let alias = args
+                .next()
+                .map(|arg| self.eval(arg, depth))
+                .transpose()?
+                .filter(|value| !value.is_null())
+                .map(|value| collections::text(&value));
+            let alias = alias.as_deref();
+            if let Some(value) = target {
+                if let Some(path) = computed::file_path(&value).or_else(|| computed::path(&value)) {
+                    return computed::resolved(path, computed::fragment(&value), alias);
+                }
+                let raw =
+                    computed::string_ref(&value).ok_or("link ожидает строку, файл или ссылку")?;
+                return computed::make(self.file, Some(raw), alias);
             }
             let file = if op == "this.file.asLink" {
                 self.context.ok_or("Нет контекста базы")?
             } else {
                 self.file
             };
-            let mut values = values.iter().map(String::as_str);
-            let raw = if op == "link" { values.next() } else { None };
-            return computed::make(file, raw, values.next());
+            return computed::make(file, None, alias);
         }
         // Each call is independent. The existing per-row formula memo keeps
         // repeated reads of a named formula consistent across all consumers.
@@ -765,6 +905,7 @@ impl Eval<'_> {
                 &Value::Null,
                 &Value::Null,
                 self.plan.clock.get_or_init(temporal::clock),
+                self.plan.language,
             );
         }
         if op == "[]" {
@@ -784,7 +925,23 @@ impl Eval<'_> {
             return Ok(all.into());
         }
         let a = self.eval(&args[0], depth)?;
-        let a = if matches!(op, "isType" | "list" | "image" | "==" | "!=") {
+        // A web URL supports string methods, but it never denotes a vault
+        // file. Reject file operations before losing its type to coercion.
+        if computed::url(&a).is_some() && matches!(op, "file" | "asFile" | "linksTo") {
+            return Err(format!("Для {op} нужна локальная ссылка или файл"));
+        }
+        let a = if matches!(op, "isType" | "list" | "image" | "==" | "!=")
+            || (matches!(
+                op,
+                "file"
+                    | "asFile"
+                    | "linksTo"
+                    | "field"
+                    | "index"
+                    | "file.hasLink"
+                    | "this.file.hasLink"
+            ) && computed::indexed_address(&a).is_some())
+        {
             a
         } else {
             computed::string_value(a)
@@ -882,32 +1039,52 @@ impl Eval<'_> {
                     Value::Array(vec![a])
                 });
             }
-            "toString" => return Ok(collections::text(&a).into()),
+            "toString" => {
+                return Ok(temporal::formula_text(&a)
+                    .unwrap_or_else(|| collections::text(&a))
+                    .into());
+            }
+            "matches" => {
+                return self
+                    .plan
+                    .pattern(&a)
+                    .ok_or_else(bad)?
+                    .matches(b, &mut self.pattern_work);
+            }
+            "replace" | "split" if computed::regexp(&b).is_some() => {
+                let extra = args.get(2).map(|arg| self.eval(arg, depth)).transpose()?;
+                return self.plan.pattern(&b).ok_or_else(bad)?.apply(
+                    op,
+                    a,
+                    extra,
+                    self.remaining,
+                    &mut self.pattern_work,
+                );
+            }
             "isType" => return Ok((collections::kind(&a) == b.as_str().ok_or_else(bad)?).into()),
             "isTruthy" => return Ok(truth(&a).into()),
             "!" => return Ok((!truth(&a)).into()),
             "==" => return Ok(equal(&a, &b).into()),
             "!=" => return Ok((!equal(&a, &b)).into()),
-            "isEmpty" => {
-                return Ok((a.is_null()
-                    || a.as_str() == Some("")
-                    || super::html::text(&a) == Some("")
-                    || a.as_object().is_some_and(|m| m.is_empty())
-                    || a.as_array().is_some_and(Vec::is_empty))
-                .into());
-            }
+            "isEmpty" => return Ok(is_empty(&a).into()),
             _ => (),
         };
 
         if a.is_null() || args.len() > 1 && b.is_null() {
             return Ok(Value::Null);
         }
-        if computed::image_source(&a).is_some()
+        if computed::regexp(&a).is_some()
+            || computed::image_source(&a).is_some()
             || computed::icon_name(&a).is_some()
             || super::html::text(&a).is_some()
         {
             return Err(bad());
         }
+        let a = if op == "index" && b.is_number() {
+            computed::string_value(a)
+        } else {
+            a
+        };
         if let Some(path) = computed::file_path(&a) {
             if matches!(op, "field" | "index") {
                 return self.linked_field(path, b.as_str().ok_or_else(bad)?);
@@ -972,7 +1149,13 @@ impl Eval<'_> {
         ) || (matches!(op, "+" | "-" | "*" | "/" | "neg" | "<" | "<=" | ">" | ">=")
             && (a.is_object() || b.is_object()))
         {
-            return temporal::apply(op, &a, &b, self.plan.clock.get_or_init(temporal::clock));
+            return temporal::apply(
+                op,
+                &a,
+                &b,
+                self.plan.clock.get_or_init(temporal::clock),
+                self.plan.language,
+            );
         }
         if matches!(
             op,
@@ -1053,15 +1236,67 @@ impl Eval<'_> {
                 let digits = if args.len() == 1 {
                     0
                 } else {
-                    b.as_u64().filter(|n| *n <= 16).ok_or_else(bad)? as usize
+                    collections::size(&b)
+                        .ok()
+                        .filter(|&n| n <= 100)
+                        .ok_or_else(bad)?
                 };
                 if op == "toFixed" {
-                    return Ok(format!("{x:.digits$}").into());
+                    return Ok(numeric::fixed(x, digits).into());
                 }
-                let scale = 10f64.powi(digits as i32);
-                number((x * scale).round() / scale)
+                number(numeric::round(x, digits))
             }
             _ => Err(bad()),
         }
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    #[test]
+    fn named_pattern_budget_counts_definitions_once() {
+        let mut defs: BTreeMap<String, Value> = (0..33)
+            .map(|i| (format!("p{i}"), Value::from("/a/")))
+            .collect();
+        defs.insert("alias".into(), "formula.p0".into());
+        let mut plan = Plan::default();
+        for i in 0..32 {
+            plan.check(&Expr::Key(format!("formula.p{i}")), &defs, 0)
+                .unwrap();
+        }
+        let call = Parser::parse("formula.alias.matches(file.name)").unwrap();
+        plan.check(&call, &defs, 0).unwrap();
+        assert_eq!(plan.patterns, 32);
+        assert!(
+            plan.check(&Expr::Key("formula.p32".into()), &defs, 0)
+                .is_err()
+        );
+        for invalid in ["formula.alias", "note.pattern", "'/a/'"] {
+            defs.insert("p0".into(), invalid.into());
+            assert!(Plan::default().check(&call, &defs, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn accumulator_scope_is_checked_before_reading_rows() {
+        let check =
+            |source: &str| Plan::default().check(&Parser::parse(source)?, &BTreeMap::new(), 0);
+        for source in [
+            "[].map(acc)",
+            "[1].filter(if(false, acc, true))",
+            "[1].reduce([2].map(acc)[0], 0)",
+            "[1].map([2].reduce(acc + value, acc))",
+        ] {
+            assert!(check(source).unwrap_err().contains("acc"), "{source}");
+        }
+        check("[1].reduce([2].reduce(acc + value, acc), 0)").unwrap();
+        check("[1].map(note.acc)").unwrap();
+        check("[1].map([2].reduce(acc + value, value))").unwrap();
+        assert!(Plan::default().summary("values.map(acc)").is_err());
+        Plan::default()
+            .summary("values.reduce(acc + value, 0)")
+            .unwrap();
     }
 }

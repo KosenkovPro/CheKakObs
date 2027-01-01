@@ -6,6 +6,7 @@ pub(crate) mod find;
 pub(crate) mod fold_control;
 mod folds;
 pub(crate) mod inline_code;
+mod link_lines;
 pub(crate) mod lists;
 pub(crate) mod metadata;
 pub(crate) mod selection;
@@ -18,11 +19,19 @@ pub(super) mod viewport;
 pub(super) use viewport::Viewport;
 
 pub(super) fn format_style(f: vault::Format, light: bool) -> HighlightStyle {
+    format_with_weight(f, light, FontWeight(colors::tasks(light).body_weight()))
+}
+
+pub(super) fn format_with_weight(
+    f: vault::Format,
+    light: bool,
+    parent: FontWeight,
+) -> HighlightStyle {
     use vault::Format;
     let mut style = HighlightStyle::default();
     match f {
         Format::Strong => {
-            style.font_weight = Some(FontWeight::BOLD);
+            style.font_weight = Some(colors::strong_weight(light, parent));
             style.color = colors::get(light, "--bold-color").map(Into::into);
         }
         Format::Emphasis => {
@@ -841,7 +850,8 @@ impl Desk {
         range: std::ops::Range<usize>,
         find: Option<&find::Find>,
     ) -> StyledText {
-        self.reader_range_selected(line, range, find, None)
+        self.reader_range_selected(line, range, find, None, None, false)
+            .0
     }
 
     pub(crate) fn reader_range_selected(
@@ -850,7 +860,10 @@ impl Desk {
         range: std::ops::Range<usize>,
         find: Option<&find::Find>,
         selected: impl IntoIterator<Item = std::ops::Range<usize>>,
-    ) -> StyledText {
+        hovered_link: Option<usize>,
+        custom_lines: bool,
+    ) -> (StyledText, Option<AnyElement>) {
+        let mut lines = Vec::new();
         let hover = self.selected();
         let style = HighlightStyle {
             color: Some(self.accent().into()),
@@ -868,25 +881,61 @@ impl Desk {
         // A style can cross an inline image or formula. Clip it to this text run.
         let offset =
             |r: &std::ops::Range<usize>| r.start.saturating_sub(skip)..r.end.min(range.end) - skip;
+        let theme = self.appearance.theme_colors.tasks(self.appearance.light);
+        let parent = if line.heading {
+            theme
+                .heading_weight(line.heading_level)
+                .unwrap_or_else(|| theme.semibold_weight())
+        } else if line.callout.is_some()
+            || line
+                .table
+                .as_ref()
+                .is_some_and(|t| t.original.header == t.original.row)
+        {
+            theme.semibold_weight()
+        } else {
+            theme.body_weight()
+        };
         let formats = line
             .formats
             .iter()
             .skip(line.formats.partition_point(|(r, _)| r.end <= range.start))
             .take_while(|(r, _)| r.start < range.end)
             .map(|(r, f)| {
-                let style = format_style(*f, self.appearance.light);
+                let style = format_with_weight(*f, self.appearance.light, FontWeight(parent));
                 (offset(r), style)
             });
         let base = combine_highlights(
             formats,
             visible.iter().map(|(r, a)| {
+                if let vault::Inline::Link { target, from } = a {
+                    let (mut link, pattern) = colors::link_paint(
+                        self.appearance.light,
+                        target,
+                        Some((&self.v, from)),
+                        self.accent(),
+                        hovered_link == Some(r.start),
+                        line.table.is_some(),
+                        f32::from(self.appearance.note_font()),
+                    );
+                    if custom_lines
+                        && let Some(pattern) = pattern
+                        && let Some(underline) = link.underline.take()
+                        && let Some(color) = underline.color.or(link.color)
+                    {
+                        lines.push(link_lines::Stroke {
+                            range: offset(r),
+                            pattern,
+                            color: color.into(),
+                            thickness: underline.thickness,
+                        });
+                    }
+                    return (offset(r), link);
+                }
                 (
                     offset(r),
                     HighlightStyle {
                         color: match a {
-                            vault::Inline::Link { target, .. } => Some(
-                                colors::link(self.appearance.light, target, self.accent()).into(),
-                            ),
                             vault::Inline::Tag(_) => Some(
                                 colors::color(self.appearance.light, "--tag-color", self.accent())
                                     .into(),
@@ -942,7 +991,9 @@ impl Desk {
         } else {
             text.with_highlights(base)
         };
-        inline_code::styled(text, &line.formats, range)
+        let text = inline_code::styled(text, &line.formats, range);
+        let overlay = link_lines::overlay(text.layout(), lines);
+        (text, overlay)
     }
     fn inline_text(
         &self,
@@ -964,8 +1015,14 @@ impl Desk {
         } else {
             Default::default()
         };
-        let text =
-            self.reader_range_selected(line, range.clone(), self.pane_find(pane_target), selected);
+        let (text, overlay) = self.reader_range_selected(
+            line,
+            range.clone(),
+            self.pane_find(pane_target),
+            selected,
+            selection.link_at(sources, i, skip),
+            true,
+        );
         let layout = text.layout().clone();
         let select_layout = layout.clone();
         let label = if selectable {
@@ -1016,6 +1073,11 @@ impl Desk {
         let generation = self.generation(pane_target).map(Arc::downgrade);
         let hover_hit = hit.clone();
         let get_link = hit.clone();
+        let link_starts = visible
+            .iter()
+            .map(|(r, a)| matches!(a, vault::Inline::Link { .. }).then_some(r.start))
+            .collect::<Vec<_>>();
+        let leave_page = generation.clone();
         let preview_page = generation.clone();
         let actions = names.clone();
         let cursor = canvas(
@@ -1036,9 +1098,26 @@ impl Desk {
             .max_w_full()
             .min_w_0()
             .child(text)
+            .children(overlay)
             .child(cursor)
+            .on_hover(cx.listener(move |s, over: &bool, _, cx| {
+                if !*over
+                    && let Some(page) = &leave_page
+                    && let Some(state) = s.selection_for(pane_target)
+                    && state.hover_link(page, i, skip, None)
+                {
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
-                if let Some(ix) = get_link(e.position)
+                let hit = get_link(e.position);
+                if let Some(page) = &preview_page
+                    && let Some(state) = s.selection_for(pane_target)
+                    && state.hover_link(page, i, skip, hit.and_then(|ix| link_starts[ix]))
+                {
+                    cx.notify();
+                }
+                if let Some(ix) = hit
                     && let vault::Inline::Link { from, target } = &actions[ix]
                     && let Some(page) = &preview_page
                     && let Some(editor) = s.reader_preview_editor(page)
@@ -1101,12 +1180,9 @@ impl Desk {
                     vault::Inline::Formula(_) | vault::Inline::Picture(_) => {
                         unreachable!("picture split before text layout")
                     }
-                    vault::Inline::Tag(name) => s.select_tag(
-                        name,
-                        event.modifiers().control || event.modifiers().platform,
-                        w,
-                        cx,
-                    ),
+                    vault::Inline::Tag(name) => {
+                        s.select_tag(name, crate::hotkeys::primary(event.modifiers()), w, cx)
+                    }
                     vault::Inline::Link { from, target } => s.action(
                         Cmd::clicked_link(from.clone(), target.clone(), event.modifiers(), false),
                         w,
@@ -1435,7 +1511,9 @@ impl Desk {
             .group("reading-table-row")
             .when_some(palette.text, |d, color| d.text_color(color))
             .when(heading, |d| {
-                d.border_t_1().font_weight(FontWeight::SEMIBOLD)
+                d.border_t_1().font_weight(FontWeight(
+                    colors::tasks(self.appearance.light).semibold_weight(),
+                ))
             });
         let mut band = div().flex().w_full().min_w_0();
         for (j, range) in table.cells.iter().enumerate() {
@@ -1483,6 +1561,19 @@ impl Desk {
             .id(("markdown-table", i))
             .w_full()
             .min_w_0()
+            .when(row.list_columns > 0, |outer| {
+                let marker = row.display_marker().unwrap_or_default().to_owned();
+                outer.flex().items_start().child(
+                    div()
+                        .flex_none()
+                        .w(px((row.list_columns as f32 * 9.0 + 8.0).min(180.0)))
+                        .flex()
+                        .justify_end()
+                        .pr_2()
+                        .py_1()
+                        .child(marker),
+                )
+            })
             .child(columns.observe(grid.child(band)))
     }
 
@@ -1626,14 +1717,23 @@ impl Desk {
                 .saturating_sub(levels[i] + usize::from(header.is_some()));
             let list_indent = lists::indent(
                 layout.list_depth,
-                self.appearance.font,
+                self.appearance.note_font(),
                 self.appearance.light,
             );
+            let quote = (quoted > 0 && block.is_none()).then(|| {
+                colors::quote(
+                    self.appearance.light,
+                    f32::from(self.appearance.note_font()),
+                    self.accent(),
+                )
+            });
             let indent = px(14. * line.depth as f32
                 + 18. * level.min(10) as f32
                 + list_indent
-                + lists::plain_indent(layout, self.appearance.font)
-                + 14. * quoted.saturating_sub(1).min(10) as f32);
+                + lists::plain_indent(layout, self.appearance.note_font())
+                + quote.map_or(14. * quoted.saturating_sub(1).min(10) as f32, |q| {
+                    q.extra(quoted, 1.)
+                }));
             let color = block.map_or_else(
                 || self.accent(),
                 |c| callout_color(c.kind, &c.identifier, self.appearance.light),
@@ -1642,7 +1742,7 @@ impl Desk {
             let base = div()
                 .mt(lists::gap(
                     layout,
-                    self.appearance.font,
+                    self.appearance.note_font(),
                     self.appearance.light,
                 ))
                 .ml(indent)
@@ -1652,7 +1752,7 @@ impl Desk {
                     |s| {
                         s.relative().child(lists::guides(
                             layout,
-                            self.appearance.font,
+                            self.appearance.note_font(),
                             self.appearance.light,
                         ))
                     },
@@ -1660,12 +1760,7 @@ impl Desk {
                 .when(line.depth > 0, |s| {
                     s.border_l_2().border_color(rgb(0x67547b))
                 })
-                .when(quoted > 0, |s| {
-                    s.border_l_2()
-                        .border_color(self.accent())
-                        .pl_2()
-                        .bg(rgba(0x8888880a))
-                })
+                .when_some(quote, |s, q| q.nested(s, quoted, 1.))
                 .when(block.is_some(), |s| {
                     colors::frame(
                         s.bg(Rgba { a: 0.10, ..color }),
@@ -1673,9 +1768,19 @@ impl Desk {
                         i,
                         color,
                         self.appearance.light,
-                        self.appearance.font as f32,
+                        self.appearance.note_font() as f32,
                     )
                 });
+            if let Some(height) = lists::paragraph_row(
+                layout,
+                colors::tasks(self.appearance.light),
+                f32::from(self.appearance.note_font()),
+            ) {
+                page = page.child(decorate(
+                    base.id(("paragraph-gap", i)).h(height).flex_none(),
+                ));
+                continue;
+            }
             if layout.rule && line.code.is_none() && line.table.is_none() {
                 let rule = div()
                     .h(px(1.))
@@ -1894,7 +1999,7 @@ impl Desk {
                 page = page.child(decorate(row.child(blocks.body(
                     rows,
                     i,
-                    self.appearance.font,
+                    self.appearance.note_font(),
                     self.inline_text(i, line, 0..line.text.len(), false, pane_target, cx),
                     cx,
                 ))));
@@ -1928,12 +2033,14 @@ impl Desk {
                         .gap_2()
                         .py_2()
                         .text_color(color)
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight(
+                            colors::tasks(self.appearance.light).semibold_weight(),
+                        ))
                         .child(callout_icons::element(
                             h,
                             self.appearance.light,
                             color,
-                            self.appearance.font as f32,
+                            self.appearance.note_font() as f32,
                         ))
                         .when_some(h.fold, |s, closed| {
                             let generation = self.generation(pane_target).map(Arc::downgrade);
@@ -1952,10 +2059,16 @@ impl Desk {
                         })
                 })
                 .when(line.heading, |s| {
-                    let em = f32::from(self.appearance.font);
+                    let em = f32::from(self.appearance.note_font());
+                    let style = colors::tasks(self.appearance.light);
                     lists::heading_text(
-                        s,
-                        colors::tasks(self.appearance.light),
+                        s.mt(lists::heading_margin(line, style, em)
+                            + lists::gap(
+                                layout,
+                                self.appearance.note_font(),
+                                self.appearance.light,
+                            )),
+                        style,
                         line.heading_level,
                         em,
                         em * lists::heading_scale(line.heading_level),
@@ -1980,7 +2093,7 @@ impl Desk {
                             &line.text,
                             task.done,
                             self.appearance.light,
-                            self.appearance.font,
+                            self.appearance.note_font(),
                             self.appearance.language,
                         )
                         .on_click(cx.listener(move |s, _, w, cx| {
@@ -2072,7 +2185,7 @@ impl Desk {
                 ),
                 cx,
             ));
-            if self.workspace.search.explain {
+            if self.search_presentation().explain {
                 view = view.child(div().py_1().child(results.explanation_in(lang).to_owned()))
             }
             let id = self.query_id;

@@ -43,19 +43,18 @@ impl MarkItem {
     pub fn group(&self) -> bool {
         matches!(self, Self::Group(_))
     }
-    pub(super) fn relocate(&mut self, old: &str, new: &str) {
+    pub(super) fn relocate(&mut self, moves: &crate::layout::Moves<'_>) -> Result<()> {
         match self {
-            Self::Target(Bookmark::Graph(g)) => {
-                g.relocate(old, new);
-            }
+            Self::Target(Bookmark::Graph(g)) => g.relocate(moves)?,
             Self::File(path)
             | Self::Target(
                 Bookmark::Folder(path)
                 | Bookmark::Heading { path, .. }
                 | Bookmark::Block { path, .. },
-            ) if let Some(next) = crate::relocated(path, old, new) => *path = next,
+            ) => moves.path(path),
             _ => {}
         }
+        Ok(())
     }
 }
 
@@ -338,6 +337,46 @@ mod tests {
     use super::*;
     use MarkChange::*;
     use MarkItem::*;
+    #[test]
+    fn disabled_bookmarks_move_together_or_keep_all_titles_on_collision() {
+        let mut ws = Workspace {
+            bookmarks_enabled: false,
+            ..Default::default()
+        };
+        ws.bookmarks.extend(["A/a.md".into(), "B/a.md".into()]);
+        ws.targets.insert(Bookmark::Folder("A/".into()));
+        ws.targets
+            .insert(Bookmark::block("A/a.md", "Text ^id", 0).unwrap());
+        ws.organize(NewGroup("Проект".into())).unwrap();
+        ws.organize(Rename(File("A/a.md".into()), "Первый".into()))
+            .unwrap();
+        ws.organize(Rename(File("B/a.md".into()), "Второй".into()))
+            .unwrap();
+        let original = ws.clone();
+        let collision = [("A/".into(), "B/".into())];
+        assert!(ws.bookmark_move_warning(&collision).is_some());
+        assert!(ws.relocate_bookmark_paths(&collision).is_err());
+        assert_eq!(ws, original);
+        let moves = [("A/".into(), "B/".into()), ("B/".into(), "C/".into())];
+        assert!(ws.relocate_bookmark_paths(&moves).unwrap());
+        assert!(!ws.bookmarks_enabled);
+        for (path, title) in [("B/a.md", "Первый"), ("C/a.md", "Второй")] {
+            assert!(
+                ws.mark_order
+                    .iter()
+                    .any(|r| r.item == File(path.into()) && r.title == title)
+            );
+        }
+        assert!(ws.targets.contains(&Bookmark::Folder("B/".into())));
+        assert!(
+            ws.targets
+                .contains(&Bookmark::block("B/a.md", "Text ^id", 0).unwrap())
+        );
+        let undo = moves.map(|(from, to)| (to, from));
+        assert!(ws.relocate_bookmark_paths(&undo).unwrap());
+        assert_eq!(ws, original);
+    }
+
     #[test]
     fn place_bookmarks_preserves_existing_groups_and_input_order() {
         let mut ws = Workspace::default();

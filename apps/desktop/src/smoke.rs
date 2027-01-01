@@ -19,12 +19,13 @@ mod card_edit;
 mod clients;
 #[cfg(windows)]
 mod core_modules;
+mod module_profile;
 mod document_links;
 #[cfg(windows)]
 mod document_windows;
-#[cfg(windows)]
 mod edit_session;
 mod empty_groups;
+pub(super) mod p0_heading;
 mod expiry;
 #[cfg(windows)]
 mod file_tabs;
@@ -50,13 +51,10 @@ mod outline_filter;
 #[cfg(windows)]
 mod pdf_preview;
 mod property_scroll;
-#[cfg(windows)]
 mod reader_scroll;
 #[cfg(windows)]
 mod row_drop;
-#[cfg(windows)]
 mod scroll_session;
-#[cfg(windows)]
 mod session;
 #[cfg(windows)]
 mod sidebar_pins;
@@ -110,7 +108,6 @@ pub(super) fn received(id: u64, complete: bool) {
     })
 }
 const LIVE: &str = "🌱 Проверка\n- [ ] дело\n[[ДлиннаяПапка/ДлиннаяПапка/ДлиннаяПапка/ДлиннаяПапка/ДлиннаяПапка/ДлиннаяПапка/ДлиннаяПапка/ДлиннаяПапка/ДлиннаяПапка/ДлиннаяПапка/ДлиннаяПапка/ДлиннаяПапка/ДлиннаяПапка/ДлиннаяПапка/13|раз]] [[Длинная вкладка 14|назад]]";
-#[cfg(windows)]
 pub(super) fn toolbar_point(d: gpui::Stateful<gpui::Div>, id: usize) -> gpui::Stateful<gpui::Div> {
     use gpui::prelude::*;
     d.relative().child(
@@ -1045,6 +1042,9 @@ fn after_recovery(
 }
 
 pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
+    if p0_heading::requested(&dir) {
+        return p0_heading::exercise(desk, dir, w);
+    }
     #[cfg(windows)]
     if module_clicks::verify_startup(&desk, w) {
         return;
@@ -1122,6 +1122,27 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
         assert_eq!(input.read(cx).value().as_ref(), "A");
         desk.update(cx, |s, cx| s.action(Cmd::Cancel, w, cx));
         let editor = desk.read(cx).tabs[0].e.clone();
+        // Reproduce navigation at the original truncation boundary, not just
+        // in the body. Capture only the action and revisions on failure.
+        let vault = desk.read(cx).v.clone();
+        let disk_before = vault.indexed_revision("A.md").unwrap();
+        let at = "# Полевой днев".len();
+        let end = BASE.find('\n').unwrap();
+        for range in [at..at, at..end] {
+            editor.update(cx, |e, cx| e.set_selected_range(range, cx));
+            for press in 1..=3 {
+                key("end", w, cx);
+                let state = editor.read(cx);
+                assert!(state.focus_handle(cx).is_focused(w), "End {press}: focus");
+                let note = &desk.read(cx).tabs[0].n;
+                assert_eq!(
+                    vault.buffer_revision(note, &state.value()).unwrap(),
+                    vault.buffer_revision(note, BASE).unwrap(),
+                    "End {press}: heading"
+                );
+            }
+        }
+        assert_eq!(vault.indexed_revision("A.md").unwrap(), disk_before);
         editor.update(cx, |e, cx| {
             e.set_cursor_position(gpui_component::input::Position::new(2, 0), w, cx)
         });
@@ -1237,11 +1258,11 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
             assert_eq!((s.page[1].heading_level,s.page[2].source_row),(2,3));
             assert_eq!(s.page[0].formats,[(0.."Раз".len(),vault::Format::Strong)]);
             assert_eq!(s.page[1].formats,[(0.."Внутри".len(),vault::Format::Emphasis)]);
-            s.drop_heading(&rev,0,4,w,cx);
+            s.drop_heading(&rev,0,4,Default::default(),w,cx);
             let moved="\u{feff}# Два\r\nконец\r\n# **Раз**\r\n_Внутри_\r\n---\r\n🧭";
             assert_eq!(fs::read_to_string(&sections).unwrap(),moved);
             assert!(s.page[0].text=="Два" && s.page[2].text=="Раз");
-            s.drop_heading(&rev,0,2,w,cx);
+            s.drop_heading(&rev,0,2,Default::default(),w,cx);
             assert_eq!(fs::read_to_string(&sections).unwrap(),moved);
             s.action(Cmd::TaskHistory(false),w,cx);
             assert_eq!(fs::read(&sections).unwrap(),original);
@@ -1399,22 +1420,16 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                 let mut pop_step=0;
                 #[cfg(windows)] let mut drop_check=row_drop::Check::default();
                 let mut form_check=0;
-                #[cfg(windows)]
                 let mut pane_step=0;
-                #[cfg(windows)]
                 let mut note_plus=None;
                 let mut split_sides=(false,false);
                 #[cfg(windows)]
                 let mut pdf_size=None;
                 #[cfg(windows)]
                 let move_frames=std::rc::Rc::new(std::cell::Cell::new(0));
-                #[cfg(windows)]
                 let mut session=session::Session::new();
-                #[cfg(windows)]
                 let mut edits=edit_session::Check::new();
-                #[cfg(windows)]
                 let mut viewport=scroll_session::Check::default();
-                #[cfg(windows)]
                 let mut reader_scroll=reader_scroll::Check::default();
                 #[cfg(windows)]
                 let mut visits=visits::Check::default();
@@ -1429,7 +1444,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                 #[cfg(windows)]
                 let extra=session.extra_ticks()+edits.ticks()+scroll_session::TICKS+reader_scroll::TICKS+visits::TICKS+visit_menu::TICKS+hit_latency::TICKS+core_modules::TICKS+canvas_hits::TICKS;
                 #[cfg(not(windows))]
-                let extra=0;
+                let extra=session.extra_ticks()+edits.ticks()+scroll_session::TICKS+reader_scroll::TICKS+180;
                 let mut stale_canvas=None;
                 let mut previous_phase=phase;
                 let mut waiting=0;
@@ -2187,7 +2202,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                         let Some(text)=&page.text else{assert!(page.message.is_empty(),"{}",page.message);return false};
                                         assert!(!page.visible());
                                         assert!(text.contains("Маяк") && !text.contains("Шапка"),"{text}");
-                                        s.action(Cmd::WebOp(Op::Save),w,cx);
+                                        s.action(Cmd::WebOp(Op::Save(page.reader_target())),w,cx);
                                         assert!(s.web.active.is_none(),"{}",s.status);
                                         let saved=s.v.read("Демо.md").unwrap().text;
                                         assert!(saved.contains("Маяк") && saved.contains(&format!("{server}/demo")));
@@ -2295,7 +2310,10 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                     207=>{
                                         assert!(s.audio.busy(),"{}",s.status);
                                         assert!(!s.enabled(&Cmd::StartRecording));
+                                        let original = s.recording_intent(&Cmd::StopRecording,None).unwrap();
                                         s.edit_note("Интервью.md".into(),w,cx);
+                                        assert!(!original.current(s));
+                                        assert_eq!(s.audio.recording_label(s.recording_tab(None),vault::UiLanguage::Ru).1,"Остановить и вставить сюда");
                                         ""
                                     }
                                     208=>{
@@ -3428,7 +3446,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  assert!(!s.audio.playing());
  }
  362=>{s.action(Cmd::Open(song.into()),w,cx);s.action(Cmd::StopPlayback,w,cx)}
- 363=>{assert!(!s.audio.playing());s.edit_note("Site.md".into(),w,cx);phase=if cfg!(windows){364}else if timings{238}else{113};return false}
+ 363=>{assert!(!s.audio.playing());s.edit_note("Site.md".into(),w,cx);phase=if cfg!(windows){364}else if timings{238}else{470};return false}
  _=>unreachable!()
  }
  if !term.is_empty(){
@@ -3944,6 +3962,16 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  441=>{
  if s.review.as_ref().unwrap().data.is_none(){return false}
  s.action(Cmd::Review(Resolve::Toggle(0)),w,cx);
+ s.action(Cmd::Review(Resolve::ResetChoices),w,cx);
+ assert_eq!(s.review.as_ref().unwrap().data.as_ref().unwrap().diff.chosen(),0);
+ s.action(Cmd::Review(Resolve::ReplayChoice(false)),w,cx);
+ assert_eq!(s.review.as_ref().unwrap().data.as_ref().unwrap().diff.chosen(),1);
+ s.action(Cmd::Review(Resolve::ReplayChoice(false)),w,cx);
+ assert_eq!(s.review.as_ref().unwrap().data.as_ref().unwrap().diff.chosen(),0);
+ s.action(Cmd::Review(Resolve::ReplayChoice(true)),w,cx);
+ assert_eq!(s.review.as_ref().unwrap().data.as_ref().unwrap().diff.chosen(),1);
+ assert_eq!(fs::read(root.join(src)).unwrap(),disk.as_bytes());
+ assert!(!root.join(dest).exists());
  s.action(Cmd::Review(Resolve::Preview),w,cx);
  s.action(Cmd::Review(Resolve::Back),w,cx);
  s.action(Cmd::Review(Resolve::Preview),w,cx);
@@ -4157,12 +4185,14 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  if !send.is_empty(){w.on_next_frame(move|w,cx|key(send,w,cx));}
  phase+=1;cx.notify();return false
  }
- #[cfg(windows)]
  if phase==530 && !edits.step(lab.path(),s,w,cx){return false}
- #[cfg(windows)]
  if phase==530 && !viewport.step(lab.path(),s,w,cx){return false}
- #[cfg(windows)]
  if phase==530 && !reader_scroll.step(lab.path(),s,w,cx){return false}
+ #[cfg(not(windows))]
+ if phase==530 {
+     module_profile::isolated(lab.path(),s,w,cx);
+     phase=113;return false
+ }
  #[cfg(windows)]
  if phase==530 && !visits.step(lab.path(),s,w,cx){return false}
  #[cfg(windows)]
@@ -6241,7 +6271,6 @@ A[Вход] --> B[Выход]
     }
     phase+=1;cx.notify();return false;
  }
- #[cfg(windows)]
  if (470..530).contains(&phase){
  let stage=(phase-470)%30;
  let pass=(phase-470)/30;
@@ -6314,7 +6343,7 @@ A[Вход] --> B[Выход]
             assert!(p.state.second_active && p.state.reading);
             assert_eq!(fs::read_to_string(route.join(child)).unwrap(),checked);
             assert_eq!(fs::read(route.join(parent)).unwrap(),fs::read(originals.join(parent)).unwrap());
-            w.on_next_frame(move|w,cx|key("ctrl-z",w,cx));
+            w.on_next_frame(move|w,cx|session::route_key("ctrl-z",w,cx));
         }
         9=>{
             assert_eq!(fs::read_to_string(route.join(child)).unwrap(),expected);
@@ -6346,8 +6375,23 @@ A[Вход] --> B[Выход]
      if card_step==0{
          w.on_next_frame(move|w,cx|live_click(pos,false,w,cx));
      }else{
+         // Resolve the MCP operation against the same snapshot as the next
+         // keyboard gesture. Only the gesture performs a write.
+         if t.settled_live_notes(cx).is_none(){return false}
+         let redo=card_step==2;
+         let (cards,_)=s.mcp_note_links(None,None,"desktop_note_cards",&serde_json::json!({"limit":100}),w,cx).unwrap();
+         let item=cards["items"].as_array().unwrap().iter().find(|row|{
+             row["task"]["path"]==child && row["task"][if redo{"canRedo"}else{"canUndo"}]==true
+         }).expect("Live task history step");
+         let mut args=serde_json::json!({"operation":"task","card":item["card"],"row":item["row"],
+             "path":child,"token":cards["token"],"taskHistory":if redo{"redo"}else{"undo"}});
+         let (reply,action)=s.mcp_note_links(None,None,"desktop_card_control",&args,w,cx).unwrap();
+         assert_eq!(reply["done"],redo);
+         assert!(matches!(action,Some(crate::preview::NoteAction::CardTaskHistory(_,_,dir)) if dir==redo));
+         args["done"]=serde_json::json!(redo);
+         assert!(s.mcp_note_links(None,None,"desktop_card_control",&args,w,cx).is_err());
          let chord=if card_step==2{"ctrl-y"}else{"ctrl-z"};
-         w.on_next_frame(move|w,cx|key(chord,w,cx));
+         w.on_next_frame(move|w,cx|session::route_key(chord,w,cx));
      }
      card_step+=1;
      cx.notify();
@@ -6465,7 +6509,7 @@ A[Вход] --> B[Выход]
         3=>{
             note_plus=TREE_POINTS.with_borrow_mut(|p|p.remove(&6));
             assert!(note_plus.is_some());
-            w.on_next_frame(move|w,cx|key("ctrl-t",w,cx));
+            w.on_next_frame(move|w,cx|session::route_key("ctrl-t",w,cx));
             pane_step=4;cx.notify();return false;
         }
         4=>{
@@ -6511,10 +6555,7 @@ A[Вход] --> B[Выход]
  25=>{
  s.action(Cmd::Menu,w,cx);
  assert!(s.save_session(w,cx));
- for file in files{
- let bytes=if file==child{checked.as_bytes().to_vec()}else{fs::read(originals.join(file)).unwrap()};
- assert_eq!(fs::read(route.join(file)).unwrap(),bytes,"{file}");
- }
+ session::check_route(&route,&originals,&files,child,&checked);
  let saved=s.v.layouts().unwrap().recent;
  assert_eq!(saved.first().unwrap(),parent);
  assert_eq!(saved.iter().filter(|p|p.as_str()==parent).count(),1);
@@ -6570,23 +6611,20 @@ A[Вход] --> B[Выход]
  s.enter_vault(vault::Vault::open(&route).unwrap(),w,cx);
  assert!(s.recent_documents.is_empty());
  assert_eq!(s.tabs.len(),2);
- for file in files{
- let bytes=if file==child{checked.as_bytes().to_vec()}else{fs::read(originals.join(file)).unwrap()};
- assert_eq!(fs::read(route.join(file)).unwrap(),bytes,"{file}");
- }
+ session::check_route(&route,&originals,&files,child,&checked);
  s.edit_note(parent.into(),w,cx);
  s.action(Cmd::Outgoing,w,cx);
  s.update_outgoing(w,cx);
  let rows=&s.sidebar.cache.as_ref().unwrap().1;
  assert_eq!(rows.iter().find(|r|r.label=="Пробел").unwrap().target,"Ёж%2042.md");
  let link=rows.iter().find(|r|r.target.ends_with("#^block-id")).unwrap().target.clone();
- s.action(Cmd::PinLinks,w,cx);
+ s.action(Cmd::PinPanel(vault::RightTab::Outgoing),w,cx);
  if pass==1 {
     s.action(Cmd::NewTab,w,cx);
     s.sidebar.cache=None;
     s.update_outgoing(w,cx);
     assert!(s.sidebar.cache.as_ref().unwrap().1.iter().any(|r|r.target==link));
-    assert_eq!(s.link_tab().unwrap().n.path,parent);
+    assert_eq!(s.outgoing_tab().unwrap().n.path,parent);
     assert!(s.enabled(&Cmd::LinkPage(0)));
  }
  s.action(Cmd::Link(parent.into(),link),w,cx);
@@ -6595,9 +6633,11 @@ A[Вход] --> B[Выход]
     eprintln!("Pinned outgoing links resolve from a blank tab OK");
  }
  assert_eq!(s.tabs[s.active].n.path,child);
- assert_eq!(s.link_tab().unwrap().n.path,parent);
+ assert_eq!(s.outgoing_tab().unwrap().n.path,parent);
  eprintln!("P1 route {} OK",pass+1);
+ session::check_route(&route,&originals,&files,child,&checked);
  let complete=session.finish();
+ if complete{session.preserve_pair(lab.path(),&originals,&files);}
  if pass==1 && !complete {pane_step=0;note_plus=None;}
  phase=if complete{530}else if pass==0{500}else{470};return false
  }

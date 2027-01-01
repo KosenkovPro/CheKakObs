@@ -79,7 +79,8 @@ x11rb::atom_manager! {
         TEXT_MIME_UNKNOWN: b"text/plain",
 
         // HTML: b"text/html",
-        // URI_LIST: b"text/uri-list",
+        URI_LIST: b"text/uri-list",
+        GNOME_FILES: b"x-special/gnome-copied-files",
 
         PNG__MIME: ImageFormat::mime_type(ImageFormat::Png ).as_bytes(),
         JPEG_MIME: ImageFormat::mime_type(ImageFormat::Jpeg).as_bytes(),
@@ -1038,13 +1039,23 @@ impl Clipboard {
             self.inner.atoms.TEXT_MIME_UNKNOWN,
         ];
 
-        // image formats first, as they are more specific, and read will return the first
-        // format that the contents can be converted to
-        let mut format_atoms = Vec::with_capacity(image_entries.len() + text_format_atoms.len());
+        // Prioritize an explicit file copy over a thumbnail or path string.
+        let mut format_atoms = Vec::with_capacity(2 + image_entries.len() + text_format_atoms.len());
+        if matches!(selection, ClipboardKind::Clipboard) {
+            format_atoms.extend([self.inner.atoms.URI_LIST, self.inner.atoms.GNOME_FILES]);
+        }
         format_atoms.extend(image_entries.iter().map(|(atom, _)| *atom));
         format_atoms.extend_from_slice(text_format_atoms);
 
-        let result = self.inner.read(&format_atoms, selection)?;
+        let mut result = self.inner.read(&format_atoms, selection)?;
+        let gnome = result.format == self.inner.atoms.GNOME_FILES;
+        if gnome || result.format == self.inner.atoms.URI_LIST {
+            if let Some(item) = crate::linux::clipboard_files::decode(&result.bytes, gnome) {
+                return Ok(item);
+            }
+            // Web browsers can offer ordinary links as URI lists too.
+            result = self.inner.read(&format_atoms[2..], selection)?;
+        }
 
         log::trace!(
             "read clipboard as format {:?}",

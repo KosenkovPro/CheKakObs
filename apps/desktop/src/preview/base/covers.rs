@@ -23,7 +23,7 @@ impl Snapshot {
             "failed":loaded.iter().filter_map(|(path,r)|r.is_err().then_some(path)).collect::<Vec<_>>()})
     }
 
-    pub(super) fn image_strip(&self, paths: &[String]) -> Div {
+    pub(super) fn image_strip(&self, paths: &[String], desk: &Desk) -> Div {
         let mut strip = div().flex().flex_wrap().gap_1().max_w_full().items_center();
         for path in paths.iter().take(4) {
             let frame = div()
@@ -32,6 +32,10 @@ impl Snapshot {
                 .max_w_full()
                 .rounded_md()
                 .overflow_hidden();
+            if crate::bases::remote_image(path) {
+                strip = strip.child(desk.remote_image_tile(frame, path));
+                continue;
+            }
             strip = strip.child(match self.covers.loaded.get(path) {
                 Some(Ok(image)) => frame.child(
                     img(image.clone())
@@ -67,6 +71,7 @@ impl Snapshot {
         let unavailable = lang.text("Нет локальной обложки", "Local cover unavailable");
         match cover {
             Cover::Color(c) => frame.bg(rgb(*c)),
+            Cover::Remote(url) => desk.remote_cover_frame(frame, url, contain),
             Cover::Unavailable => frame.text_xs().child(unavailable),
             Cover::Image(path) => match self.covers.loaded.get(path) {
                 Some(Ok(image)) => {
@@ -110,7 +115,7 @@ impl Desk {
                 if paths.len() >= 32 {
                     break;
                 }
-                if !paths.contains(path) {
+                if !crate::bases::remote_image(path) && !paths.contains(path) {
                     paths.push(path.clone());
                 }
             }

@@ -100,3 +100,23 @@ fn reconnect_rejects_live_writers_and_pins_the_destination_until_adoption() {
     assert!(v.hold_reconnect(&base, new, &revision, true).is_err());
     assert_eq!(fs::read_to_string(&target).unwrap(), raw);
 }
+
+#[test]
+fn raw_revision_does_not_authorize_rewriting_unsupported_markdown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let name = "Unsupported.md";
+    let path = tmp.path().join(name);
+    for raw in ["\u{feff}---\r\nid: 007\n---\r\n", "a\rb", "a\0b", "a\r\r\n"] {
+        fs::write(&path, raw).unwrap();
+        let v = Vault::open(tmp.path()).unwrap();
+        let rev = v.review_revision(name).unwrap();
+        assert!(v.read(name).is_err());
+        assert!(v.save(name, &rev, "replacement").is_err());
+        let mut clock = vault::SnapshotClock::default();
+        assert!(
+            v.save_periodic(name, &rev, "replacement", &mut clock)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+    }
+}

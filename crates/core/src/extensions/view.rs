@@ -17,6 +17,8 @@ pub enum Event {
     ConflictChanged,
     ModeChanged,
     ThemeChanged,
+    AppearanceChanged,
+    ModulesChanged,
     TabsChanged,
     VaultCreate,
     VaultModify,
@@ -47,6 +49,8 @@ impl Event {
             Self::ConflictChanged => l.text("Изменение конфликта", "Conflict changed"),
             Self::ModeChanged => l.text("Смена режима", "Mode changed"),
             Self::ThemeChanged => l.text("Смена темы", "Theme changed"),
+            Self::AppearanceChanged => l.text("Изменение оформления", "Appearance changed"),
+            Self::ModulesChanged => l.text("Изменение модулей", "Core modules changed"),
             Self::TabsChanged => {
                 l.text("Изменение числа вкладок заметок", "Note tab count changed")
             }
@@ -61,6 +65,8 @@ pub enum Widget {
     Note {},
     ActiveView {},
     Workspace {},
+    Appearance {},
+    Modules {},
     Metrics {},
     Selection {},
     SaveState {},
@@ -117,7 +123,9 @@ fn view_and_layout_signals_do_not_request_file_access() {
     let source = serde_json::json!([
         {"type":"activeView"},
         {"type":"workspace"},
-        {"type":"activity","events":["activeViewChanged","layoutChanged"]},
+        {"type":"appearance"},
+        {"type":"modules"},
+        {"type":"activity","events":["activeViewChanged","layoutChanged","modulesChanged","appearanceChanged"]},
         {"type":"counter","event":"activeViewChanged","label":"Switched"}
     ]);
     let widgets: Vec<Widget> = serde_json::from_value(source.clone()).unwrap();
@@ -125,5 +133,6 @@ fn view_and_layout_signals_do_not_request_file_access() {
     assert_eq!(serde_json::to_value(widgets).unwrap(), source);
     assert!(!Event::ActiveViewChanged.watches_vault());
     assert!(!Event::LayoutChanged.watches_vault());
+    assert!(!Event::ModulesChanged.watches_vault());
     assert!(serde_json::from_str::<Widget>(r#"{"type":"activeView","url":true}"#).is_err());
 }

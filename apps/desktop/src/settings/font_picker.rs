@@ -108,8 +108,8 @@ impl Preferences {
         let names = Order::names(slot, a);
         if !names.is_empty() {
             panel = panel.child(div().text_xs().text_color(muted).child(l.text(
-                "Порядок шрифтов · первый доступный",
-                "Font order · first available",
+                "Первый доступный шрифт основной, остальные дополняют недостающие символы",
+                "The first available font is primary. The others supply missing characters.",
             )));
         }
         for (i, name) in names.iter().enumerate() {
@@ -374,7 +374,11 @@ impl Preferences {
             for f in Family::ALL {
                 let name = f.current(a);
                 let label = if name.is_empty() {
-                    l.text("Системный", "System default").to_owned()
+                    if let Some(face) = f.theme_faces(&a.theme_colors, a.light).next() {
+                        format!("{} · {face}", l.text("Тема", "Theme"))
+                    } else {
+                        l.text("Системный", "System default").to_owned()
+                    }
                 } else if fonts::resolve(name).is_none() {
                     format!("{} · {}", name, l.text("Недоступен", "Unavailable"))
                 } else {
@@ -656,6 +660,7 @@ impl Preferences {
             "offset":m.start,"total":m.names.len(),"items":m.visible(),
             "highlighted":m.names.get(m.cursor),"focused":focused,
             "fontOrder":slot.order(&desk.appearance),"priority":priority,"appendable":appendable,
+            "fallbacks":slot.fallbacks().fallback_list(),
             "current":(!current.is_empty()).then_some(current),"available":fonts::resolve(current).is_some(),
             "disablesMonospace":slot==Family::Text && desk.appearance.mono})
     }

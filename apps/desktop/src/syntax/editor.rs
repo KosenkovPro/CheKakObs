@@ -33,6 +33,7 @@ pub(crate) fn decorations(
             },
         );
         base.font_family = Some(crate::fonts::mono().into());
+        base.font_fallbacks = Some(crate::fonts::Family::Code.fallbacks());
         result.push(base);
         let Some(code) = block.code.as_ref().filter(|_| ready) else {
             continue;
@@ -63,7 +64,7 @@ pub(crate) fn decorations(
                 if left < right {
                     result.push(TextDecoration::new(
                         left..right,
-                        palette.styles[style as usize],
+                        palette.styles[style as usize].resolve(light),
                     ));
                 }
             }

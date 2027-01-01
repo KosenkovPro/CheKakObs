@@ -84,7 +84,10 @@ impl Vault {
                 && self.validate_note_path(after).is_ok();
         }
         let same_kind = (self.is_board(after) && !self.is_board(before))
-            || (self.is_base(after) && !self.is_base(before));
+            || (self.is_base(after) && !self.is_base(before))
+            || (crate::pair::attachment_path(after)
+                && self.local_media(after).is_some()
+                && !self.assets.contains(before));
         same_kind
             && self.validate_entry_path(before).is_ok()
             && self.validate_entry_path(after).is_ok()
@@ -96,7 +99,13 @@ impl Vault {
 
     pub(crate) fn history_path_hints(&self) -> Result<Hints> {
         let mut hints = self.all_history_hints()?;
-        hints.retain(|_, path| self.paths.contains(path));
+        hints.retain(|old, path| {
+            (self.paths.contains(path)
+                || self.is_board(path)
+                || self.is_base(path)
+                || self.local_media(path).is_some())
+                && self.former_path_free(old, path)
+        });
         Ok(hints)
     }
 
@@ -141,10 +150,7 @@ impl Vault {
             }
             if parts.peek().is_none() {
                 // A case-only rename can leave both spellings addressable.
-                return cfg!(windows)
-                    && old.to_lowercase() == current.to_lowercase()
-                    && meta.is_file()
-                    && same_file::is_same_file(&path, self.root.join(current)).unwrap_or(false);
+                return meta.is_file() && self.same_entry_alias(old, current);
             }
             if !meta.is_dir() {
                 return false;

@@ -1,44 +1,100 @@
-//! Local Windows launch routing. Discovery never carries command contents.
+//! Route a launch to a matching vault. Only send arguments after a unique match.
 //! Reparse the command at the destination and preserve all normal UI prompts.
 use super::{Context, Desk, Request, Window};
-use raw_window_handle::RawWindowHandle;
-use std::{
-    io,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{io, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions},
     sync::oneshot,
     time::timeout,
 };
-use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM},
-    Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_STATISTICS, TokenStatistics},
-    System::{
-        Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
-        Threading::{
-            OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
-        },
-    },
-    UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, EnumWindows, GetPropW, GetWindowThreadProcessId, RemovePropW,
-        SetPropW,
-    },
-};
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use self::windows as transport;
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use self::unix as transport;
+pub(crate) use transport::Lease;
+use transport::peer;
 
-const LIMIT: usize = 256 * 1024;
+/// The gate serializes discovery through the first frame. The lease stays
+/// with the vault even when the listener is not discoverable.
+pub(super) struct Pending {
+    gate: Lease,
+    key: [u8; 32],
+}
+pub(crate) struct Startup {
+    pub(crate) gate: Lease,
+    pub(crate) lease: Lease,
+}
+
+const ALREADY_OPEN: &str =
+    "Хранилище уже открыто, но окно не ответило. Переключитесь в него и повторите команду.";
+
+impl Pending {
+    pub(super) fn reserve(self) -> Result<Startup, String> {
+        let lease = transport::reserve(&self.key)?;
+        Ok(Startup {
+            gate: self.gate,
+            lease,
+        })
+    }
+}
+
+pub(super) const LIMIT: usize = 256 * 1024;
+
+pub(super) fn encode(args: &[String]) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(args).map_err(|e| e.to_string())?;
+    if bytes.len() > LIMIT {
+        return Err("Слишком длинная команда".into());
+    }
+    Ok(bytes)
+}
+
 const WAIT: Duration = Duration::from_secs(3);
 const BUSY: &str = "Окно CheKakObs не ответило. Проверьте открытые окна и повторите команду.";
 const UNCERTAIN: &str =
     "Подтверждение не получено. Проверьте открытое окно перед повторной отправкой.";
+const CANCELLED: &str = "Открытие отменено";
+const LOCK_FAILED: &str = "Не удалось согласовать запуск окна";
+const LOADING: &str = "Другое окно ещё открывает папку. Повторите команду после загрузки.";
+const DUPLICATE: &str =
+    "Одна папка открыта в нескольких окнах. Закройте лишнее окно и повторите команду.";
+const CHANGED: &str = "Окно занято или хранилище изменилось. Повторите команду.";
+
+pub(crate) fn message(error: String, lang: vault::UiLanguage) -> String {
+    if lang == vault::UiLanguage::Ru {
+        return error;
+    }
+    match error.as_str() {
+        ALREADY_OPEN => "The vault is already open but its window did not respond. Switch to that window and try again.",
+        BUSY => "CheKakObs did not respond. Check the open windows and try again.",
+        UNCERTAIN => "No confirmation received. Check the open window before sending the command again.",
+        CANCELLED => "Opening cancelled",
+        LOCK_FAILED => "Could not reserve a window for this vault",
+        LOADING => "Another window is opening this folder. Try again when it finishes loading.",
+        DUPLICATE => "This folder is open in multiple windows. Close the duplicate and try again.",
+        CHANGED => "The window is busy or the vault has changed. Try again.",
+        _ => return error,
+    }.into()
+}
+
 type Keys = Vec<[u8; 32]>;
+mod active;
+mod focus;
+pub(crate) use active::worker as active_worker;
+pub(crate) use focus::Focus;
+
 enum Message {
-    Probe(Keys, oneshot::Sender<Option<Arc<()>>>),
+    Focus(oneshot::Sender<Option<focus::Stamp>>),
+    Active(
+        Arc<()>,
+        [u8; 32],
+        bool,
+        oneshot::Sender<crate::workspace_snapshot::Reply>,
+    ),
+    Probe(Keys, oneshot::Sender<Option<(usize, Arc<()>)>>),
     Launch(Arc<()>, Request, oneshot::Sender<bool>),
 }
 
@@ -49,19 +105,7 @@ fn isolated() -> bool {
             .any(|key| std::env::var_os(key).is_some())
 }
 
-// Hold this only until the first frame. Different vaults can start concurrently.
-pub(crate) struct Startup(OwnedHandle);
-impl Drop for Startup {
-    fn drop(&mut self) {
-        use windows_sys::Win32::System::Threading::ReleaseSemaphore;
-        // SAFETY: constructed only after acquiring one permit on this semaphore.
-        unsafe {
-            ReleaseSemaphore(self.0.as_raw_handle(), 1, std::ptr::null_mut());
-        }
-    }
-}
-
-pub(super) fn acquire(req: &Request, folder: &Path) -> Result<Option<Startup>, String> {
+pub(super) fn acquire(req: &Request, folder: &Path) -> Result<Option<Pending>, String> {
     acquire_until(req, folder, || false)
 }
 
@@ -69,132 +113,38 @@ fn acquire_until(
     req: &Request,
     folder: &Path,
     cancelled: impl Fn() -> bool,
-) -> Result<Option<Startup>, String> {
-    use windows_sys::Win32::{
-        Foundation::WAIT_OBJECT_0,
-        System::Threading::{CreateSemaphoreW, WaitForSingleObject},
-    };
+) -> Result<Option<Pending>, String> {
     if isolated() {
         return Ok(None);
     }
     let keys = req.window_keys(Some(folder))?;
-    let key = keys.first().ok_or("Недоступная папка")?;
-    let mut name: Vec<u16> = format!(
-        r"Local\CheKakObs-Start-{}",
-        crate::mcp_session::digest_hex(&format!("{key:?}"))
-    )
-    .encode_utf16()
-    .collect();
-    name.push(0);
-    // SAFETY: the UTF-16 name is terminated. The handle is owned until release or timeout.
-    unsafe {
-        let raw = CreateSemaphoreW(std::ptr::null(), 1, 1, name.as_ptr());
-        if raw.is_null() {
-            return Err("Не удалось согласовать запуск окна".into());
-        }
-        let handle = OwnedHandle::from_raw_handle(raw);
-        for _ in 0..150 {
-            if cancelled() {
-                return Err("Открытие отменено".into());
-            }
-            match WaitForSingleObject(handle.as_raw_handle(), 100) {
-                WAIT_OBJECT_0 => return Ok(Some(Startup(handle))),
-                windows_sys::Win32::Foundation::WAIT_TIMEOUT => continue,
-                _ => return Err("Не удалось согласовать запуск окна".into()),
-            }
-        }
-        Err("Другое окно ещё открывает папку. Повторите команду после загрузки.".into())
-    }
+    let key = *keys.first().ok_or("Недоступная папка")?;
+    let gate = transport::acquire_until(&key, cancelled)?;
+    Ok(Some(Pending { gate, key }))
 }
 
-fn endpoint(pid: u32) -> String {
-    format!(r"\\.\pipe\CheKakObs-launch-1-{pid}")
-}
-fn marker() -> Vec<u16> {
-    let profile = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("HOME"))
-        .unwrap_or_default();
-    let hash = crate::mcp_session::digest_hex(&profile.to_string_lossy());
-    format!("CheKakObs-launch-1-{hash}\0")
-        .encode_utf16()
-        .collect()
+// Only the winning client receives the command. A tie at a shallower
+// ancestor is irrelevant once a more specific open vault has answered.
+fn winner(ranks: &[Option<usize>]) -> Result<Option<usize>, ()> {
+    if ranks.len() <= 1 {
+        return Ok((!ranks.is_empty()).then_some(0));
+    }
+    if ranks.contains(&None) {
+        return Err(()); // Legacy listener, unknown depth.
+    }
+    let best = ranks.iter().max().ok_or(())?;
+    let mut hits = ranks.iter().enumerate().filter(|(_, rank)| *rank == best);
+    let (index, _) = hits.next().ok_or(())?;
+    hits.next().is_none().then_some(Some(index)).ok_or(())
 }
 
-// Require the same installed binary and Windows logon session on both ends.
-fn identity(pid: u32) -> Option<(Vec<u16>, u32, i32)> {
-    // SAFETY: each successful handle acquisition is transferred to OwnedHandle once.
-    unsafe {
-        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if p.is_null() {
-            return None;
-        }
-        let process = OwnedHandle::from_raw_handle(p);
-        let mut path = vec![0u16; 32768];
-        let mut len = path.len() as u32;
-        if QueryFullProcessImageNameW(process.as_raw_handle(), 0, path.as_mut_ptr(), &mut len) == 0
-        {
-            return None;
-        }
-        path.truncate(len as usize);
-        let mut token = std::ptr::null_mut();
-        if OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) == 0 {
-            return None;
-        }
-        let token = OwnedHandle::from_raw_handle(token);
-        let mut info = std::mem::MaybeUninit::<TOKEN_STATISTICS>::uninit();
-        let size = std::mem::size_of::<TOKEN_STATISTICS>() as u32;
-        if GetTokenInformation(
-            token.as_raw_handle(),
-            TokenStatistics,
-            info.as_mut_ptr().cast(),
-            size,
-            &mut len,
-        ) == 0
-            || len != size
-        {
-            return None;
-        }
-        let auth = info.assume_init().AuthenticationId;
-        Some((path, auth.LowPart, auth.HighPart))
-    }
-}
-fn peer(pipe: &impl AsRawHandle, expected: Option<u32>) -> bool {
-    let mut pid = 0;
-    // SAFETY: pipe stays alive across the synchronous query.
-    let ok = unsafe {
-        if expected.is_some() {
-            GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid)
-        } else {
-            GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid)
-        }
+async fn probe(
+    pid: u32,
+    keys: Arc<Keys>,
+) -> io::Result<Option<(Option<usize>, u32, transport::Client)>> {
+    let Some(mut client) = transport::connect(pid).await? else {
+        return Ok(None);
     };
-    ok != 0
-        && pid != std::process::id()
-        && expected.is_none_or(|id| id == pid)
-        && identity(pid).is_some_and(|id| Some(id) == identity(std::process::id()))
-}
-
-struct Discovery {
-    property: Vec<u16>,
-    pids: Vec<u32>,
-}
-unsafe extern "system" fn discover(hwnd: HWND, data: LPARAM) -> i32 {
-    // SAFETY: EnumWindows calls synchronously, with our exclusive Discovery pointer.
-    let list = unsafe { &mut *(data as *mut Discovery) };
-    let mut pid = 0;
-    unsafe {
-        if !GetPropW(hwnd, list.property.as_ptr()).is_null() {
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != 0 && pid != std::process::id() && !list.pids.contains(&pid) {
-                list.pids.push(pid);
-            }
-        }
-    }
-    1
-}
-
-async fn probe(pid: u32, keys: Arc<Keys>) -> io::Result<Option<(u32, NamedPipeClient)>> {
-    let mut client = ClientOptions::new().open(endpoint(pid))?;
     if !peer(&client, Some(pid)) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -203,7 +153,14 @@ async fn probe(pid: u32, keys: Arc<Keys>) -> io::Result<Option<(u32, NamedPipeCl
         client.write_all(key).await?;
     }
     match client.read_u8().await? {
-        1 => Ok(Some((pid, client))),
+        1 => Ok(Some(((keys.len() == 1).then_some(0), pid, client))),
+        2 if keys.len() > 1 => {
+            let index = usize::from(client.read_u16().await?);
+            if index >= keys.len() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(Some((Some(index), pid, client)))
+        }
         0 => Ok(None),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
@@ -225,11 +182,20 @@ pub(crate) enum Switch {
 pub(crate) fn switch(folder: &Path, cancelled: impl Fn() -> bool) -> Result<Switch, String> {
     let args = ["open".to_owned()];
     let req = Request::cli(&args)?;
-    let guard = acquire_until(&req, folder, &cancelled)?;
-    if forward_until(&req, Some(folder), &args, cancelled)? {
+    switch_request(folder, &req, &args, cancelled)
+}
+
+pub(crate) fn switch_request(
+    folder: &Path,
+    req: &Request,
+    args: &[String],
+    cancelled: impl Fn() -> bool,
+) -> Result<Switch, String> {
+    let guard = acquire_until(req, folder, &cancelled)?;
+    if forward_until(req, Some(folder), args, cancelled)? {
         Ok(Switch::Focused)
     } else {
-        Ok(Switch::Local(guard))
+        Ok(Switch::Local(guard.map(Pending::reserve).transpose()?))
     }
 }
 
@@ -242,78 +208,109 @@ fn forward_until(
     if isolated() {
         return Ok(false);
     }
-    let keys = Arc::new(req.window_keys(folder)?);
+    forward_keys(req.window_keys(folder)?, folder.is_none(), args, cancelled)
+}
+
+pub(super) fn forward_event(keys: Keys, local: bool, args: &[String]) -> Result<bool, String> {
+    if isolated() {
+        return Ok(false);
+    }
+    forward_keys(keys, !local, args, || false)
+}
+
+async fn select_listener(
+    pids: Vec<u32>,
+    keys: Arc<Keys>,
+    allow_picker: bool,
+) -> Result<Option<(u32, transport::Client)>, String> {
+    let mut tasks = tokio::task::JoinSet::new();
+
+    for pid in pids {
+        tasks.spawn(probe(pid, keys.clone()));
+    }
+    let mut matched = Vec::new();
+    let mut unknown = false;
+    let complete = timeout(WAIT, async {
+        while let Some(answer) = tasks.join_next().await {
+            match answer {
+                Ok(Ok(Some(target))) => matched.push(target),
+                Ok(Ok(None)) => (),
+                _ => unknown = true,
+            }
+        }
+    })
+    .await;
+    if complete.is_err() || unknown {
+        return Err(BUSY.into());
+    }
+    let ranks = matched.iter().map(|m| m.0).collect::<Vec<_>>();
+    let index = match winner(&ranks) {
+        Ok(Some(i)) => i,
+        Ok(None) => return Ok(None),
+        Err(()) if allow_picker => return Ok(None),
+        Err(()) => return Err(DUPLICATE.into()),
+    };
+    let (_, pid, channel) = matched.swap_remove(index);
+    drop(matched);
+    Ok(Some((pid, channel)))
+}
+
+fn forward_keys(
+    keys: Keys,
+    allow_picker: bool,
+    args: &[String],
+    cancelled: impl Fn() -> bool,
+) -> Result<bool, String> {
+    let keys = Arc::new(keys);
     if keys.is_empty() {
         return Ok(false);
     }
-    let mut list = Discovery {
-        property: marker(),
-        pids: Vec::new(),
-    };
-    // SAFETY: list outlives the synchronous enumeration.
-    unsafe { EnumWindows(Some(discover), (&mut list as *mut Discovery) as LPARAM) };
-    if list.pids.is_empty() {
+
+    let pids = transport::candidates()?;
+    if pids.is_empty() {
         return Ok(false);
     }
-    if list.pids.len() > 64 {
+    if pids.len() > 64 {
         return Err(BUSY.into());
     }
-    let bytes = serde_json::to_vec(args).map_err(|e| e.to_string())?;
-    if bytes.len() > LIMIT {
-        return Err("Слишком длинная команда".into());
-    }
+    let bytes = encode(args)?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     rt.block_on(async move {
-        let mut tasks=tokio::task::JoinSet::new();
-        for pid in list.pids{
-            if identity(pid).is_some_and(|id|Some(id)==identity(std::process::id())){
-                tasks.spawn(probe(pid,keys.clone()));
-            }
+        let Some((pid, mut channel)) = select_listener(pids, keys, allow_picker).await? else {
+            return Ok(false);
+        };
+        if cancelled() {
+            return Err(CANCELLED.into());
         }
-        let mut matched=None;
-        let mut unknown=false;
-        let complete=timeout(WAIT,async{
-            while let Some(answer)=tasks.join_next().await{
-                match answer {
-                    Ok(Ok(Some(target))) if matched.is_none()=>matched=Some(target),
-                    Ok(Ok(Some(_)))=>return false,
-                    Ok(Ok(None))=>(),
-                    _=>unknown=true,
-                }
-            }
-            true
-        }).await;
-        if matches!(complete,Ok(false)) {
-            return if folder.is_none(){Ok(false)}else{Err("Одна папка открыта в нескольких окнах. Закройте лишнее окно и повторите команду.".into())};
-        }
-        if complete.is_err() || unknown {return Err(BUSY.into());}
-        let Some((pid,mut channel))=matched else{return Ok(false)};
-        if cancelled(){return Err("Открытие отменено".into());}
-        // SAFETY: allow activation of the verified receiving process only.
-        unsafe{AllowSetForegroundWindow(pid)};
-        let result=timeout(WAIT,async{
+
+        transport::activate(pid);
+        let result = timeout(WAIT, async {
             channel.write_u32(bytes.len() as u32).await?;
             channel.write_all(&bytes).await?;
-            let ack=channel.read_u8().await?;
+            let ack = channel.read_u8().await?;
             channel.write_u8(1).await?;
-            Ok::<_,io::Error>(ack)
-        }).await;
+            Ok::<_, io::Error>(ack)
+        })
+        .await;
         match result {
-            Ok(Ok(1))=>Ok(true),
-            Ok(Ok(0))=>Err("Окно занято или хранилище изменилось. Повторите команду.".into()),
-            _=>Err(UNCERTAIN.into())
+            Ok(Ok(1)) => Ok(true),
+            Ok(Ok(0)) => Err(CHANGED.into()),
+            _ => Err(UNCERTAIN.into()),
         }
     })
 }
 
-async fn serve(mut pipe: NamedPipeServer, tx: async_channel::Sender<Message>) -> io::Result<()> {
+async fn serve(mut pipe: transport::Server, tx: async_channel::Sender<Message>) -> io::Result<()> {
     if !peer(&pipe, None) {
         return Ok(());
     }
     let count = pipe.read_u16().await?;
+    if count == 0 {
+        return focus::respond(pipe, tx).await;
+    }
     if !(1..=256).contains(&count) {
         return Ok(());
     }
@@ -326,13 +323,23 @@ async fn serve(mut pipe: NamedPipeServer, tx: async_channel::Sender<Message>) ->
         return Ok(());
     }
     let Ok(result) = rx.await else { return Ok(()) };
-    pipe.write_u8(result.is_some() as u8).await?;
-    let Some(session) = result else {
+    let Some((index, session)) = result else {
+        pipe.write_u8(0).await?;
         // Keep the handle alive until the peer consumes the response.
         let _ = pipe.read_u8().await;
         return Ok(());
     };
+    if count == 1 {
+        pipe.write_u8(1).await?;
+    } else {
+        pipe.write_u8(2).await?;
+        pipe.write_u16(index as u16).await?;
+    }
     let len = pipe.read_u32().await? as usize;
+    // Reserved lengths for document and workspace queries.
+    if (len == 0 || len == u32::MAX as usize) && count == 1 {
+        return active::respond(pipe, tx, session, len != 0).await;
+    }
     if !(1..=LIMIT).contains(&len) {
         return Ok(());
     }
@@ -353,115 +360,189 @@ async fn serve(mut pipe: NamedPipeServer, tx: async_channel::Sender<Message>) ->
     Ok(())
 }
 
-fn listen() -> io::Result<async_channel::Receiver<Message>> {
-    let (tx, rx) = async_channel::bounded(16);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let name = endpoint(std::process::id());
-    let mut listener = {
-        let _enter = rt.enter();
-        ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .create(&name)?
-    };
-    std::thread::Builder::new()
-        .name("ckobs-launch".into())
-        .spawn(move || {
-            rt.block_on(async move {
-                let permits = Arc::new(tokio::sync::Semaphore::new(16));
-                while !tx.is_closed() {
-                    let connected = listener.connect().await.is_ok();
-                    let Ok(next) = ServerOptions::new()
-                        .reject_remote_clients(true)
-                        .create(&name)
-                    else {
-                        break;
-                    };
-                    let pipe = std::mem::replace(&mut listener, next);
-                    if !connected {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                    if let Ok(permit) = permits.clone().try_acquire_owned() {
-                        let tx = tx.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            let _ = timeout(WAIT * 3, serve(pipe, tx)).await;
-                        });
-                    }
-                }
-            });
-        })?;
-    Ok(rx)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    Inactive,
+    Listening,
+    Retrying,
 }
 
-pub(crate) fn attach(w: &mut Window, cx: &mut Context<Desk>) {
+impl State {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Inactive => "inactive",
+            Self::Listening => "listening",
+            Self::Retrying => "retrying",
+        }
+    }
+}
+
+const MAX_RETRY: Duration = Duration::from_secs(30);
+
+fn register(
+    presence: &mut transport::Presence,
+    w: &mut Window,
+    cx: &mut Context<Desk>,
+) -> Option<(
+    async_channel::Receiver<Message>,
+    transport::Handle,
+    gpui::Subscription,
+)> {
+    let (rx, handle) = transport::register(presence, w, cx)?;
+    // The listener must also stop if the window closes while no one connects.
+    let weak = rx.downgrade();
+    #[cfg(unix)]
+    let cleanup = handle.clone();
+    let close = cx.on_release(move |_: &mut Desk, _| {
+        #[cfg(unix)]
+        transport::release(cleanup);
+        if let Some(rx) = weak.upgrade() {
+            rx.close();
+        }
+    });
+    Some((rx, handle, close))
+}
+
+pub(crate) fn attach(w: &mut Window, cx: &mut Context<Desk>) -> State {
     if isolated() {
-        return;
+        return State::Inactive;
     }
-    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(w) else {
-        return;
+    let mut presence = transport::Presence::default();
+    let mut connection = register(&mut presence, w, cx);
+    let initial = if connection.is_some() {
+        State::Listening
+    } else {
+        State::Retrying
     };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = handle.hwnd.get();
-    let Ok(rx) = listen() else { return };
-    let prop = marker();
-    // SAFETY: this window is live on the owning GPUI thread. The property is a flag only.
-    if unsafe { SetPropW(hwnd as HWND, prop.as_ptr(), 1usize as _) } == 0 {
-        return;
-    }
-    cx.on_release(move |_: &mut Desk, _| unsafe {
-        RemovePropW(hwnd as HWND, prop.as_ptr());
-    })
-    .detach();
     let main = w.window_handle();
     cx.spawn_in(w, async move |this, cx| {
-        while let Ok(message) = rx.recv().await {
-            if main
-                .update(cx, |_, w, cx| {
-                    this.update(cx, |desk, cx| match message {
-                        Message::Probe(keys, answer) => {
-                            let _ = answer.send(
-                                desk.v
-                                    .matches_window_keys(&keys)
-                                    .then(|| desk.vault_session.clone()),
-                            );
-                        }
-                        Message::Launch(id, request, answer) => {
-                            let ready = Arc::ptr_eq(&id, &desk.vault_session)
-                                && desk.v.name().is_some()
-                                && !desk.mcp_dialog_open()
-                                && !desk.recovery_in_progress()
-                                && !desk.jump_busy(cx);
-                            if answer.send(ready).is_err() || !ready {
-                                return;
-                            }
-                            // Restore a minimized main window before GPUI focuses the target.
-                            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                                IsIconic, SW_RESTORE, ShowWindowAsync,
-                            };
-                            // SAFETY: this update belongs to the live main HWND.
-                            unsafe {
-                                if IsIconic(hwnd as HWND) != 0 {
-                                    ShowWindowAsync(hwnd as HWND, SW_RESTORE);
+        let mut delay = Duration::from_secs(1);
+        loop {
+            if let Some((rx, handle, _close)) = connection.take() {
+                let started = std::time::Instant::now();
+                while let Ok(message) = rx.recv().await {
+                    if main
+                        .update(cx, |_, w, cx| {
+                            this.update(cx, |desk, cx| match message {
+                                Message::Focus(answer) => {
+                                    let _ = answer.send(focus::snapshot(desk));
                                 }
-                            }
-                            if let Err(message) = desk.system_request(request, w, cx) {
-                                desk.status = message;
-                            }
-                            cx.notify();
-                        }
+                                Message::Probe(keys, answer) => {
+                                    let _ = answer.send(
+                                        desk.v
+                                            .window_key_index_with_id(
+                                                &keys,
+                                                &desk.workspace.uri_vault_id,
+                                            )
+                                            .map(|index| (index, desk.vault_session.clone())),
+                                    );
+                                }
+                                Message::Active(id, key, list, answer) => {
+                                    let _ =
+                                        answer.send(active::current(desk, &id, &key, list, w, cx));
+                                }
+                                Message::Launch(id, request, answer) => {
+                                    let ready = Arc::ptr_eq(&id, &desk.vault_session)
+                                        && desk.v.name().is_some()
+                                        && desk.opening_vault.is_none()
+                                        && desk.explorer.can_accept(&request)
+                                        && !desk.mcp_dialog_open()
+                                        && !desk.recovery_in_progress()
+                                        && !desk.jump_busy(cx);
+                                    if answer.send(ready).is_err() || !ready {
+                                        return;
+                                    }
+
+                                    transport::restore(&handle);
+                                    if let Err(message) = desk.system_request(request, None, w, cx)
+                                    {
+                                        desk.status = message;
+                                    }
+                                    cx.notify();
+                                }
+                            })
+                        })
+                        .ok()
+                        .and_then(Result::ok)
+                        .is_none()
+                    {
+                        return;
+                    }
+                }
+                // Retry only registration. A request may already have reached
+                // the UI even if its acknowledgement could not be delivered.
+                if started.elapsed() >= MAX_RETRY {
+                    delay = Duration::from_secs(1);
+                }
+                if this
+                    .update(cx, |desk, cx| {
+                        desk.launch_relay = State::Retrying;
+                        cx.notify();
                     })
-                })
-                .is_err()
-            {
-                break;
+                    .is_err()
+                {
+                    return;
+                }
             }
+            cx.background_executor().timer(delay).await;
+            delay = (delay * 2).min(MAX_RETRY);
+            let Ok(Ok(next)) = main.update(cx, |_, w, cx| {
+                this.update(cx, |desk, cx| {
+                    let next = register(&mut presence, w, cx);
+                    if next.is_some() {
+                        desk.launch_relay = State::Listening;
+                        cx.notify();
+                    }
+                    next
+                })
+            }) else {
+                return;
+            };
+            connection = next;
         }
     })
     .detach();
+    initial
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_vault_routing_requires_a_unique_deepest_match() {
+        assert_eq!(winner(&[]), Ok(None));
+        assert_eq!(winner(&[Some(2), Some(2), Some(3)]), Ok(Some(2)));
+        assert_eq!(winner(&[Some(3), Some(1)]), Ok(Some(0)));
+        assert_eq!(winner(&[Some(2), Some(3), Some(3)]), Err(()));
+        assert_eq!(winner(&[None, Some(3)]), Err(()));
+        assert_eq!(winner(&[None]), Ok(Some(0)));
+    }
+
+    #[test]
+    fn vault_lease_survives_startup_and_does_not_block_another_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = Request::cli(&["open".into()]).unwrap();
+        let first = request.window_keys(Some(dir.path())).unwrap()[0];
+        let mut other = first;
+        // A collision in the short Unix startup slot must not matter here.
+        other[31] ^= 1;
+        let reserve = |key: &[u8; 32]| {
+            #[cfg(unix)]
+            {
+                transport::reserve_in(dir.path(), key)
+            }
+            #[cfg(windows)]
+            {
+                transport::reserve(key)
+            }
+        };
+        let lease = reserve(&first).unwrap();
+        let separate = reserve(&other).unwrap();
+        assert_eq!(reserve(&first).err().as_deref(), Some(ALREADY_OPEN));
+        drop(lease);
+        let reopened = reserve(&first).unwrap();
+        assert_eq!(reserve(&other).err().as_deref(), Some(ALREADY_OPEN));
+        drop((reopened, separate));
+    }
 }

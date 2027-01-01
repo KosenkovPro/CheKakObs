@@ -13,7 +13,8 @@ use windows_sys::Win32::{
 
 const DOCUMENTS: &[&str] = &[
     ".md", ".canvas", ".base", ".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".svg",
-    ".wav", ".mp3", ".flac", ".ogg", ".m4a", ".webm", ".3gp", ".mp4", ".mov", ".mkv", ".ogv",
+    ".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".webm", ".3gp", ".mp4", ".mov", ".mkv",
+    ".ogv",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]

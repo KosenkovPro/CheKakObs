@@ -96,12 +96,10 @@ impl Eval<'_> {
             self.file
         };
         if op.ends_with(".hasLink") {
-            if let Some(path) = computed::file_path(&first) {
-                return Ok(file.has_link(path).into());
-            }
-            if let Some(path) = computed::path(&first) {
+            if let Some(path) = computed::file_path(&first).or_else(|| computed::path(&first)) {
                 return Ok(file
-                    .has_link(&format!("{path}{}", computed::fragment(&first)))
+                    .links
+                    .has_address(path, computed::fragment(&first))
                     .into());
             }
             if first.is_null() {
@@ -148,6 +146,7 @@ pub(super) fn kind(v: &Value) -> &'static str {
         Value::Number(_) => "number",
         Value::Bool(_) => "boolean",
         Value::Object(_) if super::super::html::text(v).is_some() => "html",
+        Value::Object(_) if computed::regexp(v).is_some() => "regexp",
         Value::Object(_) if computed::icon_name(v).is_some() => "icon",
         Value::Object(_) if computed::image_source(v).is_some() => "image",
         Value::Object(_) if computed::file_path(v).is_some() => "file",
@@ -165,12 +164,19 @@ pub(super) fn text(v: &Value) -> String {
         _ => computed::display(v)
             .map(str::to_owned)
             .or_else(|| temporal::display(v))
-            .unwrap_or_else(|| v.to_string()),
+            .unwrap_or_else(|| temporal::json_text(v)),
     }
 }
 
 fn integer(v: &Value) -> Result<i64> {
-    v.as_i64().ok_or("Нужен целочисленный аргумент".into())
+    v.as_i64()
+        .or_else(|| {
+            // YAML and JSON can represent an integral value as 2.0. Never
+            // truncate fractions or saturate a large float into an index.
+            let n = v.as_f64()?;
+            (n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0).then_some(n as i64)
+        })
+        .ok_or_else(|| "Нужен целочисленный аргумент".into())
 }
 pub(super) fn size(v: &Value) -> Result<usize> {
     usize::try_from(integer(v)?).map_err(|_| "Нужно неотрицательное число".into())
@@ -313,59 +319,8 @@ pub(super) fn apply(
             }
             list = flat;
         }
-        "unique" => {
-            let mut seen = BTreeSet::new();
-            list.retain(|v| {
-                // Match formula equality while retaining the first display caption.
-                if let Some(path) = computed::path(v) {
-                    return seen.insert(format!(
-                        "link:{}:{path}{}",
-                        path.len(),
-                        computed::fragment(v)
-                    ));
-                }
-                if let Some(address) = computed::url(v) {
-                    return seen.insert(Value::from(address).to_string());
-                }
-                seen.insert(match v.as_f64() {
-                    Some(0.) => "0".into(),
-                    Some(x) => x.to_string(),
-                    None => temporal::sort_key(v)
-                        .map(|key| format!("{}:{key}", kind(v)))
-                        .unwrap_or_else(|| v.to_string()),
-                })
-            });
-        }
-        "sort" => {
-            if list.iter().all(Value::is_number) {
-                list.sort_by(|a, b| {
-                    a.as_f64()
-                        .partial_cmp(&b.as_f64())
-                        .unwrap_or(Ordering::Equal)
-                });
-            } else if list.first().is_some_and(|first| {
-                list.iter()
-                    .all(|v| kind(v) == kind(first) && temporal::sort_key(v).is_some())
-            }) {
-                list.sort_by(|a, b| {
-                    temporal::sort_key(a)
-                        .partial_cmp(&temporal::sort_key(b))
-                        .unwrap_or(Ordering::Equal)
-                });
-            } else if list.iter().all(|v| computed::string_ref(v).is_some()) {
-                list.sort_by(|a, b| computed::string_ref(a).cmp(&computed::string_ref(b)));
-            } else if list.iter().all(|v| computed::path(v).is_some()) {
-                list.sort_by(|a, b| {
-                    computed::path(a)
-                        .cmp(&computed::path(b))
-                        .then_with(|| computed::fragment(a).cmp(computed::fragment(b)))
-                });
-            } else if list.iter().all(|v| computed::file_path(v).is_some()) {
-                list.sort_by(|a, b| computed::file_path(a).cmp(&computed::file_path(b)));
-            } else {
-                return Err(bad());
-            }
-        }
+        "unique" => order::unique(&mut list),
+        "sort" if order::sort(&mut list) => {}
         _ => return Err(bad()),
     }
     Ok(Value::Array(list))

@@ -150,13 +150,10 @@ impl Sources {
         self.pdfs = self
             .embeds
             .iter()
-            .filter(|(_, r, _)| self.standalone.contains(&r.start))
             .filter_map(|(row, r, raw)| {
-                Some((
-                    *row,
-                    r.clone(),
-                    v.pdf_embed(from, self.resolved_embeds.get(&r.start).unwrap_or(raw))?,
-                ))
+                let table = tables.binary_search_by_key(row, |t| t.row).ok().map(|i| &tables[i]);
+                let raw = self.resolved_embeds.get(&r.start).unwrap_or(raw);
+                Some((*row, r.clone(), v.pdf_embed_at(from, raw, r, table)?))
             })
             .collect();
         self.pictures = self
@@ -322,6 +319,7 @@ pub(super) struct Media {
     pub(super) table_anchor: live_table::Anchor,
     pub pdfs: RefCell<Vec<std::rc::Rc<live::pdfs::Slot>>>,
     pub pdf_state: RefCell<live::pdfs::PageState>,
+    pdf_offsets: RefCell<std::collections::BTreeMap<usize, f32>>,
     pub media_press: RefCell<Option<live::video::Press>>,
     pub audio_row: Cell<Option<usize>>,
     pub video: Cell<Option<(usize, u32, u32)>>,
@@ -553,9 +551,6 @@ impl SpacerProvider for Media {
         for (row, _, _) in self.bases.borrow().iter() {
             heights.insert(*row, 374.);
         }
-        for slot in self.pdfs.borrow().iter() {
-            heights.insert(slot.row, slot.height());
-        }
         if let Some(row) = self.audio_row.get() {
             heights.insert(row, 48.);
         }
@@ -563,6 +558,15 @@ impl SpacerProvider for Media {
             let available = (f32::from(width) - 16.).max(1.).min(w as f32);
             let height = (available * h as f32 / w as f32).clamp(90., 720.);
             heights.insert(row, height + 60.);
+        }
+        // Painted cards and inline pictures share the same below-line spacer.
+        // Reserve their actual height before adding any PDF controls.
+        let mut offsets = self.pdf_offsets.borrow_mut();
+        offsets.clear();
+        for slot in self.pdfs.borrow().iter() {
+            let height = heights.entry(slot.row).or_default();
+            offsets.entry(slot.row).or_insert(*height);
+            *height += slot.height();
         }
         if let Some((line, _, _, height)) = self.footer.borrow().as_ref() {
             *heights.entry(*line).or_default() += f32::from(*height) + 10.;
@@ -589,16 +593,14 @@ impl SpacerProvider for Media {
                 .ok()
                 .flatten()
             });
-        let pdf = {
+        let pdfs = {
             let slots = self.pdfs.borrow();
-            slots
-                .binary_search_by_key(&line, |s| s.row)
-                .ok()
-                .map(|i| slots[i].clone())
+            let start = slots.partition_point(|s| s.row < line);
+            let end = slots.partition_point(|s| s.row <= line);
+            slots[start..end].to_vec()
         };
         let bases = self.bases.borrow();
         let base = player
-            .or_else(|| pdf.and_then(|slot| slot.panel(cx)))
             .or_else(|| {
                 bases
                     .iter()
@@ -609,6 +611,20 @@ impl SpacerProvider for Media {
                             .flatten()
                     })
             });
+        let base = if pdfs.is_empty() {
+            base
+        } else {
+            let mut top = self.pdf_offsets.borrow().get(&line).copied().unwrap_or_default();
+            let mut stack = div().relative().size_full().children(base);
+            for slot in pdfs {
+                let height = slot.height();
+                if let Some(panel) = slot.panel(cx) {
+                    stack = stack.child(div().absolute().top(px(top)).w_full().h(px(height)).child(panel));
+                }
+                top += height;
+            }
+            Some(stack.into_any_element())
+        };
         if let Some((_, desk, owner, _)) = self
             .footer
             .borrow()

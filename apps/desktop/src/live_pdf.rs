@@ -40,6 +40,7 @@ impl PageState {
 
 pub(crate) struct Slot {
     pub(crate) row: usize,
+    pub(crate) marker: usize,
     owner: WeakEntity<Desk>,
     editor: EntityId,
     pub(crate) parent: AnyWindowHandle,
@@ -78,12 +79,15 @@ impl Slot {
                 if state.is_composing() || !ropes_are_instances(state.text(), &self.source) {
                     return false;
                 }
+                let pages = v.media.pdf_state.borrow();
+                if pages.path != v.path || !pages.vault.ptr_eq(&Arc::downgrade(&s.v)) {
+                    return false;
+                }
                 if let Some(link) = v.linked {
                     let Some(tab) = s.link_source(link.source) else {
                         return false;
                     };
                     let writer = tab.e.read(cx);
-                    let pages = v.media.pdf_state.borrow();
                     if tab.opening
                         || tab.conflict.is_some()
                         || writer.is_composing()
@@ -91,8 +95,6 @@ impl Slot {
                             .writer
                             .as_ref()
                             .is_some_and(|t| ropes_are_instances(t, writer.text()))
-                        || !pages.vault.ptr_eq(&Arc::downgrade(&s.v))
-                        || pages.path != tab.n.path
                         || link.inline_preview(cx) != Some(true)
                         || state.selections().into_iter().any(|(r, _)| {
                             let text = state.text();
@@ -104,7 +106,7 @@ impl Slot {
                 }
                 let slots = v.media.pdfs.borrow();
                 slots
-                    .binary_search_by_key(&self.row, |p| p.row)
+                    .binary_search_by_key(&self.marker, |p| p.marker)
                     .is_ok_and(|i| std::ptr::eq(slots[i].as_ref(), self))
             })
     }
@@ -118,7 +120,7 @@ impl Slot {
                 let Some(target) = self.target() else {
                     return Some(
                         div()
-                            .id(("pdf-error", self.row))
+                            .id(("pdf-error", self.marker))
                             .w_full()
                             .text_sm()
                             .p_2()
@@ -130,7 +132,7 @@ impl Slot {
                 Some(
                     s.pdf_card(
                         &target,
-                        self.row,
+                        self.marker,
                         crate::pdf::InlineHost::Editor(Rc::downgrade(self)),
                         cx,
                     )
@@ -248,7 +250,8 @@ impl PdfEditor<'_> {
             *pages = PageState::default();
             return changed;
         }
-        if !same_text || !pages.vault.ptr_eq(&Arc::downgrade(&s.v)) || pages.path != self.path {
+        let same_origin = pages.vault.ptr_eq(&Arc::downgrade(&s.v)) && pages.path == self.path;
+        if !same_text || !same_origin {
             pages.hidden.clear();
             pages.path = self.path.into();
             pages.vault = Arc::downgrade(&s.v);
@@ -269,11 +272,11 @@ impl PdfEditor<'_> {
         let mut next = Vec::new();
         for (row, r, link) in &snapshot.media.pdfs {
             let previous = slots
-                .binary_search_by_key(row, |p| p.row)
+                .binary_search_by_key(&r.start, |p| p.marker)
                 .ok()
                 .map(|i| &slots[i])
                 .filter(|slot| {
-                    slot.link == *link
+                    same_origin && slot.link == *link
                         && slot.parent == parent
                         && ropes_are_instances(&slot.source, state.text())
                 });
@@ -288,7 +291,7 @@ impl PdfEditor<'_> {
                 // Keep only the page number while the caret reveals the source.
                 // Discard the slot so stale click handlers cannot navigate.
                 if let Some(slot) = previous {
-                    pages.hidden.insert(*row, slot.page.get());
+                    pages.hidden.insert(r.start, slot.page.get());
                 }
                 continue;
             }
@@ -297,6 +300,7 @@ impl PdfEditor<'_> {
             } else {
                 next.push(Rc::new(Slot {
                     row: *row,
+                    marker: r.start,
                     owner: cx.entity().downgrade(),
                     editor: self.e.entity_id(),
                     parent,
@@ -305,7 +309,7 @@ impl PdfEditor<'_> {
                     page: Cell::new(
                         pages
                             .hidden
-                            .remove(row)
+                            .remove(&r.start)
                             .unwrap_or_else(|| link.as_ref().map_or(1, |t| t.page)),
                     ),
                 }));

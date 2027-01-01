@@ -1,6 +1,6 @@
 //! Immutable per-file parse results. Never retain note bodies or resolved
 //! node ids: a new file can change a short link in an unchanged note.
-use super::{CardOrigin, Index, Kind, Reference, TextOrigin, tag_sites};
+use super::{CanvasOrigin, Index, Kind, Reference, TextOrigin};
 use crate::{QueryWatch, Result, Vault, err, index::Stamp};
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Instant};
 
@@ -8,12 +8,13 @@ const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 200_000;
 const CANCELLED: &str = "Построение графа отменено";
 
+type TagSite = (String, Option<TextOrigin>, Option<Arc<CanvasOrigin>>);
+
 #[derive(Default)]
 struct Facts {
-    links: Vec<(Option<TextOrigin>, String, Option<Arc<CardOrigin>>)>,
+    links: Vec<(Option<TextOrigin>, String, Option<Arc<CanvasOrigin>>)>,
     card_bytes: usize,
-    tags: Vec<(String, TextOrigin)>,
-    tag_variants: Vec<Arc<str>>,
+    tags: Vec<TagSite>,
 }
 struct Cached {
     stamp: Stamp,
@@ -43,6 +44,18 @@ pub struct Timeline {
     pub frames: usize,
     pub modified_fallbacks: usize,
     pub undated: usize,
+    attachments: Vec<(String, Option<Stamp>)>,
+}
+
+impl Timeline {
+    /// Only observe the attachment nodes shown in this layout. A replaced
+    /// image can have the same path while changing its position in playback.
+    pub fn attachments_changed(&self, v: &Vault) -> bool {
+        let mut scan = crate::index::Scan::default();
+        self.attachments.iter().any(|(path, previous)| {
+            !v.assets.contains(path) || scan.stamp(&v.root, path) != *previous
+        })
+    }
 }
 
 impl Snapshot {
@@ -74,7 +87,11 @@ impl Snapshot {
             // path_index and QueryWatch both enumerate notes then canvases.
             let stamp = match node.kind {
                 Kind::Note | Kind::Canvas => self.watch.stamp_at(vertex.id),
-                Kind::Attachment => assets.stamp(&self.root, &node.path),
+                Kind::Attachment => {
+                    let stamp = assets.stamp(&self.root, &node.path);
+                    result.attachments.push((node.path.clone(), stamp));
+                    stamp
+                }
                 Kind::Tag | Kind::Missing => continue,
             };
             if let Some(stamp) = stamp {
@@ -165,6 +182,56 @@ fn text_links(
     })
 }
 
+// Tag parsing uses LF. Canvas selections use bytes of the decoded JSON field
+// and zero-based UTF-16 columns. Advance in order even for repeated tag names.
+fn canvas_tags<'a>(
+    text: &str,
+    raw: &'a str,
+    bom: usize,
+) -> impl Iterator<Item = (String, TextOrigin)> + 'a {
+    let mut tags = crate::tags::occurrences(text);
+    tags.sort_by_key(|tag| tag.span.start);
+    let mut shift = bom;
+    let mut pairs = raw.match_indices("\r\n").peekable();
+    let mut cursor = 0;
+    let mut row = 0;
+    let mut column = 0;
+    tags.into_iter().map(move |tag| {
+        while pairs
+            .peek()
+            .is_some_and(|(at, _)| *at < tag.span.start + shift)
+        {
+            pairs.next();
+            shift += 1;
+        }
+        let start = tag.span.start + shift;
+        let mut end = tag.span.end + shift;
+        for (at, _) in pairs.clone() {
+            if at >= end {
+                break;
+            }
+            end += 1;
+        }
+        let gap = &raw[cursor..start];
+        row += gap.bytes().filter(|&b| b == b'\n').count() as u32;
+        column = match gap.rsplit_once('\n') {
+            Some((_, tail)) => tail.encode_utf16().count() as u32,
+            None => column + gap.encode_utf16().count() as u32,
+        };
+        cursor = start;
+        (
+            tag.name,
+            TextOrigin {
+                revision: None,
+                span: start..end,
+                offset: start,
+                row,
+                column,
+            },
+        )
+    })
+}
+
 impl Facts {
     fn read(v: &Vault, path: &str, canvas: bool, cancel: &impl Fn() -> bool) -> Result<Self> {
         let mut facts = Self::default();
@@ -178,30 +245,38 @@ impl Facts {
             facts.links = text_links(&text, Some(revision.clone()))
                 .map(|(site, target)| (site, target, None))
                 .collect();
-            let mut variants = std::collections::BTreeSet::new();
-            let sites = tag_sites(&text, &mut variants);
-            facts.tag_variants = variants.into_iter().collect();
+            let sites = crate::tags::occurrences(&text);
             if !sites.is_empty() {
                 let breaks: Vec<_> = text.match_indices('\n').map(|(i, _)| i).collect();
                 facts.tags = sites
                     .into_iter()
-                    .map(|(name, span)| {
+                    .map(|tag| {
+                        let name = format!("#{}", tag.name);
+                        let span = tag.span;
                         let row = breaks.partition_point(|&i| i < span.start) as u32;
                         (
                             name,
-                            TextOrigin {
+                            Some(TextOrigin {
                                 revision: Some(revision.clone()),
                                 row,
                                 column: 0,
                                 offset: span.start,
                                 span,
-                            },
+                            }),
+                            None,
                         )
                     })
                     .collect();
             }
         } else {
             let bytes = fs::read(v.checked_entry(path)?).map_err(err)?;
+            if bytes.len() <= 8 * 1024 * 1024
+                && let Ok(board) = v.decode_board(path, &bytes)
+            {
+                return Self::from_board(v, path, &board, cancel);
+            }
+            // Keep the existing best-effort link reader for unsupported schemas.
+            // These documents have no validated tag-search projection.
             let json: serde_json::Value =
                 serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
                     .map_err(|e| format!("{path} · {e}"))?;
@@ -229,12 +304,11 @@ impl Facts {
                 }
                 let id = node["id"].as_str().unwrap_or_default().to_owned();
                 facts.card_bytes += id.capacity()
-                    + std::mem::size_of::<CardOrigin>()
+                    + std::mem::size_of::<CanvasOrigin>()
                     + 2 * std::mem::size_of::<usize>();
-                let card = Arc::new(CardOrigin {
+                let card = Arc::new(CanvasOrigin {
                     id,
-                    position,
-                    file,
+                    site: super::CanvasSite::Node { position, file },
                     revision: revision.clone(),
                 });
                 facts.links.extend(
@@ -246,30 +320,116 @@ impl Facts {
         }
         Ok(facts)
     }
+    fn from_board(
+        v: &Vault,
+        path: &str,
+        board: &crate::board::Board,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<Self> {
+        use crate::board::Kind as Card;
+        let mut facts = Self::default();
+        let revision: Arc<str> = board.file_revision().into();
+        let mut cards = HashMap::new();
+        let mut origin = |position: usize| {
+            cards
+                .entry(position)
+                .or_insert_with(|| {
+                    let node = &board.nodes[position];
+                    facts.card_bytes += node.id.len()
+                        + std::mem::size_of::<CanvasOrigin>()
+                        + 2 * std::mem::size_of::<usize>();
+                    Arc::new(CanvasOrigin {
+                        id: node.id.clone(),
+                        site: super::CanvasSite::Node {
+                            position,
+                            file: matches!(node.kind, Card::File { .. }),
+                        },
+                        revision: revision.clone(),
+                    })
+                })
+                .clone()
+        };
+        for (i, node) in board.nodes.iter().enumerate() {
+            if cancel() {
+                return Err(CANCELLED.into());
+            }
+            match &node.kind {
+                Card::Text { text } => {
+                    for (site, link) in text_links(text, None) {
+                        facts.links.push((site, link, Some(origin(i))));
+                    }
+                }
+                Card::File { file, .. } => facts.links.push((None, file.clone(), Some(origin(i)))),
+                _ => {}
+            }
+        }
+        let doc = v.canvas_document(path, board, true);
+        let mut edge_bytes = 0;
+        doc.visit_canvas_fields(|target, text, raw, bom| {
+            if cancel() {
+                return;
+            }
+            let mut edge = None;
+            for (name, site) in canvas_tags(text, raw, bom) {
+                let spelling = format!("#{name}");
+                let (source, editable) = match target {
+                    crate::CanvasMatch::Node(id) => {
+                        let Some(&i) = board.index.get(id) else {
+                            continue;
+                        };
+                        (
+                            origin(i),
+                            matches!(board.nodes[i].kind, Card::Text { .. } | Card::Group { .. }),
+                        )
+                    }
+                    crate::CanvasMatch::Edge(id) => {
+                        let source = edge.get_or_insert_with(|| {
+                            edge_bytes += id.len()
+                                + std::mem::size_of::<CanvasOrigin>()
+                                + 2 * std::mem::size_of::<usize>();
+                            Arc::new(CanvasOrigin {
+                                id: id.clone(),
+                                site: super::CanvasSite::Edge,
+                                revision: revision.clone(),
+                            })
+                        });
+                        (source.clone(), true)
+                    }
+                };
+                facts
+                    .tags
+                    .push((spelling, editable.then_some(site), Some(source)));
+            }
+        });
+        if cancel() {
+            return Err(CANCELLED.into());
+        }
+        facts.card_bytes += edge_bytes;
+        Ok(facts)
+    }
     fn bytes(&self, path: &str) -> usize {
         256 + path.len()
             + self.card_bytes
             + self.links.capacity()
-                * std::mem::size_of::<(Option<TextOrigin>, String, Option<Arc<CardOrigin>>)>()
+                * std::mem::size_of::<(Option<TextOrigin>, String, Option<Arc<CanvasOrigin>>)>()
             + self
                 .links
                 .iter()
                 .map(|(_, s, _)| s.capacity())
                 .sum::<usize>()
-            + self.tag_variants.capacity() * std::mem::size_of::<Arc<str>>()
+            + self.tags.capacity() * std::mem::size_of::<TagSite>()
             + self
-                .tag_variants
+                .tags
                 .iter()
-                .map(|s| s.len() + 2 * std::mem::size_of::<usize>())
+                .map(|(s, _, _)| s.capacity())
                 .sum::<usize>()
-            + self.tags.capacity() * std::mem::size_of::<(String, TextOrigin)>()
-            + self.tags.iter().map(|(s, _)| s.capacity()).sum::<usize>()
     }
     fn connect(&self, index: &mut Index, from: usize, names: &mut HashMap<String, String>) {
         for (origin, link, card) in &self.links {
             index.connect(from, link.clone(), origin.clone(), card.clone())
         }
-        for (tag, origin) in &self.tags {
+        let mut first = HashMap::<usize, usize>::new();
+        for (tag, origin, card) in &self.tags {
             let name = names
                 .entry(tag.to_lowercase())
                 .or_insert_with(|| tag.clone());
@@ -281,31 +441,31 @@ impl Facts {
                     .or_default()
                     .insert(Arc::from(tag.as_str()));
             }
-            index.links.push(Reference {
-                site: Some(origin.clone()),
-                card: None,
+            let reference = Reference {
+                site: origin.clone(),
+                card: card.clone(),
                 from,
                 to,
                 raw: tag.clone(),
                 offset: None,
                 ambiguous: false,
-            })
-        }
-        for spelling in &self.tag_variants {
-            index
-                .tag_variants
-                .entry(from)
-                .or_default()
-                .insert(spelling.clone());
-            if let Some(name) = names.get(&spelling.to_lowercase())
-                && name != spelling.as_ref()
-                && let Some(&to) = index.ids.get(name)
-            {
-                index
-                    .tag_variants
-                    .entry(to)
-                    .or_default()
-                    .insert(spelling.clone());
+            };
+            match first.entry(to) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(index.links.len());
+                    index.links.push(reference);
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    let link = *slot.get();
+                    if index.links[link].raw != *tag {
+                        index
+                            .tag_variants
+                            .entry(from)
+                            .or_default()
+                            .insert(Arc::from(tag.as_str()));
+                    }
+                    index.extra_sources.entry(link).or_default().push(reference);
+                }
             }
         }
     }
@@ -491,4 +651,28 @@ impl Vault {
         }
         Ok(index)
     }
+}
+
+#[test]
+fn timeline_observes_only_included_attachment_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let image = root.path().join("photo.png");
+    fs::write(&image, b"one").unwrap();
+    fs::write(root.path().join("A.md"), "![[photo.png]]").unwrap();
+    let v = Vault::open(root.path()).unwrap();
+    let (index, snapshot) = v.graph_snapshot(None, || false).unwrap();
+    let timeline = |attachments| {
+        let options = super::Options {
+            attachments,
+            ..Default::default()
+        };
+        let layout = index.layout(&options, || false);
+        snapshot.timeline(&index, &layout, || false).unwrap()
+    };
+    let shown = timeline(true);
+    let hidden = timeline(false);
+    assert!(!shown.attachments_changed(&v));
+    fs::write(image, b"replacement").unwrap();
+    assert!(shown.attachments_changed(&v));
+    assert!(!hidden.attachments_changed(&v));
 }

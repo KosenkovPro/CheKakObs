@@ -102,7 +102,7 @@ pub use cursor::Selection;
 pub use decorations::{
     GutterDecoration, GutterDecorationCollection, OverviewRulerDecoration,
     OverviewRulerDecorationCollection, OverviewRulerLane, RangeDecoration,
-    RangeDecorationCollection, RangeDecorationStyle, TextDecoration, TextDecorationCollection,
+    RangeDecorationCollection, RangeDecorationStyle, TextDecoration, TextDecorationCollection, UnderlinePattern,
 };
 pub use diagnostics::{
     Diagnostic, DiagnosticEntry, DiagnosticRelatedInformation, DiagnosticSet, DiagnosticSeverity,

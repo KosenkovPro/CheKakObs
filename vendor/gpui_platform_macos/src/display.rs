@@ -180,3 +180,15 @@ impl MacDisplay {
         })
     }
 }
+
+/// CheKakObs: GPUI positions on macOS are relative to each screen. Translate
+/// AppKit desktop coordinates before choosing a placement for a torn-off tab.
+pub fn appkit_display_point(x: f64, y: f64) -> Option<(DisplayId, gpui::Point<Pixels>)> {
+    MacDisplay::all().find_map(|display| {
+        let frame = display.get_nsscreen()?.frame();
+        let dx = x - frame.origin.x;
+        let dy = frame.origin.y + frame.size.height - y;
+        (dx >= 0. && dx < frame.size.width && dy >= 0. && dy < frame.size.height)
+            .then(|| (display.id(), point(px(dx as f32), px(dy as f32))))
+    })
+}

@@ -1,4 +1,5 @@
 use super::*;
+mod catalog;
 mod files;
 mod snippets;
 use crate::mcp_session::digest_hex;
@@ -12,6 +13,7 @@ pub(crate) enum Operation {
     Replace,
     Merge,
     Reset,
+    Catalog,
     Snippets,
 }
 impl Operation {
@@ -20,6 +22,7 @@ impl Operation {
             Self::Replace => "replace",
             Self::Merge => "merge",
             Self::Reset => "reset",
+            Self::Catalog => "catalog",
             Self::Snippets => "snippets",
         }
     }
@@ -29,9 +32,11 @@ impl Operation {
 pub(crate) struct Review {
     pub(super) session: Arc<()>,
     pub(super) before: Colors,
+    pub(super) catalog: Option<(vault::ThemeCatalog, vault::ThemeCatalog)>,
+    pub(super) previous_themes: vault::ThemeCatalog,
     pub(super) previous_snippets: Option<Snippets>,
     pub(super) snippets: Option<Snippets>,
-    pub(super) metrics: (u8, Option<u16>),
+    pub(super) metrics: (Option<u8>, Option<u16>),
     pub(super) accent: String,
     pub(super) after: Colors,
     review_token: String,
@@ -46,10 +51,11 @@ pub(crate) struct Review {
 
 #[derive(Clone)]
 pub(crate) struct Baseline {
+    themes: vault::ThemeCatalog,
     session: Arc<()>,
     colors: Colors,
     snippets: Option<Snippets>,
-    metrics: (u8, Option<u16>),
+    metrics: (Option<u8>, Option<u16>),
     accent: String,
 }
 
@@ -57,17 +63,19 @@ impl Baseline {
     pub(crate) fn capture(d: &Desk) -> Self {
         Self {
             session: d.vault_session.clone(),
+            themes: d.appearance.themes.clone(),
             colors: d.appearance.theme_colors.clone(),
             snippets: d.appearance.css_snippets.clone(),
-            metrics: (d.appearance.font, d.appearance.line_height_percent),
+            metrics: (d.appearance.manual_font(), d.appearance.line_height_percent),
             accent: d.appearance.accent.clone(),
         }
     }
 
     pub(crate) fn current(&self, d: &Desk) -> bool {
         Arc::ptr_eq(&self.session, &d.vault_session)
-            && self.metrics == (d.appearance.font, d.appearance.line_height_percent)
+            && self.metrics == (d.appearance.manual_font(), d.appearance.line_height_percent)
             && self.snippets == d.appearance.css_snippets
+            && self.themes == d.appearance.themes
             && self.colors == d.appearance.theme_colors
             && self.accent == d.appearance.accent
     }
@@ -108,31 +116,17 @@ impl Review {
         snippets: Option<Snippets>,
     ) -> Result<Self, &'static str> {
         let imported = parsed.colors.light.len() + parsed.colors.dark.len();
-        let imported_styles = parsed.colors.light_tasks.count()
+        let imported_styles = parsed.colors.font_count(true)
+            + parsed.colors.font_count(false)
+            + parsed.colors.light_tasks.count()
             + parsed.colors.dark_tasks.count()
             + parsed.colors.light_callouts.count()
             + parsed.colors.dark_callouts.count();
         let mut after = parsed.colors;
-        if matches!(operation, Operation::Merge | Operation::Snippets)
-            || (operation != Operation::Reset && imported == 0 && imported_styles == 0)
+        if operation == Operation::Merge
+            || (operation == Operation::Replace && imported == 0 && imported_styles == 0)
         {
-            let mut merged = if operation == Operation::Snippets {
-                snippets
-                    .as_ref()
-                    .or(baseline.snippets.as_ref())
-                    .ok_or("Missing CSS base")?
-                    .base()
-                    .clone()
-            } else {
-                baseline.colors.clone()
-            };
-            merged.light_tasks.merge(after.light_tasks);
-            merged.dark_tasks.merge(after.dark_tasks);
-            merged.light_callouts.merge(after.light_callouts);
-            merged.dark_callouts.merge(after.dark_callouts);
-            merged.light.extend(after.light);
-            merged.dark.extend(after.dark);
-            after = merged;
+            after = baseline.colors.clone().overlay(after);
         }
         if after.selector_count() > theme_colors::CALLOUT_LIMIT {
             return Err("Too many callout selectors (maximum 64)");
@@ -153,6 +147,7 @@ impl Review {
             Arc::as_ptr(&baseline.session),
             (
                 fingerprint,
+                &baseline.themes,
                 baseline.snippets.as_ref().map(Snippets::revision),
                 snippets.as_ref().map(Snippets::revision)
             ),
@@ -163,6 +158,8 @@ impl Review {
         Ok(Self {
             session: baseline.session.clone(),
             before: baseline.colors.clone(),
+            catalog: None,
+            previous_themes: baseline.themes.clone(),
             previous_snippets: baseline.snippets.clone(),
             snippets,
             metrics: baseline.metrics,
@@ -182,14 +179,28 @@ impl Review {
         self.review_token.clone()
     }
     fn empty_import(&self) -> bool {
-        !matches!(self.operation, Operation::Reset | Operation::Snippets)
-            && self.imported == 0
+        !matches!(
+            self.operation,
+            Operation::Reset | Operation::Snippets | Operation::Catalog
+        ) && self.imported == 0
             && self.imported_styles == 0
     }
     pub(crate) fn changed(&self) -> bool {
         !self.empty_import()
-            && (self.before != self.after || self.previous_snippets != self.snippets)
+            && (self.before != self.after
+                || self.previous_snippets != self.snippets
+                || self.catalog.as_ref().is_some_and(|(a, b)| a != b))
     }
+    pub(crate) fn status_preview(&self) -> Value {
+        let describe = |colors: &Colors| {
+            json!({
+                "light":crate::status::BarStyle::new(colors, true).describe(),
+                "dark":crate::status::BarStyle::new(colors, false).describe()
+            })
+        };
+        json!({"before":describe(&self.before),"after":describe(&self.after)})
+    }
+
     pub(crate) fn tree_preview(&self) -> Value {
         let resolve = |colors: &Colors| {
             let mut a = vault::Appearance {
@@ -219,11 +230,46 @@ impl Review {
     pub(crate) fn describe(&self) -> Value {
         let mut rows = Vec::new();
         for light in [true, false] {
+            let font = |colors: &Colors| {
+                self.metrics
+                    .0
+                    .or_else(|| colors.tasks(light).text_size())
+                    .unwrap_or(16)
+            };
+            for (index, key) in theme_colors::FONT_KEYS.into_iter().enumerate() {
+                let family = crate::fonts::Family::ALL.get(index).copied();
+                let old = self.before.font_css(light, key);
+                let new = self.after.font_css(light, key);
+                if old.is_some() || new.is_some() {
+                    rows.push(json!({"mode":if light{"light"}else{"dark"},"variable":key,
+                        "before":old,"after":new, "slot":family.map_or(key, crate::fonts::Family::key),
+                        "beforeFamilies":crate::fonts::theme_names(&self.before, light, key),
+                        "afterFamilies":crate::fonts::theme_names(&self.after, light, key)}));
+                }
+            }
             for key in theme_colors::TASK_KEYS {
                 let old = self.before.tasks(light).css(key);
                 let new = self.after.tasks(light).css(key);
                 if old.is_some() || new.is_some() {
                     let mut row = json!({"mode":if light{"light"}else{"dark"},"variable":key,"before":old,"after":new});
+                    if theme_colors::FONT_WEIGHTS.contains(&key) {
+                        let weights = |colors: &Colors| {
+                            let style = colors.tasks(light);
+                            let body = style.body_weight();
+                            let headers = (1..=6).map(|level| {
+                                let weight = style.heading_weight(level).unwrap_or_else(||style.semibold_weight());
+                                json!({"level":level, "weight":weight, "strong":style.strong_weight(weight)})
+                            }).collect::<Vec<_>>();
+                            json!({"body":body, "strong":style.strong_weight(body), "headings":headers})
+                        };
+                        row["beforeWeights"] = weights(&self.before);
+                        row["afterWeights"] = weights(&self.after);
+                    }
+                    if key == "--font-text-size" {
+                        row["manualPx"] = json!(self.metrics.0);
+                        row["beforePx"] = json!(font(&self.before));
+                        row["afterPx"] = json!(font(&self.after));
+                    }
                     if theme_colors::STACK_KEYS.contains(&key) {
                         row["beforeStack"] = json!(self.before.tasks(light).stack_metrics());
                         row["afterStack"] = json!(self.after.tasks(light).stack_metrics());
@@ -232,38 +278,69 @@ impl Review {
                         row["beforeTabs"] = json!(self.before.tasks(light).tab_metrics());
                         row["afterTabs"] = json!(self.after.tasks(light).tab_metrics());
                     }
+                    if matches!(
+                        key,
+                        "--file-line-width" | "--file-margins" | "--file-folding-offset"
+                    ) || key.starts_with("--file-header-")
+                    {
+                        let metrics = |colors: &Colors| {
+                            let style = colors.tasks(light);
+                            let (size, weight, justify) = style.file_header();
+                            let size_px = font(colors);
+                            json!({"border":style.css("--file-header-border"),"borderWidthPx":style.file_header_border().map(|b| b.0),"foldingOffsetPx":style.folding_offset(f32::from(size_px)),"marginsPx":style.file_margins(size_px),"widthPx":style.file_width(size_px),"widthCss":style.css("--file-line-width"),"widthFraction":style.file_width_fraction(),"widthNeedsPane":style.file_width_needs_pane(),"widthUsesZero":style.file_width_uses_zero(),"sizePx":size,"weight":weight,"justify":justify})
+                        };
+                        row["beforeFile"] = metrics(&self.before);
+                        row["afterFile"] = metrics(&self.after);
+                    }
                     if theme_colors::TITLE_KEYS.contains(&key) {
                         row["beforeTitle"] =
-                            json!(self.before.tasks(light).inline_title(self.metrics.0));
+                            json!(self.before.tasks(light).inline_title(font(&self.before)));
                         row["afterTitle"] =
-                            json!(self.after.tasks(light).inline_title(self.metrics.0));
+                            json!(self.after.tasks(light).inline_title(font(&self.after)));
                     }
-                    if let Some(i) = theme_colors::HEADING_SIZES.iter().position(|k| *k == key) {
-                        let em = f32::from(self.metrics.0);
+                    if let Some(i) = theme_colors::HEADING_SIZES
+                        .iter()
+                        .position(|k| *k == key)
+                        .or_else(|| theme_colors::HEADING_HEIGHTS.iter().position(|k| *k == key))
+                    {
                         let level = i + 1;
                         let resolve = |colors: &Colors| {
                             let style = colors.tasks(light);
+                            let em = f32::from(font(colors));
                             let reading = style
                                 .heading_size(level, em)
                                 .unwrap_or(em * crate::reading::lists::heading_scale(level));
+                            let ratio = style.heading_line_height(level, reading);
                             json!({"readingPx":reading,
+                                "headingLineHeight":ratio,
+                                "headingLineHeightPx":ratio.map(|value| value * reading),
+                                "editorLineHeightPx":crate::reading::lists::editor_heading_height(style, level, em),
                                 "editorPercent":crate::reading::lists::editor_scale(style, level, em)})
                         };
-                        row["fontSize"] = json!(self.metrics.0);
+                        row["fontSize"] = json!(font(&self.after));
                         row["beforeSize"] = resolve(&self.before);
                         row["afterSize"] = resolve(&self.after);
                     }
+                    if key.starts_with("--blockquote-") {
+                        let resolve = |theme: &Colors| {
+                            let (width, italic) =
+                                theme.tasks(light).blockquote(f32::from(font(theme)));
+                            json!({"borderWidthPx":width, "italic":italic})
+                        };
+                        row["beforeBlockquote"] = resolve(&self.before);
+                        row["afterBlockquote"] = resolve(&self.after);
+                    }
                     if key == theme_colors::LINE_HEIGHT {
-                        let (font, manual) = self.metrics;
+                        let manual = self.metrics.1;
                         let effective = |colors: &Colors| {
                             manual.map(f32::from).or_else(|| {
                                 colors
                                     .tasks(light)
-                                    .line_height(font)
+                                    .line_height(font(colors))
                                     .map(|ratio| (ratio * 10000.).round() / 100.)
                             })
                         };
-                        row["fontSize"] = json!(font);
+                        row["fontSize"] = json!(font(&self.after));
                         row["manualPercent"] = json!(manual);
                         row["beforePercent"] = json!(effective(&self.before));
                         row["afterPercent"] = json!(effective(&self.after));
@@ -310,10 +387,11 @@ impl Review {
             .iter()
             .filter(|i| {
                 theme_colors::TASK_KEYS.contains(&i.variable.as_str())
+                    || theme_colors::FONT_KEYS.contains(&i.variable.as_str())
                     || theme_colors::callout_style_key(&i.variable)
             })
             .count();
-        json!({"scope":"allVaults","operation":self.operation.name(),"snippets":snippet_report(self.snippets.as_ref()),"discardsSnippets":self.discards_snippets(),"importedColors":self.imported,"importedStyles":self.imported_styles,"canApply":self.changed(),"token":(!self.empty_import()).then(||self.token()),"changed":self.changed(),"items":rows,"skippedRules":self.skipped,"unresolvedColors":self.issues.len()-unresolved_styles,"unresolvedStyles":unresolved_styles,"issues":self.issues})
+        json!({"scope":"allVaults","platformClass":theme_colors::PLATFORM_CLASS,"operation":self.operation.name(),"snippets":snippet_report(self.snippets.as_ref()),"discardsSnippets":self.discards_snippets(),"importedColors":self.imported,"importedStyles":self.imported_styles,"canApply":self.changed(),"token":(!self.empty_import()).then(||self.token()),"changed":self.changed(),"items":rows,"skippedRules":self.skipped,"unresolvedColors":self.issues.len()-unresolved_styles,"unresolvedStyles":unresolved_styles,"issues":self.issues})
     }
 }
 
@@ -357,6 +435,7 @@ impl Preferences {
                 } else {
                     match result {
                         Ok(plan)=>{s.css_review=Some(plan);s.error.clear();}
+                        Err("Invalid theme")=>s.error=s.language.text("Проверьте имя темы, наличие поддерживаемых стилей и лимиты каталога (64 темы, профиль до 8 МиБ).","Check the theme name, supported styles and catalog limits (64 themes, 8 MiB profile).").into(),
                         Err(files::READ_ERROR)=>s.error=s.language.text("Выберите от 1 до 32 обычных файлов .css в UTF-8 общим размером до 512 КиБ.","Select 1–32 regular UTF-8 .css files totalling at most 512 KiB.").into(),
                         Err(_)=>s.error=s.language.text("Не удалось прочитать стили. Проверьте CSS, размер до 512 КиБ и лимит 64 селекторов выносок.","Check CSS syntax, 512 KiB size and 64 callout selector limits.").into(),
                     }
@@ -409,7 +488,9 @@ impl Preferences {
                 );
         }
         let Some(plan) = &self.css_review else {
-            panel = panel.child(self.snippet_controls(a, bg, muted, cx));
+            panel = panel
+                .child(self.theme_controls(a, bg, cx))
+                .child(self.snippet_controls(a, bg, muted, cx));
             let mut controls = div().flex().flex_wrap().gap_2();
             if !a.theme_colors.is_empty() {
                 let css = a.theme_colors.to_css();
@@ -495,15 +576,18 @@ impl Preferences {
                     "{} {} · {} {}",
                     l.text("Светлая", "Light"),
                     a.theme_colors.light.len()
+                        + a.theme_colors.font_count(true)
                         + a.theme_colors.light_tasks.count()
                         + a.theme_colors.light_callouts.count(),
                     l.text("Тёмная", "Dark"),
                     a.theme_colors.dark.len()
+                        + a.theme_colors.font_count(false)
                         + a.theme_colors.dark_tasks.count()
                         + a.theme_colors.dark_callouts.count()
                 )));
         };
         let heading = match plan.operation {
+            Operation::Catalog => l.text("Темы всех хранилищ", "Themes for all vaults"),
             Operation::Replace => l.text(
                 "Замена стилей CSS для всех хранилищ",
                 "Replace CSS styles for all vaults",
@@ -522,6 +606,48 @@ impl Preferences {
             ),
         };
         panel = panel.child(heading);
+        if let Some((old, new)) = &plan.catalog {
+            for name in old.changed_names(new) {
+                let action = match (old.version(name), new.version(name)) {
+                    (None, _) => l.text("Добавить тему", "Add theme"),
+                    (_, None) => l.text("Удалить тему", "Remove theme"),
+                    _ => l.text("Заменить тему", "Replace theme"),
+                };
+                let before = old.version(name).unwrap_or_default();
+                let after = new.version(name).unwrap_or_default();
+                let versions = if before == after {
+                    String::new()
+                } else {
+                    let missing = l.text("без версии", "unversioned");
+                    let from = if before.is_empty() { missing } else { before };
+                    let to = if after.is_empty() { missing } else { after };
+                    format!(" · {from} → {to}")
+                };
+                panel = panel.child(format!("{action} · {name}{versions}"));
+                if new.source_bytes(name) != 0 {
+                    panel = panel.child(l.text(
+                        "Исходный CSS темы, включая комментарии, сохранится в локальном профиле.",
+                        "Theme CSS including comments will be saved in the local profile.",
+                    ));
+                }
+            }
+            let selected = if !new.active().is_empty() {
+                new.active()
+            } else if plan
+                .snippets
+                .as_ref()
+                .map_or(&plan.after, |set| set.base())
+                .is_empty()
+            {
+                l.text("Стандартная", "Default")
+            } else {
+                l.text("Своя", "Custom")
+            };
+            panel = panel.child(format!(
+                "{} · {selected}",
+                l.text("Активная тема", "Active theme")
+            ));
+        }
         if plan.operation == Operation::Snippets {
             panel = panel.child(plan.snippet_summary(l, muted));
         } else if plan.discards_snippets() {
@@ -584,6 +710,7 @@ impl Preferences {
             let mut preview = a.clone();
             preview.light = light;
             preview.theme_colors = plan.after.clone();
+            let note_font = preview.note_font();
             let palette = accent::themed(&preview);
             let custom = |key: &str, fallback: Rgba| {
                 plan.after.get(light, key).map(rgba).unwrap_or(fallback)
@@ -605,17 +732,17 @@ impl Preferences {
             let number = list_style
                 .numbering
                 .map_or_else(|| "1.".to_owned(), |v| v.label(1));
-            let stride = crate::reading::lists::step(list_style, a.font as f32, 23.);
-            let gap = crate::reading::lists::spacing(list_style, a.font as f32);
+            let stride = crate::reading::lists::step(list_style, note_font as f32, 23.);
+            let gap = crate::reading::lists::spacing(list_style, note_font as f32);
             let dot = |depth| {
-                crate::reading::lists::bullet(list_style, a.font as f32).map_or_else(
+                crate::reading::lists::bullet(list_style, note_font as f32).map_or_else(
                     || {
                         div()
                             .text_color(marker)
                             .hover(move |el| el.text_color(hover))
                             .child(vault::list_bullet(depth).to_string())
                     },
-                    |b| b.render(a.font as f32, marker, hover),
+                    |b| b.render(note_font as f32, marker, hover),
                 )
             };
             let list = div()
@@ -653,6 +780,20 @@ impl Preferences {
                         .child(div().pl_2().border_l_1().border_color(active).child(dot(2)))
                         .child(l.text("Карта", "Map")),
                 );
+            let show_header = [&plan.before, &plan.after].into_iter().any(|colors| {
+                let style = colors.tasks(light);
+                [
+                    "--file-header-border",
+                    "--file-folding-offset",
+                    "--file-line-width",
+                    "--file-margins",
+                    "--file-header-font-weight",
+                    "--file-header-font-size",
+                    "--file-header-justify",
+                ]
+                .iter()
+                .any(|key| style.css(key).is_some())
+            });
             let show_title = [&plan.before, &plan.after].into_iter().any(|colors| {
                 colors.get(light, "--inline-title-color").is_some()
                     || theme_colors::TITLE_KEYS
@@ -663,15 +804,20 @@ impl Preferences {
                 let key = format!("--h{level}-color");
                 let relevant = |colors: &Colors| {
                     let style = colors.tasks(light);
-                    style.heading_size(level, f32::from(a.font)).is_some()
+                    style.heading_spacing.is_some()
+                        || !colors.heading_font_stack(light, level).is_empty()
+                        || style.heading_size(level, f32::from(note_font)).is_some()
                         || style.heading_weight(level).is_some()
                         || style.heading_italic(level).is_some()
+                        || style
+                            .heading_line_height(level, f32::from(note_font))
+                            .is_some()
                         || colors.get(light, &key).is_some()
                 };
                 if level != 1 && !relevant(&plan.before) && !relevant(&plan.after) {
                     return None;
                 }
-                let em = f32::from(a.font);
+                let em = f32::from(note_font);
                 let label = match level {
                     1 => l.text("План поездки", "Trip plan"),
                     2 => l.text("Маршрут", "Route"),
@@ -681,12 +827,17 @@ impl Preferences {
                     _ => l.text("Номер места", "Seat number"),
                 };
                 Some(
-                    crate::reading::lists::heading_text(
-                        div(),
+                    crate::reading::lists::heading_text_with_font(
+                        div().mt(px(crate::reading::lists::heading_gap(
+                            plan.after.tasks(light),
+                            em,
+                        )
+                        .unwrap_or_default())),
                         plan.after.tasks(light),
                         level,
                         em,
                         em * crate::reading::lists::heading_scale(level),
+                        crate::fonts::resolve_heading(&plan.after, light, level),
                     )
                     .text_color(custom(&key, accent))
                     .child(format!("H{level} · {label}")),
@@ -699,33 +850,191 @@ impl Preferences {
                 .px_2()
                 .py_2()
                 .rounded_md()
-                .font_family(crate::fonts::note(a.mono))
+                .map(crate::fonts::note_style(a.mono))
+                .text_size(px(note_font as f32))
+                .font_weight(FontWeight(list_style.body_weight()))
                 .when_some(preview.note_line_height(), |d, ratio| {
-                    d.text_size(px(a.font as f32)).line_height(relative(ratio))
+                    d.line_height(relative(ratio))
                 })
                 .bg(rgba(get("--background-primary", 0xffffffff, 0x1e1e20ff)))
                 .text_color(fg)
+                .when(show_header, |d| {
+                    let style = plan.after.tasks(light);
+                    let bar = crate::note_path::styled_header(
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .items_center()
+                            .map(crate::fonts::ui_style),
+                        style.file_header(),
+                    )
+                    .child(l.text("Путешествия / ", "Trips / "))
+                    .child(l.text("Маршрут", "Route"));
+                    d.child(crate::note_path::header_border(bar, style, fg))
+                        .when_some(style.folding_offset(f32::from(note_font)), |d, width| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .child(div().w(px(width)).text_center().child("▾"))
+                                    .child(div().text_xs().child(format!(
+                                        "{} · {width} px",
+                                        l.text("Поле сворачивания", "Fold column")
+                                    ))),
+                            )
+                        })
+                        .child(div().text_xs().child(format!(
+                            "{} · {}",
+                            l.text("Ширина темы", "Theme width"),
+                            style.file_width(note_font).map(|px| format!("{px} px"))
+                                .or_else(|| style.css("--file-line-width")).unwrap_or_else(|| "760 px".into())
+                        )))
+                        .when_some(
+                            style.file_margins(note_font),
+                            |d, [top, right, bottom, left]| {
+                                d.child(div().text_xs().child(format!(
+                                    "{} · {top} / {right} / {bottom} / {left} px",
+                                    l.text("Отступы", "Margins")
+                                )))
+                            },
+                        )
+                })
                 .when(show_title, |d| {
                     d.child(
                         crate::note_path::styled_title(
                             div().pb_2().truncate(),
-                            plan.after.tasks(light).inline_title(a.font),
+                            plan.after.tasks(light).inline_title(note_font),
                         )
                         .text_color(custom("--inline-title-color", fg))
                         .child(l.text("Путешествие", "Journey")),
                     )
                 })
                 .children(headings)
+                .when_some(
+                    crate::reading::lists::paragraph_gap(list_style, f32::from(note_font)),
+                    |doc, gap| {
+                        doc.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(gap))
+                                .child(l.text(
+                                    "Поезд отправляется утром.",
+                                    "The train leaves in the morning.",
+                                ))
+                                .child(l.text(
+                                    "К вечеру мы будем у моря.",
+                                    "We will reach the sea by evening.",
+                                )),
+                        )
+                    },
+                )
+                .when(
+                    theme_colors::CODE_COLORS.iter().any(|key| {
+                        plan.before.get(light, key).is_some()
+                            || plan.after.get(light, key).is_some()
+                    }),
+                    |doc| {
+                        let theme = if light {
+                            gpui_component::highlighter::HighlightTheme::default_light()
+                        } else {
+                            gpui_component::highlighter::HighlightTheme::default_dark()
+                        };
+                        let tokens = [
+                            ("keyword", "const "),
+                            ("property", "trip"),
+                            ("operator", " = "),
+                            ("function", "route"),
+                            ("punctuation", "("),
+                            ("string", "\"A\""),
+                            ("punctuation", ", "),
+                            ("number", "2"),
+                            ("punctuation", "); "),
+                            ("comment", "// "),
+                            ("preproc", "TODO "),
+                            ("tag", "<map>"),
+                        ];
+                        doc.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .rounded_sm()
+                                .px_2()
+                                .py_1()
+                                .map(crate::fonts::code_style)
+                                .bg(rgba(get("--code-background", 0xddd4efff, 0x414044ff)))
+                                .text_color(custom("--code-normal", fg))
+                                .children(tokens.into_iter().map(|(capture, text)| {
+                                    let color = crate::syntax::capture_key(capture)
+                                        .and_then(|key| plan.after.get(light, key))
+                                        .map(|value| gpui::Hsla::from(rgba(value)))
+                                        .or_else(|| {
+                                            theme
+                                                .style
+                                                .syntax
+                                                .style(capture)
+                                                .and_then(|style| style.color)
+                                        });
+                                    div().when_some(color, |el, c| el.text_color(c)).child(text)
+                                })),
+                        )
+                    },
+                )
+                .when(
+                    theme_colors::keys()
+                        .chain(theme_colors::TASK_KEYS)
+                        .any(|key| {
+                            key.starts_with("--blockquote-")
+                                && [&plan.before, &plan.after].iter().any(|theme| {
+                                    theme.get(light, key).is_some()
+                                        || theme.tasks(light).css(key).is_some()
+                                })
+                        }),
+                    |doc| {
+                        doc.child(
+                            crate::reading::colors::QuoteStyle::from_theme(
+                                &plan.after,
+                                light,
+                                f32::from(note_font),
+                                accent,
+                            )
+                            .apply(div().py_1())
+                            .child(l.text("Цитата из заметки", "Quotation from a note")),
+                        )
+                    },
+                )
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_color(custom("--link-color", accent))
-                                .underline()
-                                .child(l.text("Маршрут", "Route")),
+                        .children(
+                            (0usize..3)
+                                .filter(|&id| {
+                                    id != 2
+                                        || [&plan.before, &plan.after]
+                                            .iter()
+                                            .any(|theme| theme.styles_missing_links(light))
+                                })
+                                .map(|id| {
+                                    let external = id == 1;
+                                    crate::reading::colors::themed_link(
+                                        div().id(("css-link-preview", id)),
+                                        &plan.after,
+                                        light,
+                                        external,
+                                        id == 2,
+                                        accent,
+                                        f32::from(note_font),
+                                    )
+                                    .child(if external {
+                                        l.text("Сайт ↗", "Website ↗")
+                                    } else if id == 2 {
+                                        l.text("Будущая заметка", "Future note")
+                                    } else {
+                                        l.text("Маршрут", "Route")
+                                    })
+                                }),
                         )
                         .child(
                             div()
@@ -745,7 +1054,7 @@ impl Preferences {
                         )
                         .child(
                             div()
-                                .font_family(crate::fonts::mono())
+                                .map(crate::fonts::code_style)
                                 .px_1()
                                 .rounded_sm()
                                 .text_color(custom("--code-normal", fg))
@@ -814,7 +1123,7 @@ impl Preferences {
                         .gap_2()
                         .child(
                             div()
-                                .font_family(crate::fonts::mono())
+                                .map(crate::fonts::code_style)
                                 .bg(gutter)
                                 .text_color(custom(theme_colors::NUMBER, faint))
                                 .child("12"),
@@ -829,7 +1138,7 @@ impl Preferences {
                         .child(
                             div().bg(gutter).child(
                                 div()
-                                    .font_family(crate::fonts::mono())
+                                    .map(crate::fonts::code_style)
                                     .bg(active_gutter)
                                     .text_color(custom(
                                         theme_colors::ACTIVE_NUMBER,
@@ -859,7 +1168,7 @@ impl Preferences {
                 (true, "Live Preview"),
                 (false, l.text("Исходный текст", "Source mode")),
             ] {
-                if let Some(step) = list_style.editor_step(live, a.font as f32) {
+                if let Some(step) = list_style.editor_step(live, note_font as f32) {
                     list = list.child(
                         div()
                             .flex()
@@ -897,7 +1206,7 @@ impl Preferences {
                     (false, l.text("Купить билеты", "Buy tickets")),
                     (true, l.text("Выбрать маршрут", "Choose a route")),
                 ] {
-                    let em = a.font as f32;
+                    let em = note_font as f32;
                     let (width, height) = crate::reading::task_box::slot(pending.tasks(light), em);
                     let icon =
                         crate::reading::task_box::icon(done, light, em, Some(pending.clone()));
@@ -931,7 +1240,7 @@ impl Preferences {
                     light,
                     id,
                     color,
-                    a.font as f32,
+                    note_font as f32,
                 );
                 let caption = if id.is_empty() {
                     l.text("Выноска", "Callout").to_owned()
@@ -955,7 +1264,7 @@ impl Preferences {
                                         .callout_styles(light)
                                         .icon(id, vault::callout_kind(id)),
                                     color,
-                                    a.font as f32,
+                                    note_font as f32,
                                 ))
                                 .child(caption),
                         )
@@ -1005,8 +1314,23 @@ impl Preferences {
                     && (plan.before.tasks(light).css(key).is_some()
                         || plan.after.tasks(light).css(key).is_some())
             });
+            let has_status = keys().chain(theme_colors::TASK_KEYS).any(|key| {
+                key.starts_with("--status-bar-")
+                    && [&plan.before, &plan.after].iter().any(|colors| {
+                        colors.get(light, key).is_some() || colors.tasks(light).css(key).is_some()
+                    })
+            });
             panel = panel
                 .child(sample)
+                .when(has_status, |panel| {
+                    let style = crate::status::BarStyle::new(&plan.after, light);
+                    panel.child(div().flex().flex_col().pt(px(40.)).child(style.layout(
+                        div().px_4().py_1().child(l.text(
+                            "Готово   ·   Строка 12   ·   84 слова",
+                            "Ready   ·   Line 12   ·   84 words",
+                        )),
+                    )))
+                })
                 .when(has_navigation, |panel| {
                     panel.child(
                         crate::tree_style::Style::from_appearance(&preview)
@@ -1196,6 +1520,8 @@ impl Preferences {
                         "Use vertical-rl, vertical-lr, sideways-rl, sideways-lr or horizontal-tb"),
                     "unsupportedStackAlign" => l.text("Укажите start, center, end, left или right", "Use start, center, end, left or right"),
                     "unsupportedTextTransform" => l.text("Укажите none, uppercase или lowercase", "Use none, uppercase or lowercase"),
+                    "unsupportedBoldModifier" => l.text("Укажите добавку к насыщенности от −1000 до 1000", "Use a weight adjustment from −1000 to 1000"),
+                    "unsupportedFontFamily" => l.text("Укажите до 32 названий шрифтов через запятую", "Use up to 32 comma-separated font names"),
                     "unsupportedFontStyle" => l.text("Укажите normal или italic", "Use normal or italic"),
                     "unsupportedLineHeight" => l.text(
                         "Нужен положительный множитель или размер в %, px, em или rem",
@@ -1205,10 +1531,17 @@ impl Preferences {
                     "unsupportedBulletBorder" => l.text("Укажите none или сплошную рамку, например 1px solid currentColor", "Use none or a solid border such as 1px solid currentColor"),
                     "unsupportedBulletTransform" => l.text("Проверьте двумерные преобразования маркера", "Check the bullet’s 2D transforms"),
                     "unsupportedNumbering" => l.text("Выберите десятичную, буквенную, римскую нумерацию или none", "Use decimal, alphabetic, Roman numbering or none"),
+                    "unsupportedLinkFilter" => l.text("Укажите none или до восьми цветовых фильтров без URL, теней и размытия", "Use none or up to eight color filters without URLs, shadows or blur"),
+                    "unsupportedLinkLine" => l.text("Укажите solid, wavy, dashed, dotted или double", "Use solid, wavy, dashed, dotted or double"),
+                    "unsupportedLinkDecoration" => l.text("Укажите underline или none", "Use underline or none"),
                     "unsupportedDecoration" => l.text("Укажите line-through или none", "Use line-through or none"),
                     "alphaNotSupported" => {
                         l.text("Нужен непрозрачный цвет", "Opaque color required")
                     }
+                    "missingCurrentColor" => l.text(
+                        "Для currentColor задайте цвет текста элемента или темы",
+                        "Set an element or theme text color for currentColor",
+                    ),
                     "missingVariable" => l.text("Не задана переменная", "Missing variable"),
                     "variableCycle" => l.text("Циклическая ссылка", "Circular reference"),
                     "expressionLimit" => {
@@ -1223,6 +1556,61 @@ impl Preferences {
                         .child(format!("{} · {}", issue.variable, reason)),
                 );
             }
+            if theme_colors::FONT_WEIGHTS
+                .iter()
+                .any(|key| list_style.css(key).is_some())
+            {
+                let body = list_style.body_weight();
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .map(crate::fonts::note_style(a.mono))
+                        .text_size(px(note_font as f32))
+                        .font_weight(FontWeight(body))
+                        .child(l.text("Обычный", "Regular"))
+                        .child(
+                            div()
+                                .font_weight(FontWeight(list_style.strong_weight(body)))
+                                .child(l.text("Жирный", "Bold")),
+                        ),
+                );
+            }
+            for (index, key) in theme_colors::FONT_KEYS.into_iter().enumerate() {
+                let family = crate::fonts::Family::ALL.get(index).copied();
+                let old = plan.before.font_css(light, key);
+                let new = plan.after.font_css(light, key);
+                if old.is_none() && new.is_none() {
+                    continue;
+                }
+                let auto = || l.text("Авто", "Auto").to_owned();
+                let faces = crate::fonts::theme_names(&plan.after, light, key);
+                let primary = faces.first().copied();
+                let sample = div().text_sm().child(format!(
+                    "{} · Aa Бб 0123",
+                    family.map_or(key, |f| f.label(l))
+                ));
+                let sample = if let Some(face) = primary {
+                    let mut sample = sample.font_family(face);
+                    sample.text_style().font_fallbacks = Some(gpui::FontFallbacks::from_fonts(
+                        faces
+                            .iter()
+                            .skip(1)
+                            .map(|name| name.to_string())
+                            .collect::<Vec<_>>(),
+                    ));
+                    sample
+                } else {
+                    sample
+                };
+                panel = panel
+                    .child(div().text_xs().child(format!(
+                        "{key}  {} → {}",
+                        old.unwrap_or_else(auto),
+                        new.unwrap_or_else(auto)
+                    )))
+                    .child(sample);
+            }
             for key in theme_colors::TASK_KEYS {
                 let old = plan.before.tasks(light).css(key);
                 let new = plan.after.tasks(light).css(key);
@@ -1235,7 +1623,7 @@ impl Preferences {
                         };
                         let value = preview.note_line_height().map_or_else(
                             || l.text("Авто", "Auto").to_owned(),
-                            |n| format!("{:.1}% · {} px", n * 100., a.font),
+                            |n| format!("{:.1}% · {} px", n * 100., note_font),
                         );
                         panel = panel.child(
                             div()

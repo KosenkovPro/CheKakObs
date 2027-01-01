@@ -317,6 +317,7 @@ impl Selection {
                     s.head = (row, offset);
                 }
                 s.multiple.clear();
+                s.requested_ranges = None;
                 s.begin_drag(e.position);
                 s.page = initial.clone();
                 focus.focus(w, cx);

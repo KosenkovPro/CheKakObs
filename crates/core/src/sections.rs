@@ -1,6 +1,8 @@
 use super::*;
 use std::ops::Range;
 
+mod drop_links;
+pub use drop_links::SectionDrop;
 mod editor;
 mod rename_heading;
 mod reorder;
@@ -48,11 +50,14 @@ impl SectionOrder {
 pub struct SectionMove {
     pub order: SectionOrder,
     pub note: Note,
+    /// Original editor span, before changing heading markers.
     pub range: Range<usize>,
+    /// Corresponding replacement span in the new note.
+    pub inserted: Range<usize>,
     pub row: usize,
 }
 
-/// A pure permutation of a Markdown snapshot, shared by saved and draft outlines.
+/// One replacement and its outline permutation, shared by saved and draft outlines.
 pub struct SectionReorder {
     pub order: SectionOrder,
     pub edit: FormatEdit,
@@ -61,6 +66,15 @@ pub struct SectionReorder {
 }
 
 pub fn plan_section_move(text: &str, from: usize, onto: usize) -> Result<SectionReorder> {
+    plan_section_drop(text, from, onto, false)
+}
+
+pub fn plan_section_drop(
+    text: &str,
+    from: usize,
+    onto: usize,
+    match_level: bool,
+) -> Result<SectionReorder> {
     if text.starts_with("---\n") && properties::body(text).len() == text.len() {
         return Err("Не удалось определить границы свойств".into());
     }
@@ -71,7 +85,11 @@ pub fn plan_section_move(text: &str, from: usize, onto: usize) -> Result<Section
             .map_err(|_| "Заголовок не найден")
     };
     let (a, b) = (index(from)?, index(onto)?);
-    if a == b || headings[a].level != headings[b].level {
+    let shift = headings[a].level != headings[b].level;
+    if (from..headings[a].end).contains(&onto) {
+        return Err("Нельзя перенести раздел в него самого или в его подраздел".into());
+    }
+    if shift && !match_level {
         return Err("Выберите другой заголовок того же уровня".into());
     }
     let (begin, middle, end) = if a < b {
@@ -104,8 +122,33 @@ pub fn plan_section_move(text: &str, from: usize, onto: usize) -> Result<Section
     } else {
         begin
     };
+    // Determine both subtrees before changing any levels. Otherwise a
+    // promoted heading could absorb siblings from its original location.
+    let mut replacement = if a < b { left } else { right }.to_owned();
+    if shift {
+        let at = offsets[from];
+        let target = headings[b].level;
+        let level_edit = edit_section(text, &[(at..at, false)], SectionAction::SetLevel(target))?;
+        if level_edit.range.start < at || level_edit.range.end > at + replacement.len() {
+            return Err("Правка выходит за границы раздела".into());
+        }
+        replacement.replace_range(
+            level_edit.range.start - at..level_edit.range.end - at,
+            &level_edit.text,
+        );
+        let delta = target as isize - headings[a].level as isize;
+        let source_end = headings[a].end;
+        for h in headings[a..].iter_mut().take_while(|h| h.row < source_end) {
+            h.level = h.level.saturating_add_signed(delta);
+        }
+    }
+    let moved = if a < b {
+        format!("{right}{gap}{replacement}")
+    } else {
+        format!("{replacement}{gap}{left}")
+    };
     let mut next = text.to_owned();
-    next.replace_range(start..last, &format!("{right}{gap}{left}"));
+    next.replace_range(start..last, &moved);
     let i = headings.partition_point(|h| h.row < begin);
     let j = headings.partition_point(|h| h.row < middle);
     let k = headings.partition_point(|h| h.row < end);
@@ -134,7 +177,7 @@ pub fn plan_section_move(text: &str, from: usize, onto: usize) -> Result<Section
     }
     let edit = FormatEdit {
         range: start..last,
-        text: next[start..last].to_owned(),
+        text: moved,
         selections: vec![(at..at, false)],
     };
     if !edit.body_only(text) {
@@ -157,14 +200,26 @@ impl Vault {
         from: usize,
         onto: usize,
     ) -> Result<SectionMove> {
+        self.drop_section(path, revision, from, onto, false)
+    }
+
+    pub fn drop_section(
+        &self,
+        path: &str,
+        revision: &str,
+        from: usize,
+        onto: usize,
+        options: impl Into<SectionDrop>,
+    ) -> Result<SectionMove> {
         let mut note = self.read(path)?;
         if note.rev != revision {
             return Err("Заметка изменилась. Повторите перенос".into());
         }
         let SectionReorder {
             order, edit, row, ..
-        } = plan_section_move(&note.text, from, onto)?;
+        } = self.plan_outline_drop(path, &note.text, from, onto, options.into())?;
         let range = edit.range;
+        let inserted = range.start..range.start + edit.text.len();
         note.text.replace_range(range.clone(), &edit.text);
         note.rev = self.save(path, revision, &note.text)?;
         note.links = links(&note.text);
@@ -172,7 +227,46 @@ impl Vault {
             order,
             note,
             range,
+            inserted,
             row,
         })
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    #[test]
+    fn shift_and_move_one_branch_without_absorbing_its_siblings() {
+        let src = "---\ntitle: T\n---\n# A\n## One\n#### Deep\ntext\n## Two\n# B\nend";
+        assert!(plan_section_move(src, 4, 8).is_err());
+        assert!(plan_section_drop(src, 4, 5, true).is_err());
+        let plan = plan_section_drop(src, 4, 8, true).unwrap();
+        let mut next = src.to_owned();
+        next.replace_range(plan.edit.range, &plan.edit.text);
+        assert_eq!(
+            next,
+            "---\ntitle: T\n---\n# A\n## Two\n# B\nend\n# One\n### Deep\ntext"
+        );
+        assert_eq!(plan.row, 7);
+        assert_eq!(plan.order.destination(), 3);
+        assert_eq!(plan.order.remap(2), 4);
+        assert_eq!(plan.order.inverse().remap(4), 2);
+        let back = plan_section_drop(&next, 7, 4, true).unwrap();
+        next.replace_range(back.edit.range, &back.edit.text);
+        assert_eq!(next, src);
+    }
+
+    #[test]
+    fn shift_drop_rejects_overflow_and_keeps_final_newline_policy() {
+        let src = "# Root\n## Child\n# Other\n###### Deep\n";
+        assert!(plan_section_drop(src, 0, 3, true).is_err());
+        let src = "### Target\nfirst\n\nLast\n====";
+        let plan = plan_section_drop(src, 3, 0, true).unwrap();
+        let mut next = src.to_owned();
+        next.replace_range(plan.edit.range, &plan.edit.text);
+        assert_eq!(next, "### Last\n\n### Target\nfirst");
+        assert_eq!(plan.row, 0);
     }
 }

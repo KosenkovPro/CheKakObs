@@ -50,77 +50,54 @@ pub(super) fn menu_item(menu: PopupMenu, desk: &WeakEntity<Desk>, cmd: Cmd, cx: 
 
 impl Desk {
     pub(super) fn can_mark_tab(&self) -> bool {
-        if self.empty_index().is_some() || !self.workspace.bookmarks_enabled {
+        if !self.workspace.bookmarks_enabled || self.mark_edit.is_some() {
             return false;
         }
         if let Some(g) = &self.graph {
             return g.options.local.is_none();
         }
         if let Some(i) = self.web.active {
-            return self.web.items.get(i).is_some_and(|p| p.loaded);
+            return self.web.items.get(i).is_some_and(|p| {
+                p.loaded
+                    && !p.transferring()
+                    && match &p.video {
+                        Some(path) => self.v.document_kind_at(path).is_some(),
+                        None => vault::web::address(&p.url).is_ok(),
+                    }
+            });
         }
-        self.special_view() || !self.tabs.is_empty()
+        self.active_tree_path()
+            .is_some_and(|path| self.v.document_kind_at(path).is_some())
+            && self.visible_note().is_none_or(|t| {
+                !t.opening && (t.popout.is_none() || self.selected_link(false).is_some())
+            })
     }
+
     pub(super) fn mark_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.empty_index().is_some() {
+        if !self.can_mark_tab() {
             return;
         }
-        if let Some(g) = &self.graph {
-            match vault::GraphBookmark::try_from(g.state(true, cx)) {
-                Ok(graph) => {
-                    self.place_marks(vec![MarkItem::Target(Bookmark::Graph(graph))], w, cx)
-                }
-                Err(e) => self.status = e,
-            }
+        let item = if let Some(g) = &self.graph {
+            vault::GraphBookmark::try_from(g.state(true, cx))
+                .map(|graph| MarkItem::Target(Bookmark::Graph(graph)))
         } else if let Some(i) = self.web.active {
-            let p = &self.web.items[i];
-            if !p.loaded {
-                self.status = self
-                    .appearance
-                    .language
-                    .text("Дождитесь загрузки страницы", "Wait for the page to load")
-                    .into();
-                return;
+            let page = &self.web.items[i];
+            if let Some(path) = &page.video {
+                Ok(MarkItem::File(path.clone()))
+            } else {
+                vault::web::address(&page.url).map(|url| MarkItem::Target(Bookmark::Link(url)))
             }
-            match vault::web::address(&p.url) {
-                Ok(url) => self.place_marks(vec![MarkItem::Target(Bookmark::Link(url))], w, cx),
-                Err(e) => self.status = e,
-            }
-        } else if let Some(path) = self
-            .pdf
-            .active
-            .as_ref()
-            .map(|p| &p.path)
-            .or_else(|| self.board.as_ref().map(|b| &b.path))
-            .or_else(|| self.base.as_ref().map(|b| &b.path))
-            .or_else(|| self.tabs.get(self.active).map(|t| &t.n.path))
-        {
-            self.place_marks(vec![MarkItem::File(path.clone())], w, cx)
+        } else if let Some(path) = self.active_tree_path() {
+            Ok(MarkItem::File(path.to_owned()))
+        } else {
+            return;
+        };
+        match item {
+            Ok(item) => self.place_marks(vec![item], w, cx),
+            Err(e) => self.status = e,
         }
     }
-    pub(super) fn mark_tabs(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let mut items = Vec::new();
-        items.extend(
-            self.group_tabs()
-                .into_iter()
-                .filter(|t| t.popout.is_none())
-                .map(|t| MarkItem::File(t.n.path.clone())),
-        );
-        items.extend(self.boards.iter().map(|b| MarkItem::File(b.path.clone())));
-        items.extend(self.bases.iter().map(|b| MarkItem::File(b.path.clone())));
-        items.extend(self.pdf.tabs.iter().map(|b| MarkItem::File(b.path.clone())));
-        for p in self.web.items.iter().filter(|p| p.loaded) {
-            if let Ok(url) = vault::web::address(&p.url) {
-                items.push(MarkItem::Target(Bookmark::Link(url)));
-            }
-        }
-        if let Some(g) = self.graph.as_ref().or(self.graph_tab.as_ref())
-            && let Ok(graph) = vault::GraphBookmark::try_from(g.state(true, cx))
-        {
-            items.push(MarkItem::Target(Bookmark::Graph(graph)));
-        }
-        self.place_marks(items, w, cx);
-    }
+
     pub(super) fn mark_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let term = self.q.read(cx).value().to_string();
         if term.trim().is_empty() {
@@ -140,32 +117,39 @@ impl Desk {
             cx,
         );
     }
+    pub(super) fn can_mark_cursor(&self) -> bool {
+        self.workspace.bookmarks_enabled
+            && self.mark_edit.is_none()
+            && self.visible_note().is_some_and(|t| {
+                !t.opening
+                    && t.conflict.is_none()
+                    && self
+                        .selected_link(false)
+                        .map_or(!t.reading && t.popout.is_none(), |link| {
+                            link.editor().is_some()
+                        })
+            })
+    }
+
     pub(super) fn mark_at_cursor(&mut self, block: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(t) = self
-            .tabs
-            .get(self.active)
-            .filter(|_| !self.preview() && self.graph.is_none())
-        else {
-            self.status = self
-                .appearance
-                .language
-                .text(
-                    "Установите курсор в редакторе заметки",
-                    "Place the cursor in the note editor",
-                )
-                .into();
+        if !self.can_mark_cursor() {
             return;
-        };
-        let e = t.e.read(cx);
-        let row = e.cursor_position().line as usize;
-        let text = e.value();
-        match if block {
-            Bookmark::block(&t.n.path, &text, row)
+        }
+        let Some(t) = self.visible_note() else { return };
+        let source = t.e.entity_id();
+        let editor = if let Some(link) = self.selected_link(false) {
+            match self.linked_input(link, cx) {
+                Ok((_, e)) => e,
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            }
         } else {
-            Bookmark::heading(&t.n.path, &text, row)
-        } {
-            Ok(mark) => self.place_marks(vec![MarkItem::Target(mark)], w, cx),
-            Err(e) => self.status = e,
+            t.e.clone()
+        };
+        if let Err(e) = self.mark_editor_cursor(source, editor, block, w, cx) {
+            self.status = e;
         }
     }
     pub(super) fn visit_mark(&mut self, target: Bookmark, w: &mut Window, cx: &mut Context<Self>) {
@@ -696,9 +680,11 @@ impl Desk {
                 .p_1()
                 .gap_1()
                 .text_xs()
-                .child(div().truncate().child(self.appearance.language.text(
-                    "Ctrl+V · сюда   Ctrl+Shift+V · перед   Esc · отмена",
-                    "Ctrl+V · here   Ctrl+Shift+V · before   Esc · cancel",
+                .child(div().truncate().child(crate::hotkeys::display_chord(
+                    self.appearance.language.text(
+                        "Ctrl+V · сюда   Ctrl+Shift+V · перед   Esc · отмена",
+                        "Ctrl+V · here   Ctrl+Shift+V · before   Esc · cancel",
+                    ),
                 )))
                 .child(div().truncate().child(format!(
                     "{} · {}",
@@ -868,7 +854,7 @@ fn transfer_menu(
     let drag = row.clone();
     let desk = desk.clone();
     menu.item(
-        PopupMenuItem::new(if row.item.group() {
+        PopupMenuItem::new(crate::hotkeys::display_chord(if row.item.group() {
             d.appearance
                 .language
                 .text("Переместить группу…  Ctrl+X", "Move group…  Ctrl+X")
@@ -876,7 +862,7 @@ fn transfer_menu(
             d.appearance
                 .language
                 .text("Переместить закладку…  Ctrl+X", "Move bookmark…  Ctrl+X")
-        })
+        }))
         .on_click(move |_, _, cx| {
             let _ = desk.update(cx, |d, cx| {
                 if d.valid_mark_drag(&drag) {

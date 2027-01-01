@@ -333,10 +333,12 @@ impl Desk {
         area = area
             .child(Input::new(&f.expression))
             .when_some(self.completion_menu(f, cx), |d, menu| d.child(menu))
-            .child(div().text_sm().text_color(self.muted_text()).child(self.appearance.language.text(
-                "Ctrl+Пробел · Подсказки     Tab · Вставить     Enter · Проверить формулу для всей базы",
-                "Ctrl+Space · Suggestions     Tab · Insert     Enter · Preview formula across the Base",
-            )));
+            .child(div().flex().flex_wrap().items_center().gap_2()
+                .child(self.completion_button(edit, f, cx))
+                .child(div().text_sm().text_color(self.muted_text()).child(self.appearance.language.text(
+                    "Ctrl+Пробел · Подсказки     Tab · Вставить     Enter · Проверить формулу для всей базы",
+                    "Ctrl+Space · Suggestions     Tab · Insert     Enter · Preview formula across the Base",
+                ))));
         let key = format!("formula.{}", f.name(&edit.input.read(cx).value()));
         let tint = self.selected();
         if cols.order.contains(&key) {

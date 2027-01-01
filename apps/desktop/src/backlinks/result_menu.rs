@@ -106,7 +106,7 @@ impl BacklinkMatch {
             }));
         }
         if let Some(part) = MatchPart::parse(id) {
-            if part != MatchPart::Text && !d.v.contains_note(&self.path) {
+            if part.needs_note() && !d.v.contains_note(&self.path) {
                 return Err("Select a Markdown occurrence");
             }
             let hit = hit
@@ -145,7 +145,7 @@ impl BacklinkMatch {
         let panel = self.panel(d, cx).ok_or("Refresh the backlinks panel")?;
         let hit = self.occurrence.as_ref().map(|(_, hit)| hit);
         if let Some(part) = MatchPart::parse(part) {
-            if part != MatchPart::Text && !d.v.contains_note(&self.path) {
+            if part.needs_note() && !d.v.contains_note(&self.path) {
                 return Err("Select a Markdown occurrence");
             }
             let hit = hit.ok_or("Choose a visible occurrence")?.clone();

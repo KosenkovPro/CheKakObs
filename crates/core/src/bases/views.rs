@@ -1,8 +1,7 @@
 use super::{
     BTreeMap, File, Result, Row, Value, Vault, View,
-    expr::{Expr, Plan},
+    expr::{Expr, Plan, Query},
 };
-use std::collections::BTreeSet;
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Presentation {
@@ -28,23 +27,43 @@ pub enum Marker {
 pub enum Cover {
     Color(u32),
     Image(String),
+    Remote(String),
     Unavailable,
 }
 
 impl View {
     pub(super) fn presentation(&self) -> Result<Presentation> {
+        self.checked_presentation().map_err(|(_, message)| message)
+    }
+
+    pub(super) fn checked_presentation(
+        &self,
+    ) -> std::result::Result<Presentation, (&'static str, String)> {
         match self.kind.as_str() {
             "table" => Ok(Presentation::Table),
-            "cards" => {
-                let width = self.card_size.unwrap_or(200.);
+            "cards" | "kanban" => {
+                let width =
+                    self.card_size
+                        .unwrap_or(if self.kind == "kanban" { 260. } else { 200. });
                 let aspect = self.image_aspect_ratio.unwrap_or(1.);
-                if !(60.0..=1200.).contains(&width) || !(0.1..=10.).contains(&aspect) {
-                    return Err("Размер карточки вне диапазона".into());
+                if !(60.0..=1200.).contains(&width) {
+                    return Err((
+                        "cardSize",
+                        "Ширина карточки должна быть от 60 до 1200".into(),
+                    ));
+                }
+                if !(0.1..=10.).contains(&aspect) {
+                    return Err((
+                        "imageAspectRatio",
+                        "Соотношение сторон должно быть от 0,1 до 10".into(),
+                    ));
                 }
                 let contain = match self.image_fit.as_str() {
                     "" | "cover" => false,
                     "contain" => true,
-                    other => return Err(format!("Неизвестный режим обложки · {other}")),
+                    other => {
+                        return Err(("imageFit", format!("Неизвестный режим обложки · {other}")));
+                    }
                 };
                 Ok(Presentation::Cards {
                     width,
@@ -57,7 +76,7 @@ impl View {
                     "" | "bullet" | "bullets" => Marker::Bullet,
                     "number" | "numbers" | "numbered" => Marker::Number,
                     "none" => Marker::None,
-                    other => return Err(format!("Неизвестный маркер · {other}")),
+                    other => return Err(("markers", format!("Неизвестный маркер · {other}"))),
                 };
                 Ok(Presentation::List {
                     marker,
@@ -65,7 +84,10 @@ impl View {
                     separator: self.separator.clone().unwrap_or_else(|| ", ".into()),
                 })
             }
-            other => Err(format!("{} · не поддерживается вид {other}", self.name)),
+            other => Err((
+                "type",
+                format!("{} · не поддерживается вид {other}", self.name),
+            )),
         }
     }
 }
@@ -76,19 +98,24 @@ impl Vault {
             Value::Array(a) => a.first()?,
             other => other,
         };
-        if super::computed::image_source(value).is_some() {
+        if let Some(source) = super::computed::image_source(value) {
             return Some(
                 super::computed::local_image(value)
                     .map(|p| Cover::Image(p.into()))
+                    .or_else(|| crate::web::address(source).ok().map(Cover::Remote))
                     .unwrap_or(Cover::Unavailable),
             );
         }
         let raw = super::computed::file_path(value)
             .or_else(|| super::computed::path(value))
+            .or_else(|| super::computed::url(value))
             .or_else(|| value.as_str())?
             .trim();
         if raw.is_empty() {
             return None;
+        }
+        if let Ok(url) = crate::web::address(raw) {
+            return Some(Cover::Remote(url));
         }
         if let Some(hex) = raw.strip_prefix('#')
             && hex.len() == 6
@@ -114,41 +141,75 @@ impl Vault {
 }
 
 pub(super) fn rank_key(value: &Value) -> Result<String> {
-    match value {
-        Value::Array(_) | Value::Object(_) => Err("Ожидалось простое значение groupOrder".into()),
-        Value::Number(n) => Ok(format!("n{}", n.as_f64().unwrap_or_default())),
-        _ => Ok(value.to_string()),
+    // Keep existing scalar and flat-list keys stable for saved fold state.
+    // Match structured ordering by sorting object names, never rendered captions.
+    fn append(key: &mut String, value: &Value, depth: usize) -> Result<()> {
+        if depth > 32 {
+            return Err("Слишком глубокая вложенность groupOrder".into());
+        }
+        match value {
+            Value::Array(items) => {
+                key.push('[');
+                for item in items {
+                    append(key, item, depth + 1)?;
+                    key.push(',');
+                }
+                key.push(']');
+            }
+            Value::Object(_) => {
+                if !super::expr::order::plain_object(value) {
+                    return Err("Служебное значение формулы нельзя записать в groupOrder".into());
+                }
+                key.push('{');
+                for (name, item) in super::expr::order::fields(value) {
+                    key.push_str(&serde_json::to_string(name).map_err(crate::err)?);
+                    key.push(':');
+                    append(key, item, depth + 1)?;
+                    key.push(',');
+                }
+                key.push('}');
+            }
+            Value::Number(n) => {
+                let n = n.as_f64().unwrap_or_default();
+                key.push_str(&format!("n{}", if n == 0. { 0. } else { n }));
+            }
+            _ => key.push_str(&value.to_string()),
+        }
+        Ok(())
     }
+    let mut key = String::new();
+    append(&mut key, value, 0)?;
+    Ok(key)
 }
 pub(super) fn ranks(view: &View) -> Result<Option<BTreeMap<String, usize>>> {
+    checked_ranks(view).map_err(|(_, message)| message)
+}
+
+type CheckedRanks = std::result::Result<Option<BTreeMap<String, usize>>, (Option<usize>, String)>;
+
+pub(super) fn checked_ranks(view: &View) -> CheckedRanks {
     let Some(order) = &view.group_order else {
         return Ok(None);
     };
     if view.group_by.is_none() {
-        return Err("groupOrder требует groupBy".into());
+        return Err((None, "groupOrder требует groupBy".into()));
     }
     let mut ranks = BTreeMap::new();
     for (i, key) in order.iter().enumerate() {
-        if ranks.insert(rank_key(key)?, i).is_some() {
-            return Err("Повтор значения groupOrder".into());
+        let key = rank_key(key).map_err(|message| (Some(i), message))?;
+        if ranks.insert(key, i).is_some() {
+            return Err((Some(i), "Повтор значения groupOrder".into()));
         }
     }
     Ok(Some(ranks))
 }
 
 fn compute(rows: &[Row], col: usize, name: &str) -> Result<String> {
-    let cells = || rows.iter().map(|r| r.cells[col].as_str());
+    let empty_count = || rows.iter().filter(|r| r.scalars[col].is_empty()).count();
     let bool_count = |v| rows.iter().filter(|r| r.checks[col] == Some(v)).count();
     match name {
-        "Empty" => return Ok(cells().filter(|s| s.is_empty()).count().to_string()),
-        "Filled" => return Ok(cells().filter(|s| !s.is_empty()).count().to_string()),
-        "Unique" => {
-            return Ok(cells()
-                .filter(|s| !s.is_empty())
-                .collect::<BTreeSet<_>>()
-                .len()
-                .to_string());
-        }
+        "Empty" => return Ok(empty_count().to_string()),
+        "Filled" => return Ok((rows.len() - empty_count()).to_string()),
         "Checked" => return Ok(bool_count(true).to_string()),
         "Unchecked" => return Ok(bool_count(false).to_string()),
         "Earliest" | "Latest" => {
@@ -157,7 +218,7 @@ fn compute(rows: &[Row], col: usize, name: &str) -> Result<String> {
             let mut best: Option<(i64, &str)> = None;
             for row in rows {
                 let cell = row.cells[col].as_str();
-                if cell.is_empty() {
+                if row.scalars[col].is_empty() {
                     continue;
                 }
                 let key = row.scalars[col]
@@ -192,6 +253,52 @@ fn compute(rows: &[Row], col: usize, name: &str) -> Result<String> {
         .unwrap_or_default())
 }
 
+// Neumaier summation keeps small contributions through cancellation.
+// Scale only if intermediate overflow would hide a representable result.
+fn total(nums: &[f64], average: bool) -> f64 {
+    let accumulate = |scale: f64| {
+        let (mut sum, mut correction) = (0.0_f64, 0.0);
+        for &value in nums {
+            let x = value / scale;
+            let next = sum + x;
+            correction += if sum.abs() >= x.abs() {
+                (sum - next) + x
+            } else {
+                (x - next) + sum
+            };
+            sum = next;
+        }
+        sum + correction
+    };
+    let divisor = if average { nums.len() as f64 } else { 1.0 };
+    let sum = accumulate(1.0);
+    if sum.is_finite() {
+        return sum / divisor;
+    }
+    let scale = nums.len().next_power_of_two() as f64;
+    (accumulate(scale) / divisor) * scale
+}
+
+fn deviation(nums: &[f64]) -> f64 {
+    // Normalize extreme magnitudes before computing population variance
+    // so squaring a finite deviation cannot overflow or underflow.
+    let largest = nums.iter().map(|x| x.abs()).fold(0.0, f64::max);
+    if largest == 0.0 {
+        return 0.0;
+    }
+    // A power of two preserves the spacing between adjacent large values.
+    let scale = f64::from_bits(largest.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE);
+    let origin = nums[0] / scale;
+    let (mut mean, mut m2) = (0.0, 0.0);
+    for (i, &value) in nums.iter().enumerate() {
+        let x = value / scale - origin;
+        let delta = x - mean;
+        mean += delta / (i + 1) as f64;
+        m2 += delta * (x - mean);
+    }
+    (m2 / nums.len() as f64).sqrt() * scale
+}
+
 pub(super) fn aggregate(mut nums: Vec<f64>, name: &str) -> Result<Option<f64>> {
     if nums.is_empty() && name != "Sum" {
         return Ok(None);
@@ -199,21 +306,12 @@ pub(super) fn aggregate(mut nums: Vec<f64>, name: &str) -> Result<Option<f64>> {
     let min = || nums.iter().copied().fold(f64::INFINITY, f64::min);
     let max = || nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let result = match name {
-        "Sum" => nums.iter().sum(),
-        "Average" => nums.iter().sum::<f64>() / nums.len() as f64,
+        "Sum" => total(&nums, false),
+        "Average" => total(&nums, true),
         "Min" => min(),
         "Max" => max(),
         "Range" => max() - min(),
-        "Stddev" => {
-            // Population variance. Avoid subtracting the squares of large means.
-            let (mut mean, mut m2) = (0.0, 0.0);
-            for (i, &x) in nums.iter().enumerate() {
-                let delta = x - mean;
-                mean += delta / (i + 1) as f64;
-                m2 += delta * (x - mean);
-            }
-            (m2 / nums.len() as f64).sqrt()
-        }
+        "Stddev" => deviation(&nums),
         "Median" => {
             nums.sort_unstable_by(f64::total_cmp);
             let n = nums.len();
@@ -253,7 +351,7 @@ impl Summaries {
                         .map_err(|e| format!("Сводка «{name}» · {e}"))?;
                     custom.insert(name.clone(), expr);
                 }
-            } else {
+            } else if name != "Unique" {
                 compute(&[], 0, name)?;
             }
         }
@@ -261,7 +359,7 @@ impl Summaries {
             if view
                 .summaries
                 .get(k)
-                .is_some_and(|n| custom.contains_key(n))
+                .is_some_and(|n| n == "Unique" || custom.contains_key(n))
             {
                 columns.push(i)
             }
@@ -275,7 +373,7 @@ impl Summaries {
         &self,
         view: &View,
         rows: &mut [Row],
-        plan: &Plan,
+        query: &Query<'_>,
         base: &File<'_>,
         context: Option<&File<'_>>,
         cancelled: impl Fn() -> bool,
@@ -306,9 +404,22 @@ impl Summaries {
                             .iter_mut()
                             .map(|r| r.summary_values[index].take())
                             .collect();
-                        plan.evaluator(base, context)
+                        query
+                            .evaluator(base, context)
                             .summarize(expr, values)
                             .map_err(|e| format!("Сводка «{name}» · {key} · {e}"))?
+                    } else if name == "Unique" {
+                        let index = self
+                            .columns
+                            .binary_search(&i)
+                            .map_err(|_| "Нет значений для сводки")?;
+                        super::expr::order::distinct_count(
+                            rows[start..end]
+                                .iter()
+                                .filter(|r| !r.scalars[i].is_empty())
+                                .map(|r| &r.summary_values[index]),
+                        )
+                        .to_string()
                     } else {
                         compute(&rows[start..end], i, name)
                             .map_err(|e| format!("Сводка «{name}» · {key} · {e}"))?
@@ -332,5 +443,22 @@ impl Summaries {
             }
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::aggregate;
+
+    #[test]
+    fn numeric_summaries_keep_finite_results() {
+        let max = f64::MAX;
+        assert_eq!(aggregate(vec![1e20, 1.0, -1e20], "Sum").unwrap(), Some(1.0));
+        assert_eq!(aggregate(vec![max, max], "Average").unwrap(), Some(max));
+        assert_eq!(aggregate(vec![max, max, -max], "Sum").unwrap(), Some(max));
+        assert!(aggregate(vec![max, max], "Sum").is_err());
+        for v in [1e-250, 1e250] {
+            assert_eq!(aggregate(vec![-v, v], "Stddev").unwrap(), Some(v));
+        }
     }
 }

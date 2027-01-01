@@ -15,13 +15,20 @@ pub mod type_import;
 pub use links::PropertyLink;
 pub(crate) use merge::merge_header;
 mod located;
+mod leaves;
+pub use leaves::{can_delete_field, panel_fields, values_only};
+pub(crate) use leaves::{located_leaves, replace_leaf_list, sibling_name};
 mod read;
 mod reorder;
-pub use catalog::{Catalog, CatalogKey, preview_fields};
+pub use reorder::can_move_field;
+pub use catalog::{Catalog, CatalogKey, group_paths, preview_fields};
 pub use changes::{Action, Format, change, change_staged};
 pub use changes::{fill_blank, removal};
-pub(crate) use located::{Node as LocatedNode, located_fields};
-pub(crate) use read::{MAX_HEADER, alias_header, mention_aliases, nested, read_mention_aliases};
+pub(crate) use located::{Node as LocatedNode, located_fields, project_plain_dates};
+pub(crate) use read::{
+    ALIAS_HEADER, MAX_HEADER, alias_block, alias_header, mention_aliases, nested,
+    read_mention_aliases,
+};
 pub use read::{aliases, property_values};
 
 pub(crate) fn body(text: &str) -> &str {
@@ -380,7 +387,10 @@ pub fn fields(src: &str) -> Result<Vec<Field>> {
 }
 
 pub fn edit(src: &str, key: &str, index: usize, input: &str) -> Result<(Range<usize>, String)> {
-    let data = fields(src)?;
+    let data = match fields(src) {
+        Ok(fields) => fields,
+        Err(error) => return leaves::edit_leaf(src, key, index, input, error),
+    };
     let v = data
         .iter()
         .find(|f| f.key == key)

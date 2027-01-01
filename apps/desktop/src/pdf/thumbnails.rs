@@ -94,6 +94,13 @@ impl Pdf {
 }
 impl Desk {
     pub(super) fn goto_pdf_page(&mut self, page: u32, w: &mut Window, cx: &mut Context<Self>) {
+        if self.pdf.active.as_ref().is_some_and(|t| t.page != page) {
+            self.pdf.record_jump();
+        }
+        self.set_pdf_page(page, w, cx);
+    }
+
+    pub(super) fn set_pdf_page(&mut self, page: u32, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = &mut self.pdf.active {
             if page != t.page && self.pdf.region.is_some() {
                 self.pdf.region = Some(Default::default());
@@ -103,6 +110,7 @@ impl Desk {
             if changed {
                 self.pdf.reset_marks();
             }
+            self.pdf.destination = None;
             self.pdf.arrival.set(None);
             self.pdf.width_anchor.set(None);
             self.pdf.entry = None;
@@ -136,12 +144,22 @@ impl Desk {
     }
 
     pub(super) fn pdf_fragment_link(&self, path: &str, fragment: &str) -> vault::Result<String> {
+        self.pdf_caption_link(path, fragment, None)
+    }
+
+    pub(super) fn pdf_caption_link(
+        &self,
+        path: &str,
+        fragment: &str,
+        caption: Option<&str>,
+    ) -> vault::Result<String> {
         let format = self.workspace.links;
         if let Some(tab) = self.tabs.get(self.active) {
-            self.v.new_link(&tab.n.path, path, fragment, None, format)
+            self.v
+                .new_link(&tab.n.path, path, fragment, caption, format)
         } else {
             self.v
-                .clipboard_pdf_fragment(path, fragment, format.markdown)
+                .clipboard_pdf_caption(path, fragment, format.markdown, caption)
         }
     }
 

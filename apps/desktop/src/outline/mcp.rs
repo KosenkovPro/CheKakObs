@@ -175,7 +175,7 @@ impl Desk {
                         .and_then(|n| n.checked_sub(1))
                         .ok_or("Specify a one-based heading line")?
                         as usize;
-                    let (_, h) = tree
+                    let (i, h) = tree
                         .visible(&query)
                         .find(|(_, h)| h.row == row)
                         .ok_or("Heading hidden or unavailable")?;
@@ -186,16 +186,23 @@ impl Desk {
                             "requiresTitle":op=="renameHeadingLocal","writesClipboard":op.starts_with("copy")
                         })).collect();
                     if editable {
-                        let levels = (1..=6)
+                        for (section, label, max) in actions::level_menus(tree, i, lang) {
+                            let operation = if section {
+                                "setSectionLevel"
+                            } else {
+                                "setLevel"
+                            };
+                            let levels = (1..=max)
                             .map(|level: usize| {
                                 json!({
                                     "label":format!("{} {level}",lang.text("Заголовок","Heading")),
                                     "checked":level==h.level,
-                                    "control":{"operation":"setLevel","line":row+1,"level":level}
+                                    "control":{"operation":operation,"line":row+1,"level":level}
                                 })
                             })
                             .collect::<Vec<_>>();
-                        items.push(json!({"label":lang.text("Уровень заголовка","Heading level"),"items":levels}));
+                            items.push(json!({"label":label,"items":levels}));
+                        }
                     }
                     if let Some((_, label)) = origin().bookmark_item(self, row, cx) {
                         items.push(json!({"label":label,"control":{"operation":"bookmarkHeading","line":row+1}}));
@@ -236,11 +243,14 @@ impl Desk {
                     Some("outline") => "copyOutline",
                     Some("toc") => "copyToc",
                     Some("link") => "copyLink",
+                    Some("wiki") => "copyWiki",
+                    Some("markdown") => "copyMarkdown",
+                    Some("obsidianUri") => "copyObsidianUri",
                     Some("embed") => "copyEmbed",
                     Some("uri") => "copyUri",
                     _ => {
                         return Err(
-                            "Specify format section, body, outline, toc, link, embed or uri",
+                            "Specify format section, body, outline, toc, link, wiki, markdown, embed, uri or obsidianUri",
                         );
                     }
                 };
@@ -265,7 +275,7 @@ impl Desk {
             let (items,next)=record_page(a,offset,total,tree.visible_from(&query,offset).take(limit).map(|(i,h)|{
                 let end = tree.subtree_end(i);
                 json!({"line":h.row+1,"level":h.level,"depth":h.depth,"title":h.title,"parent":tree.parent(i),
-                    "descendants":end-i-1,"foldedDescendants":tree.folded.range(i+1..end).count(),
+                    "maxSectionLevel":tree.max_section_level(i),"descendants":end-i-1,"foldedDescendants":tree.folded.range(i+1..end).count(),
                     "titleRanges":super::labels::ranges(&h.title, &query).iter().map(|r| [r.start,r.end]).collect::<Vec<_>>(),
                     "syntax":if h.underline.is_some() {"setext"} else {"atx"},
                     "underlineLine":h.underline.map(|row|row+1),
@@ -296,6 +306,24 @@ impl Desk {
                 .ok_or("Heading hidden or unavailable")
         };
         if name == "desktop_move_section" {
+            check_parameters(
+                a,
+                &[
+                    "view",
+                    "fromLine",
+                    "ontoLine",
+                    "matchLevel",
+                    "updateLocalLinks",
+                ],
+            )?;
+            let update_local_links = match a.get("updateLocalLinks") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("Expected boolean updateLocalLinks")?,
+            };
+            let match_level = match a.get("matchLevel") {
+                None => false,
+                Some(v) => v.as_bool().ok_or("Expected boolean matchLevel")?,
+            };
             if window.is_some() && !active {
                 return Err("Focus the pinned note in this window and refresh desktop_outline");
             }
@@ -305,9 +333,19 @@ impl Desk {
             if !saved && (!editable || !active) {
                 return Err("Focus the draft in its editor and refresh desktop_outline");
             }
-            let (_, from) = heading("fromLine")?;
-            let (_, onto) = heading("ontoLine")?;
-            let drag = |h: &vault::Heading| DragHeading {
+            let (from_index, from) = heading("fromLine")?;
+            let (onto_index, onto) = heading("ontoLine")?;
+            let resulting_level = onto.level;
+            if from.level != resulting_level && !match_level {
+                return Err("Use matchLevel=true to shift the moved subtree to the target level");
+            }
+            if (from.row..from.end).contains(&onto.row) {
+                return Err("Cannot drop a section onto itself or its descendants");
+            }
+            if resulting_level > tree.max_section_level(from_index) {
+                return Err("Target exceeds maxSectionLevel for the source subtree");
+            }
+            let drag = |i: usize, h: &vault::Heading| DragHeading {
                 buffer: !saved,
                 owner,
                 main: window.is_none().then(|| source.clone()),
@@ -315,14 +353,20 @@ impl Desk {
                 revision: t.n.rev.clone(),
                 title: h.title.clone(),
                 row: h.row,
+                end: h.end,
+                max_level: tree.max_section_level(i),
                 level: h.level,
             };
-            let from = drag(from);
-            let dest = drag(onto);
+            let from = drag(from_index, from);
+            let dest = drag(onto_index, onto);
+            let options = vault::SectionDrop {
+                match_level,
+                update_local_links,
+            };
             let moved = if window.is_some() {
-                self.drop_window_heading(&from, &dest, w, cx)
+                self.drop_window_heading(&from, &dest, options, w, cx)
             } else {
-                self.drop_outline_row(&from, owner, dest.row, w, cx)
+                self.drop_outline_row(&from, owner, dest.row, options, w, cx)
             };
             if !moved {
                 return Err("Section move rejected. Check heading levels and note revision.");
@@ -333,7 +377,7 @@ impl Desk {
                 .find(|t| t.e.entity_id() == owner)
                 .map(|t| &t.n.rev);
             return Ok(
-                json!({"moved":true,"revision":revision,"mode":if saved {"saved"} else {"buffer"}}),
+                json!({"moved":true,"level":resulting_level,"revision":revision,"mode":if saved {"saved"} else {"buffer"}}),
             );
         }
         let op = a["operation"].as_str().ok_or("Missing operation")?;
@@ -342,7 +386,7 @@ impl Desk {
             match op {
                 "renameHeadingLocal" => &["view", "line", "title"],
                 _ if actions::ACTIONS.iter().any(|&(id, _, _)| id == op) => &["view", "line"],
-                "setLevel" => &["view", "line", "level"],
+                "setLevel" | "setSectionLevel" => &["view", "line", "level"],
                 "filter" => &["view", "query"],
                 "navigate" => &["view", "direction"],
                 "bookmarkHeading" | "go" | "duplicate" | "fold" | "unfold" | "foldBranch"
@@ -386,17 +430,19 @@ impl Desk {
                     return Ok(json!({"dispatched":false,"message":message}));
                 }
             }
-            "setLevel" => {
+            "setLevel" | "setSectionLevel" => {
                 let row = heading("line")?.1.row;
                 let level = a["level"]
                     .as_u64()
                     .filter(|n| (1..=6).contains(n))
                     .ok_or("Specify a heading level from 1 to 6")?
                     as usize;
-                return Ok(match target.set_level(self, row, level, w, cx) {
-                    Ok(changed) => json!({"dispatched":true,"changed":changed,"level":level}),
-                    Err(message) => json!({"dispatched":false,"message":message}),
-                });
+                return Ok(
+                    match target.set_level(self, row, (level, op == "setSectionLevel"), w, cx) {
+                        Ok(changed) => json!({"dispatched":true,"changed":changed,"level":level}),
+                        Err(message) => json!({"dispatched":false,"message":message}),
+                    },
+                );
             }
             "filter" => {
                 let text = a["query"]
@@ -449,7 +495,12 @@ impl Desk {
             "pin" => {
                 if pinned != enabled()? {
                     if let Some((win, _)) = window {
-                        self.window_reference_pin(win, (!pinned).then_some(owner), cx);
+                        self.window_reference_pin(
+                            win,
+                            RightTab::Outline,
+                            (!pinned).then_some(owner),
+                            cx,
+                        );
                     } else {
                         self.toggle_panel_pin(RightTab::Outline);
                     }

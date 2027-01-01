@@ -47,30 +47,20 @@ pub(super) struct Displayed {
     pub token: String,
     documents: Value,
     starts: Vec<Option<usize>>,
+    hidden_by: Vec<Option<usize>>,
     tasks: HashMap<usize, usize>,
 }
 
 impl Displayed {
-    fn hidden_by(&self, card: &CardPreview, index: usize) -> Option<usize> {
-        if self.starts[index].is_some() {
-            return None;
-        }
-        let mut parent = card.blocks[index].parent;
-        while let Some(p) = parent {
-            if self.starts[p].is_some() {
-                return Some(p);
-            }
-            parent = card.blocks[p].parent;
-        }
-        None
-    }
-
     pub fn action(&self, card: &CardPreview, span: std::ops::Range<usize>) -> Value {
         if card.blocks.is_empty() {
             return json!({"block":null,"inPreview":true,"hiddenByBlock":null,
                 "startByte":span.start,"endByte":span.end});
         }
-        let index = card.blocks.partition_point(|b| b.text.end <= span.start);
+        // An empty heading can own a fold even though it has no caption bytes.
+        let index = card.blocks.partition_point(|b| {
+            b.text.end < span.start || (!span.is_empty() && b.text.end == span.start)
+        });
         let Some(block) = card
             .blocks
             .get(index)
@@ -81,8 +71,11 @@ impl Displayed {
         let start = self.starts[index]
             .filter(|_| span.end - block.text.start <= block.displayed(&card.text).len())
             .map(|at| at + span.start - block.text.start);
-        let mut info = json!({"block":index,"inPreview":start.is_some(),"hiddenByBlock":self.hidden_by(card,index),
-            "startByte":start,"endByte":start.map(|at|at+span.len())});
+        let mut info = json!({"block":index,"inPreview":start.is_some(),"hiddenByBlock":self.hidden_by[index],
+            "startByte":start,"endByte":start.map(|at|at+span.len()),
+            "quoteDepth":block.quote_depth,"listDepth":block.list_depth,
+            "listNumber":match block.list_marker { Some(vault::ListMarker::Number(n)) => Some(n), _ => None },
+            "bullet":matches!(block.list_marker,Some(vault::ListMarker::Bullet))});
         if let vault::board::CardStyle::Table { cells, .. } = &block.style
             && let Some(col) = cells
                 .iter()
@@ -124,7 +117,7 @@ impl Displayed {
                         first.get_or_insert(at);
                         last = Some(at + b.displayed(&card.text).len());
                     } else if first.is_none() && hidden.is_none() {
-                        hidden = self.hidden_by(card, i);
+                        hidden = self.hidden_by[i];
                     }
                 }
                 item["display"] = json!({
@@ -144,10 +137,11 @@ impl Displayed {
         };
         let b = &card.blocks[i];
         let start = self.starts[i];
-        let hidden = self.hidden_by(card, i);
+        let hidden = self.hidden_by[i];
         json!({"block":i,"inPreview":start.is_some(),"hiddenByBlock":hidden,
             "startByte":start,"endByte":start.map(|at|at+b.text.len()),
-            "captionStartByte":start.map(|at|at+b.marker)})
+            "captionStartByte":start.map(|at|at+b.marker),
+            "quoteDepth":b.quote_depth,"listDepth":b.list_depth})
     }
 }
 
@@ -201,7 +195,23 @@ impl View {
             ])
             .to_string(),
         );
+        // The last visible row before a hidden run owns its outermost
+        // collapsed section, list or callout, even with nested folds.
+        let mut last = None;
+        let hidden_by = starts
+            .iter()
+            .enumerate()
+            .map(|(i, at)| {
+                if at.is_some() {
+                    last = Some(i);
+                    None
+                } else {
+                    last
+                }
+            })
+            .collect();
         Displayed {
+            hidden_by,
             text,
             token,
             documents,
@@ -349,6 +359,10 @@ impl View {
         let x = f32::from(rect.right() - local.x);
         let y = f32::from(local.y - rect.top()) - 8.;
         let track = p.viewport - 22.;
+        // Leave the outer rim and corner for resizing. The thumb itself is inset.
+        if !self.read_only && View::resize_handles(rect).any(|(_, b)| b.contains(&local)) {
+            return false;
+        }
         if p.max <= 0. || p.viewport < 36. || !(3. ..=12.).contains(&x) || y < 0. || y > track {
             return false;
         }

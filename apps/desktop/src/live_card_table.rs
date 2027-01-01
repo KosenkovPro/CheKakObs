@@ -72,7 +72,15 @@ impl Columns {
             if current.original.row == current.original.header {
                 base.font_weight = FontWeight::SEMIBOLD;
             }
-            let runs = runs(row, base, light);
+            // Missing-link colors do not affect column widths.
+            let runs = runs(
+                row,
+                base,
+                light,
+                None,
+                f32::from(unit * 0.6),
+                &mut Vec::new(),
+            );
             reading::tables::measure_row(
                 w.text_system(),
                 &row.text,
@@ -102,6 +110,7 @@ pub(super) fn layout(
     unit: Pixels,
     anchor: Region,
     light: bool,
+    index: Option<&Vault>,
     style: &TextStyle,
     images: &Images,
     w: &mut Window,
@@ -110,11 +119,17 @@ pub(super) fn layout(
     placed: &mut Vec<Placed>,
     rules: &mut Vec<(Bounds<Pixels>, Rgba)>,
     bands: &mut Vec<Band>,
+    patterns: &mut Vec<(Bounds<Pixels>, colors::Pattern)>,
 ) -> Pixels {
     let area = anchor.area;
     let lh = area.size.height;
-    let width = area.size.width;
-    let x = area.origin.x;
+    let inset = if table.original.list_columns == 0 {
+        px(0.)
+    } else {
+        (unit * (0.45 * table.original.list_columns as f32 + 0.4)).min(area.size.width * 0.4)
+    };
+    let width = area.size.width - inset;
+    let x = area.origin.x + inset;
     let mut y = area.origin.y;
     let header = table.original.header == table.original.row;
     let mut base = style.clone();
@@ -131,6 +146,22 @@ pub(super) fn layout(
     let mut rule = |rect| rules.push((rect, border));
     if header {
         base.font_weight = FontWeight::SEMIBOLD;
+    }
+    if let Some(marker) = table.original.display_marker() {
+        let run = base.to_run(marker.len());
+        let font = (unit * 0.6).min(inset * 0.8 / marker.chars().count() as f32);
+        if font >= px(1.)
+            && let Ok(shaped) =
+                w.text_system()
+                    .shape_text(marker.to_owned().into(), font, &[run], None, None)
+        {
+            for line in shaped {
+                let left = x - line.size(lh).width - inset * 0.12;
+                if left >= area.origin.x {
+                    lines.push((point(left, y + px(3.)), line, lh));
+                }
+            }
+        }
     }
     let count = table.cells.len();
     let cols = count
@@ -171,7 +202,15 @@ pub(super) fn layout(
                     continue;
                 }
                 let (cell, links, markers) = project(row, &segment);
-                let runs = runs(&cell, base.clone(), light);
+                let mut cell_patterns = Vec::new();
+                let runs = runs(
+                    &cell,
+                    base.clone(),
+                    light,
+                    index,
+                    f32::from(unit * 0.6),
+                    &mut cell_patterns,
+                );
                 let Ok(shaped) = w.text_system().shape_text(
                     cell.text.clone().into(),
                     unit * 0.6,
@@ -206,7 +245,12 @@ pub(super) fn layout(
                     let origin = point(left + shift, top);
                     for (item, area) in link_areas(&line, origin, lh, &cell) {
                         let item = match item {
-                            Item::Link(i) => Item::Link(links[i]),
+                            Item::Link(i) => {
+                                if let Some(Some(pattern)) = cell_patterns.get(i) {
+                                    patterns.push((area, *pattern));
+                                }
+                                Item::Link(links[i])
+                            }
                             Item::Marker(i) => Item::Marker(markers[i]),
                             _ => continue,
                         };

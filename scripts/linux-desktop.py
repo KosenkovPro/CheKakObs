@@ -70,10 +70,10 @@ def desktop_entry(binary):
     quoted = quoted.replace("\\", "\\\\").replace("%", "%%")
     template = (ROOT / "share" / LAUNCHER).read_text(encoding="utf-8")
     lines = template.splitlines()
-    old = "Exec=CheKakObs --open-item %u"
+    old = "Exec=CheKakObs --open-item %U"
     if lines.count(old) != 1 or lines.count("TryExec=CheKakObs") != 1:
         raise ValueError("Unexpected desktop entry template")
-    lines[lines.index(old)] = f'Exec="{quoted}" --open-item %u'
+    lines[lines.index(old)] = f'Exec="{quoted}" --open-item %U'
     lines[lines.index("TryExec=CheKakObs")] = "TryExec=" + path.replace("\\", "\\\\")
     lines.append("X-CheKakObs-Managed=true")
     return ("\n".join(lines) + "\n").encode()

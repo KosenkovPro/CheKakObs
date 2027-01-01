@@ -19,6 +19,24 @@ pub(crate) struct PagePlan {
     pub fallback: Option<usize>,
 }
 
+pub(crate) fn playback_caption(state: vault::VideoPlayback, lang: vault::UiLanguage) -> String {
+    let ms = state.position_ms;
+    let muted = if state.muted {
+        lang.text(" · звук выключен", " · muted")
+    } else {
+        ""
+    };
+    format!(
+        "{} {}:{:02}.{:03} · {}× · {}%{muted}",
+        lang.text("Позиция", "Position"),
+        ms / 60000,
+        ms / 1000 % 60,
+        ms % 1000,
+        f64::from(state.speed_percent) / 100.,
+        state.volume_percent
+    )
+}
+
 fn match_pages(
     states: &[vault::PageState],
     mut available: Vec<(usize, vault::PageState)>,
@@ -32,13 +50,23 @@ fn match_pages(
             if *action != RestorePage::Suspend {
                 continue;
             }
-            let candidate = available.iter().position(|(_, open)| {
-                open.target == state.target
-                    && open.video_time == state.video_time
-                    && (pass >= 3 || open.group == state.group)
-                    && (pass >= 2 || open.selected == state.selected)
-                    && (pass >= 1 || open.pinned == state.pinned)
-            });
+            let candidate = available
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, open))| {
+                    open.target == state.target
+                        && open.video_time == state.video_time
+                        && (pass >= 3 || open.group == state.group)
+                        && (pass >= 2 || open.selected == state.selected)
+                        && (pass >= 1 || open.pinned == state.pinned)
+                })
+                .min_by_key(|(_, (_, open))| {
+                    (
+                        open.window.is_some() != state.window.is_some(),
+                        open.window != state.window,
+                    )
+                })
+                .map(|(index, _)| index);
             if let Some(pos) = candidate {
                 *action = RestorePage::Reuse(available.remove(pos).0);
             }
@@ -117,10 +145,29 @@ impl Page {
         self.remembered.as_deref() == Some(self.destination())
     }
 
+    fn playback(&self) -> Option<vault::VideoPlayback> {
+        if self.suspended || self.probing {
+            return self.saved_playback;
+        }
+        if !self.is_video() {
+            return None;
+        }
+        if let Some(player) = &self.portable {
+            return Some(player.playback()).filter(|s| s.valid(self.time));
+        }
+        #[cfg(windows)]
+        if let Some(state) = self.transport.playback(self.time) {
+            return Some(state);
+        }
+        self.saved_playback
+    }
+
     pub(super) fn session_state(&self, group: usize, selected: bool) -> vault::PageState {
         vault::PageState {
+            window: self.window_placement.clone(),
             target: self.destination().to_owned(),
             video_time: self.video.as_ref().map(|_| self.time.fragment()),
+            playback: self.playback(),
             group,
             selected,
             pinned: self.pinned,
@@ -167,7 +214,25 @@ impl Desk {
         }
     }
 
-    pub(crate) fn capture_pages(&self, count: usize) -> Vec<vault::PageState> {
+    pub(crate) fn capture_pages(
+        &self,
+        count: usize,
+        review: Option<&mut crate::layout::PlaybackReview>,
+        cx: &mut App,
+    ) -> Vec<vault::PageState> {
+        self.page_states(count, false, review, cx)
+    }
+    pub(crate) fn page_token_states(&self, count: usize, cx: &mut App) -> Vec<vault::PageState> {
+        self.page_states(count, true, None, cx)
+    }
+    fn page_states(
+        &self,
+        count: usize,
+        for_token: bool,
+        mut review: Option<&mut crate::layout::PlaybackReview>,
+        cx: &mut App,
+    ) -> Vec<vault::PageState> {
+        let mut slot = 0;
         let groups = self.graph_groups();
         self.web
             .items
@@ -183,8 +248,49 @@ impl Desk {
                 };
                 let selected = self.web.active == Some(i)
                     || count == groups.len() && self.parked_pages().any(|j| i == j);
-                let state = p.session_state(group, selected);
-                state.valid(count).then_some(state)
+                let mut state = p.session_state(group, selected);
+                // Background playback must not invalidate pagination of named layouts.
+                // Saving and replacing still compare the complete reviewed snapshot.
+                if for_token
+                    && let Some(playback) = &mut state.playback
+                    && p.video_snapshot()["playing"] == true
+                {
+                    playback.position_ms = p.time.milliseconds().0;
+                }
+                if let Some(host) = p.host {
+                    state.window = host
+                        .update(cx, |_, w, cx| placement::capture(w, cx))
+                        .ok()
+                        .flatten()
+                        .or(state.window);
+                }
+                if !state.valid(count) {
+                    return None;
+                }
+                if let Some(review) = review.as_deref_mut()
+                    && let Some(playback) = state.playback
+                    && p.video_snapshot()["playing"] == true
+                {
+                    if let Some(player) = &p.portable {
+                        if let Some(epoch) = player.review_epoch() {
+                            review.video(slot, p.player_id, true, epoch, &state, playback);
+                        }
+                    } else {
+                        #[cfg(windows)]
+                        if let Some(browser) = &p.browser {
+                            review.video(
+                                slot,
+                                p.player_id,
+                                false,
+                                browser.2.get(),
+                                &state,
+                                playback,
+                            );
+                        }
+                    }
+                }
+                slot += 1;
+                Some(state)
             })
             .take(64)
             .collect()
@@ -242,10 +348,7 @@ impl Desk {
                 if !state.valid(groups) {
                     RestorePage::Invalid
                 } else if state.video_time.is_some() {
-                    if matches!(
-                        self.v.local_media(&state.target),
-                        Some(vault::LocalMedia::Video)
-                    ) {
+                    if self.v.indexed_page_source(&state.target) {
                         RestorePage::Suspend
                     } else {
                         RestorePage::Missing
@@ -300,7 +403,8 @@ impl Desk {
                     } else {
                         (state.target.clone(), None, Default::default())
                     };
-                    let page = self.make_page(url, video, time, true, Rc::new(()), w, cx);
+                    let page =
+                        self.make_page(url, video, time, LoadMode::Suspended, Rc::new(()), w, cx);
                     self.web.items.push(page);
                     self.web.items.len() - 1
                 }
@@ -310,6 +414,10 @@ impl Desk {
             order.push(i);
             let p = &mut self.web.items[i];
             p.group = Arc::downgrade(owner);
+            if p.suspended {
+                p.window_placement = state.window;
+                p.saved_playback = state.playback;
+            }
             p.remembered = Some(state.target);
             p.pinned = state.pinned;
             if !entry.selected {
@@ -363,11 +471,8 @@ impl Desk {
             return Err("Недопустимый адрес вкладки".into());
         }
         let (url, video, time) = if let Some(fragment) = &state.video_time {
-            if !matches!(
-                self.v.local_media(&state.target),
-                Some(vault::LocalMedia::Video)
-            ) {
-                return Err("Видео недоступно".into());
+            if !self.v.indexed_page_source(&state.target) {
+                return Err("Вложение недоступно".into());
             }
             (
                 String::new(),
@@ -380,8 +485,10 @@ impl Desk {
             }
             (state.target.clone(), None, Default::default())
         };
-        let mut page = self.make_page(url, video, time, true, Rc::new(()), w, cx);
+        let mut page = self.make_page(url, video, time, LoadMode::Suspended, Rc::new(()), w, cx);
         page.pinned = state.pinned;
+        page.window_placement = state.window.clone();
+        page.saved_playback = state.playback;
         let i = self.web.items.len();
         self.web.items.push(page);
         self.select_web(i, w, cx);
@@ -398,6 +505,7 @@ impl Desk {
     fn load_saved_page(
         &mut self,
         i: usize,
+        use_window: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
@@ -406,8 +514,8 @@ impl Desk {
             return Err("Page already opened");
         }
         if let Some(path) = &p.video {
-            if !matches!(self.v.local_media(path), Some(vault::LocalMedia::Video)) {
-                return Err("Video unavailable");
+            if !self.v.indexed_page_source(path) {
+                return Err("Media unavailable");
             }
         } else {
             if !self.workspace.web || !p.session_state(1, false).valid(1) {
@@ -424,7 +532,8 @@ impl Desk {
             p.url.clone(),
             p.video.clone(),
             p.time,
-            false,
+            p.saved_playback
+                .map_or(LoadMode::Probe, |s| LoadMode::Resume(s, true)),
             p.life.clone(),
             w,
             cx,
@@ -432,7 +541,23 @@ impl Desk {
         next.group = p.group.clone();
         next.pinned = p.pinned;
         next.remembered = p.remembered.clone();
+        if use_window {
+            next.window_placement = p.window_placement.clone();
+        }
+        let detach = next.window_placement.is_some();
+        let ready = next.text_only
+            || next.portable.is_some()
+            || matches!(
+                next.media_kind(),
+                Some(vault::LocalMedia::Audio | vault::LocalMedia::Picture)
+            );
+        if detach && !ready && !next.failed {
+            next.detach_when_ready = Some((w.window_handle(), std::time::Instant::now()));
+        }
         self.web.items[i] = next;
+        if detach && ready {
+            self.detach_page(i, w, cx);
+        }
         cx.notify();
         Ok(())
     }
@@ -441,8 +566,16 @@ impl Desk {
         let p = &self.web.items[i];
         let key = Rc::downgrade(&p.life);
         let lang = self.appearance.language;
-        let label = if p.video.is_some() {
-            lang.text("Открыть видео", "Open video")
+        let here = key.clone();
+        let preview = key.clone();
+        let can_preview = p.video.is_some()
+            && self
+                .page_preview_target(p, &p.session_state(1, false))
+                .is_some();
+        let label = if p.window_placement.is_some() {
+            lang.text("Загрузить в отдельном окне", "Load in separate window")
+        } else if p.video.is_some() {
+            lang.text("Открыть вложение", "Open attachment")
         } else {
             lang.text("Загрузить страницу", "Load page")
         };
@@ -457,7 +590,7 @@ impl Desk {
             .p_4()
             .child(self.glyph(Icon::Globe, 28.))
             .child(if p.video.is_some() {
-                lang.text("Видео ещё не загружено", "Video not loaded yet")
+                lang.text("Вложение ещё не загружено", "Attachment not loaded yet")
             } else {
                 lang.text("Страница ещё не загружена", "Page not loaded yet")
             })
@@ -470,6 +603,9 @@ impl Desk {
                     .text_center()
                     .child(format!("{}{}", p.destination(), p.time.fragment())),
             )
+            .when_some(p.saved_playback, |panel, state| {
+                panel.child(div().text_sm().child(playback_caption(state, lang)))
+            })
             .child(
                 div()
                     .id(("load-page", i))
@@ -486,13 +622,88 @@ impl Desk {
                     .child(label)
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if let Some(i) = s.web.locate(&key)
-                            && let Err(message) = s.load_saved_page(i, w, cx)
+                            && let Err(message) = s.load_saved_page(i, true, w, cx)
                         {
                             s.status = message.into();
                             cx.notify();
                         }
                     })),
             )
+            .when(can_preview, |panel| {
+                let label = lang.text("Предпросмотр вложения", "Preview attachment");
+                panel.child(
+                    div()
+                        .id(("preview-saved-media", i))
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .focus_visible(|d| d.underline())
+                        .aria_label(label)
+                        .cursor_pointer()
+                        .px_3()
+                        .py_2()
+                        .child(label)
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if let Some(i) = s.web.locate(&preview)
+                                && s.web.items[i].suspended
+                                && let Err(message) = s.preview_page_attachment(i, w, cx)
+                            {
+                                s.status = message.into();
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+            .when(p.window_placement.is_some(), |panel| {
+                let label = lang.text("Загрузить в этой вкладке", "Load in this tab");
+                panel.child(
+                    div()
+                        .id(("load-page-here", i))
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .focus_visible(|d| d.underline())
+                        .aria_label(label)
+                        .cursor_pointer()
+                        .px_3()
+                        .py_2()
+                        .child(label)
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if let Some(i) = s.web.locate(&here)
+                                && let Err(message) = s.load_saved_page(i, false, w, cx)
+                            {
+                                s.status = message.into();
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+    }
+
+    fn page_preview_target(
+        &self,
+        page: &Page,
+        state: &vault::PageState,
+    ) -> Option<vault::PreviewTarget> {
+        if !self.workspace.page_preview || page.transferring() || page.fullscreen.get() {
+            return None;
+        }
+        self.v.page_preview_target(state)
+    }
+
+    fn preview_page_attachment(
+        &mut self,
+        i: usize,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let error = self.appearance.language.text(
+            "Предпросмотр вложения недоступен",
+            "Attachment preview unavailable",
+        );
+        let page = self.web.items.get(i).ok_or(error)?;
+        let target = self
+            .page_preview_target(page, &page.session_state(1, false))
+            .ok_or(error)?;
+        self.preview_visit(target, None, w, cx).map(drop)
     }
 
     pub(crate) fn page_session_info(&self, i: usize) -> Option<(Value, String)> {
@@ -500,16 +711,23 @@ impl Desk {
         let state = p.session_state(1, false);
         let can_duplicate = state.valid(1)
             && match &p.video {
-                Some(path) => matches!(self.v.local_media(path), Some(vault::LocalMedia::Video)),
+                Some(path) => self.v.indexed_page_source(path),
                 None => self.workspace.web,
             };
-        let info = json!({"target":state.target,"videoTime":state.video_time,
-            "remembered":p.remembered(),"suspended":p.suspended,"canDuplicate":can_duplicate,
-            "canSplit":can_duplicate && self.graph.is_none() && p.host.is_none()
+        let can_preview = self.page_preview_target(p, &state).is_some();
+        let media_action = self.attachment_operation(i);
+        let audio_epoch = matches!(media_action, Some("playAudio" | "stopAudio"))
+            .then_some(self.audio.playback_epoch);
+        let info = json!({"target":state.target,"mediaAction":media_action,
+            "canPreview":can_preview, "canOpenMediaWindow":self.can_open_attachment_window(i),
+            "replacesPlayback":media_action==Some("playAudio") && self.audio.playing(),"kind":if p.audio_only {"audio"} else if p.is_video() {"video"} else {state.kind()},"videoTime":state.video_time,
+            "remembered":p.remembered(),"suspended":p.suspended,"savedPlayback":p.suspended.then_some(state.playback).flatten(),"windowOnLoad":p.suspended && p.window_placement.is_some(),"canDuplicate":can_duplicate,
+            "canSplit":can_duplicate && self.graph_host.is_none() && p.host.is_none()
                 && !p.opening && !p.fullscreen.get()});
         let token = crate::mcp_session::digest_hex(&format!(
-            "{}:{:p}:{info}",
+            "{}:{:?}:{:p}:{info}:{audio_epoch:?}",
             p.player_id,
+            p.window_placement,
             Arc::as_ptr(self.page_owner(i))
         ));
         Some((info, token))
@@ -539,16 +757,26 @@ impl Desk {
             source.url.clone(),
             source.video.clone(),
             source.time,
-            true,
+            LoadMode::Suspended,
             Rc::new(()),
             w,
             cx,
         );
+        page.saved_playback = source.playback();
         let target = self.new_page_group_for(owner, down, w, cx).ok_or(
             self.appearance
                 .language
                 .text("Не удалось разделить группу", "Could not split group"),
         )?;
+        self.install_peer_page(target, page, cx)
+    }
+
+    pub(super) fn install_peer_page(
+        &mut self,
+        target: PaneTarget,
+        mut page: Page,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
         let row = if target == PaneTarget::Secondary {
             &mut self.main_links[1]
         } else {
@@ -577,11 +805,12 @@ impl Desk {
             source.url.clone(),
             source.video.clone(),
             source.time,
-            true,
+            LoadMode::Suspended,
             Rc::new(()),
             w,
             cx,
         );
+        copy.saved_playback = source.playback();
         copy.group = Arc::downgrade(&group);
         let key = Rc::downgrade(&copy.life);
         let index = self.web.items.len();
@@ -618,7 +847,19 @@ impl Desk {
         match operation {
             "remember" => self.remember_page(i, true, cx),
             "forget" => self.remember_page(i, false, cx),
-            "load" => self.load_saved_page(i, w, cx),
+            "preview" if info["canPreview"] == true => self.preview_page_attachment(i, w, cx),
+            "load" => self.load_saved_page(i, true, w, cx),
+            "loadHere" if info["windowOnLoad"] == true => self.load_saved_page(i, false, w, cx),
+            "openMediaWindow" if info["canOpenMediaWindow"] == true => {
+                self.open_attachment_window(i, w, cx).map_err(|message| {
+                    self.status = message;
+                    cx.notify();
+                    "Cannot open the attachment window"
+                })
+            }
+            "expandImage" | "playAudio" | "stopAudio" => {
+                self.apply_attachment_operation(i, operation, w, cx)
+            }
             "duplicate" if info["canDuplicate"] == true => self.duplicate_page(i, w, cx),
             "duplicate" => Err("Page cannot be duplicated"),
             "splitRight" | "splitDown" => self.split_page_tab(i, operation == "splitDown", w, cx),
@@ -657,12 +898,87 @@ mod page_plan_tests {
 
     fn page(group: usize, selected: bool, pinned: bool) -> vault::PageState {
         vault::PageState {
+            window: None,
             group,
             selected,
             pinned,
             target: "https://example.invalid/".into(),
             video_time: None,
+            playback: None,
         }
+    }
+
+    #[test]
+    fn video_playback_is_optional_and_bounded_by_the_original_segment() {
+        let mut state = page(1, true, false);
+        state.target = "Фильм.mp4".into();
+        state.video_time = Some(
+            vault::MediaTime::parse("Фильм.mp4#t=2,6")
+                .unwrap()
+                .fragment(),
+        );
+        let legacy = serde_json::to_value(&state).unwrap();
+        assert!(legacy.get("playback").is_none());
+        assert_eq!(
+            serde_json::from_value::<vault::PageState>(legacy).unwrap(),
+            state
+        );
+        let saved = vault::VideoPlayback {
+            position_ms: 5999,
+            volume_percent: 42,
+            speed_percent: 125,
+            muted: true,
+        };
+        state.playback = Some(saved);
+        assert!(state.valid(1));
+        assert_eq!(
+            serde_json::from_slice::<vault::PageState>(&serde_json::to_vec(&state).unwrap())
+                .unwrap(),
+            state
+        );
+        for bad in [
+            vault::VideoPlayback {
+                position_ms: 1999,
+                ..saved
+            },
+            vault::VideoPlayback {
+                position_ms: 6000,
+                ..saved
+            },
+            vault::VideoPlayback {
+                volume_percent: 101,
+                ..saved
+            },
+            vault::VideoPlayback {
+                speed_percent: 80,
+                ..saved
+            },
+        ] {
+            state.playback = Some(bad);
+            assert!(!state.valid(1));
+        }
+        state.playback = Some(saved);
+        state.target = "Трек.wav".into();
+        assert!(!state.valid(1));
+        let mut web = page(1, true, false);
+        web.playback = Some(saved);
+        assert!(!web.valid(1));
+    }
+
+    #[test]
+    fn duplicate_pages_prefer_matching_window_placement() {
+        let docked = page(1, false, false);
+        let mut detached = docked.clone();
+        detached.window = Some(vault::Placement {
+            display: None,
+            offset: [50, 60],
+            size: [900, 600],
+            maximized: false,
+        });
+        let live = vec![(0, docked.clone()), (1, detached.clone())];
+        let plan = match_pages(&[detached, docked], live, vec![RestorePage::Suspend; 2]);
+        assert!(plan[0].action == RestorePage::Reuse(1));
+        assert!(plan[1].action == RestorePage::Reuse(0));
     }
 
     #[test]

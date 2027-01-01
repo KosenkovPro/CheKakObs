@@ -137,6 +137,7 @@ impl WindowHit {
     }
 
     pub(crate) fn resolve(self, d: &Desk, cx: &App) -> vault::Result<(Destination, Range<usize>)> {
+        d.check_open_file(&self.request.path)?;
         let checked = self.result?;
         let current = d
             .tabs
@@ -147,7 +148,7 @@ impl WindowHit {
             (Some(snapshot), Some(t), None) if snapshot.current(t, cx) && t.conflict.is_none() => {
                 Destination::Existing(t.e.entity_id())
             }
-            (None, None, Some(note)) => Destination::Fresh(note),
+            (None, None, Some(note)) if d.v.contains_note(&note.path) => Destination::Fresh(note),
             _ => return Err(STALE.into()),
         };
         Ok((target, checked.range))
@@ -320,14 +321,23 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> bool {
         use crate::search_panel::{SearchOpen, SearchPlace};
-        let SearchOpen::Place(place) = opening else {
-            return false;
-        };
-        if self.v.contains_note(path) {
+        if !opening.file_placement(&self.v, path) || self.v.contains_note(path) {
             return false;
         }
         let pane = origin.pane();
         if !origin.current(self, cx) || self.mcp_dialog_open() || self.jump_busy(cx) {
+            return true;
+        }
+        if opening == SearchOpen::Duplicate && !self.can_open_document_tab(path) {
+            self.status = self
+                .appearance
+                .language
+                .text(
+                    "Вкладка недоступна. Обновите результаты или верните файл из отдельного окна",
+                    "Tab unavailable. Refresh results or dock the file",
+                )
+                .into();
+            cx.notify();
             return true;
         }
         if let Some(hit) = hit.filter(|h| h.canvas.is_some()) {
@@ -339,9 +349,13 @@ impl Desk {
         {
             return true;
         }
-        let result = match place {
-            SearchPlace::Split { down } => self.quick_file_split(path, down, w, cx),
-            SearchPlace::Window => self.open_quick_file(path, true, w, cx),
+        let result = match opening {
+            SearchOpen::Duplicate => self.open_document_tab(path, w, cx),
+            SearchOpen::Place(SearchPlace::Split { down }) => {
+                self.quick_file_split(path, down, w, cx)
+            }
+            SearchOpen::WINDOW => self.open_quick_file(path, true, w, cx),
+            SearchOpen::Current => return false,
         };
         if let Err(message) = result {
             self.status = message;
@@ -350,8 +364,8 @@ impl Desk {
         true
     }
 
-    // Ctrl+click and Ctrl+Enter open an independent viewer. A normal click
-    // returns to an existing viewer without toggling audio or duplicating it.
+    // Explicit file placements have already been handled by place_file_result.
+    // A normal click returns to an existing viewer without toggling playback.
     pub(crate) fn search_viewer(
         &mut self,
         path: &str,
@@ -359,13 +373,15 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.v.local_media(path).is_none()
-            || !(separate
-                || self.media_out.contains_key(path)
-                || self.files_out.contains_key(path)
-                || self.video_window(path).is_some())
-        {
+        if self.v.local_media(path).is_none() {
             return false;
+        }
+        if !separate
+            && !self.media_out.contains_key(path)
+            && !self.files_out.contains_key(path)
+            && self.video_window(path).is_none()
+        {
+            return self.v.indexed_page_source(path) && self.reveal_media_tab(path, w, cx);
         }
         if let Err(message) = self.open_quick_file(path, separate, w, cx) {
             self.status = message;

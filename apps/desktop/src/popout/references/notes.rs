@@ -181,6 +181,14 @@ impl Desk {
                         let text = source.text.clone();
                         let _ = d.copy_footnote_range(&text, range, cx);
                     }
+                    Action::Place(row, range, place) => d.rail_occurrence(
+                        h,
+                        token.clone(),
+                        row,
+                        range,
+                        crate::search_panel::SearchOpen::Place(place),
+                        cx,
+                    ),
                     Action::Duplicate(row, range) => {
                         d.rail_position(h, token.clone(), row, range, true, cx)
                     }

@@ -79,9 +79,15 @@ impl Check {
             match self.tick {
                 1 => {
                     let h = f32::from(mirror.read(cx).line_height().unwrap());
+                    let started = std::time::Instant::now();
                     mirror.update(cx, |e, cx| {
                         e.set_scroll_offset(point(px(0.), px(-h * TOP as f32 - 5.)), cx)
                     });
+                    let dispatch = started.elapsed().as_micros();
+                    w.on_next_frame(move |_, _| {
+                        println!("p1_scroll,{dispatch},{}", started.elapsed().as_micros());
+                    });
+                    w.refresh();
                 }
                 2 => {
                     self.y = position(mirror.read(cx), TOP, at);

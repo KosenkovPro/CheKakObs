@@ -32,7 +32,7 @@ use std::{
     cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
 };
 
-use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+use super::{X11Screens, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
 
 x11rb::atom_manager! {
     pub XcbAtoms: AtomsCookie {
@@ -250,6 +250,7 @@ pub struct Callbacks {
     hovered_status_change: Option<Box<dyn FnMut(bool)>>,
     resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved: Option<Box<dyn FnMut()>>,
+    display_changed: Option<Box<dyn FnMut()>>,
     should_close: Option<Box<dyn FnMut() -> bool>>,
     close: Option<Box<dyn FnOnce()>>,
     appearance_changed: Option<Box<dyn FnMut()>>,
@@ -268,11 +269,12 @@ pub struct X11WindowState {
     pub(crate) counter_id: sync::Counter,
     pub(crate) last_sync_counter: Option<sync::Int64>,
     bounds: Bounds<Pixels>,
+    windowed: Bounds<Pixels>,
     scale_factor: f32,
     /// Taken when the window is dropped. Its GPU objects use the X connection, so they mustn't
     /// outlive the window, which a display mode switch relies on.
     renderer: Option<WgpuRenderer>,
-    display: Rc<dyn PlatformDisplay>,
+    screens: X11Screens,
     input_handler: Option<PlatformInputHandler>,
     appearance: WindowAppearance,
     background_appearance: WindowBackgroundAppearance,
@@ -362,7 +364,7 @@ impl rwh::HasDisplayHandle for X11Window {
         };
         let screen_id = {
             let state = self.0.state.borrow();
-            u64::from(state.display.id()) as i32
+            state.x_screen_index as i32
         };
         let handle = rwh::XcbDisplayHandle::new(Some(non_zero), screen_id);
         Ok(unsafe { rwh::DisplayHandle::borrow_raw(handle.into()) })
@@ -470,7 +472,7 @@ impl X11WindowState {
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
-        x_main_screen_index: usize,
+        screens: X11Screens,
         x_window: xproto::Window,
         atoms: &XcbAtoms,
         scale_factor: f32,
@@ -485,9 +487,7 @@ impl X11WindowState {
             return Err(PopupNotSupportedError.into());
         }
 
-        let x_screen_index = params
-            .display_id
-            .map_or(x_main_screen_index, |did| u64::from(did) as usize);
+        let x_screen_index = screens.root_for(params.display_id);
 
         let visual_set = find_visuals(xcb, x_screen_index);
 
@@ -790,6 +790,11 @@ impl X11WindowState {
             // This prevents the window from being resized larger than what the GPU can render.
             let max_texture_size = renderer.max_texture_size();
             let mut size_hints = WmSizeHints::new();
+            if params.display_id.is_some() {
+                let specified = x11rb::properties::WmSizeHintsSpecification::ProgramSpecified;
+                size_hints.position = Some((specified, bounds.origin.x.0, bounds.origin.y.0));
+                size_hints.size = Some((specified, bounds.size.width.0, bounds.size.height.0));
+            }
             if let Some(size) = params.window_min_size {
                 size_hints.min_size =
                     Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
@@ -828,18 +833,17 @@ impl X11WindowState {
                 )?;
             }
 
-            let display = Rc::new(X11Display::new(xcb, scale_factor, x_screen_index)?);
-
             Ok(Self {
                 parent,
                 children: FxHashSet::default(),
                 client,
                 executor,
-                display,
+                screens,
                 x_root_window: visual_set.root,
                 x_screen_index,
                 visual_id: visual.id,
                 bounds: bounds.to_pixels(scale_factor),
+                windowed: bounds.to_pixels(scale_factor),
                 scale_factor,
                 renderer: Some(renderer),
                 atoms: *atoms,
@@ -932,7 +936,7 @@ impl X11Window {
         params: WindowParams,
         xcb: &Rc<XCBConnection>,
         client_side_decorations_supported: bool,
-        x_main_screen_index: usize,
+        screens: X11Screens,
         x_window: xproto::Window,
         atoms: &XcbAtoms,
         scale_factor: f32,
@@ -951,7 +955,7 @@ impl X11Window {
                 params,
                 xcb,
                 client_side_decorations_supported,
-                x_main_screen_index,
+                screens,
                 x_window,
                 atoms,
                 scale_factor,
@@ -1244,6 +1248,9 @@ impl X11WindowStatePtr {
     }
 
     pub fn handle_ime_commit(&self, text: String) {
+        if text.is_empty() {
+            return self.handle_ime_delete();
+        }
         if self.is_blocked() {
             return;
         }
@@ -1290,7 +1297,7 @@ impl X11WindowStatePtr {
         if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
             if let Some(marked) = input_handler.marked_text_range() {
-                input_handler.replace_text_in_range(Some(marked), "");
+                input_handler.replace_and_mark_text_in_range(Some(marked), "", None);
             }
             let mut state = self.state.borrow_mut();
             state.input_handler = Some(input_handler);
@@ -1313,26 +1320,51 @@ impl X11WindowStatePtr {
     }
 
     pub fn set_bounds(&self, bounds: Bounds<i32>) -> anyhow::Result<()> {
-        let (is_resize, content_size, scale_factor) = {
+        let (is_resize, content_size, scale_factor, changed) = {
             let mut state = self.state.borrow_mut();
+            // ConfigureNotify can be relative to a reparenting WM frame.
+            // Pipeline root translation with the existing geometry request.
+            let position =
+                self.xcb
+                    .translate_coordinates(self.x_window, state.x_root_window, 0, 0)?;
             let bounds = bounds.map(|f| px(f as f32 / state.scale_factor));
-
-            let is_resize = bounds.size.width != state.bounds.size.width
-                || bounds.size.height != state.bounds.size.height;
-
-            // If it's a resize event (only width/height changed), we ignore `bounds.origin`
-            // because it contains wrong values.
-            if is_resize {
-                state.bounds.size = bounds.size;
-            } else {
-                state.bounds = bounds;
-            }
-
+            let monitor = |state: &X11WindowState| {
+                state
+                    .screens
+                    .at(state.x_screen_index, state.bounds)
+                    .map(|d| d.id())
+            };
+            let previous = monitor(&state);
+            let is_resize = bounds.size != state.bounds.size;
+            state.bounds.size = bounds.size;
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(gpu_size);
             }
-            let result = (is_resize, state.content_size(), state.scale_factor);
+            if let Ok(p) = position.reply()
+                && p.same_screen
+            {
+                state.bounds.origin = gpui::point(
+                    px(f32::from(p.dst_x) / state.scale_factor),
+                    px(f32::from(p.dst_y) / state.scale_factor),
+                );
+            } else if !is_resize {
+                state.bounds.origin = bounds.origin;
+            }
+            // Preserve the last ordinary frame while the WM owns placement.
+            if !state.fullscreen
+                && !state.hidden
+                && !state.maximized_vertical
+                && !state.maximized_horizontal
+            {
+                state.windowed = state.bounds;
+            }
+            let result = (
+                is_resize,
+                state.content_size(),
+                state.scale_factor,
+                previous != monitor(&state),
+            );
             if let Some(value) = state.last_sync_counter.take() {
                 check_reply(
                     || "X11 sync SetCounter failed.",
@@ -1342,6 +1374,9 @@ impl X11WindowStatePtr {
             result
         };
 
+        if changed {
+            self.report_display_change();
+        }
         let mut callbacks = self.callbacks.borrow_mut();
         if let Some(ref mut fun) = callbacks.resize {
             fun(content_size, scale_factor)
@@ -1352,6 +1387,38 @@ impl X11WindowStatePtr {
         }
 
         Ok(())
+    }
+
+    pub(super) fn screens_changed(&self) {
+        {
+            let state = self.state.borrow();
+            if !state.fullscreen
+                && !state.is_maximized()
+                && state.parent.is_none()
+                && let Some(safe) = state.screens.rescue(state.x_screen_index, state.bounds)
+            {
+                let b = safe.to_device_pixels(state.scale_factor);
+                // No stack mode or focus request. Wait for ConfigureNotify
+                // before changing the GPUI window's geometry.
+                let config = xproto::ConfigureWindowAux::new()
+                    .x(b.origin.x.0)
+                    .y(b.origin.y.0)
+                    .width(b.size.width.0.max(1) as u32)
+                    .height(b.size.height.0.max(1) as u32);
+                if let Ok(cookie) = self.xcb.configure_window(self.x_window, &config) {
+                    let _ = cookie.check();
+                }
+            }
+        }
+        self.report_display_change()
+    }
+
+    pub(super) fn report_display_change(&self) {
+        let callback = self.callbacks.borrow_mut().display_changed.take();
+        if let Some(mut f) = callback {
+            f();
+            self.callbacks.borrow_mut().display_changed.get_or_insert(f);
+        }
     }
 
     fn notify_resize(&self) {
@@ -1429,8 +1496,10 @@ impl PlatformWindow for X11Window {
 
     fn window_bounds(&self) -> WindowBounds {
         let state = self.0.state.borrow();
-        if self.is_maximized() {
-            WindowBounds::Maximized(state.bounds)
+        if state.fullscreen {
+            WindowBounds::Fullscreen(state.windowed)
+        } else if state.maximized_horizontal && state.maximized_vertical {
+            WindowBounds::Maximized(state.windowed)
         } else {
             WindowBounds::Windowed(state.bounds)
         }
@@ -1464,7 +1533,7 @@ impl PlatformWindow for X11Window {
         // After the wgpu migration, X11WindowState::content_size() returns logical pixels
         // (bounds.size is already divided by scale_factor in set_bounds), so no further
         // division is needed here. This matches the Wayland implementation.
-        self.0.state.borrow().content_size()
+        crate::zoom::logical_size(self.0.state.borrow().content_size())
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
@@ -1492,7 +1561,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn scale_factor(&self) -> f32 {
-        self.0.state.borrow().scale_factor
+        self.0.state.borrow().scale_factor * crate::zoom::factor()
     }
 
     fn appearance(&self) -> WindowAppearance {
@@ -1500,7 +1569,8 @@ impl PlatformWindow for X11Window {
     }
 
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        Some(self.0.state.borrow().display.clone())
+        let state = self.0.state.borrow();
+        state.screens.at(state.x_screen_index, state.bounds)
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
@@ -1510,7 +1580,7 @@ impl PlatformWindow for X11Window {
         )
         .log_err()
         .map_or(Point::new(Pixels::ZERO, Pixels::ZERO), |reply| {
-            let scale_factor = self.0.state.borrow().scale_factor;
+            let scale_factor = self.0.state.borrow().scale_factor * crate::zoom::factor();
             Point::new(
                 px(reply.win_x as f32 / scale_factor),
                 px(reply.win_y as f32 / scale_factor),
@@ -1733,7 +1803,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
-        self.0.callbacks.borrow_mut().input = Some(callback);
+        self.0.callbacks.borrow_mut().input = Some(crate::zoom::input(callback));
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
@@ -1749,6 +1819,9 @@ impl PlatformWindow for X11Window {
     }
 
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
+        let size = self.0.state.borrow().content_size();
+        let scale = self.0.state.borrow().scale_factor;
+        let callback = crate::zoom::resize(size, scale, callback);
         self.0.callbacks.borrow_mut().resize = Some(callback);
     }
 
@@ -1756,9 +1829,9 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().moved = Some(callback);
     }
 
-    // A GPUI display on X11 is an X screen, which spans every monitor, and a
-    // window never changes screen.
-    fn on_display_changed(&self, _callback: Box<dyn FnMut()>) {}
+    fn on_display_changed(&self, callback: Box<dyn FnMut()>) {
+        self.0.callbacks.borrow_mut().display_changed = Some(callback);
+    }
 
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>) {
         self.0.callbacks.borrow_mut().should_close = Some(callback);
@@ -2001,6 +2074,7 @@ impl PlatformWindow for X11Window {
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        let bounds = crate::zoom::native(bounds);
         let state = self.0.state.borrow();
         let client = state.client.clone();
         drop(state);

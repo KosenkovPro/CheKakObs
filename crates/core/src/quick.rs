@@ -1,6 +1,6 @@
 //! Ranked document switcher. Only bounded front matter is read for aliases.
 mod highlight;
-pub use highlight::Match;
+pub use highlight::{Match, source_spans};
 mod scope;
 use super::{
     Exclusions, Vault,
@@ -13,7 +13,6 @@ pub use scope::{
 };
 use std::{
     collections::HashMap,
-    fs::File,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -83,7 +82,9 @@ pub struct Hit {
 }
 
 fn fold(text: &str) -> String {
-    text.to_lowercase().replace('ё', "е").replace('\\', "/")
+    crate::file_paths::key(text)
+        .replace('ё', "е")
+        .replace('\\', "/")
 }
 fn rank(text: &str, q: &str) -> Option<(u8, usize)> {
     rank_marked(text, q, |_| {})
@@ -94,14 +95,16 @@ fn rank_marked(
     q: &str,
     mut mark: impl FnMut(std::ops::Range<usize>),
 ) -> Option<(u8, usize)> {
+    // Marks are byte offsets, but a Cyrillic character should have the same
+    // ranking weight as a Latin character.
     if let Some(i) = text.find(q) {
         mark(i..i + q.len());
         return Some(if text == q {
             (0, 0)
         } else if i == 0 {
-            (1, text.len())
+            (1, text.chars().count())
         } else {
-            (2, i)
+            (2, text[..i].chars().count())
         });
     }
     let mut at = 0;
@@ -113,7 +116,7 @@ fn rank_marked(
                 .chars()
                 .next_back()
                 .is_some_and(|c| !c.is_alphanumeric());
-            cost += gap + if boundary { 0 } else { 10 };
+            cost += text[at..at + gap].chars().count() + if boundary { 0 } else { 10 };
         }
         mark(at + gap..at + gap + ch.len_utf8());
         at += gap + ch.len_utf8();
@@ -208,13 +211,20 @@ pub fn destinations_excluding(
         .collect()
 }
 
+/// Borrow the original YAML block for comparing an unsaved editor snapshot.
+pub fn saved_alias_prefix(text: &str) -> &str {
+    properties::alias_block(text).unwrap_or_default()
+}
+
 /// Extract only a complete YAML block from a normalized editor snapshot.
 pub fn alias_prefix(chars: impl Iterator<Item = char>) -> String {
     let mut prefix = String::new();
     let mut start = 0;
+    let mut chars = chars.peekable();
+    chars.next_if_eq(&'\u{feff}');
     for ch in chars {
         prefix.push(ch);
-        if prefix.len() > properties::MAX_HEADER {
+        if prefix.len() > properties::ALIAS_HEADER {
             return String::new();
         }
         if start == 0 && prefix.len() <= 3 && ch != '-' {
@@ -239,7 +249,10 @@ pub fn alias_prefix(chars: impl Iterator<Item = char>) -> String {
 }
 
 pub(super) fn aliases(v: &Vault, path: &str) -> Vec<String> {
-    let Some(file) = v.checked(path).ok().and_then(|p| File::open(p).ok()) else {
+    if !v.paths.contains(path) {
+        return vec![];
+    }
+    let Ok(file) = v.open_indexed_input(path) else {
         return vec![];
     };
     let Ok(bytes) = properties::alias_header(&mut std::io::BufReader::new(file)) else {
@@ -316,7 +329,7 @@ pub fn card_files(
             return Vec::new();
         }
         if path != board
-            && !(scope == CardFiles::Media && v.bases.contains(path))
+            && (scope != CardFiles::Media || v.local_media(path).is_some())
             && let Some(score) = name_score(path, &q)
         {
             ranked.push((score, path));
@@ -634,7 +647,11 @@ impl Index {
                 partial(hits.page(r.offset));
                 next = Instant::now() + Duration::from_millis(150);
             }
+            // Rank large lists in this request, but don't retain a full
+            // megabyte per note in the long-lived switcher cache.
             if let Some(stamp) = stamp
+                && values.len() <= 1024
+                && values.iter().map(String::len).sum::<usize>() <= 64 * 1024
                 && (cache.items.len() < 200_000 || cache.items.contains_key(path))
             {
                 cache
@@ -681,6 +698,27 @@ impl Index {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn multilingual_rank_preserves_source_byte_ranges() {
+        assert_eq!(rank("aбв", "a"), rank("abc", "a"));
+        assert_eq!(rank("🧭яa", "a"), rank("bca", "a"));
+        assert_eq!(rank("aяc", "ac"), rank("abc", "ac"));
+        let hit = path_match("Планы/а🧭б.md", "аб").unwrap();
+        assert_eq!(hit.spans, [11..13, 17..19]);
+    }
+
+    #[test]
+    fn canvas_media_scope_excludes_unrelated_attachments() {
+        let root = tempfile::tempdir().unwrap();
+        for path in ["A.canvas", "view.base", "photo.avif", "B.md", "pic.png", "book.PDF"] {
+            fs::write(root.path().join(path), "").unwrap();
+        }
+        let vault = Vault::open(root.path()).unwrap();
+        let list = |scope| card_files(&vault, "A.canvas", scope, "", || false);
+        assert_eq!(list(CardFiles::Media), ["book.PDF", "pic.png"]);
+        assert!(list(CardFiles::All).iter().any(|p| p == "photo.avif"));
+    }
 
     #[test]
     fn ranking_recent_exclusions_and_pages() {

@@ -5,6 +5,14 @@ use pulldown_cmark::{Event, Options, Parser, Tag, html};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+mod article;
+mod snapshot;
+pub use snapshot::{PublicationChange, PublishedSite};
+mod notes;
+
+const CHANGED: &str = "Файлы изменились. Откройте публикацию заново";
+const LIMIT: usize = EDITION_LIMIT;
+
 type Paths = BTreeSet<String>;
 
 pub fn site_url(input: &str) -> Result<String> {
@@ -27,6 +35,10 @@ struct SavedOutput {
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    omitted: Paths,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upload: Option<PublishedSite>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output: Option<SavedOutput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,6 +58,15 @@ pub struct Site {
     pub hide_tags: bool,
 }
 impl Site {
+    fn ordered<'a>(
+        &'a self,
+        notes: impl Iterator<Item = &'a String> + 'a,
+    ) -> impl Iterator<Item = &'a String> {
+        self.home
+            .iter()
+            .chain(notes.filter(|p| Some(*p) != self.home.as_ref()))
+    }
+
     pub fn label(&self) -> &str {
         if self.name.is_empty() {
             "Заметки"
@@ -73,7 +94,7 @@ struct Page {
     rev: String,
     auto: bool,
     links: Paths,
-    headings: Vec<references::Heading>,
+    headings: Vec<references::NavigationHeading>,
     blocks: BTreeMap<String, usize>,
 }
 impl Page {
@@ -87,7 +108,7 @@ impl Page {
         if decoded.starts_with('^') {
             return self.blocks.get(decoded.as_ref()).copied();
         }
-        references::heading_range(&self.headings, part).map(|range| range.start)
+        references::navigation_range(&self.headings, part).map(|range| range.start)
     }
 }
 // Offsets belong to the Markdown source. Synthesized events may point back
@@ -128,6 +149,7 @@ pub struct Plan {
     site: Site,
     standalone: bool,
     old: Manifest,
+    upload_baseline: Option<Box<Manifest>>,
     pages: BTreeMap<String, Page>,
     blocked: BTreeMap<String, String>,
     media: BTreeMap<String, String>,
@@ -139,6 +161,7 @@ pub struct Plan {
 }
 #[derive(PartialEq, Eq)]
 pub struct Edition {
+    file_title: bool,
     manifest: Manifest,
     html: String,
     pub preview: String,
@@ -147,6 +170,8 @@ pub struct Edition {
     pub changed: usize,
     pub changes: String,
     pub hidden: usize,
+    pub note_embeds: usize,
+    pub linked_embeds: usize,
     pub tag_count: usize,
     pub html_changed: Option<bool>,
     pub previous_output: Option<&'static str>,
@@ -241,14 +266,15 @@ fn page_content(text: &str, standalone: bool) -> Result<(bool, String)> {
     visible.push_str(&text[cursor..]);
     Ok((auto, visible))
 }
+fn parser_options() -> Options {
+    Options::ENABLE_WIKILINKS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_STRIKETHROUGH
+}
 fn parser(body: &str) -> Parser<'_> {
-    Parser::new_ext(
-        body,
-        Options::ENABLE_WIKILINKS
-            | Options::ENABLE_TABLES
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_STRIKETHROUGH,
-    )
+    Parser::new_ext(body, parser_options())
 }
 fn target(v: &Vault, path: &str, url: &str) -> Option<String> {
     if references::path_part(url).contains(':') || url.starts_with("//") {
@@ -261,6 +287,25 @@ fn target(v: &Vault, path: &str, url: &str) -> Option<String> {
         [p] => Some(p.clone()),
         _ => None,
     }
+}
+fn image_attributes(label: &str, url: &str) -> String {
+    let caption = if label == url { "" } else { label.trim() };
+    let mut attrs = String::new();
+    let alt = if let Some((width, height)) =
+        crate::pictures::dimensions(caption.rsplit('|').next().unwrap_or("").trim())
+    {
+        attrs.push_str(&format!("width=\"{width}\" "));
+        if let Some(height) = height {
+            attrs.push_str(&format!("height=\"{height}\" "));
+        }
+        crate::pictures::sized_caption(caption)
+            .unwrap_or_default()
+            .trim()
+    } else {
+        caption
+    };
+    attrs.push_str(&format!("alt=\"{}\" ", esc(alt)));
+    attrs
 }
 fn mime(path: &str) -> Option<&'static str> {
     Some(
@@ -397,9 +442,21 @@ impl Vault {
         if note.rev != revision {
             return Err("Заметка изменилась. Обновите её перед экспортом".into());
         }
+        self.export_snapshot(note)
+    }
+
+    /// The explorer has no editor revision for a closed note. Pin the saved
+    /// snapshot now and recheck it during review and again at export.
+    pub fn saved_note_export(&self, path: &str) -> Result<Plan> {
+        self.export_snapshot(self.read(path)?)
+    }
+
+    fn export_snapshot(&self, note: crate::Note) -> Result<Plan> {
+        let path = note.path.as_str();
         let (_, body) = page_content(&note.text, true)?;
         let mut media = BTreeMap::new();
-        for event in parser(&body) {
+        let expanded = notes::expand(&body)?;
+        for event in parser(&expanded) {
             if let Event::Start(Tag::Image { dest_url, .. }) = event
                 && let Some(file) = target(self, path, &dest_url)
                 && mime(&file).is_some()
@@ -413,11 +470,12 @@ impl Vault {
             rev: note.rev,
             auto: false,
             links: Paths::new(),
-            headings: references::outline(&body),
+            headings: references::navigation_outline(&body),
             blocks: block_rows(&body),
         };
         Ok(Plan {
             standalone: true,
+            upload_baseline: None,
             site: Site::default(),
             old: Manifest::default(),
             rules: BTreeMap::new(),
@@ -435,14 +493,15 @@ impl Vault {
         let old: Manifest = preferences::read(&self.state_dir("publish", &self.root)?)?;
         let mut plan = Plan {
             standalone: false,
+            upload_baseline: None,
             site: old.site.clone(),
             rules: old.rules.clone(),
+            omitted: old.omitted.clone(),
             old,
             pages: BTreeMap::new(),
             blocked: BTreeMap::new(),
             media: BTreeMap::new(),
             selected: Paths::new(),
-            omitted: Paths::new(),
             approved: Paths::new(),
             folders: self
                 .folders
@@ -454,7 +513,8 @@ impl Vault {
         for path in &self.paths {
             let result = self.read(path).and_then(|n| {
                 let (auto, body) = content(&n.text)?;
-                let links: Paths = parser(&body)
+                let expanded = notes::expand(&body)?;
+                let links: Paths = parser(&expanded)
                     .filter_map(|e| match e {
                         Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
                             target(self, path, &dest_url)
@@ -466,7 +526,7 @@ impl Vault {
                 Ok(Page {
                     rev: n.rev,
                     auto,
-                    headings: references::outline(&body),
+                    headings: references::navigation_outline(&body),
                     blocks: block_rows(&body),
                     links,
                 })
@@ -507,6 +567,7 @@ impl Plan {
                 &self.selected,
                 &self.omitted,
                 &self.approved,
+                &self.upload_baseline,
             ),
         )
         .map_err(err)?;
@@ -632,6 +693,18 @@ impl Plan {
             .cloned()
             .collect()
     }
+    /// Seed the existing site selection from the explorer. Never clear a
+    /// previous choice or implicitly approve an excluded folder.
+    pub fn include_note(&mut self, path: &str) -> bool {
+        if self.standalone || !self.pages.contains_key(path) {
+            return false;
+        }
+        if !self.selected.contains(path) {
+            self.toggle(path);
+        }
+        self.selected.contains(path)
+    }
+
     pub fn toggle(&mut self, p: &str) {
         if self.rule(p) == Some(false) && self.exception_folder(p).is_none() {
             return;
@@ -703,14 +776,14 @@ impl Plan {
         else {
             return FileState::Unavailable;
         };
-        match self.old.revisions.get(path) {
+        match self.comparison().revisions.get(path) {
             None => FileState::New,
             Some(old) if old == rev => FileState::Unchanged,
             _ => FileState::Changed,
         }
     }
     pub fn previously_published(&self, path: &str) -> bool {
-        self.old.revisions.contains_key(path)
+        self.comparison().revisions.contains_key(path)
     }
     pub fn rows(&self) -> Vec<(&str, &str, Option<bool>)> {
         self.rows_in(crate::UiLanguage::Ru)
@@ -752,7 +825,7 @@ impl Plan {
         for (p, reason) in &self.blocked {
             rows.push((p, reason, None))
         }
-        for p in self.old.revisions.keys() {
+        for p in self.comparison().revisions.keys() {
             if !self.pages.contains_key(p)
                 && !self.blocked.contains_key(p)
                 && !assets.contains(p)
@@ -776,8 +849,13 @@ impl Plan {
     }
 
     pub fn review(&self, v: &Vault) -> Result<Edition> {
-        const CHANGED: &str = "Файлы изменились. Откройте публикацию заново";
-        const LIMIT: usize = EDITION_LIMIT;
+        self.review_with_file_title(v, true)
+    }
+
+    /// The file name is optional for a single local copy. Site navigation
+    /// and published page titles are independent of this export choice.
+    pub fn review_with_file_title(&self, v: &Vault, file_title: bool) -> Result<Edition> {
+        let file_title = !self.standalone || file_title;
         let strict = v.workspace()?.strict_line_breaks;
         self.site.validate(&self.selected)?;
         if self
@@ -819,7 +897,9 @@ blockquote,pre,td,th{padding:.55rem .9rem;margin-inline:0}blockquote,pre,th{back
 blockquote{border-left:3px solid var(--accent)}pre,table{display:block;overflow:auto}
 code{font: .92em ui-monospace,Consolas,monospace;background:var(--panel);border-radius:.3em;padding:.1em .3em}pre code{padding:0}
 table{border-collapse:collapse}th,td{border:1px solid var(--line)}
-img{max-width:100%;height:auto;border-radius:.5rem}footer{font-size:.87rem;margin-top:2rem;color:var(--ink)}
+.note-embed{border-inline-start:2px solid currentColor;padding-inline:.85em;overflow-wrap:anywhere}section.note-embed{margin-block:1em}span.note-embed{white-space:pre-wrap}
+.footnotes{border-top:1px solid var(--line);margin-top:2rem;font-size:.9em}.footnotes li{margin-block:.65rem}.footnotes li>p:last-of-type{display:inline}.footnotes a[role=doc-backlink]{white-space:nowrap}sup:target,.footnotes li:target{background:var(--panel)}
+img{max-width:100%;border-radius:.5rem;object-fit:contain}img:not([height]){height:auto}footer{font-size:.87rem;margin-top:2rem;color:var(--ink)}
 @media(min-width:54rem){body{display:grid;grid-template-columns:16rem minmax(0,1fr);grid-template-rows:auto 1fr;column-gap:3rem}
 body>h1{grid-column:1;grid-row:1;margin:0 0 1rem;font-size:1.4rem}
 nav{grid-column:1;grid-row:2;display:block;position:sticky;top:1.5rem;align-self:start;max-height:calc(100vh - 3rem);overflow:auto;padding-right:.8rem;border-right:1px solid var(--line)}
@@ -843,11 +923,13 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
         );
         if self.standalone {
             let path = self.selected.first().ok_or("Заметка не выбрана")?;
-            html = html.replace(
-                "<title>Заметки</title>",
-                &format!("<title>{}</title>", esc(title(path))),
-            );
-            html.push_str("nav,footer,body>h1{display:none}body{display:block;max-width:52rem}article{margin:0;padding:0;border:0}</style><body><nav>");
+            if file_title {
+                html = html.replace(
+                    "<title>Заметки</title>",
+                    &format!("<title>{}</title>", esc(title(path))),
+                );
+            }
+            html.push_str("nav,footer,body>h1{display:none}body{display:block}@media screen{body{max-width:52rem}}article{margin:0;padding:0;border:0}</style><body><nav>");
         } else {
             let name = esc(self.site.label());
             html = html.replace("<title>Заметки</title>", &format!("<title>{name}</title>"));
@@ -859,18 +941,7 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
         if !self.standalone {
             preview.push_str(self.site.label());
         }
-        let mut hidden = 0;
-        let mut revisions = BTreeMap::new();
-        let ordered: Vec<_> = self
-            .site
-            .home
-            .iter()
-            .chain(
-                self.selected
-                    .iter()
-                    .filter(|p| Some(*p) != self.site.home.as_ref()),
-            )
-            .collect();
+        let ordered: Vec<_> = self.site.ordered(self.selected.iter()).collect();
         let ids: BTreeMap<_, _> = ordered
             .iter()
             .copied()
@@ -878,7 +949,7 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             .map(|(i, p)| (p, i))
             .collect();
         let tag_position = html.len();
-        let mut tag_index = TagIndex::default();
+        let mut renderer = article::Renderer::new(self, v, &ids, strict);
         let mut back: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
         for (id, &p) in ordered.iter().enumerate() {
             let start = if id == 0 && self.site.home.is_some() {
@@ -886,7 +957,9 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             } else {
                 ""
             };
-            html.push_str(&format!("<a href=\"#p{id}\"{start}>{}</a>", esc(title(p))));
+            if file_title {
+                html.push_str(&format!("<a href=\"#p{id}\"{start}>{}</a>", esc(title(p))));
+            }
             if html.len() > LIMIT {
                 return Err("Размер сайта превышает 32 МиБ".into());
             }
@@ -905,173 +978,16 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             if self.pages[p].rev != n.rev {
                 return Err(CHANGED.into());
             }
-            revisions.insert(p.clone(), n.rev);
+            renderer.revisions.insert(p.clone(), n.rev);
             let (_, body) = page_content(&n.text, self.standalone)?;
-            html.push_str(&format!("<article id=\"p{id}\"><h1>{}</h1>", esc(title(p))));
-            preview.push_str(&format!("\n◆ {}\n", title(p)));
-            let mut tags = Vec::new();
-            if !self.standalone && !self.site.hide_tags {
-                crate::tags::inline_tags(&body, &references::mask_code(&body), 0, &mut tags);
+            html.push_str(&format!("<article id=\"p{id}\">"));
+            if file_title {
+                html.push_str(&format!("<h1>{}</h1>", esc(title(p))));
+                preview.push_str(&format!("\n◆ {}\n", title(p)));
             }
-            let mut tags = tags.into_iter().peekable();
-            let mut in_code = false;
-            let mut input = parser(&body).into_offset_iter();
-            let mut cursor = LineCursor::default();
-            let mut anchors = self.pages[p]
-                .blocks
-                .values()
-                .copied()
-                .chain(self.pages[p].headings.iter().map(|h| h.row))
-                .collect::<BTreeSet<_>>();
-            let mut events = vec![];
-            let mut outline = ArticleOutline::default();
-            let mut size = html.len();
-            while let Some((mut e, span)) = input.next() {
-                match &e {
-                    Event::Start(Tag::CodeBlock(_)) => in_code = true,
-                    Event::End(pulldown_cmark::TagEnd::CodeBlock) => in_code = false,
-                    Event::Text(text)
-                        if !in_code && body.get(span.clone()) == Some(text.as_ref()) =>
-                    {
-                        while let Some(tag) = tags.next_if(|t| t.span.start < span.end) {
-                            if tag.span.start >= span.start && tag.span.end <= span.end {
-                                tag_index.add(&tag.name, id)?;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                if !anchors.is_empty()
-                    && matches!(
-                        e,
-                        Event::Start(
-                            Tag::Heading { .. }
-                                | Tag::Paragraph
-                                | Tag::CodeBlock(_)
-                                | Tag::BlockQuote(_)
-                                | Tag::Table(_)
-                        ) | Event::Text(_)
-                    )
-                {
-                    let row = cursor.at(&body, span.start);
-                    if anchors.remove(&row) {
-                        if let Event::Start(Tag::Heading {
-                            level, id: anchor, ..
-                        }) = &mut e
-                        {
-                            *anchor = Some(format!("p{id}-r{row}").into());
-                            if !self.standalone && !self.site.hide_outline {
-                                outline.current = Some((row, *level as usize, String::new()));
-                            }
-                        } else {
-                            events.push(Event::Html(
-                                format!("<span id=\"p{id}-r{row}\"></span>").into(),
-                            ));
-                        }
-                    }
-                }
-                match e {
-                    Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
-                        let mut depth = 1;
-                        let mut label = String::new();
-                        for (inner, _) in input.by_ref() {
-                            match inner {
-                                Event::Start(_) => depth += 1,
-                                Event::End(_) => depth -= 1,
-                                Event::Text(t) | Event::Code(t) => label.push_str(&t),
-                                Event::SoftBreak if strict => label.push(' '),
-                                Event::SoftBreak | Event::HardBreak => label.push('\n'),
-                                _ => {}
-                            }
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        let dest = target(v, p, &dest_url);
-                        let snippet = if let Some(ref q) = dest
-                            && let Some(i) = ids.get(q)
-                        {
-                            if label.is_empty() || label == dest_url.as_ref() {
-                                label = title(q).into()
-                            }
-                            outline.text(&label);
-                            preview.push_str(&label);
-                            let suffix = self.pages[q]
-                                .fragment(&dest_url)
-                                .map(|r| format!("-r{r}"))
-                                .unwrap_or_default();
-                            format!(
-                                "<a href=\"#p{i}{suffix}\">{}</a>",
-                                esc(&label).replace('\n', "<br>")
-                            )
-                        } else if let Some(ref q) = dest
-                            && self.rule(q) != Some(false)
-                            && !self.omitted.contains(q)
-                            && let Some(rev) = self.media.get(q)
-                        {
-                            let data = v.image_bytes(q)?;
-                            if &v.revision(q, &data) != rev {
-                                return Err(CHANGED.into());
-                            }
-                            revisions.insert(q.clone(), rev.clone());
-                            outline.text("[Изображение]");
-                            preview.push_str(&format!("[Изображение · {q}]"));
-                            format!(
-                                "<img alt=\"\" src=\"data:image/{};base64,{}\">",
-                                mime(q).ok_or(CHANGED)?,
-                                BASE64_STANDARD.encode(data)
-                            )
-                        } else {
-                            hidden += 1;
-                            if self.standalone && !label.is_empty() {
-                                preview.push_str(&label);
-                                esc(&label).replace('\n', "<br>")
-                            } else {
-                                outline.text("[Ссылка скрыта]");
-                                preview.push_str("[Ссылка скрыта]");
-                                "<i>[Ссылка скрыта]</i>".into()
-                            }
-                        };
-                        size += snippet.len();
-                        if size > LIMIT {
-                            return Err("Размер сайта превышает 32 МиБ".into());
-                        }
-                        events.push(Event::Html(snippet.into()));
-                    }
-                    Event::Html(_) | Event::InlineHtml(_) => {
-                        hidden += 1;
-                    }
-                    Event::SoftBreak | Event::HardBreak => {
-                        outline.text(" ");
-                        if strict && matches!(e, Event::SoftBreak) {
-                            preview.push(' ');
-                            events.push(Event::Text(" ".into()));
-                        } else {
-                            preview.push('\n');
-                            events.push(Event::HardBreak);
-                        }
-                    }
-                    other => {
-                        match &other {
-                            Event::Text(s) | Event::Code(s) => {
-                                outline.text(s);
-                                preview.push_str(s);
-                            }
-                            Event::End(pulldown_cmark::TagEnd::Heading(_)) => {
-                                outline.finish(id);
-                                preview.push('\n');
-                            }
-                            Event::End(
-                                pulldown_cmark::TagEnd::Paragraph | pulldown_cmark::TagEnd::Item,
-                            ) => preview.push('\n'),
-                            _ => {}
-                        }
-                        events.push(other)
-                    }
-                }
-            }
-            outline.append(&mut html);
-            html::push_html(&mut html, events.into_iter());
+            let (article, text) = renderer.render(p, id, id, &body, None)?;
+            html.push_str(&article);
+            preview.push_str(&text);
             html.push_str("<footer><a href=\"#top\">К списку</a>");
             if !self.standalone {
                 if id > 0 {
@@ -1108,6 +1024,14 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             }
         }
         html.push_str("</main></body></html>");
+        let note_embeds = renderer.note_embeds;
+        let linked_embeds = renderer.linked_embeds;
+        let article::Renderer {
+            hidden,
+            revisions,
+            tag_index,
+            ..
+        } = renderer;
         let tag_count = tag_index.groups.len();
         tag_index.insert(&mut html, tag_position, &ordered)?;
         if html.len() > LIMIT {
@@ -1120,7 +1044,7 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             verified_upload: false,
         });
         let previous = self
-            .old
+            .comparison()
             .output
             .as_ref()
             .filter(|o| blake3::Hash::from_hex(&o.blake3).is_ok());
@@ -1129,7 +1053,7 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             .map(|(old, new)| old.blake3 != new.blake3);
         let previous_output = previous.map(|o| if o.verified_upload { "upload" } else { "local" });
         let removed: Vec<String> = self
-            .old
+            .comparison()
             .revisions
             .keys()
             .filter(|p| !revisions.contains_key(*p))
@@ -1141,8 +1065,8 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
         let mut added = 0;
         let mut changed = 0;
         if !self.standalone {
-            if !self.old.revisions.is_empty()
-                && strict != self.old.strict_line_breaks.unwrap_or(true)
+            if !self.comparison().revisions.is_empty()
+                && strict != self.comparison().strict_line_breaks.unwrap_or(true)
             {
                 changes.push_str(if strict {
                     "Включены строгие переносы строк\n"
@@ -1150,14 +1074,14 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
                     "Одиночные переносы строк сохранены\n"
                 });
             }
-            if self.site != self.old.site {
+            if self.site != self.comparison().site {
                 changes.push_str("Изменены настройки сайта\n");
             }
             for path in &removed {
                 changes.push_str(&format!("Не войдёт · {path}\n"));
             }
             for (path, rev) in &revisions {
-                match self.old.revisions.get(path) {
+                match self.comparison().revisions.get(path) {
                     None => {
                         added += 1;
                         changes.push_str(&format!("Добавится · {path}\n"));
@@ -1174,12 +1098,17 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             }
         }
         let mut edition = Edition {
+            note_embeds,
+            linked_embeds,
+            file_title,
             html_changed,
             previous_output,
             added,
             changed,
             changes,
             manifest: Manifest {
+                upload: self.old.last_upload(),
+                omitted: self.omitted.clone(),
                 output,
                 strict_line_breaks: Some(strict),
                 site: self.site.clone(),
@@ -1215,6 +1144,15 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
     }
 
     pub fn remember_publication(&self, v: &Vault, edition: &Edition) -> Result<()> {
+        self.remember_upload(v, edition, None)
+    }
+
+    pub fn remember_upload(
+        &self,
+        v: &Vault,
+        edition: &Edition,
+        address: Option<&str>,
+    ) -> Result<()> {
         if self.standalone {
             return Err("Режим экспорта одной заметки".into());
         }
@@ -1225,6 +1163,14 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             .as_mut()
             .ok_or("Нет версии сайта для подтверждения")?;
         output.verified_upload = true;
+        confirmed.upload = Some(PublishedSite {
+            url: address.map(site_url).transpose()?,
+            digest: Some(output.blake3.clone()),
+            strict: confirmed.strict_line_breaks,
+            omitted: confirmed.omitted.clone(),
+            site: confirmed.site.clone(),
+            revisions: confirmed.revisions.clone(),
+        });
         preferences::store(&dir, &self.old, &confirmed)
     }
 
@@ -1234,7 +1180,7 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
 
     /// The PDF is a local derivative of a single reviewed note. It never
     /// advances the publication manifest or becomes a network payload.
-    pub fn export_pdf(&self, v: &Vault, edition: &Edition, file: &Path, pdf: &[u8]) -> Result<()> {
+    pub fn check_pdf_output(&self, pdf: &[u8]) -> Result<()> {
         if !self.standalone
             || pdf.len() > PDF_LIMIT
             || !pdf.starts_with(b"%PDF-")
@@ -1242,6 +1188,11 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
         {
             return Err("Не удалось получить полный PDF заметки".into());
         }
+        Ok(())
+    }
+
+    pub fn export_pdf(&self, v: &Vault, edition: &Edition, file: &Path, pdf: &[u8]) -> Result<()> {
+        self.check_pdf_output(pdf)?;
         self.export_bytes(v, edition, file, "pdf", pdf)
     }
 
@@ -1287,30 +1238,35 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
         {
             return Err("Список публикации изменился".into());
         }
-        if self.review(v)? != *edition {
+        if self.review_with_file_title(v, edition.file_title)? != *edition {
             return Err("Изменения после просмотра. Откройте публикацию заново".into());
         }
         let dest = parent.join(file.file_name().ok_or("Нет имени")?);
-        #[cfg(windows)]
-        {
-            use crate::access::stage::{Purpose, Stage};
+        // Verify the exact staged file with bounded memory on every platform.
+        let verify = |file: &mut fs::File| -> Result<()> {
             use std::io::{Read, Seek};
-            let _parent = crate::access::pin_directory(&parent, false)?;
-            let mut tmp = Stage::create(&parent, Purpose::Export)?;
-            write_bytes(&mut tmp.file, data)?;
-            sync_file(&tmp.file)?;
-            tmp.file.rewind().map_err(err)?;
+            file.rewind().map_err(err)?;
             let mut buffer = vec![0; 65536];
             for chunk in data.chunks(buffer.len()) {
                 let read = &mut buffer[..chunk.len()];
-                tmp.file.read_exact(read).map_err(err)?;
+                file.read_exact(read).map_err(err)?;
                 if read != chunk {
                     return Err(format!("Ошибка записи {ext}"));
                 }
             }
-            if tmp.file.metadata().map_err(err)?.len() != data.len() as u64 {
+            if file.metadata().map_err(err)?.len() != data.len() as u64 {
                 return Err(format!("Размер {ext} изменился"));
             }
+            Ok(())
+        };
+        #[cfg(windows)]
+        {
+            use crate::access::stage::{Purpose, Stage};
+            let _parent = crate::access::pin_directory(&parent, false)?;
+            let mut tmp = Stage::create(&parent, Purpose::Export)?;
+            write_bytes(&mut tmp.file, data)?;
+            sync_file(&tmp.file)?;
+            verify(&mut tmp.file)?;
             tmp.publish(&dest)?;
             tmp.keep = true;
         }
@@ -1319,9 +1275,8 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             let mut tmp = tempfile::NamedTempFile::new_in(&parent).map_err(err)?;
             write_bytes(&mut tmp, data)?;
             sync_file(tmp.as_file())?;
-            if fs::read(tmp.path()).map_err(err)? != data {
-                return Err(format!("Ошибка записи {ext}"));
-            }
+            verify(tmp.as_file_mut())?;
+            crate::access::verify_identity(tmp.path(), tmp.as_file())?;
             tmp.persist_noclobber(dest).map_err(err)?;
         }
         let Some(dir) = dir else { return Ok(()) };
@@ -1353,6 +1308,357 @@ mod tests {
         }
         (temp, Vault::open(&dir).unwrap())
     }
+    #[test]
+    fn local_copy_can_omit_file_title_without_dropping_authored_headings() {
+        let (temp, v) = sample();
+        let n = v.read("Index.md").unwrap();
+        let plan = v.note_export(&n.path, &n.rev).unwrap();
+        let normal = plan.review(&v).unwrap();
+        let without = plan.review_with_file_title(&v, false).unwrap();
+        assert_eq!(normal.html().matches("<h1").count(), 2);
+        assert_eq!(without.html().matches("<h1").count(), 1);
+        assert!(normal.preview.contains("◆ Index"));
+        assert!(!without.preview.contains("◆ Index"));
+        assert!(without.preview.contains("Index"));
+        assert!(!without.html().contains("<title>Index</title>"));
+        assert!(!without.html().contains("METADATA"));
+        let dest = temp.path().join("copy.html");
+        plan.export(&v, &without, &dest).unwrap();
+        assert_eq!(fs::read_to_string(dest).unwrap(), without.html());
+        let site = v.publication().unwrap();
+        assert!(site.review(&v).unwrap() == site.review_with_file_title(&v, false).unwrap());
+        assert_eq!(v.read("Index.md").unwrap().rev, n.rev);
+        fs::write(temp.path().join("notes/Index.md"), "external").unwrap();
+        let stale = temp.path().join("stale.html");
+        assert!(plan.export(&v, &without, &stale).is_err());
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn nested_heading_embed_stops_before_the_next_list_item() {
+        let temp = tempfile::tempdir().unwrap();
+        for (path, body) in [
+            ("A.md", "![[B#Quoted]]\n\n![[B#Item]]"),
+            (
+                "B.md",
+                "> # Quoted\n> FirstInside\n\nOutsideQuote\n\n- # Item\n  SecondInside\n- OutsideItem",
+            ),
+        ] {
+            fs::write(
+                temp.path().join(path),
+                format!("---\npublish: true\n---\n{body}"),
+            )
+            .unwrap();
+        }
+        let v = Vault::open(temp.path()).unwrap();
+        let plan = v.publication().unwrap();
+        let edition = plan.review(&v).unwrap();
+        assert_eq!(edition.note_embeds, 2);
+        let html = edition.html();
+        for (marker, outside) in [
+            ("FirstInside", "OutsideQuote"),
+            ("SecondInside", "OutsideItem"),
+        ] {
+            let mut pieces = html
+                .split("<section class=\"note-embed\">")
+                .skip(1)
+                .filter_map(|s| s.split_once("</section>").map(|(body, _)| body));
+            assert!(pieces.any(|s| s.contains(marker) && !s.contains(outside)));
+        }
+    }
+
+    #[test]
+    fn edition_embeds_only_selected_sections_and_breaks_cycles() {
+        let temp = tempfile::tempdir().unwrap();
+        let write = |path: &str, body: &str| {
+            fs::write(
+                temp.path().join(path),
+                format!("---\npublish: true\n---\n{body}"),
+            )
+            .unwrap()
+        };
+        write(
+            "A.md",
+            "![[B#Part]]\n\n![[B#^anchor]]\n\n![[B#Missing]]\n\n![[Hidden]]\n\n![[C]]",
+        );
+        write(
+            "B.md",
+            "# Part\nIncluded **bold** %%Private%%\n\n![[A]]\n\n# Else\nOutside\n\nTarget ^anchor\n\nAfter",
+        );
+        write("C.md", "Entire note\n\n![[A]]");
+        fs::write(
+            temp.path().join("Hidden.md"),
+            "---\npublish: false\n---\nSecret",
+        )
+        .unwrap();
+        let v = Vault::open(temp.path()).unwrap();
+        let plan = v.publication().unwrap();
+        let edition = plan.review(&v).unwrap();
+        assert_eq!(
+            edition.note_embeds,
+            edition
+                .html()
+                .matches("<section class=\"note-embed\">")
+                .count()
+        );
+        assert!(edition.linked_embeds >= 3);
+        let first = edition
+            .html()
+            .split_once("<article id=\"p0\">")
+            .unwrap()
+            .1
+            .split_once("</article>")
+            .unwrap()
+            .0;
+        assert_eq!(first.matches("<section class=\"note-embed\">").count(), 3);
+        assert!(first.contains("Included <strong>bold</strong>"));
+        assert!(first.contains("Target"));
+        assert!(first.contains("Entire note"));
+        for forbidden in [
+            "Outside",
+            "After",
+            "Private",
+            "Secret",
+            "^anchor",
+            "id=\"p1-r",
+        ] {
+            assert!(!first.contains(forbidden), "{forbidden}");
+        }
+        let source = v.read("A.md").unwrap();
+        let local = v
+            .note_export("A.md", &source.rev)
+            .unwrap()
+            .review(&v)
+            .unwrap();
+        assert!(!local.html().contains("Included"));
+        assert!(!local.html().contains("Entire note"));
+        write("B.md", "Changed");
+        assert!(plan.review(&v).is_err());
+    }
+
+    #[test]
+    fn embedded_section_uses_external_footnotes_without_copying_other_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join("A.md"),
+            "---\npublish: true\n---\n![[B#Part]]",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("B.md"),
+            concat!(
+                "---\npublish: true\n---\n",
+                "[^early]: Earlier explanation\n\n",
+                "# Part\nText[^early] and again[^EARLY]. More[^late]. \x60[^unused]\x60\n\n",
+                "# Other\nNeighbouring text\n\n",
+                "[^late]: Later **explanation** with [^child]. %%hidden%%\n",
+                "  Continuation\n",
+                "Unrelated paragraph\n\n",
+                "[^child]: Nested [private](Hidden.md) [^late]\n\n",
+                "[^unused]: Unused explanation\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("Hidden.md"),
+            "---\npublish: false\n---\nPrivate content",
+        )
+        .unwrap();
+        let v = Vault::open(temp.path()).unwrap();
+        let edition = v.publication().unwrap().review(&v).unwrap();
+        let article = edition
+            .html()
+            .split_once("<article id=\"p0\">")
+            .unwrap()
+            .1
+            .split_once("</article>")
+            .unwrap()
+            .0;
+        assert_eq!(article.matches("role=\"doc-noteref\"").count(), 5);
+        assert_eq!(article.matches("role=\"doc-backlink\"").count(), 5);
+        assert_eq!(article.matches("Earlier explanation").count(), 1);
+        for included in [
+            "Later <strong>explanation</strong>",
+            "Continuation",
+            "Nested",
+            "[Ссылка скрыта]",
+        ] {
+            assert!(article.contains(included), "{included}");
+        }
+        for excluded in [
+            "Neighbouring text",
+            "Unrelated paragraph",
+            "Unused explanation",
+            "hidden",
+            "Hidden.md",
+            "Private content",
+        ] {
+            assert!(!article.contains(excluded), "{excluded}");
+        }
+    }
+
+    #[test]
+    fn embedded_reference_links_keep_source_context_and_publication_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join("A.md"),
+            "---\npublish: true\n---\n![[B#Part]]\n\n[where]: Hidden.md",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("B.md"),
+            concat!(
+                "---\npublish: true\n---\n",
+                "# Part\n[return][WHERE] and [sensitive][private] ![photo][pic]\n\n",
+                "# Other\n[where]: A.md\n[private]: Hidden.md\n[pic]: photo.png\n",
+            ),
+        )
+        .unwrap();
+        fs::write(temp.path().join("photo.png"), "image").unwrap();
+        fs::write(
+            temp.path().join("Hidden.md"),
+            "---\npublish: false\n---\nPrivate content",
+        )
+        .unwrap();
+        let v = Vault::open(temp.path()).unwrap();
+        let edition = v.publication().unwrap().review(&v).unwrap();
+        let article = edition
+            .html()
+            .split_once("<article id=\"p0\">")
+            .unwrap()
+            .1
+            .split_once("</article>")
+            .unwrap()
+            .0;
+        assert!(article.contains("<a href=\"#p0\">return</a>"));
+        assert!(article.contains("data:image/png;base64,"));
+        assert!(article.contains("[Ссылка скрыта]"));
+        assert!(!article.contains("sensitive"));
+        assert!(!article.contains("Hidden.md"));
+    }
+
+    #[test]
+    fn repeated_note_embeds_have_independent_footnote_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join("A.md"),
+            "---\npublish: true\n---\n![[B]]\n\n![[B]]",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("B.md"),
+            "---\npublish: true\n---\nText[^a]\n\n[^a]: Example",
+        )
+        .unwrap();
+        let v = Vault::open(temp.path()).unwrap();
+        let edition = v.publication().unwrap().review(&v).unwrap();
+        for id in [1, 3, 4] {
+            for target in ["fn1", "ref1-1"] {
+                let key = format!("p{id}-{target}");
+                assert_eq!(edition.html().matches(&format!("id=\"{key}\"")).count(), 1);
+                assert!(edition.html().contains(&format!("href=\"#{key}\"")));
+            }
+        }
+    }
+
+    #[test]
+    fn export_numbers_notes_per_article_and_keeps_private_destinations_out() {
+        let temp = tempfile::tempdir().unwrap();
+        for path in ["A.md", "B.md"] {
+            fs::write(
+                temp.path().join(path),
+                concat!(
+                    "---\npublish: true\n---\n",
+                    "One[^same] two^[inline **bold**] again[^same].\n\n",
+                    "Literal \x60^[code]\x60 and %% ^[secret] %% text.\n\n",
+                    "[^same]: Named *emphasis* [private](Hidden.md)\n  Continuation.\n\n",
+                    "    Second paragraph."
+                ),
+            )
+            .unwrap();
+        }
+        fs::write(
+            temp.path().join("Hidden.md"),
+            "---\npublish: false\n---\nsecret",
+        )
+        .unwrap();
+        let v = Vault::open(temp.path()).unwrap();
+        let site = v.publication().unwrap().review(&v).unwrap();
+        for page in [0, 1] {
+            for anchor in ["fn1", "ref1-1", "ref1-2", "fn2", "ref2-1"] {
+                let key = format!("p{page}-{anchor}");
+                assert_eq!(site.html.matches(&format!("id=\"{key}\"")).count(), 1);
+                assert!(site.html.contains(&format!("href=\"#{key}\"")));
+            }
+        }
+        for expected in [
+            "<strong>bold</strong>",
+            "<em>emphasis</em>",
+            "Continuation.",
+            "Second paragraph.",
+            "<code>^[code]</code>",
+        ] {
+            assert!(site.html.contains(expected), "{expected}");
+        }
+        for private in ["secret", "private", "Hidden.md", "[^ck-"] {
+            assert!(!site.html.contains(private), "{private}");
+        }
+        let note = v.read("A.md").unwrap();
+        let copy = v
+            .note_export(&note.path, &note.rev)
+            .unwrap()
+            .review(&v)
+            .unwrap();
+        assert!(copy.preview.contains("One[1] two[2] again[1]"));
+        assert!(copy.preview.contains("[1] Named emphasis"));
+        assert!(copy.preview.contains("[2] inline bold"));
+        assert!(!copy.html.contains("secret"));
+    }
+
+    #[test]
+    fn export_picture_sizes_are_bounded_and_captions_escaped() {
+        let (_temp, v) = sample();
+        fs::write(
+            v.root.join("Index.md"),
+            "![A & B|160x90](test.png)\n\n![[test.png|240]]\n\n![0](test.png)",
+        )
+        .unwrap();
+        let note = v.read("Index.md").unwrap();
+        let copy = v
+            .note_export(&note.path, &note.rev)
+            .unwrap()
+            .review(&v)
+            .unwrap();
+        assert!(
+            copy.html
+                .contains("<img width=\"160\" height=\"90\" alt=\"A &amp; B\"")
+        );
+        assert!(copy.html.contains("<img width=\"240\" alt=\"\""));
+        assert!(!copy.html.contains("width=\"0\""));
+        assert_eq!(
+            image_attributes("a\" onclick=\"b|20", "x.png"),
+            "width=\"20\" alt=\"a&quot; onclick=&quot;b\" "
+        );
+        assert!(!image_attributes("999999x1", "x.png").contains("width="));
+    }
+
+    #[test]
+    fn tree_publication_keeps_previous_choices_and_respects_exclusions() {
+        let (_temp, v) = sample();
+        let mut p = v.publication().unwrap();
+        assert!(p.include_note("Next.md"));
+        assert!(p.include_note("Next.md"));
+        assert!(p.selected_notes().any(|name| name == "Index.md"));
+        assert!(!p.include_note("Private/Deny.md"));
+        assert!(!p.include_note("Invalid.md"));
+        assert!(!p.include_note("test.png"));
+        p.cycle("Private");
+        p.cycle("Private");
+        assert!(!p.include_note("Private/Visible.md"));
+        assert!(p.selected_notes().any(|name| name == "Next.md"));
+        assert!(!p.review(&v).unwrap().html().contains("SECRET"));
+    }
+
     #[test]
     fn selection_and_privacy() {
         let (_temp, v) = sample();
@@ -1445,6 +1751,106 @@ mod tests {
         assert!(content("\x60%%\x60 %% unclosed").is_err());
         assert_eq!(content("a%%приватно\nещё%%b").unwrap().1, "a\nb");
         assert_eq!(content("left \\%% right").unwrap().1, "left \\%% right");
+    }
+
+    #[test]
+    fn stage_publication_separates_offline_choices_and_network_exclusions() {
+        use crate::launch::PublicationEdit;
+        let (temp, v) = sample();
+        let mut plan = v.publication().unwrap();
+        plan.toggle("test.png");
+        let uploaded = plan.review(&v).unwrap();
+        plan.remember_upload(&v, &uploaded, Some("https://example.org/"))
+            .unwrap();
+        let mut offline = v.publication().unwrap();
+        assert_eq!(offline.review(&v).unwrap().files(), 1);
+        offline.toggle("test.png");
+        assert!(offline.include_note("Other.md"));
+        let edition = offline.review(&v).unwrap();
+        offline
+            .export(&v, &edition, &temp.path().join("offline.html"))
+            .unwrap();
+        let stage = |edit| {
+            let mut p = v.publication().unwrap();
+            p.stage_publication(edit).unwrap();
+            p.review(&v).unwrap()
+        };
+        let add = stage(PublicationEdit::Add("Next.md".into()));
+        assert_eq!(add.sources().collect::<Vec<_>>(), ["Index.md", "Next.md"]);
+        assert_eq!(add.previous_output, Some("upload"));
+        assert_eq!(add.added, 1);
+        let all = stage(PublicationEdit::Changes);
+        assert_eq!(all.sources().collect::<Vec<_>>(), ["Index.md", "Other.md"]);
+        let removed = stage(PublicationEdit::Remove("Index.md".into()));
+        assert_eq!(removed.files(), 0);
+        assert_eq!(removed.removed, ["Index.md"]);
+        assert!(
+            v.publication()
+                .unwrap()
+                .stage_publication(PublicationEdit::Add("Private/Deny.md".into()))
+                .is_err()
+        );
+        assert_eq!(v.published_site().unwrap().unwrap().files().len(), 1);
+    }
+
+    #[test]
+    fn upload_survives_local_exports_and_tracks_the_reviewed_site() {
+        let (temp, v) = sample();
+        let mut plan = v.publication().unwrap();
+        assert!(plan.include_note("Next.md"));
+        plan.configure(Site {
+            home: Some("Next.md".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let edition = plan.review(&v).unwrap();
+        let url = "https://example.org/";
+        plan.remember_upload(&v, &edition, Some(url)).unwrap();
+        let site = v.published_site().unwrap().unwrap();
+        assert_eq!(
+            site.page_url("Next.md").unwrap(),
+            "https://example.org/index.html#p0"
+        );
+        assert_eq!(
+            site.page_url("Index.md").unwrap(),
+            "https://example.org/index.html#p1"
+        );
+        assert!(site.page_url("test.png").is_err());
+        assert!(v.publication_changes().unwrap().is_empty());
+
+        let mut local = v.publication().unwrap();
+        assert!(local.include_note("Other.md"));
+        let preview = local.review(&v).unwrap();
+        local
+            .export(&v, &preview, &temp.path().join("offline.html"))
+            .unwrap();
+        assert!(
+            v.published_site()
+                .unwrap()
+                .unwrap()
+                .page_url("Other.md")
+                .is_err()
+        );
+        let changes = v.publication_changes().unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            (changes[0].path.as_str(), changes[0].status),
+            ("Other.md", "new")
+        );
+        assert!(local.remember_removal(&v, url).is_err());
+        let current = v.publication().unwrap();
+        current
+            .remember_removal(&v, "https://other.example.org/")
+            .unwrap();
+        assert!(v.published_site().unwrap().is_some());
+        current.remember_removal(&v, url).unwrap();
+        assert!(v.published_site().unwrap().is_none());
+        assert!(
+            v.publication_changes()
+                .unwrap()
+                .iter()
+                .all(|change| change.status == "new")
+        );
     }
 
     #[test]

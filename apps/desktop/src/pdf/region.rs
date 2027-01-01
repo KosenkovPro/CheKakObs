@@ -154,14 +154,18 @@ impl Desk {
         let ready =
             available.is_some_and(|c| c.result.as_ref().is_ok_and(|p| p.geometry.is_some()));
         let selected = region.selected().is_some();
+        let lang = self.appearance.language;
         let hint = if available.is_none() {
-            "Подготовка страницы…"
+            lang.text("Подготовка страницы…", "Preparing page…")
         } else if !ready {
-            "Координаты страницы недоступны"
+            lang.text(
+                "Координаты страницы недоступны",
+                "Page coordinates unavailable",
+            )
         } else if selected {
-            "Область выделена"
+            lang.text("Область выделена", "Region selected")
         } else {
-            "Обведите область мышью"
+            lang.text("Обведите область мышью", "Drag to select a region")
         };
         let mut bar = div()
             .flex()
@@ -174,14 +178,20 @@ impl Desk {
             .text_sm()
             .child(hint);
         for (action, label) in [
-            ("region-link", "Копировать ссылку"),
-            ("region-embed", "Копировать вложение"),
-            ("region", "Готово  Esc"),
+            ("region-link", lang.text("Копировать ссылку", "Copy link")),
+            (
+                "region-embed",
+                lang.text("Копировать вложение", "Copy embed"),
+            ),
+            ("region-uri", lang.text("URI области", "Region URI")),
+            ("region", lang.text("Готово  Esc", "Done  Esc")),
         ] {
             let enabled = action == "region" || (selected && ready);
             bar = bar.child(
                 div()
                     .id(action)
+                    .role(Role::Button)
+                    .aria_label(label)
                     .rounded_md()
                     .px_2()
                     .py_1()

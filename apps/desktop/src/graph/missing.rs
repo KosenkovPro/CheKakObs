@@ -150,7 +150,7 @@ impl Desk {
                     .as_ref()
                     .filter(|v| v.path == plan.source())
                     .is_none_or(current)
-                && self.files_out.get(plan.source()).is_none_or(|link| {
+                && self.files_out.links(plan.source()).iter().all(|link| {
                     link.view
                         .read(cx)
                         .board

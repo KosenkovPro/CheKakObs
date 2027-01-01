@@ -5,6 +5,7 @@ impl Popout {
         &self,
         desk: &Desk,
         path: &note_path::NotePath,
+        note_width: gpui::Length,
         id: EntityId,
         w: &Window,
         cx: &Context<Self>,
@@ -15,7 +16,7 @@ impl Popout {
             .and_then(|r| r.window_title())
             .filter(|(child, editor, _)| *child == w.window_handle() && *editor == id)
         else {
-            return path.title(desk, None);
+            return path.title(desk, None, note_width);
         };
         let lang = desk.appearance.language;
         let key = field.entity_id();
@@ -23,7 +24,7 @@ impl Popout {
             .appearance
             .theme_colors
             .tasks(desk.appearance.light)
-            .inline_title(desk.appearance.font);
+            .inline_title(desk.appearance.note_font());
         let button = |name: &'static str, icon, label: &'static str, accept| {
             desk.link_tool(name, icon, label, label.into())
                 .on_click(cx.listener(move |p, _, w, cx| {
@@ -43,7 +44,7 @@ impl Popout {
             .pb_2()
             .when_some(style.margin_bottom_px, |d, margin| d.pb(px(margin)))
             .when(desk.workspace.readable, |d| {
-                d.max_w(px(desk.workspace.readable_width() as f32))
+                d.max_w(note_width)
             })
             .child(
                 div().min_w_0().flex_1().child(

@@ -1,10 +1,14 @@
 use super::*;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::path::Path;
-use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
 
-const APP: i64 = 0x434b5331;
+mod inventory;
+pub(super) use inventory::{deleted, deleted_notes, history_total, status};
+
+pub(crate) use crate::sync_archive::SyncHistory;
+use crate::sync_archive::{APP, database};
+pub(super) use crate::sync_archive::{digest, snapshot};
 const INIT: &str = r#"
 BEGIN IMMEDIATE;
 PRAGMA application_id=0x434b5331;
@@ -54,15 +58,6 @@ pub enum Change<'a> {
     Delete,
 }
 
-pub(super) fn digest(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut hash = String::with_capacity(64);
-    for b in Sha256::digest(bytes) {
-        let _ = write!(hash, "{b:02x}");
-    }
-    hash
-}
-
 pub fn open(root: &Path, create: bool) -> Result<Connection, String> {
     open_database(root, create, "sync.sqlite3", APP, INIT)
 }
@@ -73,80 +68,7 @@ pub(super) fn open_database(
     application: i64,
     schema: &str,
 ) -> Result<Connection, String> {
-    if !root.is_absolute()
-        || root.components().any(|c| {
-            matches!(c, std::path::Component::ParentDir)
-                || c.as_os_str()
-                    .to_string_lossy()
-                    .trim_end_matches([' ', '.'])
-                    .eq_ignore_ascii_case(".obsidian")
-        })
-    {
-        return Err("Укажите абсолютный путь к отдельной папке сервера".into());
-    }
-    #[cfg(windows)]
-    for ancestor in root.ancestors().skip(usize::from(create)) {
-        use std::os::windows::fs::MetadataExt;
-        if ancestor
-            .symlink_metadata()
-            .map_err(|e| e.to_string())?
-            .file_attributes()
-            & 0x400
-            != 0
-        {
-            return Err("Для базы нужна папка без перенаправлений".into());
-        }
-    }
-    if create {
-        std::fs::create_dir(root).map_err(|e| format!("Нужна новая папка для базы · {e}"))?;
-    }
-    let meta = root.symlink_metadata().map_err(|e| e.to_string())?;
-    if !meta.is_dir() || meta.is_symlink() {
-        return Err("Ожидается папка сервера".into());
-    }
-    let path = root.join(name);
-    if create {
-        std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
-    }
-    for suffix in ["", "-journal", "-wal", "-shm"] {
-        let candidate = root.join(format!("{name}{suffix}"));
-        match candidate.symlink_metadata() {
-            Ok(meta) if meta.is_file() && !meta.is_symlink() => {
-                let file = std::fs::File::open(&candidate).map_err(|e| e.to_string())?;
-                if !vault::pair::webdav::server_file_unique(&file) {
-                    return Err("Для базы и журнала нужна единственная ссылка на файл".into());
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    if meta.file_attributes() & 0x400 != 0 {
-                        return Err("Путь к базе перенаправлен".into());
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !suffix.is_empty() => {}
-            _ => return Err("Недоступный путь к базе или её журналу".into()),
-        }
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let db = Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
-    db.busy_timeout(Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
-    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")
-        .map_err(|e| e.to_string())?;
-    if create {
-        db.execute_batch(schema).map_err(|e| e.to_string())?;
-    }
-    let app: i64 = db
-        .query_row("PRAGMA application_id", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    let version: i64 = db
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    if app != application || version != 1 {
-        return Err("Неизвестный формат базы сервера".into());
-    }
-    Ok(db)
+    database(root, create, name, application, schema, false)
 }
 
 pub fn current(db: &Connection, path: &str) -> Dav<Option<Entry>> {
@@ -170,30 +92,11 @@ pub fn content(db: &Connection, entry: &Entry) -> Dav<Vec<u8>> {
 }
 
 pub fn protection(db: &Connection) -> Dav<Option<String>> {
-    let first: Option<String> = db
-        .query_row(
-            "SELECT path FROM versions WHERE kind='file' ORDER BY id LIMIT 1",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?;
-    first
-        .map(|path| {
-            vault::pair::webdav::server_key_id(&path)
-                .map(|id| id.unwrap_or("plain").to_owned())
-                .map_err(|_| Error(500))
-        })
-        .transpose()
+    crate::sync_archive::protection(db).map_err(|_| Error(500))
 }
 
-fn history_path(db: &Connection, path: &str) -> Dav<String> {
-    if let Some(id) = protection(db)?
-        && id != "plain"
-        && !path.ends_with(".ckenc")
-    {
-        return Ok(format!("{path}.ck1-{id}.ckenc"));
-    }
-    Ok(path.to_owned())
+pub(super) fn history_path(db: &Connection, path: &str) -> Dav<String> {
+    crate::sync_archive::history_path(db, path).map_err(|_| Error(500))
 }
 
 fn record(db: &Connection, path: &str, change: Change<'_>) -> Dav<Entry> {
@@ -331,7 +234,13 @@ pub fn history(db: &Connection, path: &str, before: i64) -> Dav<()> {
 
 pub fn restore(db: &mut Connection, path: &str, version: i64, expected: i64) -> Dav<i64> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let stored = history_path(&tx, path)?;
+    let id = restore_in(&tx, path, version, expected)?;
+    tx.commit()?;
+    Ok(id)
+}
+
+pub(super) fn restore_in(tx: &Connection, path: &str, version: i64, expected: i64) -> Dav<i64> {
+    let stored = history_path(tx, path)?;
     let path = stored.as_str();
     let latest: Option<i64> = tx
         .query_row("SELECT version FROM heads WHERE path=?1", [path], |r| {
@@ -349,8 +258,36 @@ pub fn restore(db: &mut Connection, path: &str, version: i64, expected: i64) -> 
         )
         .optional()?
         .ok_or(Error(404))?;
-    let raw = content(&tx, &old)?;
-    let result = record(&tx, path, Change::Put(&raw))?;
-    tx.commit()?;
+    let raw = content(tx, &old)?;
+    let result = record(tx, path, Change::Put(&raw))?;
     Ok(result.id)
+}
+
+#[test]
+fn diff_reads_only_matching_file_versions_without_mutating_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("sync");
+    let db = open(&root, true).unwrap();
+    let path = "Note.md";
+    let first = record(&db, path, Change::Put(b"one\r\n")).ok().unwrap();
+    let other = record(&db, "Other.md", Change::Put(b"other")).ok().unwrap();
+    let last = record(&db, path, Change::Put(b"two\n")).ok().unwrap();
+    assert!(record(&db, path, Change::Delete).is_ok());
+    drop(db);
+    let bytes = || std::fs::read(root.join("sync.sqlite3")).unwrap();
+    let before = bytes();
+    let history = SyncHistory::open(&root, path, None).unwrap();
+    let ids = history
+        .versions()
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [last.id, first.id]);
+    assert_eq!(history.read(first.id).unwrap(), "one\r\n");
+    assert_eq!(history.read(last.id).unwrap(), "two\n");
+    assert!(history.read(other.id).is_err());
+    assert!(history.db.execute("DELETE FROM versions", []).is_err());
+    drop(history);
+    assert_eq!(bytes(), before);
 }

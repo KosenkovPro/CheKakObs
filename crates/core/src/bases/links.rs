@@ -1,4 +1,4 @@
-use super::{Read, Result, Vault, err, fs};
+use super::{Result, Vault, err};
 
 /// Link captions are removed before decoding, so encoded delimiters stay in the title.
 pub fn view_fragment(link: &str) -> Result<Option<String>> {
@@ -322,12 +322,14 @@ impl Vault {
             if cancel() {
                 return Err("Поиск отменён".into());
             }
-            let mut text = String::new();
-            let read = self
-                .checked(from)
-                .and_then(|p| fs::File::open(p).map_err(err))
-                .and_then(|f| f.take(8_388_609).read_to_string(&mut text).map_err(err));
-            if read.is_err() || text.len() > 8_388_608 || text.contains('\0') {
+            let Ok(text) = self
+                .structured_bytes(from, 8 << 20, "Заметка больше 8 МиБ")
+                .and_then(|bytes| String::from_utf8(bytes).map_err(err))
+            else {
+                skipped += 1;
+                continue;
+            };
+            if text.contains('\0') {
                 skipped += 1;
                 continue;
             }

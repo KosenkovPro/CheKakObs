@@ -87,7 +87,7 @@ impl Desk {
                 json!({"index":index,"label":c.label,"destination":c.path,"target":c.link,
                     "firstLine":c.target_rows.as_ref().map(|r|r.start+1),"lastLine":c.target_rows.as_ref().map(|r|r.end),
                     "visible":visible.contains(&index),"detail":caption.detail,"match":caption.ranges(),
-                    "tagNoteCount":c.tag_count,"targetRevision":c.source_revision(),"baseView":c.base_view(),"excluded":c.excluded,"createsId":c.needs_id(),
+                    "tagNoteCount":c.tag_count,"tagDraftCount":c.tag_count.map(|_|c.tag_draft_count),"tagCanvasCount":c.tag_count.map(|_|c.tag_canvas_count),"tagCanvasDraftCount":c.tag_count.map(|_|c.tag_canvas_draft_count),"draftAlias":c.draft_alias(),"draftFragment":c.draft_fragment(),"targetRevision":c.source_revision(),"baseView":c.base_view(),"excluded":c.excluded,"createsId":c.needs_id(),
                     "writesPair":c.needs_id() && c.path!=*path})
             });
             let (page, next) = record_page(a, offset, total, rows)?;
@@ -166,6 +166,9 @@ impl Desk {
             cx.notify();
             return Ok(json!({"selected":index}));
         }
+        let draft_alias = choice.draft_alias();
+        let draft_fragment = choice.draft_fragment();
+        let choice = self.confirm_wiki_target(choice, cx).ok_or(STALE)?;
         let pair = choice.needs_id() && choice.path != *path;
         if pair {
             self.check_target(&choice.path, cx)
@@ -181,7 +184,7 @@ impl Desk {
         let before = draft.get(range.clone()).ok_or(STALE)?;
         let mut plan = json!({"path":path,"revision":revision,"index":index,"destination":choice.path,
             "kind":if p.query.is_tag() { "tag" } else { "link" },"target":choice.link,"targetRevision":choice.source_revision(),"baseView":choice.base_view(),"start":range.start,"end":range.end,
-            "before":before,"replacement":replacement,"writesPair":pair,
+            "before":before,"replacement":replacement,"writesPair":pair,"draftAlias":draft_alias,"draftFragment":draft_fragment,
             "syncBeforePair":pair && draft.as_ref()!=tab.n.text.as_str(),
             "marker":marker.map(|(at,text)|json!({"path":choice.path,"at":at,"text":text}))});
         let unchanged = p.query.is_tag() && plan["replacement"] == before;

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(super) struct Bindings {
     last: Option<BTreeMap<String, Vec<String>>>,
+    last_layouts: BTreeMap<String, Vec<String>>,
     keys: Rc<RefCell<BTreeSet<String>>>,
     dock: Rc<RefCell<BTreeSet<String>>>,
     free_f11: Rc<Cell<bool>>,
@@ -15,6 +16,9 @@ fn navigation(cmd: &Cmd) -> bool {
         cmd,
         Cmd::Cycle(_)
             | Cmd::TabNumber(_)
+            | Cmd::CloseSide(_)
+            | Cmd::MarkTabs
+            | Cmd::Bookmark
             | Cmd::Split(_)
             | Cmd::ToggleGroupZoom
             | Cmd::NextGroup
@@ -28,8 +32,9 @@ fn navigation(cmd: &Cmd) -> bool {
 }
 
 impl Bindings {
-    fn refresh(&mut self, workspace: &vault::Workspace) {
-        if self.last.as_ref() == Some(&workspace.hotkeys) {
+    fn refresh(&mut self, workspace: &vault::Workspace, layouts: &vault::Layouts) {
+        if self.last.as_ref() == Some(&workspace.hotkeys) && self.last_layouts == layouts.shortcuts
+        {
             return;
         }
         let mut keys = self.keys.borrow_mut();
@@ -40,14 +45,15 @@ impl Bindings {
             let cmd = entry.action();
             if !navigation(&cmd)
                 && page_shortcut(&cmd).is_none()
-                && !matches!(cmd, Cmd::Close | Cmd::CloseWindow)
+                && !matches!(cmd, Cmd::Close | Cmd::CloseWindow | Cmd::FindInNote(false))
             {
                 continue;
             }
             for key in entry.keys(workspace) {
-                match hotkeys::resolve(workspace, key) {
+                match hotkeys::resolve_window(workspace, layouts, key) {
                     Some(
                         Cmd::Pin
+                        | Cmd::FindInNote(false)
                         | Cmd::GoBack
                         | Cmd::GoForward
                         | Cmd::Quick
@@ -67,7 +73,12 @@ impl Bindings {
                 }
             }
         }
+        if hotkeys::usage(workspace, layouts, "Ctrl+F") == "free" {
+            keys.insert("Ctrl+F".into());
+            dock.insert("Ctrl+F".into());
+        }
         self.last = Some(workspace.hotkeys.clone());
+        self.last_layouts.clone_from(&layouts.shortcuts);
     }
 }
 
@@ -76,19 +87,13 @@ impl Desk {
         if self.web.items.is_empty() {
             return;
         }
-        self.web.shortcuts.refresh(&self.workspace);
-        self.web
-            .shortcuts
-            .free_f11
-            .set(self.resolve_shortcut("F11").is_none());
-        let visible = !self.web_obscured()
-            && self.graph.is_none()
-            && self.review.is_none()
-            && self.move_progress.is_none();
-        let displayed: Vec<_> = self.parked_pages().chain(self.web.active).collect();
+        self.web.shortcuts.refresh(&self.workspace, &self.layouts);
+        self.web.shortcuts.free_f11.set(self.shortcut_free("F11"));
+        let visible = !self.web_obscured() && self.review.is_none() && self.move_progress.is_none();
+        let displayed: Vec<_> = self.displayed_pages().collect();
         for (i, page) in self.web.items.iter_mut().enumerate() {
             let owner = w.window_handle();
-            let enabled = if page.text.is_some() || page.opening {
+            let enabled = if page.text.is_some() || page.reader_pending || page.opening {
                 None
             } else {
                 page.host
@@ -108,7 +113,7 @@ impl Desk {
             let video = page.video.is_some();
             let free_f11 = self.web.shortcuts.free_f11.clone();
             let fullscreen = page.fullscreen.clone();
-            let (send, receive) = async_channel::bounded::<(AnyWindowHandle, String)>(8);
+            let (send, receive) = async_channel::bounded::<(AnyWindowHandle, String)>(64);
             // WebView2 waits synchronously for Handled. Never re-enter GPUI,
             // switch windows or destroy a controller from this callback.
             if let Err(e) = browser.tab_shortcuts(move |key, repeat| {
@@ -117,6 +122,17 @@ impl Desk {
                 let screen_key = video
                     && host != owner
                     && ((key == "F11" && free_f11.get()) || (key == "Escape" && fullscreen.get()));
+                if video && let Some(op) = controls::shortcut(&key) {
+                    return (repeat
+                        && matches!(
+                            op,
+                            controls::Op::Toggle
+                                | controls::Op::Restart
+                                | controls::Op::Mute
+                                | controls::Op::Percent(_)
+                        ))
+                        || send.try_send((host, key)).is_ok();
+                }
                 if !screen_key && !allowed.borrow().contains(&key) {
                     return false;
                 }
@@ -139,21 +155,50 @@ impl Desk {
                         .update(cx, |_, w, cx| {
                             let _ = desk.update(cx, |d, cx| {
                                 let Some(i) = d.web.locate(&life) else { return };
+                                // The native callback may have queued this before a tab,
+                                // focus, or host change. Recheck before any action, including playback.
+                                let page = &d.web.items[i];
+                                if page.host.unwrap_or(owner) != host
+                                    || page.opening
+                                    || page.text.is_some()
+                                    || page.reader_pending
+                                    || (host == owner
+                                        && (!w.is_window_active()
+                                            || d.web_obscured()
+                                            || d.review.is_some()
+                                            || d.move_progress.is_some()
+                                            || !d.displayed_pages().any(|page| page == i)))
+                                {
+                                    return;
+                                }
+                                if page.video.is_some() && controls::shortcut(&key).is_some() {
+                                    page.video_key(&key, false);
+                                    return;
+                                }
                                 if host != owner
-                                    && d.web.items[i].host == Some(host)
-                                    && d.web.items[i].video.is_some()
-                                    && (key == "Escape"
-                                        || (key == "F11" && d.resolve_shortcut("F11").is_none()))
+                                    && page.video.is_some()
+                                    && (key == "Escape" || (key == "F11" && d.shortcut_free("F11")))
                                 {
                                     let enable = key == "F11" && !d.web.items[i].fullscreen.get();
                                     d.video_fullscreen(i, enable, w, cx);
                                     return;
                                 }
+                                if page.can_find_page()
+                                    && d.web_find_chord(&key)
+                                    && !d.mcp_dialog_open()
+                                    && !d.jump_busy(cx)
+                                {
+                                    if host == owner && d.web.active != Some(i) {
+                                        d.focus_web_tab(i, w, cx);
+                                    }
+                                    if host != owner || d.web.active == Some(i) {
+                                        d.page_op(i, Op::Find, w, cx);
+                                    }
+                                    return;
+                                }
                                 if host != owner {
-                                    if d.web.items[i].host == Some(host)
-                                        && !d.web.items[i].opening
-                                        && d.web.items[i].text.is_none()
-                                        && let Some(cmd) = hotkeys::resolve(&d.workspace, &key)
+                                    if let Some(cmd) =
+                                        hotkeys::resolve_window(&d.workspace, &d.layouts, &key)
                                     {
                                         if matches!(cmd, Cmd::Quick) {
                                             d.quick_from_window(w, cx);
@@ -169,25 +214,11 @@ impl Desk {
                                     }
                                     return;
                                 }
-                                if !w.is_window_active()
-                                    || d.web_obscured()
-                                    || d.graph.is_some()
-                                    || d.review.is_some()
-                                    || d.move_progress.is_some()
-                                    || d.web.items[i].host.is_some()
-                                    || d.web.items[i].opening
-                                    || d.web.items[i].text.is_some()
-                                {
-                                    return;
-                                }
-                                let Some(cmd) = hotkeys::resolve(&d.workspace, &key) else {
+                                let Some(cmd) =
+                                    hotkeys::resolve_window(&d.workspace, &d.layouts, &key)
+                                else {
                                     return;
                                 };
-                                if d.web.active != Some(i)
-                                    && !d.parked_pages().any(|page| page == i)
-                                {
-                                    return;
-                                }
                                 if let Some(op) = page_shortcut(&cmd) {
                                     d.page_op(i, op, w, cx);
                                     return;

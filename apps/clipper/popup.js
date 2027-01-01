@@ -16,18 +16,44 @@ const restore = $("#restore");
 
 // Runs in the isolated world of the top frame, only when the user opens the popup.
 function collectPage() {
-  const selected = window.getSelection()?.toString().trim() || "";
+  const selection = window.getSelection();
+  const ranges = [];
+  let selected = selection?.toString().trim() || "";
+  if (selection && !selection.isCollapsed && selection.rangeCount <= 32) {
+    for (let i = 0; i < selection.rangeCount; i++) {
+      const r = selection.getRangeAt(i);
+      if (r.collapsed) continue;
+      if (!document.body.contains(r.commonAncestorContainer)) {
+        ranges.length = 0;
+        break;
+      }
+      ranges.push(r);
+    }
+    ranges.sort((a,b) => a.compareBoundaryPoints(Range.START_TO_START,b));
+    if (ranges.length > 1 && selected && selected.length <= 2000000) {
+      // Preserve the browser's visible selection text, including line breaks.
+      // Only insert separators when the pieces reproduce it exactly.
+      const pieces = ranges.map(r => r.toString());
+      if (pieces.join("").trim() === selected) selected = pieces.join("\n\n").trim();
+    }
+  }
   const main = Array.from(document.querySelectorAll("article,main,[role=main]"))
     .find(el => el.getClientRects().length && getComputedStyle(el).visibility === "visible") || document.body;
   const article = main.innerText.trim();
   const page = main === document.body ? article : document.body.innerText.trim();
   const description = document.querySelector('meta[name="description"],meta[property="og:description"]')?.content?.trim();
   const limit = s => s.length <= 2000000 ? s : null;
-  function extract(root, range = null) {
+  function extract(root, spans = [null]) {
+    let range = null;
     const result = [];
     let parts = [], count = 0, size = 0, linkCount = 0, linkBytes = 0;
     const utf8 = new TextEncoder();
     const widths = [];
+    let markCount = 0;
+    const styleTags = new Map([
+      ["B","bold"], ["STRONG","bold"], ["I","italic"], ["EM","italic"],
+      ["S","strike"], ["DEL","strike"], ["STRIKE","strike"], ["MARK","highlight"]
+    ]);
     // Count siblings outside a partial selection too, without rescanning
     // an entire ordered list for every selected item.
     const ordinals = new WeakMap();
@@ -52,11 +78,11 @@ function collectPage() {
     }
     function takeText(context) {
       let text = "", pending = false, offset = 0;
-      const links = [];
+      const links = [], marks = [], ranges = new WeakMap();
       if (context.kind === "code") {
         text = parts.map(p => p.value).join("").replace(/\r\n?/g, "\n");
       } else {
-        for (const {value, anchor} of parts) {
+        for (const {value, anchor, styles} of parts) {
           const normalized = value.replace(/\s+/gu, " ");
           const label = normalized.trim();
           if (!label) {
@@ -71,6 +97,18 @@ function collectPage() {
           const start = offset;
           text += label;
           offset += utf8.encode(label).length;
+          // Follow element identity across descendant text nodes. Ranges use the
+          // final normalized UTF-8 bytes, including spaces inside each element.
+          for (const style of styles ?? []) {
+            const previous = ranges.get(style);
+            if (previous) previous.end = offset;
+            else {
+              if (++markCount > 8192) throw new RangeError();
+              const mark = {kind:style.kind,start,end:offset};
+              ranges.set(style,mark);
+              marks.push(mark);
+            }
+          }
           if (!anchor) continue;
           if (links.at(-1)?.anchor === anchor && links.at(-1).end >= start - 1) {
             links.at(-1).end = offset;
@@ -82,13 +120,14 @@ function collectPage() {
         }
       }
       parts = [];
-      return {text, links:links.map(({start,end,url}) => ({start,end,url}))};
+      return {text, marks, links:links.map(({start,end,url}) => ({start,end,url}))};
     }
     function flush(context) {
-      const {text,links} = takeText(context);
+      const {text,links,marks} = takeText(context);
       if (!text.trim()) return;
       if (result.length >= 10000) throw new RangeError();
       const block = {kind:context.kind, text};
+      if (marks.length) block.marks = marks;
       if (links.length) block.links = links;
       if (context.kind === "bullet" || context.kind === "number") {
         const depth = Math.min(context.depth, widths.length, 12);
@@ -159,7 +198,7 @@ function collectPage() {
         rows.push(row);
       }
       if (!width) return;
-      const lines = [], links = [];
+      const lines = [], links = [], marks = [];
       let offset = 0;
       for (const row of rows) {
         const values = [];
@@ -167,6 +206,9 @@ function collectPage() {
           const cell = row[x];
           const text = cell?.text ?? "";
           values.push(text);
+          if (cell) for (const {start,end,kind} of cell.marks) {
+            marks.push({start:offset+start,end:offset+end,kind});
+          }
           if (cell) for (const {start,end,url} of cell.links) {
             links.push({start:offset+start,end:offset+end,url});
           }
@@ -178,12 +220,13 @@ function collectPage() {
       if (!text.trim()) return;
       if (result.length >= 10000) throw new RangeError();
       const block = {kind:"table", text, header};
+      if (marks.length) block.marks = marks;
       if (align.length) block.align = Array.from({length:width}, (_,x) => align[x] ?? null);
       if (links.length) block.links = links;
       result.push(block);
       widths.length = 0;
     }
-    function walk(node, context, depth, anchor = null) {
+    function walk(node, context, depth, anchor = null, styles = []) {
       if (++count > 80000 || depth > 96) throw new RangeError();
       if (range && !range.intersectsNode(node)) return;
       if (node.nodeType === Node.TEXT_NODE) {
@@ -194,7 +237,7 @@ function collectPage() {
         size += value.length;
         if (size > 2000000) throw new RangeError();
         if ((context.kind === "bullet" || context.kind === "number") && value.trim()) context.hasText = true;
-        parts.push({value, anchor});
+        parts.push({value, anchor, styles});
         return;
       }
       if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -210,6 +253,8 @@ function collectPage() {
         }
       }
       if (skip(node)) return;
+      const kind = styleTags.get(node.tagName);
+      if (kind && !styles.some(style => style.kind === kind)) styles = [...styles,{kind}];
       if (node.tagName === "A" && node.hasAttribute("href")) {
         anchor = /^https?:$/.test(node.protocol) && !node.username && !node.password ? node : null;
       }
@@ -218,9 +263,9 @@ function collectPage() {
         if (space) parts.push({value:" "});
         if (node.matches("details:not([open])")) {
           const summary = node.querySelector(":scope > summary");
-          if (summary) walk(summary,context,depth+1,anchor);
+          if (summary) walk(summary,context,depth+1,anchor,styles);
         } else {
-          for (const child of node.childNodes) walk(child,context,depth+1,anchor);
+          for (const child of node.childNodes) walk(child,context,depth+1,anchor,styles);
         }
         if (space) parts.push({value:" "});
         return;
@@ -258,36 +303,39 @@ function collectPage() {
       }
       if (node.matches("details:not([open])")) {
         const summary = node.querySelector(":scope > summary");
-        if (summary) walk(summary, next, depth + 1);
+        if (summary) walk(summary, next, depth + 1, anchor, styles);
       } else {
-        for (const child of node.childNodes) walk(child, next, depth + 1, anchor);
+        for (const child of node.childNodes) walk(child, next, depth + 1, anchor, styles);
       }
       if (node.matches("td,th")) parts.push({value:" "});
       if (boundary) flush(next);
     }
-    const context = {kind:"paragraph"};
-    walk(root, context, 0);
-    flush(context);
+    // All ranges share traversal, text, block, style and link limits.
+    for (range of spans) {
+      const context = {kind:"paragraph"};
+      widths.length = 0;
+      const before = result.length;
+      walk(root, context, 0);
+      flush(context);
+      if (range && result.length === before && range.toString().trim()) return null;
+    }
     return result.length ? result : null;
   }
   let structured = null;
   try { if (limit(article)) structured = extract(main); } catch { /* Plain modes remain available. */ }
   let fragment = null;
   try {
-    const selection = window.getSelection();
-    if (selected && limit(selected) && selection?.rangeCount === 1 && !selection.isCollapsed) {
-      const range = selection.getRangeAt(0);
-      if (document.body.contains(range.commonAncestorContainer)) fragment = extract(document.body,range);
-    }
+    if (selected && limit(selected) && ranges.length) fragment = extract(document.body,ranges);
   } catch { /* The unformatted selection is still available. */ }
   return {
     structured,
     fragment,
     selection: limit(selected),
+    rangeCount: ranges.length,
     article: limit(article),
     page: limit(page),
     bookmark: limit(description || document.title || location.hostname),
-    title: (document.title || location.hostname).replace(/\s+/g," ").trim().slice(0,240),
+    title: (document.title || location.hostname).replace(/\s+/g," ").trim().slice(0,240).replace(/[\uD800-\uDBFF]$/, ""),
     url: location.href
   };
 }
@@ -299,9 +347,11 @@ function status(message, error = false) {
 
 function validUrl(value) {
   try {
+    if (typeof value !== "string" || !/^https?:\/\/[^/?#@]+(?:[/?#]|$)/i.test(value) ||
+        /[\u0000-\u001f\u007f-\u009f\\\u202a-\u202e\u2066-\u2069]/.test(value) ||
+        encoder.encode(value).length > 8192) return false;
     const url = new URL(value);
-    return /^https?:$/.test(url.protocol) && !url.username && !url.password &&
-      !/[\u0000-\u001f\\\u202a-\u202e\u2066-\u2069]/.test(value) && url.href.length <= 8192;
+    return Boolean(url.hostname) && !url.username && !url.password && url.href.length <= 8192;
   } catch {
     return false;
   }
@@ -312,12 +362,40 @@ function blockName(block, index) {
   return (block.excluded ? "Пропустить · " : "") + (index + 1) + ". " + (names[block.kind] ?? block.kind.toUpperCase()) +
     (block.ordinal === undefined ? "" : " " + block.ordinal) +
     (block.checked === undefined ? "" : block.checked ? " · [x]" : " · [ ]") +
-    (block.links?.length ? " · ссылки" : "") + " — " + block.text.slice(0, 52).replace(/\s+/g," ");
+    (block.marks?.length ? " · стили" : "") + (block.links?.length ? " · ссылки" : "") + " — " + block.text.slice(0, 52).replace(/\s+/g," ");
+}
+
+// Render the structural preview without changing editable source text.
+function previewStyles(text, marks) {
+  if (!marks?.length) return text;
+  const tokens = {bold:"**",italic:"*",strike:"~~",highlight:"=="};
+  const bytes = encoder.encode(text), decoder = new TextDecoder("utf-8",{ignoreBOM:true});
+  const result = [], stack = [];
+  let pos = 0;
+  function put(at, token) {
+    result.push(decoder.decode(bytes.subarray(pos,at)),token);
+    pos = at;
+  }
+  for (const mark of marks) {
+    while (stack.length && stack.at(-1).end <= mark.start) {
+      const prev = stack.pop();
+      put(prev.end,tokens[prev.kind]);
+    }
+    put(mark.start,tokens[mark.kind]);
+    stack.push(mark);
+  }
+  while (stack.length) {
+    const prev = stack.pop();
+    put(prev.end,tokens[prev.kind]);
+  }
+  put(bytes.length,"");
+  return result.join("");
 }
 
 function articlePreview() {
   const widths = [];
-  return selectedBlocks().map(({kind, text, depth = 0, header, align, ordinal, checked}) => {
+  return selectedBlocks().map(({kind, text, depth = 0, header, align, ordinal, checked, marks:styles}) => {
+    text = previewStyles(text,styles);
     widths.length = depth;
     const indent = " ".repeat(widths.reduce((a,b) => a+b, 0));
     if (kind === "bullet" || kind === "number") {
@@ -379,17 +457,18 @@ function showRow(index) {
       cells[x] = field.value;
       rows[index] = cells.join("\t");
       target.text = rows.join("\n");
-      if (target.links) {
-        const shift = encoder.encode(field.value).length - (end-start);
-        target.links = target.links.filter(l => l.end <= start || l.start >= end);
-        for (const link of target.links) {
-          if (link.start >= end) {
-            link.start += shift;
-            link.end += shift;
+      const shift = encoder.encode(field.value).length - (end-start);
+      for (const key of ["links","marks"]) {
+        if (!target[key]) continue;
+        target[key] = target[key].filter(span => span.end <= start || span.start >= end);
+        for (const span of target[key]) {
+          if (span.start >= end) {
+            span.start += shift;
+            span.end += shift;
           }
         }
-        showLinks(target);
       }
+      showLinks(target);
       picker.selectedOptions[0].textContent = blockName(target,picker.selectedIndex-1);
       update();
     });
@@ -484,6 +563,7 @@ function selectedBlocks() {
     if (excluded) continue;
     const chosen = links?.filter(link => link.include).map(({start,end,url}) => ({start,end,url}));
     if (chosen?.length) block.links = chosen;
+    if (!$("#styles").checked) delete block.marks;
     selected.push(block);
   }
   return selected;
@@ -493,20 +573,37 @@ function selectedBlocks() {
 function collectPictures(url, diagrams) {
   if (location.href !== url) return null;
   const results = [], seen = new Set();
-  let examined = 0, budget = 1800000;
+  let budget = 1800000;
   const sources = diagrams ? document.getElementsByTagName("canvas") : document.images;
-  for (const img of sources) {
-    if (++examined > 300 || results.length >= 12 || budget < 4096) break;
+  // Reserve the limited pixel budget for the selection first. No item
+  // is checked automatically, including images inside the selected text.
+  const selection = window.getSelection();
+  const ranges = [];
+  if (selection && !selection.isCollapsed && selection.rangeCount <= 32) {
+    for (let i = 0; i < selection.rangeCount; i++) {
+      const range = selection.getRangeAt(i);
+      if (!range.collapsed && document.body.contains(range.commonAncestorContainer)) ranges.push(range);
+    }
+  }
+  const selected = [], other = [];
+  for (let i=0; i<Math.min(sources.length,300); i++) {
+    const img = sources[i];
+    const inside = ranges.some(range => range.intersectsNode(img));
+    (inside ? selected : other).push({img,inside});
+  }
+  for (const {img,inside} of [...selected,...other]) {
+    if (results.length >= 12 || budget < 4096) break;
     if (!diagrams && (!img.complete || !img.currentSrc || seen.has(img.currentSrc))) continue;
     const w = diagrams ? img.width : img.naturalWidth;
     const h = diagrams ? img.height : img.naturalHeight;
     if (w < 32 || h < 32 || !img.getClientRects().length ||
         getComputedStyle(img).visibility !== "visible") continue;
+    if (img.closest("[hidden],[inert],[aria-hidden=true]") ||
+        (img.checkVisibility && !img.checkVisibility({opacityProperty:true,visibilityProperty:true}))) continue;
     if (diagrams) {
       const rect = img.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1 || rect.bottom <= 0 || rect.top >= innerHeight ||
-          rect.right <= 0 || rect.left >= innerWidth ||
-          (img.checkVisibility && !img.checkVisibility({opacityProperty:true,visibilityProperty:true}))) continue;
+          rect.right <= 0 || rect.left >= innerWidth) continue;
     } else seen.add(img.currentSrc);
     try {
       const canvas = document.createElement("canvas");
@@ -521,7 +618,7 @@ function collectPictures(url, diagrams) {
       if (diagrams && !pixels.some((value, i) => i % 4 === 3 && value)) continue;
       let binary = "";
       for (let i=0; i<pixels.length; i+=8192) binary += String.fromCharCode(...pixels.subarray(i,i+8192));
-      results.push({width,height,rgba:btoa(binary)});
+      results.push({width,height,rgba:btoa(binary),inside});
       budget -= width * height;
     } catch { /* The browser may forbid reading cross-origin pixels. */ }
   }
@@ -539,12 +636,12 @@ preview.addEventListener("close", () => {
   fullImage.width = fullImage.height = 0;
   fullImage.classList.remove("full");
 });
-async function showPictures(target, diagrams) {
+async function showPictures(target, diagrams, sourceUrl) {
   const button = $(diagrams ? "#diagrams" : "#pictures");
   const gallery = $(diagrams ? "#charts" : "#gallery");
   button.disabled = true;
   try {
-    const [frame] = await chrome.scripting.executeScript({target,func:collectPictures,args:[originalUrl,diagrams]});
+    const [frame] = await chrome.scripting.executeScript({target,func:collectPictures,args:[sourceUrl,diagrams]});
     if (!frame.result) throw new Error();
     gallery.hidden = false;
     gallery.textContent = frame.result.length
@@ -552,7 +649,7 @@ async function showPictures(target, diagrams) {
         "До 8 изображений и 4 МиБ на вырезку. Общий PDF следует порядку галерей."
       : diagrams ? "Нет доступных рисунков Canvas в видимой части страницы."
         : "Нет доступных картинок. Браузер может ограничивать чтение изображений с других сайтов.";
-    for (const picture of frame.result) {
+    for (const {inside,...picture} of frame.result) {
       const {width,height,rgba} = picture;
       const label = document.createElement("label"), box = document.createElement("input");
       label.className = "check";
@@ -584,7 +681,7 @@ async function showPictures(target, diagrams) {
       pictures.push({box,picture,format,diagrams});
       format.addEventListener("change", update);
       box.addEventListener("change", update);
-      label.append(box,canvas," " + width + " × " + height);
+      label.append(box,canvas," " + width + " × " + height + (inside ? " · в выделении" : ""));
       const inspect = document.createElement("button");
       inspect.type = "button";
       inspect.className = "inspect";
@@ -632,6 +729,7 @@ function update() {
   let error = "";
   if (drafts.get(active) === null) error = "Слишком много текста. Выберите другой режим или выделите фрагмент на странице.";
   else if (!validUrl(address.value.trim())) error = "Укажите адрес HTTP или HTTPS без логина и пароля.";
+  else if (/[\u0000-\u001f\u007f-\u009f]/.test(title.value.trim())) error = "Удалите управляющие символы из названия.";
   else if (!/[\p{L}\p{N}]/u.test(title.value)) error = "Добавьте в название буквы или цифры.";
   else if (structured && !included.length) error = "Включите хотя бы один блок.";
   else if (invalid >= 0) error = "Заполните блок №" + (invalid + 1) + ".";
@@ -646,7 +744,7 @@ function update() {
   copy.disabled = Boolean(error);
   status(error || (formatted() ?
     (picker.selectedIndex === 0 ? "Выберите блок для правки и включения ссылок." :
-      blocks[picker.selectedIndex-1].kind === "table" ? "Правка ячейки удаляет только её ссылки." : "Правка блока удаляет его ссылки.") +
+      blocks[picker.selectedIndex-1].kind === "table" ? "Правка ячейки удаляет её ссылки и стили." : "Правка блока удаляет его ссылки и стили.") +
     " Блоков " + included.length + "/" + blocks.length + ". Ссылок " + included.reduce((n,b) => n + (b.links?.filter(l => l.include).length ?? 0), 0) +
     ". Копирование заменит содержимое буфера." :
     "Проверьте текст и адрес. При копировании вырезка заменит содержимое буфера обмена."), Boolean(error));
@@ -658,6 +756,7 @@ function switchMode() {
   active = mode.value;
   restore.hidden = true;
   $("#choose").hidden = !formatted();
+  $("#stylesLabel").hidden = !formatted();
   $("#includeBlock").hidden = true;
   $("#taskLabel").hidden = true;
   linkPanel.hidden = true;
@@ -706,6 +805,10 @@ restore.addEventListener("click", () => {
   showBlock();
 });
 picker.addEventListener("change", showBlock);
+$("#styles").addEventListener("change", () => {
+  if (formatted() && picker.selectedIndex === 0) body.value = articlePreview();
+  update();
+});
 title.addEventListener("input", update);
 body.addEventListener("input", () => {
   if (formatted() && picker.selectedIndex > 0) {
@@ -717,6 +820,7 @@ body.addEventListener("input", () => {
     restore.hidden = false;
     blocks[i].text = body.value;
     delete blocks[i].links;
+    delete blocks[i].marks;
     linkPanel.hidden = true;
     linkPanel.replaceChildren();
     picker.selectedOptions[0].textContent = blockName(blocks[i], i);
@@ -761,14 +865,21 @@ async function init() {
         if (block.links) block.links = block.links.filter(l => validUrl(l.url));
       }
     }
+    if (data.rangeCount > 1) {
+      for (const option of mode.options) {
+        if (option.value === "selection" || option.value === "fragment") {
+          option.textContent += " · " + data.rangeCount + " фрагм.";
+        }
+      }
+    }
     mode.options[0].disabled = data.selection === "";
     mode.value = data.selection !== "" ? "selection" : data.article ? "article" : "bookmark";
     title.value = data.title;
     address.value = originalUrl = data.url;
     if (frame.documentId) {
       const target = {tabId:tab.id,documentIds:[frame.documentId]};
-      $("#pictures").addEventListener("click", () => showPictures(target,false));
-      $("#diagrams").addEventListener("click", () => showPictures(target,true));
+      $("#pictures").addEventListener("click", () => showPictures(target,false,data.url));
+      $("#diagrams").addEventListener("click", () => showPictures(target,true,data.url));
     } else $("#diagrams").hidden = $("#pictures").hidden = true;
     fields.disabled = false;
     switchMode();

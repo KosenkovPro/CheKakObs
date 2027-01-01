@@ -43,7 +43,7 @@ use xkbc::x11::ffi::{XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSIO
 use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
 use super::{
-    ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
+    ButtonOrScroll, ScrollDirection, X11Screens, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
     XimHandler, button_or_scroll_from_event_detail, check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
@@ -53,7 +53,7 @@ use super::{
 use crate::linux::{
     DEFAULT_CURSOR_ICON_NAME, capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state,
     is_within_click_distance, keystroke_from_xkb, keystroke_underlying_dead_key,
-    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_uri_internal,
+    log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context, open_file_internal, open_uri_internal,
     platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
@@ -209,6 +209,7 @@ pub struct X11ClientState {
     xkb_device_id: i32,
     client_side_decorations_supported: bool,
     pub(crate) x_root_index: usize,
+    screens: X11Screens,
     pub(crate) resource_database: Database,
     pub(crate) atoms: XcbAtoms,
     pub(crate) windows: FxHashMap<xproto::Window, WindowRef>,
@@ -491,6 +492,7 @@ impl X11Connection {
 
         let screen = &xcb_connection.setup().roots[x_root_index];
         let compositor_gpu = detect_compositor_gpu(&xcb_connection, screen);
+        let screens = X11Screens::new(&xcb_connection, scale_factor, x_root_index);
 
         let xcb_connection = Rc::new(xcb_connection);
 
@@ -530,6 +532,7 @@ impl X11Connection {
                 xkb_device_id,
                 client_side_decorations_supported,
                 x_root_index,
+                screens,
                 resource_database,
                 atoms,
                 windows: FxHashMap::default(),
@@ -1072,6 +1075,7 @@ impl X11Client {
                     self.0.borrow_mut().xdnd_state.retrieved = true;
                 }
             }
+            Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_) => self.refresh_screens(),
             Event::ConfigureNotify(event) => {
                 let bounds = Bounds {
                     origin: Point {
@@ -1090,6 +1094,16 @@ impl X11Client {
                     .log_err();
             }
             Event::PropertyNotify(event) => {
+                let monitor_event = {
+                    let state = self.0.borrow();
+                    state
+                        .screens
+                        .observes(&state.xcb_connection, event.window, event.atom)
+                };
+                if monitor_event {
+                    self.refresh_screens();
+                    return Some(());
+                }
                 let window = self.get_window(event.window)?;
                 window
                     .property_notify(event)
@@ -1684,29 +1698,41 @@ impl X11Client {
     }
 
     pub(crate) fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
-        let state = self.0.borrow();
-        let setup = state.xcb_connection.setup();
-        setup
-            .roots
-            .iter()
-            .enumerate()
-            .filter_map(|(root_id, _)| {
-                Some(Rc::new(
-                    X11Display::new(&state.xcb_connection, state.scale_factor, root_id).ok()?,
-                ) as Rc<dyn PlatformDisplay>)
-            })
-            .collect()
+        self.0.borrow().screens.all()
     }
 
     pub(crate) fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        let state = self.0.borrow();
-        X11Display::new(
-            &state.xcb_connection,
-            state.scale_factor,
-            state.x_root_index,
-        )
-        .log_err()
-        .map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
+        self.0.borrow().screens.primary()
+    }
+
+    fn refresh_screens(&self) {
+        let (common, windows) = {
+            let state = self.0.borrow();
+            state
+                .screens
+                .refresh(&state.xcb_connection, state.scale_factor);
+            (
+                state.common.clone(),
+                state
+                    .windows
+                    .values()
+                    .map(|w| w.window.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // Observers may query displays or open another window.
+        let callback = common.borrow_mut().callbacks.displays_changed.take();
+        if let Some(mut f) = callback {
+            f();
+            common
+                .borrow_mut()
+                .callbacks
+                .displays_changed
+                .get_or_insert(f);
+        }
+        for window in windows {
+            window.screens_changed()
+        }
     }
 
     #[cfg(feature = "screen-capture")]
@@ -1740,7 +1766,7 @@ impl X11Client {
 
         let xcb_connection = state.xcb_connection.clone();
         let client_side_decorations_supported = state.client_side_decorations_supported;
-        let x_root_index = state.x_root_index;
+        let screens = state.screens.clone();
         let atoms = state.atoms;
         let scale_factor = state.scale_factor;
         let appearance = state.common.borrow().appearance;
@@ -1759,7 +1785,7 @@ impl X11Client {
             params,
             &xcb_connection,
             client_side_decorations_supported,
-            x_root_index,
+            screens,
             x_window,
             &atoms,
             scale_factor,
@@ -1850,6 +1876,15 @@ impl X11Client {
         open_uri_internal(
             self.with_common(|c| c.background_executor.clone()),
             uri,
+            None,
+            self.graphical_environment(),
+        );
+    }
+
+    pub(crate) fn open_file(&self, path: PathBuf) {
+        open_file_internal(
+            self.with_common(|c| c.background_executor.clone()),
+            path,
             None,
             self.graphical_environment(),
         );

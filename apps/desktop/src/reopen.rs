@@ -232,8 +232,8 @@ impl Desk {
             return Err("Недопустимый адрес вкладки".into());
         }
         let video = if let Some(fragment) = &state.video_time {
-            if self.v.local_media(&state.target) != Some(vault::LocalMedia::Video) {
-                return Err("Видео недоступно".into());
+            if !state.valid(state.group) || !self.v.indexed_page_source(&state.target) {
+                return Err("Вложение недоступно".into());
             }
             Some(vault::MediaTime::parse(&format!("video{fragment}"))?)
         } else {
@@ -249,7 +249,14 @@ impl Desk {
         } else if let Some(time) = video {
             // Reopening a closed instance must not steal an identical video
             // from another group, even when both use the same time range.
-            self.open_view(String::new(), Some(state.target.clone()), time, w, cx);
+            self.open_view(
+                String::new(),
+                Some(state.target.clone()),
+                time,
+                crate::web::LoadMode::Probe,
+                w,
+                cx,
+            );
         } else {
             self.try_open_web(&state.target, w, cx)?;
             // The user may have explicitly chosen the system browser.
@@ -373,7 +380,7 @@ impl Desk {
             }
             None
         } else {
-            Some(self.v.read(path)?)
+            Some(self.read_note_for_tab(path)?)
         };
         place.focus(self, w, cx)?;
         let mut current: Vec<_> = self.group_tabs().iter().map(|t| t.n.path.clone()).collect();

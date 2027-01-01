@@ -16,6 +16,7 @@ pub struct NoteCapture {
 }
 
 struct TemplateSource {
+    stamp: jiff::Zoned,
     reader: VaultReader,
     path: String,
     revision: String,
@@ -31,6 +32,18 @@ impl NoteCapture {
         heading: Option<&str>,
         spacing: Option<&str>,
     ) -> Result<Self> {
+        Self::prepare_inner(root, operation, path, content, heading, spacing, false)
+    }
+
+    fn prepare_inner(
+        root: &Path,
+        operation: &str,
+        path: &str,
+        content: &str,
+        heading: Option<&str>,
+        spacing: Option<&str>,
+        template_insert: bool,
+    ) -> Result<Self> {
         let mut owner = VaultReader::open(root)?;
         if path.len() > 4096 || content.len() > LIMIT as usize || content.contains('\0') {
             return Err(UNAVAILABLE.into());
@@ -39,7 +52,10 @@ impl NoteCapture {
         if content.contains('\r') {
             return Err("Не поддерживаются одиночные CR".into());
         }
-        if operation != "create" && content.lines().next().is_some_and(|s| s.trim() == "---") {
+        if !template_insert
+            && !matches!(operation, "create" | "overwrite")
+            && content.lines().next().is_some_and(|s| s.trim() == "---")
+        {
             return Err("Для вставки передайте текст без начального блока YAML".into());
         }
         let input = blake3::hash(content.as_bytes());
@@ -49,7 +65,7 @@ impl NoteCapture {
                 owner.index.root = owner.root.clone();
                 owner.index.validate_note_path(path)?;
             }
-            "append" | "prepend" => {
+            "append" | "prepend" | "overwrite" => {
                 owner.select(path)?;
                 owner.file(path)?;
                 params.insert(operation, "true".into());
@@ -63,15 +79,32 @@ impl NoteCapture {
             params.insert("spacing", value.into());
         }
         let request = Capture::parse("new", &mut params, &mut None)?;
-        let plan = owner
-            .index
-            .prepare_capture(&request, &Journal::default(), "/", None)?;
-        if plan.path != path || plan.operation != operation || plan.header_change().is_some() {
+        let plan = if template_insert {
+            owner.index.prepare_template_capture(&request)?
+        } else {
+            owner
+                .index
+                .prepare_capture(&request, &Journal::default(), "/", None)?
+        };
+        if plan.path != path
+            || plan.operation != operation
+            || (!template_insert && plan.header_change().is_some())
+        {
             return Err("Вставка должна сохранять исходный YAML и путь".into());
         }
         let mut hash = owner.index.revision_hasher(path);
         hash.update(b"ckobs-capture-v1\0");
         hash.update(input.as_bytes());
+        if let Some((old, new)) = plan.header_change() {
+            hash.update(b"template-header-v1\0");
+            for header in [old, new] {
+                hash.update(&(header.len() as u64).to_le_bytes());
+                hash.update(header.as_bytes());
+            }
+        }
+        if !plan.folders.is_empty() {
+            hash.update(&serde_json::to_vec(&plan.folders).map_err(crate::err)?);
+        }
         for part in [
             operation,
             plan.revision.as_deref().unwrap_or(""),
@@ -117,11 +150,30 @@ impl NoteCapture {
         spacing: Option<&str>,
         confirm: Option<&str>,
     ) -> Result<Self> {
-        let stamp = super::journal::preview_time(
-            confirm,
-            crate::templates::now()?,
-            "Повторите предпросмотр вставки шаблона",
-        )?;
+        let operation = if prepend { "prepend" } else { "append" };
+        Self::template_change(root, source, target, operation, heading, spacing, confirm)
+    }
+
+    pub fn prepare_template_overwrite(
+        root: &Path,
+        source: &str,
+        target: &str,
+        confirm: Option<&str>,
+    ) -> Result<Self> {
+        Self::template_change(root, source, target, "overwrite", None, None, confirm)
+    }
+
+    fn template_change(
+        root: &Path,
+        source: &str,
+        target: &str,
+        operation: &str,
+        heading: Option<&str>,
+        spacing: Option<&str>,
+        confirm: Option<&str>,
+    ) -> Result<Self> {
+        let stamp =
+            super::journal::preview_time(confirm, "Повторите предпросмотр вставки шаблона")?;
         let mut reader = VaultReader::open(root)?;
         reader.select(source)?;
         let settings = reader.index.workspace()?.journal;
@@ -134,9 +186,21 @@ impl NoteCapture {
         }
         let (body, revision) = reader.read(source)?;
         reader.index.validate_note_path(target)?;
-        let expanded = super::journal::expand(&settings, &body, target, stamp)?;
-        let operation = if prepend { "prepend" } else { "append" };
-        let mut change = Self::prepare(root, operation, target, &expanded, heading, spacing)?;
+        let expanded = super::journal::expand(
+            &settings,
+            &body,
+            target,
+            crate::templates::DisplayTime::Exact(&stamp),
+        )?;
+        let mut change = Self::prepare_inner(
+            root,
+            operation,
+            target,
+            &expanded,
+            heading,
+            spacing,
+            operation != "overwrite",
+        )?;
         if !reader.matches_vault(&change.owner.index) {
             return Err(UNAVAILABLE.into());
         }
@@ -146,8 +210,9 @@ impl NoteCapture {
             &serde_json::to_vec(&(stamp.to_string(), &settings, &revision, &change.token))
                 .map_err(crate::err)?,
         );
-        change.token = format!("{stamp}_{}", hash.finalize().to_hex());
+        change.token = format!("{}_{}", stamp.timestamp(), hash.finalize().to_hex());
         change.source = Some(TemplateSource {
+            stamp,
             reader,
             path: source.to_owned(),
             revision,
@@ -168,7 +233,8 @@ impl NoteCapture {
             return Err("Изменились параметры или файл. Повторите предпросмотр".into());
         }
         self.owner.check()?;
-        let _source = if let Some(src) = &self.source {
+        let source = if let Some(src) = &self.source {
+            crate::templates::ensure_review_time(&src.stamp)?;
             let _input = src.reader.file(&src.path)?;
             if src.reader.index.workspace()?.journal != src.settings {
                 return Err("Настройки изменились. Повторите предпросмотр".into());
@@ -185,10 +251,28 @@ impl NoteCapture {
         if let Some(rev) = &self.plan.revision {
             self.owner.file(path)?;
             let text = self.updated.as_deref().ok_or(UNAVAILABLE)?;
-            self.owner.index.save(path, rev, text)?;
+            self.owner.index.write_document_guarded(
+                path,
+                rev,
+                None,
+                crate::DocumentKind::Note,
+                |old| encode(text, old.starts_with('\u{feff}'), old.contains("\r\n")),
+                |_| {
+                    if let Some(src) = &self.source {
+                        crate::templates::ensure_review_time(&src.stamp)?;
+                        src.reader.check()?;
+                        if src.reader.index.workspace()?.journal != src.settings {
+                            return Err("Настройки изменились. Повторите предпросмотр".into());
+                        }
+                    }
+                    crate::RecoveryPin::verify_optional(source.as_ref())
+                },
+            )?;
             Ok(())
+        } else if source.is_some() {
+            Err("Для вставки шаблона требуется существующая заметка".into())
         } else {
-            self.owner.index.create(path, &self.plan.insert)
+            self.owner.index.save_capture(&self.plan)
         }
     }
 }

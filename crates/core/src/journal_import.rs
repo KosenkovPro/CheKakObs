@@ -81,7 +81,15 @@ impl Section {
             if text.len()>4096 || text.trim()!=text || text.chars().any(|c|c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{2028}'|'\u{2029}')){
                 return Err("Invalid or oversized setting");
             }
+            // The import is a patch. An absent format keeps the user's value,
+            // while an explicitly empty one restores the section default.
             let value = match key.as_str() {
+                "format" if text.is_empty() && self == Self::Daily => Journal::default().format,
+                "format" if text.is_empty() && self == Self::Unique => {
+                    Journal::default().unique_format
+                }
+                "dateFormat" if text.is_empty() => Journal::default().date,
+                "timeFormat" if text.is_empty() => Journal::default().time,
                 "template" if !text.is_empty() && !text.to_ascii_lowercase().ends_with(".md") => {
                     format!("{text}.md")
                 }
@@ -147,5 +155,53 @@ impl Section {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_distinguishes_empty_formats_from_absent_fields() {
+        let saved = Journal {
+            format: "D-M-YYYY".into(),
+            unique_format: "YYMMDDHHmmss".into(),
+            date: "LL".into(),
+            time: "LTS".into(),
+            ..Journal::default()
+        };
+        let defaults = Journal::default();
+        let patch = Section::Templates
+            .draft(&saved, r#"{"dateFormat":"","future":2}"#)
+            .unwrap();
+        assert_eq!((patch.supplied, patch.ignored), (1, 1));
+        assert_eq!(patch.journal.date, defaults.date);
+        assert_eq!(patch.journal.time, saved.time);
+        assert_eq!(
+            Section::Templates
+                .draft(&saved, r#"{"timeFormat":""}"#)
+                .unwrap()
+                .journal
+                .time,
+            defaults.time
+        );
+        assert_eq!(
+            Section::Daily
+                .draft(&saved, r#"{"format":""}"#)
+                .unwrap()
+                .journal
+                .format,
+            defaults.format
+        );
+        assert_eq!(
+            Section::Unique
+                .draft(&saved, r#"{"format":""}"#)
+                .unwrap()
+                .journal
+                .unique_format,
+            defaults.unique_format
+        );
+        assert!(Section::Daily.draft(&saved, r#"{"format":" "}"#).is_err());
     }
 }

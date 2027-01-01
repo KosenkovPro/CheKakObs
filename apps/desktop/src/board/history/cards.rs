@@ -8,6 +8,8 @@ pub(crate) struct CardState {
     positions: HashMap<String, ([u8; 32], card_scroll::Position)>,
     sources: HashMap<String, BTreeMap<usize, vault::Figure>>,
     unwrapped: card_code::Unwrapped,
+    base_sources: card_code::BaseSources,
+    base_views: Option<documents::SavedViews>,
 }
 
 use super::super::card_scroll::scroll_source;
@@ -27,10 +29,13 @@ impl View {
                 Some((id, (scroll_source(card), offset)))
             })
             .collect();
+        let base_views = self.base_tiles.save_views();
         if positions.is_empty()
+            && base_views.is_none()
             && self.card_folds.is_empty()
             && self.figure_sources.is_empty()
             && self.unwrapped.is_empty()
+            && self.base_sources.is_empty()
         {
             return None;
         }
@@ -40,6 +45,8 @@ impl View {
             positions,
             sources: self.figure_sources.clone(),
             unwrapped: self.unwrapped.clone(),
+            base_sources: self.base_sources.clone(),
+            base_views,
         }))
     }
 
@@ -59,10 +66,13 @@ impl View {
             saved.positions.remove(id);
             saved.sources.remove(id);
             saved.unwrapped.remove(id);
+            saved.base_sources.remove(id);
         }
         self.card_folds = saved.folds;
         self.figure_sources = saved.sources;
         self.unwrapped = saved.unwrapped;
+        self.base_sources = saved.base_sources;
+        self.base_tiles.restore_views(saved.base_views);
         for (id, (source, position)) in saved.positions {
             if self
                 .previews

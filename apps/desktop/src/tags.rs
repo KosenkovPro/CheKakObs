@@ -3,6 +3,8 @@ mod filter;
 mod layout;
 mod mcp;
 mod menu;
+mod rename;
+pub(super) use self::rename::TagEdit;
 mod navigation;
 pub(crate) use mcp::TagResult;
 use std::collections::BTreeSet;
@@ -17,6 +19,7 @@ pub(super) struct Panel {
     cancel: Arc<AtomicBool>,
     pub loading: bool,
     catalog: Catalog,
+    exclusions: String,
     watch: Option<Arc<vault::tags::TagWatch>>,
     polling: bool,
     generation: u64,
@@ -57,6 +60,7 @@ impl Default for Panel {
             cancel: Arc::default(),
             loading: false,
             catalog: Catalog::default(),
+            exclusions: String::new(),
             watch: None,
             polling: false,
             generation: 0,
@@ -352,10 +356,24 @@ impl Desk {
         p.watch = None;
         p.polling = false;
         p.source = Arc::downgrade(&self.v);
+        if p.exclusions != self.workspace.search.excluded {
+            p.exclusions.clone_from(&self.workspace.search.excluded);
+            p.catalog = Catalog::default();
+            p.rebuild();
+        }
+        let rules = match vault::Exclusions::parse(&p.exclusions) {
+            Ok(rules) => rules,
+            Err(e) => {
+                p.loading = false;
+                self.status = e;
+                cx.notify();
+                return;
+            }
+        };
         let cancel = p.cancel.clone();
         let v = self.v.clone();
         let job = cx.background_executor().spawn(async move {
-            let result = v.watched_tags(|| cancel.load(Ordering::Relaxed));
+            let result = v.watched_tags_excluding(rules, || cancel.load(Ordering::Relaxed));
             (cancel, result)
         });
         cx.spawn(async move |this, cx| {
@@ -373,6 +391,9 @@ impl Desk {
                     }
                     p.loading = false;
                     p.rebuild();
+                    if !p.written.is_empty() {
+                        s.poll_tag_changes(cx);
+                    }
                     cx.notify();
                 }
             });
@@ -704,6 +725,7 @@ impl Desk {
                         ))
                     }),
             );
+        list = list.child(self.tag_edit_controls(window, cx));
         if let Some(q) = &p.filter.input {
             list = list.child(div().px_2().child(Input::new(q).cleanable(true)));
         }
@@ -900,6 +922,7 @@ impl Desk {
                 stamp: p.stamp.clone(),
                 index: i,
             };
+            let item = self.tag_drop_row(item, target.clone(), &row.name, cx);
             let row = div()
                 .flex_none()
                 .child(item.context_menu(move |menu, w, cx| target.build(menu, w, cx)));

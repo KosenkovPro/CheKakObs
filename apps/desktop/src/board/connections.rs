@@ -8,25 +8,93 @@ pub(super) struct Choice {
     pub nodes: BTreeSet<usize>,
 }
 
-#[derive(Default)]
-struct DirectedNeighbors {
-    incoming: BTreeSet<usize>,
-    outgoing: BTreeSet<usize>,
+#[derive(Clone, Copy)]
+enum Direction {
+    Any,
+    Incoming,
+    Outgoing,
 }
 
-impl DirectedNeighbors {
-    fn include(&mut self, seeds: &BTreeSet<usize>, a: usize, b: usize, from: End, to: End) {
-        let (other, near, far) = match (seeds.contains(&a), seeds.contains(&b)) {
-            (true, false) => (b, from, to),
-            (false, true) => (a, to, from),
-            _ => return,
-        };
-        if near == End::Arrow {
-            self.incoming.insert(other);
+struct Hop {
+    node: usize,
+    incoming: bool,
+    outgoing: bool,
+}
+
+impl Hop {
+    fn allowed(&self, direction: Direction) -> bool {
+        match direction {
+            Direction::Any => true,
+            Direction::Incoming => self.incoming,
+            Direction::Outgoing => self.outgoing,
         }
-        if far == End::Arrow {
-            self.outgoing.insert(other);
+    }
+}
+
+struct Connections(Vec<Vec<Hop>>);
+
+impl Connections {
+    fn new(count: usize) -> Self {
+        Self((0..count).map(|_| Vec::new()).collect())
+    }
+
+    fn include(&mut self, a: usize, b: usize, from: End, to: End) {
+        if a == b {
+            return;
         }
+        self.0[a].push(Hop {
+            node: b,
+            incoming: from == End::Arrow,
+            outgoing: to == End::Arrow,
+        });
+        self.0[b].push(Hop {
+            node: a,
+            incoming: to == End::Arrow,
+            outgoing: from == End::Arrow,
+        });
+    }
+
+    // Visit every selected root before expanding any newly found node.
+    // The first frontier defines one-hop actions even in a cycle.
+    fn reach(
+        &self,
+        seeds: &BTreeSet<usize>,
+        direction: Direction,
+    ) -> Option<(BTreeSet<usize>, BTreeSet<usize>)> {
+        let mut seen = vec![false; self.0.len()];
+        let mut queue = Vec::with_capacity(self.0.len());
+        for &seed in seeds {
+            seen[seed] = true;
+            queue.push(seed);
+        }
+        let mut first = 0;
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let at = queue[cursor];
+            cursor += 1;
+            for hop in &self.0[at] {
+                if !seen[hop.node] && hop.allowed(direction) {
+                    seen[hop.node] = true;
+                    queue.push(hop.node);
+                }
+            }
+            if cursor == seeds.len() {
+                first = queue.len();
+                if first == seeds.len() {
+                    return None;
+                }
+            }
+        }
+        if first == 0 {
+            return None;
+        }
+        let direct = queue[..first].iter().copied().collect();
+        let all = seen
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, visited)| visited.then_some(i))
+            .collect();
+        Some((direct, all))
     }
 }
 
@@ -120,64 +188,53 @@ impl View {
         if seeds.is_empty() || seeds.len() == self.data.nodes.len() {
             return choices;
         }
-        // Groups participate only through explicit edges. Keep the undirected
-        // component independent of the two one-hop arrow selections.
-        let mut graph = vec![Vec::new(); self.data.nodes.len()];
-        let mut directed = DirectedNeighbors::default();
+        // A group participates through its own edges. Its members can be
+        // included explicitly before traversal via the withContents action.
+        let mut graph = Connections::new(self.data.nodes.len());
         for edge in &self.data.edges {
             if let (Some(&a), Some(&b)) = (
                 self.data.index.get(&edge.from_node),
                 self.data.index.get(&edge.to_node),
             ) {
-                graph[a].push(b);
-                graph[b].push(a);
-                directed.include(&seeds, a, b, edge.from_end, edge.to_end);
+                graph.include(a, b, edge.from_end, edge.to_end);
             }
         }
-        let mut expanded = seeds.clone();
-        let mut stack = Vec::new();
-        for &i in &seeds {
-            for &j in &graph[i] {
-                if expanded.insert(j) {
-                    stack.push(j);
-                }
-            }
-        }
-        if stack.is_empty() {
+        let Some((direct, expanded)) = graph.reach(&seeds, Direction::Any) else {
             return choices;
-        }
-        let direct = expanded.clone();
-        while let Some(i) = stack.pop() {
-            for &j in &graph[i] {
-                if expanded.insert(j) {
-                    stack.push(j);
-                }
-            }
-        }
+        };
         choices.push(Choice {
             key: "neighbors",
             ru: "Добавить соседние карточки",
             en: "Add neighboring cards",
             nodes: direct,
         });
-        for (key, ru, en, mut nodes) in [
-            (
-                "incoming",
-                "Добавить источники входящих связей",
-                "Add incoming neighbors",
-                directed.incoming,
-            ),
-            (
-                "outgoing",
-                "Добавить цели исходящих связей",
-                "Add outgoing neighbors",
-                directed.outgoing,
-            ),
-        ] {
-            if !nodes.is_empty() {
-                nodes.extend(seeds.iter().copied());
-                choices.push(Choice { key, ru, en, nodes });
-            }
+        if let Some((direct, all)) = graph.reach(&seeds, Direction::Incoming) {
+            choices.push(Choice {
+                key: "incoming",
+                ru: "Добавить источники входящих связей",
+                en: "Add incoming neighbors",
+                nodes: direct,
+            });
+            choices.push(Choice {
+                key: "upstream",
+                ru: "Выделить всю цепочку против стрелок",
+                en: "Select all upstream cards",
+                nodes: all,
+            });
+        }
+        if let Some((direct, all)) = graph.reach(&seeds, Direction::Outgoing) {
+            choices.push(Choice {
+                key: "outgoing",
+                ru: "Добавить цели исходящих связей",
+                en: "Add outgoing neighbors",
+                nodes: direct,
+            });
+            choices.push(Choice {
+                key: "downstream",
+                ru: "Выделить всю цепочку по стрелкам",
+                en: "Select all downstream cards",
+                nodes: all,
+            });
         }
         choices.push(Choice {
             key: "component",
@@ -209,7 +266,7 @@ mod tests {
     fn directed_neighbors_use_arrowheads_across_the_original_selection_only() {
         use End::{Arrow, None};
         let seeds = [0, 1].into();
-        let mut d = DirectedNeighbors::default();
+        let mut d = Connections::new(9);
         for (a, b, from, to) in [
             (0, 2, None, Arrow),
             (2, 0, Arrow, None),
@@ -219,10 +276,23 @@ mod tests {
             (0, 1, Arrow, Arrow),
             (0, 0, Arrow, Arrow),
             (2, 6, None, Arrow),
+            (6, 2, None, Arrow),
+            (7, 3, None, Arrow),
+            (4, 8, None, None),
+            (7, 3, None, Arrow),
         ] {
-            d.include(&seeds, a, b, from, to);
+            d.include(a, b, from, to);
         }
-        assert_eq!(d.incoming, BTreeSet::from([3, 4]));
-        assert_eq!(d.outgoing, BTreeSet::from([2, 4]));
+        let (sources, upstream) = d.reach(&seeds, Direction::Incoming).unwrap();
+        assert_eq!(sources, BTreeSet::from([0, 1, 3, 4]));
+        assert_eq!(upstream, BTreeSet::from([0, 1, 3, 4, 7]));
+        let (targets, downstream) = d.reach(&seeds, Direction::Outgoing).unwrap();
+        assert_eq!(targets, BTreeSet::from([0, 1, 2, 4]));
+        assert_eq!(downstream, BTreeSet::from([0, 1, 2, 4, 6]));
+        let (direct, component) = d.reach(&seeds, Direction::Any).unwrap();
+        assert_eq!(direct, BTreeSet::from([0, 1, 2, 3, 4, 5]));
+        assert_eq!(component, (0..9).collect::<BTreeSet<_>>());
+        assert!(d.reach(&[5].into(), Direction::Incoming).is_none());
+        assert!(d.reach(&[7].into(), Direction::Incoming).is_none());
     }
 }

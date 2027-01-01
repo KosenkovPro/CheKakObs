@@ -194,7 +194,27 @@ impl Desk {
                 }
             }
         }
+        self.verify_parked_notes(&guards, cx)?;
         Ok(guards)
+    }
+
+    pub(crate) fn verify_parked_notes(
+        &mut self,
+        guards: &[vault::ParkedNoteGuard],
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        for guard in guards {
+            if let Err(reason) = guard.verify() {
+                let message = format!("{} · {reason}", self.appearance.language.text(
+                    "Связанная заметка или черновик изменились. Сеанс оставлен открытым. Повторите действие для сохранения исходной версии",
+                    "A linked note or draft changed. The session remains open. Retry to preserve the original version",
+                ));
+                self.status.clone_from(&message);
+                cx.notify();
+                return Err(message);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn schedule_external(&mut self, changed: Vec<Probe>) {

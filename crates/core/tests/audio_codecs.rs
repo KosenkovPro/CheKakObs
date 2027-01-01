@@ -13,6 +13,9 @@ fn local_codecs() {
         ("m4a", "alac"),
         ("flac", "flac"),
         ("ogg", "libvorbis"),
+        ("ogg", "libopus"),
+        ("opus", "libopus"),
+        ("webm", "libopus"),
         ("webm", "libvorbis"),
         ("3gp", "aac"),
     ] {
@@ -50,7 +53,8 @@ fn local_codecs() {
         let test = || -> Result<(), String> {
             let mut sound = v.playback(&path)?;
             eprintln!("{path} · {} Hz · {} frames", sound.rate, sound.frames);
-            if sound.rate != 44100 || sound.frames.abs_diff(132300) > 4096 {
+            let rate = if codec == "libopus" { 48_000 } else { 44_100 };
+            if sound.rate != rate || sound.frames.abs_diff(3 * rate) > 4096 {
                 return Err("timing".into());
             }
             let mut count = 0;
@@ -60,19 +64,19 @@ fn local_codecs() {
                     max[i] = max[i].max(sample[i].abs())
                 }
                 count += 1;
-                if count > 140000 {
+                if count > 3 * rate + 7700 {
                     return Err("too long".into());
                 }
             }
-            if count < 127000 || max[0] < 0.16 || max[1] < 0.06 || max[0] <= max[1] {
+            if count < 3 * rate - 5300 || max[0] < 0.16 || max[1] < 0.06 || max[0] <= max[1] {
                 return Err(format!("samples {count} {max:?}"));
             }
-            let mut seek = v.playback_at(&path, Some(&sound.version), 88200)?;
+            let mut seek = v.playback_at(&path, Some(&sound.version), 2 * rate)?;
             let mut n = 0u32;
             while seek.next_stereo()?.is_some() {
                 n += 1;
             }
-            if n.abs_diff(44100u32) > 4096 {
+            if n.abs_diff(rate) > 4096 {
                 return Err(format!("seek produced {n}"));
             }
             seek.seek_frame(0)?;

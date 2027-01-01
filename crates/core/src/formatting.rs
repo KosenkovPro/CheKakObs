@@ -1,4 +1,4 @@
-use crate::{Format, Result, graph, markup, properties};
+use crate::{Format, Result, markup, properties};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use std::ops::Range;
 
@@ -11,6 +11,7 @@ pub struct FormatEdit {
 }
 
 struct Span {
+    style: Format,
     outer: Range<usize>,
     inner: Range<usize>,
 }
@@ -41,57 +42,38 @@ fn marker(style: Format, text: &str) -> String {
     }
 }
 
-// Remove one level. A selection inside a phrase keeps the original marker
-// on each remaining fragment, with spaces outside the delimiter pairs.
-fn remove_style(
-    src: &str,
-    span: &Span,
-    target: &Range<usize>,
-    style: Format,
-) -> Result<(String, Range<usize>)> {
-    let content = &src[span.inner.clone()];
-    if *target == span.outer || *target == span.inner {
-        return Ok((content.into(), 0..content.len()));
+mod split;
+
+struct Group<P = Vec<(usize, Range<usize>)>> {
+    outer: Range<usize>,
+    text: String,
+    positions: P,
+}
+
+fn empty_pair(src: &str, at: usize, style: Format, spans: &[Span]) -> Option<Range<usize>> {
+    let mark = marker(style, "");
+    let range = at.checked_sub(mark.len())?..at + mark.len();
+    let token = src.get(range.clone())?;
+    if !token.starts_with(&mark) || !token.ends_with(&mark) {
+        return None;
     }
-    let from = target.start - span.inner.start;
-    let to = target.end - span.inner.start;
-    if target.is_empty() {
-        return Ok((content.into(), from..from));
-    }
-    let left = &content[..from];
-    let right = &content[to..];
-    if left == right && matches!(left, "*" | "**" | "_" | "__" | "~~" | "==") {
-        return Ok((content.into(), from..to));
-    }
-    if style == Format::Code
-        || left.contains(['*', '_', '~', '`', '=', '\n'])
-        || right.contains(['*', '_', '~', '`', '=', '\n'])
+    let ch = mark.as_bytes()[0];
+    if src.as_bytes().get(range.end) == Some(&ch)
+        || src.as_bytes()[..range.start].last() == Some(&ch)
+        || src[..range.start]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count()
+            % 2
+            == 1
+        || spans.iter().any(|s| {
+            overlaps(&range, &s.outer) && (range.start < s.inner.start || range.end > s.inner.end)
+        })
     {
-        return Err("Выделите весь фрагмент со сложной разметкой".into());
+        return None;
     }
-    let delimiter = &src[span.outer.start..span.inner.start];
-    let a = left.trim_end();
-    let b = right.trim_start();
-    if delimiter.starts_with('_') && ((!a.is_empty() && a == left) || (!b.is_empty() && b == right))
-    {
-        return Err("Для подчёркиваний выделите целые слова".into());
-    }
-    let mut result = String::new();
-    if !a.is_empty() {
-        result.push_str(delimiter);
-        result.push_str(a);
-        result.push_str(delimiter);
-    }
-    result.push_str(&left[a.len()..]);
-    let pos = result.len();
-    result.push_str(&src[target.clone()]);
-    result.push_str(&right[..right.len() - b.len()]);
-    if !b.is_empty() {
-        result.push_str(delimiter);
-        result.push_str(b);
-        result.push_str(delimiter);
-    }
-    Ok((result, pos..pos + target.len()))
+    Some(range)
 }
 
 pub fn toggle_format(
@@ -99,19 +81,23 @@ pub fn toggle_format(
     selections: &[(Range<usize>, bool)],
     style: Format,
 ) -> Result<FormatEdit> {
+    let first = selections
+        .iter()
+        .map(|(r, _)| r.start)
+        .min()
+        .ok_or("Нет курсора")?;
+    crate::templates::check_body_position(src, first)?;
     let body = properties::body(src);
     let base = src.len() - body.len();
     let mut spans = Vec::new();
     let mut protected = Vec::new();
     for (event, range) in Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH).into_offset_iter() {
         let outer = base + range.start..base + range.end;
-        let width = match event {
-            Event::Start(Tag::Strong) if style == Format::Strong => 2,
-            Event::Start(Tag::Emphasis) if style == Format::Emphasis => 1,
-            Event::Start(Tag::Strikethrough)
-                if style == Format::Strike && body[range].starts_with("~~") =>
-            {
-                2
+        let (kind, width) = match event {
+            Event::Start(Tag::Strong) => (Format::Strong, 2),
+            Event::Start(Tag::Emphasis) => (Format::Emphasis, 1),
+            Event::Start(Tag::Strikethrough) if body[range].starts_with("~~") => {
+                (Format::Strike, 2)
             }
             Event::Start(Tag::CodeBlock(_)) => {
                 protected.push(outer);
@@ -119,39 +105,40 @@ pub fn toggle_format(
             }
             Event::Code(code) => {
                 protected.push(outer.clone());
-                if style != Format::Code || src[outer.clone()].contains('\n') {
+                let Some(width) = markup::code_delimiter(&src[outer.clone()], &code) else {
                     continue;
-                }
-                let n = src[outer.clone()]
-                    .bytes()
-                    .take_while(|b| *b == b'`')
-                    .count();
-                n + usize::from(outer.len() > 2 * n + code.len())
+                };
+                (Format::Code, width)
             }
             _ => continue,
         };
         if outer.len() >= 2 * width {
             spans.push(Span {
+                style: kind,
                 inner: outer.start + width..outer.end - width,
                 outer,
             });
         }
     }
-    if style == Format::Highlight {
+    if body.contains("==") {
         for r in markup::highlights(body) {
             spans.push(Span {
+                style: Format::Highlight,
                 outer: base + r.start..base + r.end,
                 inner: base + r.start + 2..base + r.end - 2,
             });
         }
     }
-    let links: Vec<_> = graph::inline_links(body)
-        .map(|(r, _, _)| base + r.start..base + r.end)
+    let defined = crate::defined_links::Defined::parse(src);
+    let links: Vec<_> = defined
+        .merge(src, &crate::references::mask_code(src), false)
+        .into_iter()
+        .map(|(range, ..)| range)
         .collect();
     let mut edits = Vec::new();
+    let mut removals = std::collections::BTreeMap::<usize, Vec<(usize, Range<usize>)>>::new();
     for (index, (range, _)) in selections.iter().enumerate() {
         let value = src.get(range.clone()).ok_or("Недопустимое выделение")?;
-        crate::templates::check_body_position(src, range.start)?;
         if !value.is_empty() && value.trim().is_empty() {
             return Err("Выделите текст".into());
         }
@@ -164,16 +151,32 @@ pub fn toggle_format(
         {
             return Err("Выделите ссылку целиком".into());
         }
+        if defined.overlaps(&target) {
+            return Err("Не меняйте форматирование внутри определения ссылки".into());
+        }
         let text = &src[target.clone()];
+        if target.is_empty()
+            && let Some(pair) = empty_pair(src, start, style, &spans)
+            && !links.iter().chain(&protected).any(|r| overlaps(r, &pair))
+        {
+            edits.push(Group {
+                outer: pair,
+                text: String::new(),
+                positions: vec![(index, 0..0)],
+            });
+            continue;
+        }
         let existing = spans
             .iter()
-            .filter(|s| {
+            .enumerate()
+            .filter(|(_, s)| s.style == style)
+            .filter(|(_, s)| {
                 s.outer == target
                     || s.inner == target
                     || (s.inner.start <= start && end <= s.inner.end)
             })
-            .min_by_key(|s| s.outer.len());
-        let (outer, replacement, selection) = if let Some(span) = existing {
+            .min_by_key(|(_, s)| s.outer.len());
+        if let Some((id, span)) = existing {
             if style != Format::Code
                 && protected
                     .iter()
@@ -181,9 +184,15 @@ pub fn toggle_format(
             {
                 return Err("Не меняйте разметку внутри кода".into());
             }
-            let (replacement, selected) = remove_style(src, span, &target, style)?;
-            (span.outer.clone(), replacement, selected)
-        } else {
+            if links.iter().any(|r| {
+                overlaps(&span.outer, r) && (span.outer.start > r.start || span.outer.end < r.end)
+            }) {
+                return Err("Выделите ссылку целиком".into());
+            }
+            removals.entry(id).or_default().push((index, target));
+            continue;
+        }
+        {
             if protected.iter().any(|r| overlaps(&target, r)) {
                 return Err("Не меняйте разметку внутри кода".into());
             }
@@ -207,40 +216,64 @@ pub fn toggle_format(
                 ""
             };
             let offset = mark.len() + pad.len();
-            (
-                target,
-                format!("{mark}{pad}{text}{pad}{mark}"),
-                offset..offset + text.len(),
-            )
-        };
-        if links
-            .iter()
-            .any(|r| overlaps(&outer, r) && (outer.start > r.start || outer.end < r.end))
-        {
-            return Err("Выделите ссылку целиком".into());
+            let selected = offset..offset + text.len();
+            edits.push(Group {
+                outer: target,
+                text: format!("{mark}{pad}{text}{pad}{mark}"),
+                positions: vec![(index, selected)],
+            });
         }
-        edits.push((outer, replacement, selection, index));
     }
-    combine(src, selections, edits)
+    for (id, targets) in removals {
+        edits.push(split::remove(src, &spans[id], targets, &spans)?);
+    }
+    let edit = combine_groups(src, selections, edits)?;
+    crate::delimiters::safe_result(src, edit)
 }
 pub(super) type Patch = (Range<usize>, String, Range<usize>, usize);
 pub(super) fn combine(
     src: &str,
     selections: &[(Range<usize>, bool)],
-    mut edits: Vec<Patch>,
+    edits: Vec<Patch>,
 ) -> Result<FormatEdit> {
-    edits.sort_by_key(|(r, ..)| r.start);
-    let start = edits.first().ok_or("Нет курсора")?.0.start;
+    combine_groups(
+        src,
+        selections,
+        edits
+            .into_iter()
+            .map(|(outer, text, range, i)| Group {
+                outer,
+                text,
+                positions: [(i, range)],
+            })
+            .collect(),
+    )
+}
+
+fn combine_groups<P: IntoIterator<Item = (usize, Range<usize>)>>(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    mut edits: Vec<Group<P>>,
+) -> Result<FormatEdit> {
+    edits.sort_by_key(|g| g.outer.start);
+    let start = edits.first().ok_or("Нет курсора")?.outer.start;
     let mut cursor = start;
     let mut text = String::new();
     let mut selections = selections.to_vec();
-    for (r, replace, selected, i) in edits {
+    for Group {
+        outer: r,
+        text: replace,
+        positions,
+    } in edits
+    {
         if r.start < cursor {
             return Err("Области форматирования пересекаются".into());
         }
         text.push_str(&src[cursor..r.start]);
         let pos = start + text.len();
-        selections[i].0 = pos + selected.start..pos + selected.end;
+        for (i, selected) in positions {
+            selections[i].0 = pos + selected.start..pos + selected.end;
+        }
         text.push_str(&replace);
         cursor = r.end;
     }
@@ -380,6 +413,82 @@ mod nested_tests {
         assert!(e.selections[0].1);
         out
     }
+    #[test]
+    fn split_nested_phrases_and_code() {
+        for (src, style, want) in [
+            (
+                "**one _two three four_ five**",
+                Format::Strong,
+                "**one _two_** _three_ **_four_ five**",
+            ),
+            (
+                "**one _three four_ five**",
+                Format::Strong,
+                "**one** _three_ **_four_ five**",
+            ),
+            (
+                "**one _two three_ five**",
+                Format::Strong,
+                "**one _two_** _three_ **five**",
+            ),
+            (
+                "==a **three** b==",
+                Format::Highlight,
+                "==a== **three** ==b==",
+            ),
+            ("`one three five`", Format::Code, "`one` three `five`"),
+            ("``a`b three five``", Format::Code, "``a`b`` three `five`"),
+        ] {
+            assert_eq!(change(src, "three", style), want);
+        }
+    }
+
+    #[test]
+    fn split_shared_pair_in_cursor_order() {
+        let src = "**ёж один 🧭 два конец** и ещё";
+        let find = |s: &str| {
+            let a = src.find(s).unwrap();
+            a..a + s.len()
+        };
+        let selections = [
+            (find("два"), true),
+            (find("один"), false),
+            (find("ещё"), true),
+        ];
+        let e = toggle_format(src, &selections, Format::Strong).unwrap();
+        let mut out = src.to_owned();
+        out.replace_range(e.range, &e.text);
+        assert_eq!(out, "**ёж** один **🧭** два **конец** и **ещё**");
+        for ((a, backwards), (b, after)) in selections.into_iter().zip(e.selections) {
+            assert_eq!(backwards, after);
+            assert_eq!(src[a], out[b]);
+        }
+        assert!(
+            toggle_format("**abcd**", &[(2..5, false), (3..6, false)], Format::Strong).is_err()
+        );
+    }
+
+    #[test]
+    fn empty_pair_second_toggle_restores_cursor() {
+        for style in [
+            Format::Strong,
+            Format::Emphasis,
+            Format::Strike,
+            Format::Highlight,
+            Format::Code,
+        ] {
+            let original = "x y";
+            let first = toggle_format(original, &[(2..2, false)], style).unwrap();
+            let mut out = original.to_owned();
+            out.replace_range(first.range, &first.text);
+            let second = toggle_format(&out, &first.selections, style).unwrap();
+            out.replace_range(second.range, &second.text);
+            assert_eq!(out, original);
+            assert_eq!(second.selections, [(2..2, false)]);
+        }
+        assert!(toggle_format("**---**", &[(2..5, false)], Format::Strong).is_err());
+    }
+
     #[test]
     fn remove_inside_phrase() {
         assert_eq!(

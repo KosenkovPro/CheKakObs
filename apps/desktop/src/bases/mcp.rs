@@ -290,9 +290,35 @@ pub(super) fn update_filters(
 
 pub(super) fn update_grouping(
     next: &mut vault::bases::Grouping,
+    choices: Option<&vault::bases::GroupChoices>,
     a: &Value,
     legacy_zero: bool,
 ) -> Result<(), &'static str> {
+    if a.get("groupFrom").is_some() || a.get("groupTo").is_some() {
+        if [
+            "property",
+            "descending",
+            "orderJson",
+            "rowLimit",
+            "clearLimit",
+        ]
+        .iter()
+        .any(|key| a.get(*key).is_some())
+        {
+            return Err("Move a saved group separately from other grouping changes");
+        }
+        let rank = |key: &str| {
+            a[key]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("Expected zero-based groupFrom and groupTo")
+        };
+        return next
+            .move_rank(choices, rank("groupFrom")?, rank("groupTo")?)
+            .map_err(
+                |_| "Use distinct ranks in the manual order or a complete automatic group catalog",
+            );
+    }
     if let Some(property) = a.get("property") {
         let key = property.as_str().ok_or("Expected a property key")?;
         if key != next.property {
@@ -422,6 +448,39 @@ impl View {
         }
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
         let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+        if a["section"] == "groupChoices" {
+            let choices = doc.group_choices().ok_or("Choose a grouped view")?;
+            let group = doc
+                .grouping_at(self.index)
+                .map_err(|_| "Cannot load grouping")?;
+            let mut ranks = vec![None; choices.values.len()];
+            if let Some(order) = &group.order {
+                for (rank, item) in order.iter().enumerate() {
+                    if let Some(i) = choices.index(item) {
+                        ranks[i] = Some(rank);
+                    }
+                }
+            }
+            let total = choices.values.len();
+            if offset > total {
+                return Err("Invalid group offset");
+            }
+            let table = doc.table.as_ref().map_err(|_| "Table unavailable")?;
+            let records = choices.values.iter().enumerate().skip(offset).take(limit).map(|(i,(value,count))| {
+                let boundary = ranks[i].filter(|_| *count == 0).map(|rank| table.manual_group_boundary(rank));
+                json!({"index":i,"value":value,"count":count,"rank":ranks[i],"visible":group.order.is_none() || ranks[i].is_some(),
+                    "emptyBeforeRow":boundary})
+            });
+            reply["emptyGroupCount"] = json!(table.empty_group_count());
+            let (items, next) = mcp_session::record_page(a, offset, total, records)?;
+            reply["section"] = json!("groupChoices");
+            reply["manual"] = json!(group.order.is_some());
+            reply["incompleteChoices"] = json!(choices.incomplete);
+            reply["total"] = json!(total);
+            reply["items"] = json!(items);
+            reply["nextOffset"] = json!(next);
+            return Ok(reply);
+        }
         if a["section"] == "summaryDefinitions" {
             let definitions = doc
                 .summary_definitions()
@@ -451,7 +510,8 @@ impl View {
             return Err("Invalid summary offset");
         }
         let records=table.summaries.iter().skip(offset).take(limit).map(|(&start,cells)| {
-            json!({"start":start,"cells":cells,"groupState":self.group_state(table,start)})
+            json!({"start":start,"cells":cells,"displayOverrides":self.summary_overrides(table,cells),
+                "group":table.rows.get(start).and_then(|row|row.group.as_deref()),"groupState":self.group_state(table,start)})
         });
         let (items, next) = mcp_session::record_page(a, offset, total, records)?;
         reply["section"] = json!("summaries");
@@ -475,14 +535,83 @@ impl View {
         }
     }
 
+    fn summary_overrides(&self, table: &vault::bases::Table, cells: &[String]) -> Value {
+        let changes = cells
+            .iter()
+            .enumerate()
+            .filter_map(|(i, cell)| {
+                let text = table.summary_display(i, cell, self.column_format(table, i))?;
+                Some((i.to_string(), Value::String(text)))
+            })
+            .collect();
+        Value::Object(changes)
+    }
+
+    pub(super) fn row_record(
+        &self,
+        table: &vault::bases::Table,
+        i: usize,
+        row: &vault::bases::Row,
+        remote: &crate::bases::RemoteCovers,
+    ) -> Value {
+        let mut record = row.query_record(i);
+        if let Some(vault::bases::Cover::Remote(url)) = &row.cover {
+            record["cover"]["cacheState"] = json!(remote.state(url));
+        }
+        let mut states = serde_json::Map::new();
+        let mut pages = serde_json::Map::new();
+        for (col, images) in &row.image_cells {
+            if images.len() > super::cards::THUMBNAILS {
+                pages.insert(col.to_string(),json!({"start":self.image_start(i,*col),"size":super::cards::THUMBNAILS,"total":images.len()}));
+            }
+            if images.iter().any(|path| crate::bases::remote_image(path)) {
+                let values = images
+                    .iter()
+                    .map(|path| {
+                        if crate::bases::remote_image(path) {
+                            remote.state(path)
+                        } else {
+                            "local"
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                states.insert(col.to_string(), json!(values));
+            }
+        }
+        if !pages.is_empty() {
+            record["imagePages"] = Value::Object(pages);
+        }
+        if !states.is_empty() {
+            record["imageCellStates"] = Value::Object(states);
+        }
+        record["groupState"] = self.group_state(table, i);
+        record["displayOverrides"] = self.cell_overrides(table, row);
+        record
+    }
+
     pub(super) fn group_state(&self, table: &vault::bases::Table, i: usize) -> Value {
         let Some(range) = table.group_range(i) else {
             return Value::Null;
         };
-        json!({"start":range.start,"count":range.len(),"collapsed":self.folds.hidden(table, i)})
+        let mut state = json!({"start":range.start,"count":range.len(),"collapsed":self.folds.hidden(table, i)});
+        if let Some(col) = table.group_column()
+            && let Some(text) = table.group_display(&table.rows[i], self.column_format(table, col))
+        {
+            state["display"] = Value::String(text);
+        }
+        state
     }
 
-    pub(super) fn mcp_views(&self, doc: &Document, a: &Value, mut reply: Value) -> Reply {
+    pub(super) fn mcp_views(&self, doc: &Document, a: &Value, reply: Value) -> Reply {
+        Self::mcp_catalog(doc.view_catalog(), Some(self.index), a, reply)
+    }
+
+    pub(super) fn mcp_catalog(
+        views: &[vault::bases::ViewInfo],
+        active: Option<usize>,
+        a: &Value,
+        mut reply: Value,
+    ) -> Reply {
         let filter = a
             .get("filter")
             .map_or(Ok(""), |v| v.as_str().ok_or("Expected view filter"))?;
@@ -503,19 +632,29 @@ impl View {
             return Err("View search changed. Restart at offset zero");
         }
         let query = find::Query::new(filter);
-        let mut indices = query.views(doc);
+        let names = views
+            .iter()
+            .map(|view| view.name.as_deref().unwrap_or("Без названия"))
+            .collect::<Vec<_>>();
+        let mut indices = query.view_names(names.iter().copied());
         if issues_only {
-            indices.retain(|&i| doc.view_issue(i).is_some());
+            indices.retain(|&i| views[i].issue.is_some());
         }
         reply["issuesOnly"] = json!(issues_only);
-        let repeated = repeated_views(doc);
+        let mut seen = std::collections::BTreeSet::new();
+        let repeated = names
+            .iter()
+            .copied()
+            .filter(|name| !seen.insert(*name))
+            .collect::<std::collections::BTreeSet<_>>();
         let total = indices.len();
         if offset > total {
             return Err("View offset out of range");
         }
         let records = indices.into_iter().skip(offset).take(limit).map(|i| {
-            let name = &doc.views[i];
-            json!({"viewIndex":i,"name":name,"kind":doc.view_kind(i),"kindSupported":doc.supported_view_kind(i),"viewIssue":doc.view_issue(i),"duplicateName":repeated.contains(name.as_str()),"active":i==self.index,"matches":query.spans(name)})
+            let name = names[i];
+            let kind = views[i].kind.as_deref();
+            json!({"viewIndex":i,"name":name,"kind":kind,"kindSupported":matches!(kind,Some("table" | "list" | "cards" | "kanban")),"viewIssue":views[i].issue.as_ref(),"duplicateName":repeated.contains(name),"active":Some(i)==active,"matches":query.spans(name)})
         });
         let (items, next) = mcp_session::record_page(a, offset, total, records)?;
         if let Some(fields) = reply.as_object_mut() {
@@ -523,14 +662,20 @@ impl View {
         }
         reply["section"] = json!("views");
         reply["snapshot"] = json!(snapshot);
-        reply["viewCount"] = json!(doc.views.len());
+        reply["viewCount"] = json!(views.len());
         reply["total"] = json!(total);
         reply["items"] = json!(items);
         reply["nextOffset"] = json!(next);
         Ok(reply)
     }
 
-    pub(super) fn mcp_rows(&self, doc: &Document, a: &Value, mut reply: Value) -> Reply {
+    pub(super) fn mcp_rows(
+        &self,
+        doc: &Document,
+        a: &Value,
+        mut reply: Value,
+        remote: &crate::bases::RemoteCovers,
+    ) -> Reply {
         let table = doc.table.as_ref().map_err(|_| "Table unavailable")?;
         let filter = a
             .get("filter")
@@ -555,7 +700,12 @@ impl View {
             let mut hits = query.row_hits(r);
             let more = hits.len() > 64;
             hits.truncate(64);
-            json!({"index":index,"page":index/PAGE,"path":r.path,"group":r.group,"groupState":self.group_state(table,index),"cells":r.cells,"displayOverrides":self.cell_overrides(table,r),"propertyPresent":(0..r.cells.len()).map(|i|r.property_present(i)).collect::<Vec<_>>(),"cellLinks":r.link_cells,"imageCells":r.image_cells,"iconCells":r.icon_cells,"groupIcons":r.group_icons,"htmlCells":r.html_cells,"groupHtml":r.group_html,"cover":cards::describe_cover(r),"matches":hits,"matchingColumns":query.matching_columns(r),"matchesTruncated":more})
+            let mut record = self.row_record(table, index, r, remote);
+            record["page"] = json!(index / PAGE);
+            record["matches"] = json!(hits);
+            record["matchingColumns"] = json!(query.matching_columns(r));
+            record["matchesTruncated"] = json!(more);
+            record
         });
         let (items, next) = mcp_session::record_page(a, offset, total, records)?;
         reply["section"] = json!("rows");
@@ -609,13 +759,11 @@ impl Desk {
             .as_mut()
             .filter(|v| a["path"] == v.path)
             .ok_or("Focus the requested base first")?;
-        let doc = v
-            .data
-            .as_ref()
-            .ok_or("Base loading")?
-            .as_ref()
-            .map_err(|_| "Base unavailable")?;
-        let revision = doc.file_revision().ok_or("Standalone base required")?;
+        let loaded = v.data.as_ref().ok_or("Base loading")?.as_ref().ok();
+        let revision = loaded
+            .and_then(Document::file_revision)
+            .or_else(|| v.unresolved.as_ref().map(|u| u.revision.as_str()))
+            .ok_or("Base unavailable")?;
         let token = v.mcp_token(revision);
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
         if (navigate || offset > 0 || a.get("itemOffset").is_some() || a.get("token").is_some())
@@ -624,6 +772,26 @@ impl Desk {
             return Err("Base changed. Restart desktop_base at offset zero");
         }
         if !navigate {
+            if let Some(catalog) = &v.unresolved {
+                let reply = json!({
+                    "path":v.path, "revision":revision, "token":token,
+                    "viewIndex":Value::Null, "highlightedView":v.catalog_cursor, "viewIssue":catalog.issue,
+                    "viewCount":catalog.views.len(), "checking":v.checking,
+                    "rowsPending":v.row_writes.pending(), "externalChange":v.external.is_some(),
+                    "requestedView":match &v.pending_tab {
+                        Some(TabRequest::Named(name)) => Some(name),
+                        _ => None,
+                    },
+                });
+                if a["section"] == "views" {
+                    return View::mcp_catalog(&catalog.views, None, a, reply);
+                }
+                if a.get("section").is_some() || offset > 0 || a.get("itemOffset").is_some() {
+                    return Err("Choose an available view from section=views");
+                }
+                return Ok(reply);
+            }
+            let doc = loaded.ok_or("Base unavailable")?;
             if a["section"] == "suggestions" {
                 return formula_suggestions(
                     doc,
@@ -651,12 +819,18 @@ impl Desk {
                 "cardLayout":v.card_metrics(),"search":v.search_state(doc),"found":v.found,"hiddenRows":v.folds.hidden_rows,"page":v.offset/PAGE,"pageSize":PAGE,"sourceVisible":v.source,"checking":v.checking,"rowsPending":v.row_writes.pending(),"externalChange":v.external.is_some(),
                 "sort":v.sort.map(|(column,descending)|json!({"column":column,"descending":descending}))});
             answer["viewIssue"] = json!(doc.view_issue(v.index));
+            answer["itemReview"] = json!(v.item_review.as_ref().map(|item| json!({
+                "path": item.path(), "partialFilters": item.partial_filters()
+            })));
             answer["cellConflict"] = json!(v.cell.as_ref().is_some_and(|cell| cell.conflict));
             if let Some(section) = a.get("section") {
                 if section == "columns" || section == "sort" {
                     return v.mcp_columns(doc, a, answer);
                 }
-                if section == "summaries" || section == "summaryDefinitions" {
+                if section == "summaries"
+                    || section == "summaryDefinitions"
+                    || section == "groupChoices"
+                {
                     return v.mcp_summaries(doc, a, answer);
                 }
                 if section == "source" {
@@ -689,7 +863,7 @@ impl Desk {
                     if section == "views" {
                         return v.mcp_views(doc, a, answer);
                     }
-                    return v.mcp_rows(doc, a, answer);
+                    return v.mcp_rows(doc, a, answer, &self.pictures.remote_covers);
                 }
                 if section != "formulas" {
                     return Err("Unknown base section");
@@ -732,17 +906,23 @@ impl Desk {
                     let limit = a["limit"].as_u64().unwrap_or(25) as usize;
                     let kind = match t.presentation {
                         Presentation::Table => "table",
+                        Presentation::Cards { .. } if t.kanban => "kanban",
                         Presentation::Cards { .. } => "cards",
                         Presentation::List { .. } => "list",
                     };
                     let records =
-                        t.rows.iter().enumerate().skip(offset).take(limit).map(
-                            |(index, row)| json!({"index":index,"path":row.path,"group":row.group,"groupState":v.group_state(t,index),"cells":row.cells,"displayOverrides":v.cell_overrides(t,row),"propertyPresent":(0..row.cells.len()).map(|i|row.property_present(i)).collect::<Vec<_>>(),"cellLinks":row.link_cells,"imageCells":row.image_cells,"iconCells":row.icon_cells,"groupIcons":row.group_icons,"htmlCells":row.html_cells,"groupHtml":row.group_html,"cover":cards::describe_cover(row)}),
-                        );
+                        t.rows
+                            .iter()
+                            .enumerate()
+                            .skip(offset)
+                            .take(limit)
+                            .map(|(index, row)| {
+                                v.row_record(t, index, row, &self.pictures.remote_covers)
+                            });
                     let (rows, next) = mcp_session::record_page(a, offset, t.rows.len(), records)?;
                     let summaries = summary_page(t, offset, rows.len());
                     answer["table"] = json!({"presentation":kind,"cellFormats":(0..t.headers.len()).map(|i|v.column_format(t,i).id()).collect::<Vec<_>>(),"headers":t.headers,"propertyNames":(0..t.headers.len()).map(|i|t.property_name(i)).collect::<Vec<_>>(),"noteKeys":(0..t.headers.len()).map(|i|t.note_key(i)).collect::<Vec<_>>(),"widths":t.widths,"rows":rows,
-                        "summaries":summaries,"groupLabel":t.group_label,"skipped":t.skipped,"incompleteYaml":t.incomplete_yaml,
+                        "summaries":summaries,"groupLabel":t.group_label,"emptyGroupCount":t.empty_group_count(),"skipped":t.skipped,"incompleteYaml":t.incomplete_yaml,
                         "incompleteBacklinks":t.incomplete_backlinks,"total":t.rows.len()});
                     answer["nextOffset"] = json!(next);
                 }
@@ -759,6 +939,7 @@ impl Desk {
             "copyViewLink",
             "copyBlock",
             "exportCsv",
+            "exportSummariesCsv",
             "csvFormatted",
             "csvSeparator",
             "resetDisplay",
@@ -767,12 +948,14 @@ impl Desk {
             "sourceVisible",
             "refresh",
             "openCover",
+            "imageRow",
             "openRow",
             "revealRow",
             "revealColumn",
             "measureColumn",
             "formatColumn",
             "foldGroup",
+            "moveCardRow",
             "foldAll",
             "rangeAction",
             "linkAction",
@@ -803,15 +986,21 @@ impl Desk {
             || a.get("coverPath").is_some() != a.get("openCover").is_some()
             || a.get("rowPath").is_some()
                 != (a.get("openCover").is_some()
+                    || a.get("imageRow").is_some()
                     || a.get("linkAction").is_some()
                     || a.get("openRow").is_some()
                     || a.get("revealRow").is_some()
+                    || a.get("moveCardRow").is_some()
                     || a.get("foldGroup").is_some())
+            || a.get("imageRow").is_some() != a.get("imageColumn").is_some()
+            || a.get("imageRow").is_some() != a.get("imageStart").is_some()
+            || a.get("moveCardRow").is_some() != a.get("lane").is_some()
+            || a.get("laneJson").is_some() != a.get("lane").is_some()
             || !super::selection::valid_range_fields(a, a.get("rangeAction").is_some())
             || !super::cell_links::valid_fields(a, a.get("linkAction").is_some())
             || (a.get("paneType").is_some()
                 && a.get("openRow").is_none()
-                && a["linkAction"] != "follow")
+                && !matches!(a["linkAction"].as_str(), Some("show" | "follow")))
             || a.get("collapsed").is_some() != a.get("foldGroup").is_some()
             || cx.has_active_drag()
             || (a.get("descending").is_some() && a.get("sortColumn").is_none())
@@ -820,6 +1009,47 @@ impl Desk {
         }
         if v.row_writes.pending() && v.can_reload() && a.get("refresh").is_none() {
             return Err("Wait for pending Base rows and read desktop_base again");
+        }
+        if let Some(catalog) = &v.unresolved {
+            if a["refresh"] == true {
+                let generation = Arc::downgrade(&v.generation);
+                self.refresh_base_view(&generation, cx)?;
+                return Ok(json!({"dispatched":true,"checking":true}));
+            }
+            let index = a["viewIndex"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&i| {
+                    catalog
+                        .views
+                        .get(i)
+                        .is_some_and(|info| info.issue.is_none())
+                })
+                .ok_or("Choose an available view from section=views")?;
+            if !v.mcp_idle() || v.checking || self.v.base_changed(&v.path, revision) {
+                return Err("Base busy or changed on disk");
+            }
+            let path = v.path.clone();
+            self.show_base(path, Some(index), w, cx);
+            return Ok(json!({"dispatched":true}));
+        }
+        let doc = loaded.ok_or("Base unavailable")?;
+        if a.get("imageRow").is_some() {
+            let number = |key: &str| {
+                a[key]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or("Expected gallery index")
+            };
+            let start = number("imageStart")?;
+            v.page_images(
+                number("imageRow")?,
+                a["rowPath"].as_str().ok_or("Missing row path")?,
+                number("imageColumn")?,
+                start,
+            )?;
+            cx.notify();
+            return Ok(json!({"dispatched":true,"imageStart":start}));
         }
         if let Some(value) = a.get("openCover") {
             let index = value
@@ -851,6 +1081,15 @@ impl Desk {
         }
         if !v.mcp_idle() || self.v.base_changed(&v.path, revision) {
             return Err("Base busy or changed on disk");
+        }
+        if let Some(row) = a.get("moveCardRow") {
+            let row = row.as_u64().ok_or("Invalid row")? as usize;
+            let choice = kanban::expected_lane(doc, a, "lane")?;
+            let path = a["rowPath"].as_str().ok_or("Missing row path")?;
+            let dest = self
+                .move_folder_card(None, row, path, choice, w, cx)
+                .map_err(|_| "Cannot start move review")?;
+            return Ok(json!({"dispatched":true,"destination":dest,"saved":false}));
         }
         if a.get("rangeAction").is_some() {
             let weak = Arc::downgrade(&v.generation);
@@ -889,13 +1128,6 @@ impl Desk {
                     return Err("Reveal this row first");
                 }
                 let path = row.path.clone();
-                if !self.v.contains_note(&path)
-                    && !self.v.is_board(&path)
-                    && !self.v.is_base(&path)
-                    && self.v.local_media(&path) != Some(vault::LocalMedia::Pdf)
-                {
-                    return Err("Unsupported row target");
-                }
                 if !self.place_base_target(
                     None,
                     path,
@@ -954,6 +1186,11 @@ impl Desk {
                 _ => return Err("Choose comma or semicolon"),
             };
             return v.set_csv_separator(separator, cx);
+        } else if a.get("exportSummariesCsv").is_some() {
+            if a["exportSummariesCsv"] != true {
+                return Err("Use exportSummariesCsv=true");
+            }
+            return v.start_csv(self.v.clone(), CsvScope::Summaries, cx);
         } else if a.get("exportCsv").is_some() {
             if a["exportCsv"] != true {
                 return Err("Use exportCsv=true");
@@ -1018,6 +1255,20 @@ impl View {
         hash.update(self.path.as_bytes());
         hash.update(revision.as_bytes());
         hash.update(self.folds.version.to_le_bytes());
+        if let Some(item) = &self.item_review {
+            hash.update(b"item-review");
+            hash.update(item.path().as_bytes());
+        }
+        for (&(row, col), &start) in &self.cards.borrow().galleries {
+            hash.update(b"gallery");
+            hash.update(row.to_le_bytes());
+            hash.update(col.to_le_bytes());
+            hash.update(start.to_le_bytes());
+        }
+        if let Some(index) = self.catalog_cursor {
+            hash.update(b"highlightedView");
+            hash.update(index.to_le_bytes());
+        }
         hash.update([
             self.csv_separator.symbol() as u8,
             u8::from(self.csv_formatted()),
@@ -1049,6 +1300,13 @@ impl View {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     }
+    pub(crate) fn external_open_revision(&self) -> Option<&str> {
+        if !self.mcp_idle() || self.row_writes.pending() || self.selection.is_some() {
+            return None;
+        }
+        self.data.as_ref()?.as_ref().ok()?.file_revision()
+    }
+
     pub(super) fn mcp_idle(&self) -> bool {
         self.external.is_none() && self.can_reload()
     }
@@ -1057,6 +1315,7 @@ impl View {
     // never discard an open definition, summary or cell draft.
     pub(super) fn can_reload(&self) -> bool {
         self.paste.is_none()
+            && self.item_review.is_none()
             && self.summary.is_none()
             && !self.editing_cursor()
             && self.cell.is_none()
@@ -1175,11 +1434,13 @@ impl Desk {
                     "property",
                     "descending",
                     "orderJson",
+                    "groupFrom",
+                    "groupTo",
                     "rowLimit",
                     "clearLimit",
                 ])?;
                 let mut next = doc.grouping().map_err(|_| "Cannot load grouping")?;
-                update_grouping(&mut next, a, true)?;
+                update_grouping(&mut next, doc.group_choices(), a, true)?;
                 self.v.plan_base_grouping(path, doc, &next)
             }
             "appearance" => {
@@ -1205,6 +1466,16 @@ impl Desk {
                     _ => return Err("Custom summary requires name, expression and create"),
                 };
                 self.v.plan_base_summary_edit(path, doc, &rules, definition)
+            }
+            "renameSummary" => {
+                params(&["name", "newName"])?;
+                self.v
+                    .plan_base_summary_name(path, doc, string("name")?, Some(string("newName")?))
+            }
+            "removeSummary" => {
+                params(&["name"])?;
+                self.v
+                    .plan_base_summary_name(path, doc, string("name")?, None)
             }
             "renameFormula" => {
                 params(&["name", "newName"])?;

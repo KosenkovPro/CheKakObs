@@ -25,7 +25,7 @@ pub(super) struct Row {
     pub(super) title: String,
     pub(super) has_control: bool,
     pub(super) module: Option<&'static str>,
-    pub(super) command_count: usize,
+    pub(super) command_count: crate::command_modules::CommandCounts,
 }
 
 fn respond(
@@ -311,7 +311,7 @@ impl Preferences {
                 "mappingRow":plan.picker,"digest":digest_hex(&format!("{}/{:?}/{:?}",plan.token,plan.selected,plan.picker))}));
         }
         if let Some(plan) = &self.editor_import {
-            reviews.push(json!({"kind":plan.review_kind(),"changes":plan.preview.count(),"digest":plan.token(),
+            reviews.push(json!({"kind":plan.review_kind(),"enabledList":plan.preview.enabled_list,"changes":plan.preview.count(),"digest":plan.token(),
                 "webPagesToClose":plan.web_impact(),"filesToClose":plan.file_impact()}));
         }
         if let Some(plan) = &self.type_import {
@@ -595,7 +595,8 @@ impl Preferences {
             || drafts[19] != p.pair_selection.excluded_files
             || drafts[16] != p.canvas_folder
             || drafts[17] != p.attachment_folder
-            || drafts[18] != p.new_note_folder;
+            || drafts[18] != p.new_note_folder
+            || drafts[23].trim() != p.uri_vault_id;
         let mut actions = vec![];
         let journal_form = if desk.v.name().is_some()
             && query.trim().is_empty()
@@ -785,7 +786,8 @@ impl Preferences {
                 .map(|r| {
                     json!({
                         "row":r.index,"page":r.page,"title":r.title,"hasControl":r.has_control,
-                        "module":r.module,"commandCount":r.command_count
+                        "module":r.module,"commandCount":r.command_count.total,"assignedCount":r.command_count.assigned,
+                        "customCount":r.command_count.custom,"conflictCount":r.command_count.conflicts,"disabledCount":r.command_count.disabled
                     })
                 })
                 .collect()

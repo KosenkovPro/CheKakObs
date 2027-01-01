@@ -49,6 +49,9 @@ pub struct Composition {
     details: Vec<String>,
     #[serde(default)]
     warnings: Vec<String>,
+    // Review metadata belongs to the current picker, never to the saved notes.
+    #[serde(skip)]
+    heading_preview: Option<(String, usize)>,
 }
 impl Vault {
     /// A title is always a single filename component, never a path supplied by Markdown.
@@ -110,6 +113,9 @@ impl Composition {
     }
     pub fn details(&self) -> &[String] {
         &self.details
+    }
+    pub fn heading_bookmark_count(&self) -> Option<usize> {
+        self.heading_preview.as_ref().map(|(_, count)| *count)
     }
     pub fn warnings(&self) -> &[String] {
         &self.warnings
@@ -465,7 +471,7 @@ impl Vault {
             {
                 return Err("Неверное назначение переименования".into());
             }
-            let before = references::outline(&source.text);
+            let before = references::navigation_outline(&source.text);
             let index = before
                 .binary_search_by_key(row, |h| h.row)
                 .map_err(|_| "Заголовок изменился")?;
@@ -488,7 +494,7 @@ impl Vault {
             if output == source.text {
                 return Err("Укажите другое название заголовка".into());
             }
-            let after = references::outline(&output);
+            let after = references::navigation_outline(&output);
             let mut changes = Vec::new();
             let mut size =
                 output.len() + source.text.len() + details.iter().map(String::len).sum::<usize>();
@@ -528,6 +534,7 @@ impl Vault {
                 return Err("План переименования превышает 32 МиБ".into());
             }
             return Ok(Composition {
+                heading_preview: None,
                 format,
                 request: req,
                 stamp,
@@ -683,6 +690,7 @@ impl Vault {
         });
         let details = rw.details;
         Ok(Composition {
+            heading_preview: None,
             format,
             request: req,
             stamp,
@@ -705,6 +713,107 @@ enum State {
 struct Operation {
     plan: Composition,
     state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heading_marks: Option<String>,
+}
+
+type MarkUpdate = Result<Option<Workspace>>;
+
+impl Vault {
+    fn heading_stamp(&self, plan: &Composition, profile: &Workspace) -> Result<String> {
+        let marks: Vec<_> = profile
+            .targets
+            .iter()
+            .filter(
+                |mark| matches!(mark, Bookmark::Heading { path, .. } if path == &plan.request.from),
+            )
+            .collect();
+        Ok(self.revision(
+            "compose-headings",
+            &serde_json::to_vec(&marks).map_err(err)?,
+        ))
+    }
+
+    pub fn plan_composition_with_marks_until(
+        &self,
+        req: ComposeRequest,
+        format: LinkFormat,
+        profile: Option<&Workspace>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Composition> {
+        let mut plan = self.plan_composition_until(req, format, &cancelled)?;
+        if cancelled() {
+            return Err("Отменено".into());
+        }
+        // A bookmark conflict is reviewable. The note can still be renamed.
+        let _update = self.review_heading_marks(&mut plan, profile)?;
+        Ok(plan)
+    }
+
+    fn review_heading_marks(
+        &self,
+        plan: &mut Composition,
+        profile: Option<&Workspace>,
+    ) -> Result<MarkUpdate> {
+        let Some(profile) = profile.filter(|_| plan.request.heading.is_some()) else {
+            return Ok(Ok(None));
+        };
+        let stamp = self.heading_stamp(plan, profile)?;
+        let update = self.heading_update(plan, profile, false);
+        let count = match &update {
+            Ok(Some((_, count))) => *count,
+            Ok(None) => 0,
+            Err(reason) => {
+                plan.warnings.insert(
+                    0,
+                    format!("Закладки разделов останутся без изменений · {reason}"),
+                );
+                0
+            }
+        };
+        plan.heading_preview = Some((stamp, count));
+        Ok(update.map(|next| next.map(|(workspace, _)| workspace)))
+    }
+
+    fn heading_update(
+        &self,
+        plan: &Composition,
+        profile: &Workspace,
+        undo: bool,
+    ) -> Result<Option<(Workspace, usize)>> {
+        let path = &plan.request.from;
+        if plan.request.heading.is_none()
+            || !profile
+                .targets
+                .iter()
+                .any(|mark| matches!(mark, Bookmark::Heading { path: p, .. } if p == path))
+        {
+            return Ok(None);
+        }
+        let change = plan
+            .changes
+            .last()
+            .filter(|d| d.path == *path)
+            .ok_or("Нет исходной заметки")?;
+        let decode = |raw: &Option<String>| -> Result<String> {
+            Ok(Self::decode_note(
+                path,
+                raw.as_deref().ok_or("Нет текста раздела")?,
+                String::new(),
+            )?
+            .text)
+        };
+        let before = decode(&change.before)?;
+        let after = decode(&change.after)?;
+        let (src, dest) = if undo {
+            (&after, &before)
+        } else {
+            (&before, &after)
+        };
+        let mut next = profile.clone();
+        let count = next.relocate_heading_marks(path, src, dest)?;
+        Ok((count > 0).then_some((next, count)))
+    }
 }
 impl Vault {
     fn record_composition(&self, j: &Operation) -> Result<()> {
@@ -803,20 +912,37 @@ impl Vault {
         Ok(())
     }
     pub fn apply_composition(&mut self, plan: Composition) -> Result<()> {
+        self.apply_composition_with_marks(plan, None).map(|_| ())
+    }
+    pub fn apply_composition_with_marks(
+        &mut self,
+        plan: Composition,
+        profile: Option<&Workspace>,
+    ) -> Result<MarkUpdate> {
         let _lock = Self::writer(&self.rename_dir()?)?;
         if self.pending_rename()? || self.pending_composition()? {
             return Err("Сначала отмените незавершённую операцию".into());
         }
-        if self.rescan(&[])?.is_some_and(|v| !self.same_files(&v))
-            || self.plan_at(
-                plan.request.clone(),
-                plan.stamp.clone(),
-                plan.format,
-                &|| false,
-            )? != plan
-        {
+        if self.rescan(&[])?.is_some_and(|v| !self.same_files(&v)) {
             return Err("План компоновки устарел".into());
         }
+        let mut reviewed = self.plan_at(
+            plan.request.clone(),
+            plan.stamp.clone(),
+            plan.format,
+            &|| false,
+        )?;
+        let update = self.review_heading_marks(&mut reviewed, profile)?;
+        if let Some((stamp, _)) = &reviewed.heading_preview
+            && (reviewed.heading_preview != plan.heading_preview
+                || self.heading_stamp(&reviewed, &self.workspace()?)? != *stamp)
+        {
+            return Err("Закладки разделов изменились. Откройте предпросмотр заново".into());
+        }
+        if reviewed != plan {
+            return Err("План компоновки устарел".into());
+        }
+        drop(reviewed);
         let mut claims = Claims::new();
         self.claim_notes(
             plan.changes
@@ -849,9 +975,14 @@ impl Vault {
             access::preflight(if d.before.is_none() { &src } else { &path }, &path)?;
         }
         self.verify_composition(&plan.changes, false)?;
+        let heading_marks = match &update {
+            Ok(Some(next)) => Some(self.heading_stamp(&plan, next)?),
+            _ => None,
+        };
         let mut j = Operation {
             plan,
             state: State::Prepared,
+            heading_marks,
         };
         self.record_composition(&j)?;
         let result = self.finish_composition(&mut j, &src, &mut claims);
@@ -861,7 +992,7 @@ impl Vault {
                 Err(reason) => Err(format!("{e} · проверьте файлы · {reason}")),
             };
         }
-        Ok(())
+        Ok(update)
     }
     fn finish_composition(
         &mut self,
@@ -912,6 +1043,14 @@ impl Vault {
         self.undo_composition_checked(None)
     }
     pub fn undo_composition_checked(&mut self, expected: Option<&str>) -> Result<ComposeRequest> {
+        self.undo_composition_with_marks(expected, None)
+            .map(|(req, _)| req)
+    }
+    pub fn undo_composition_with_marks(
+        &mut self,
+        expected: Option<&str>,
+        profile: Option<&Workspace>,
+    ) -> Result<(ComposeRequest, MarkUpdate)> {
         let _lock = Self::writer(&self.rename_dir()?)?;
         if self.pending_rename()? {
             return Err("Сначала отмените незавершённое переименование".into());
@@ -920,8 +1059,20 @@ impl Vault {
         if expected.is_some_and(|r| r != revision) {
             return Err("Журнал компоновки изменился. Откройте его заново".into());
         }
+        let update = match (j.state == State::Done, &j.heading_marks, profile) {
+            (true, Some(stamp), Some(profile)) => {
+                self.heading_stamp(&j.plan, profile).and_then(|current| {
+                    if &current != stamp {
+                        return Err("После переименования изменились закладки разделов".into());
+                    }
+                    self.heading_update(&j.plan, profile, true)
+                        .map(|next| next.map(|(workspace, _)| workspace))
+                })
+            }
+            _ => Ok(None),
+        };
         self.revert_composition(&mut j, &mut Claims::new())?;
-        Ok(j.plan.request)
+        Ok((j.plan.request, update))
     }
     fn revert_composition(&mut self, j: &mut Operation, claims: &mut Claims) -> Result<()> {
         if j.state == State::Undone {

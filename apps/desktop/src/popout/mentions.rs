@@ -188,7 +188,7 @@ pub(crate) struct Rail {
     window: AnyWindowHandle,
     width: u16,
     pub(crate) tags: Option<vault::WindowTags>,
-    pin: Option<EntityId>,
+    pins: std::collections::BTreeMap<RightTab, EntityId>,
     pub(crate) visible: bool,
     pub(crate) kind: RightTab,
     pub(super) index: references::Indices,
@@ -237,11 +237,17 @@ impl Rail {
         )
     }
 
-    pub(crate) fn pinned_to(&self, id: EntityId) -> bool {
-        self.pin == Some(id)
+    pub(crate) fn pinned_to(&self, kind: RightTab, id: EntityId) -> bool {
+        kind.pin_group()
+            .is_some_and(|k| self.pins.get(&k) == Some(&id))
     }
-    pub(super) fn set_pin(&mut self, pin: Option<EntityId>) {
-        self.pin = pin;
+    pub(super) fn set_pin(&mut self, kind: RightTab, pin: Option<EntityId>) {
+        let Some(key) = kind.pin_group() else { return };
+        if let Some(id) = pin {
+            self.pins.insert(key, id);
+        } else {
+            self.pins.remove(&key);
+        }
         self.jump = Arc::new(());
         self.error = None;
     }
@@ -304,7 +310,9 @@ impl Rail {
         }
     }
     pub(super) fn park_suggestions(&mut self) {
-        if let Some(p) = self.suggestions.take() {
+        if let Some(p) = self.suggestions.take()
+            && !p.draft
+        {
             self.index[RightTab::Outgoing].parked_suggestions = Some(p.snapshot());
         }
     }
@@ -322,14 +330,15 @@ impl Rail {
     pub(crate) fn id(&self) -> EntityId {
         self.panel.filter.entity_id()
     }
-    pub(crate) fn source<'a>(&self, d: &'a Desk) -> Option<&'a Tab> {
+    pub(crate) fn source<'a>(&self, d: &'a Desk, kind: RightTab) -> Option<&'a Tab> {
         let current = || {
             Target::current(d, self.window)?
                 .note(d, self.window)
                 .map(|(t, _)| t)
         };
-        self.pin
-            .and_then(|id| d.link_source(id))
+        kind.pin_group()
+            .and_then(|k| self.pins.get(&k))
+            .and_then(|id| d.link_source(*id))
             .or_else(current)
             .filter(|t| !t.opening)
     }
@@ -604,7 +613,7 @@ impl Desk {
                 companion: None,
                 width: DEFAULT_WIDTH,
                 tags: None,
-                pin: None,
+                pins: Default::default(),
                 visible: false,
                 kind: default_kind,
                 index: references::Indices::new(
@@ -638,7 +647,7 @@ impl Desk {
                 }
             }
             Cmd::LinkedBacklinks => {
-                rail.pin = current;
+                rail.set_pin(RightTab::Backlinks, current);
                 rail.visible = true;
                 rail.switch(RightTab::Backlinks);
             }
@@ -932,9 +941,9 @@ impl Desk {
             rail.kind
         };
         let all = kind == RightTab::Properties && rail.catalog.active;
-        let source = rail.source(self);
+        let source = rail.source(self, kind);
         let note = source.map(|t| t.e.entity_id());
-        let pinned = rail.pin.is_some() && rail.pin == note;
+        let pinned = note.is_some_and(|id| rail.pinned_to(kind, id));
         let hover = self.selected();
         let accent = self.accent();
         let button = move |key: &'static str, label: &'static str| {
@@ -975,13 +984,14 @@ impl Desk {
                         .on_click(cx.listener(move |d, _, _, cx| {
                             if !d
                                 .rail_by_id(id)
-                                .and_then(|r| r.source(d))
+                                .filter(|r| r.shows(kind) && r.pinned_to(kind, note) == pinned)
+                                .and_then(|r| r.source(d, kind))
                                 .is_some_and(|t| t.e.entity_id() == note)
                             {
                                 return;
                             }
                             if let Some(r) = d.window_mentions.get_mut(&h.window_id()) {
-                                r.set_pin((!pinned).then_some(note));
+                                r.set_pin(kind, (!pinned).then_some(note));
                             }
                             d.watch_backlinks(cx);
                             cx.notify();
@@ -1197,7 +1207,7 @@ impl Desk {
             return;
         }
         let Some(source) = rail
-            .source(self)
+            .source(self, RightTab::Backlinks)
             .filter(|t| t.n.path == report.target)
             .map(|t| t.e.entity_id())
         else {
@@ -1227,15 +1237,13 @@ impl Desk {
                         || d.rename.is_some() || d.picker.is_some() || d.deleting.is_some()
                         || !Arc::ptr_eq(&token,&rail.jump)||!Arc::ptr_eq(&stamp,&report.stamp)
                         || rail.report_composing(cx)
-                        || !rail.source(d).is_some_and(|t|t.e.entity_id()==source && t.n.path==report.target)
+                        || !rail.source(d, RightTab::Backlinks).is_some_and(|t|t.e.entity_id()==source && t.n.path==report.target)
                         || Target::current(d,h)!=Some(target)
                         || matches!(target,Target::Blank(k) if d.linked_tab(h,k).map(|l|l.visit_id)!=serial)
                         || !h.update(cx,|_,win,cx|win.is_window_active() && win.focused(cx)==focus).unwrap_or(false)
                     {return;}
-                    let result = if let crate::search_panel::SearchOpen::Place(place) = opening {
-                        if !group.ptr_eq(&Arc::downgrade(&d.main_links[0].group))
-                            || d.mcp_dialog_open()
-                        {
+                    if opening.file_placement(&d.v, &path) {
+                        if !group.ptr_eq(&Arc::downgrade(&d.main_links[0].group)) || d.mcp_dialog_open() {
                             return;
                         }
                         if d.place_file_result(&path, hit.as_ref(), opening,
@@ -1243,6 +1251,8 @@ impl Desk {
                         {
                             return;
                         }
+                    }
+                    let result = if let crate::search_panel::SearchOpen::Place(place) = opening {
                         if hit.is_some() && checked.is_none() { return; }
                         d.place_search_result(&path, place, checked, main, cx)
                             .map(|_| if opening != crate::search_panel::SearchOpen::WINDOW { main.activate_window(); })

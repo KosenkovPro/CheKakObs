@@ -3,7 +3,7 @@ use vault::{Layout, Layouts};
 
 mod manager;
 pub(crate) mod reading_search;
-pub(super) use manager::Manager;
+pub(super) use manager::{Manager, PlaybackReview};
 
 // Keep the original data.tabs indices for independent window leaders, graph
 // owners and search snapshots. Only compact ranks local to each main group.
@@ -118,7 +118,32 @@ impl Desk {
         }
     }
 
+    pub(crate) fn cli_tabs(
+        &mut self,
+        w: &Window,
+        cx: &mut App,
+    ) -> crate::workspace_snapshot::Reply {
+        use crate::workspace_snapshot::{Reply, tabs};
+        if self.layout_ready().is_err() {
+            return Reply::Unavailable;
+        }
+        let layout = self.capture_layout(w, cx, Some(&mut PlaybackReview::default()));
+        Reply::Tabs {
+            area: format!("group-{}", layout.active_group()),
+            rows: tabs(&layout),
+        }
+    }
+
     fn snapshot(&mut self, w: &Window, cx: &mut App) -> Layout {
+        self.capture_layout(w, cx, None)
+    }
+
+    fn capture_layout(
+        &mut self,
+        w: &Window,
+        cx: &mut App,
+        review: Option<&mut PlaybackReview>,
+    ) -> Layout {
         let mut windows = std::collections::HashMap::new();
         for (i, t) in self.tabs.iter().enumerate() {
             if let Some(h) = t.popout {
@@ -215,6 +240,8 @@ impl Desk {
             group_reading_searches: Default::default(),
             window_reading_searches: Default::default(),
             file_windows: Default::default(),
+            canvas_window_groups: Default::default(),
+            extra_file_windows: Default::default(),
             media_windows: self.capture_media_windows(cx),
             window: placement::capture(w, cx),
             stacked: self.stacked,
@@ -424,6 +451,8 @@ impl Desk {
             backlinks: self.backlinks.is_some(),
             right_tab: Some(self.right_tab()),
             link_pin: self.pinned_path(),
+            separate_outgoing: true,
+            outgoing_pin: self.panel_path(RightTab::Outgoing),
             linked_windows: self
                 .linked_backlinks
                 .iter()
@@ -499,6 +528,7 @@ impl Desk {
             .collect();
         for pin in [
             &mut result.link_pin,
+            &mut result.outgoing_pin,
             &mut result.outline_pin,
             &mut result.footnote_pin,
             &mut result.property_pin,
@@ -524,12 +554,15 @@ impl Desk {
                 .iter_mut()
                 .filter_map(|w| w.panel.as_mut()),
         ) {
+            panel.pins.retain(|_, path| saved(path).is_some());
             if panel.pin.as_ref().is_some_and(|path| saved(path).is_none()) {
                 panel.pin = None;
             }
             if panel.outline.as_ref().is_some_and(|o| {
                 saved(&o.path) != Some(&o.revision)
-                    || panel.pin.as_ref().is_some_and(|p| p != &o.path)
+                    || panel
+                        .target(RightTab::Outline)
+                        .is_some_and(|p| p != &o.path)
             }) {
                 panel.outline = None;
             }
@@ -546,7 +579,7 @@ impl Desk {
         } else {
             1
         };
-        result.pages = self.capture_pages(saved_groups);
+        result.pages = self.capture_pages(saved_groups, review, cx);
         // Unsaved pages must not invalidate an otherwise recoverable split.
         // Leave a local fallback without persisting the destination.
         if self.web.active.is_some()
@@ -699,7 +732,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Vec<vault::ParkedNoteGuard>> {
-        if !self.guard_window_fields(cx) || !self.sync(w, cx) {
+        if !self.guard_window_fields_for(true, cx) || !self.sync(w, cx) {
             return None;
         }
         match self.pin_parked_notes(cx) {
@@ -737,6 +770,7 @@ impl Desk {
             cx.notify();
             return None;
         }
+        self.verify_parked_notes(&guards, cx).ok()?;
         Some(guards)
     }
 
@@ -765,13 +799,10 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(windows)]
-        {
-            self.index_events = self
-                .v
-                .name()
-                .map(|_| index_events::Monitor::start(&self.v, cx));
-        }
+        self.index_events = self
+            .v
+            .name()
+            .map(|_| index_events::Monitor::start(&self.v, cx));
         if self.v.name().is_none() {
             self.focus_document(w, cx);
             return;
@@ -844,6 +875,7 @@ impl Desk {
         let mut missing = 0;
         // Preserve the saved strip order before missing files and unavailable views
         // are removed. A position alone cannot identify the original tab.
+        let outgoing_pin = data.outgoing_target().cloned();
         let strip_order = manager::StripOrder::saved(&data);
         let unavailable: std::collections::BTreeSet<_> = data
             .boards
@@ -894,7 +926,7 @@ impl Desk {
         for (i, view) in data.tabs.iter().enumerate() {
             let leader = view.window_tab.unwrap_or(i);
             let order = view.window_order.unwrap_or(i);
-            let Ok(n) = self.v.read(&view.path) else {
+            let Ok(n) = self.read_note_for_tab(&view.path) else {
                 // Missing editors still occupy an original position, needed to
                 // remap the pathless slots around the remaining notes.
                 if view.detached {
@@ -981,7 +1013,7 @@ impl Desk {
             if self.tabs.iter().any(|t| t.n.path == *path) {
                 continue;
             }
-            if let Ok(note) = self.v.read(path) {
+            if let Ok(note) = self.read_note_for_tab(path) {
                 let mut t = self.tab(note, w, cx);
                 t.live_override = mirror_modes.get(path.as_str()).copied();
                 t.e.update(cx, |_, cx| cx.notify());
@@ -1050,6 +1082,7 @@ impl Desk {
         self.file_slots.clear();
         self.pdf.leave();
         self.pdf.tabs.clear();
+        self.pdf.prune_history();
         self.trash = None;
         self.drafts = None;
         self.move_log = None;
@@ -1115,6 +1148,7 @@ impl Desk {
                 .map(|t| t.e.entity_id())
         };
         self.sidebar.pin = restored(data.link_pin.as_ref());
+        self.sidebar.outgoing_pin = restored(outgoing_pin.as_ref());
         self.sidebar.footnote_pin = restored(data.footnote_pin.as_ref());
         self.sidebar.outline_pin = restored(data.outline_pin.as_ref());
         self.sidebar.property_pin = restored(data.property_pin.as_ref());
@@ -1490,8 +1524,14 @@ impl Desk {
             }
         }
         for (path, pos) in data.file_windows {
-            if self.file_items().iter().any(|(p, _)| *p == path) {
-                self.restore_file_window(path, &pos, w, cx);
+            let group = data.canvas_window_groups.get(&path).copied();
+            if self.file_items().iter().any(|(p, _)| *p == path) || group.is_some() {
+                self.restore_file_window(path, &pos, group, w, cx);
+            }
+        }
+        for (path, views) in data.extra_file_windows {
+            for (slot, pos) in views {
+                self.restore_file_window(path.clone(), &pos, Some(slot), w, cx);
             }
         }
         if missing > 0 {

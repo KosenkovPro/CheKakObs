@@ -1,5 +1,5 @@
 use super::*;
-use std::{fs, io::Read, path::PathBuf, time::SystemTime};
+use std::{fs, path::PathBuf, time::SystemTime};
 
 #[derive(Clone)]
 pub struct BaseSnapshot {
@@ -37,7 +37,34 @@ impl RenamePlan {
         matches!(self.remap, Some(PositionChange::Restore(..))).then_some(self.original.as_str())
     }
 }
+fn inspect_definition(raw: &str) -> Result<(Value, super::super::Definition)> {
+    if raw.len() > 1_048_576 || raw.contains('\0') {
+        return Err("Недопустимый снимок базы".into());
+    }
+    let yaml = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let root: Value = parse(yaml)?;
+    let definition: super::super::Definition = parse(yaml)?;
+    if definition.views.is_empty()
+        || definition.views.len() > 128
+        || definition
+            .views
+            .iter()
+            .any(|v| !v.is_object() || !v["type"].is_string())
+    {
+        return Err("Неподдерживаемая структура представлений базы".into());
+    }
+    Ok((root, definition))
+}
+
 impl Vault {
+    pub(crate) fn archived_base_fields(&self, raw: &str) -> Result<String> {
+        let (root, _) = inspect_definition(raw)?;
+        Ok(fields(&root)
+            .into_iter()
+            .map(|name| format!("Bases · {name:?}\n"))
+            .collect())
+    }
+
     fn base_archive(&self, path: &str) -> Result<PathBuf> {
         if !self.is_base(path) || !self.snapshots_enabled() {
             return Err("История базы недоступна".into());
@@ -113,12 +140,8 @@ impl Vault {
         {
             return Err("Снимок базы недоступен или изменился".into());
         }
-        let mut raw = String::new();
-        fs::File::open(&s.file)
-            .map_err(err)?
-            .take(1_048_577)
-            .read_to_string(&mut raw)
-            .map_err(err)?;
+        let (bytes, _pin) = crate::access::read_pinned(&s.file, 1_048_576)?;
+        let raw = String::from_utf8(bytes).map_err(err)?;
         if raw.len() as u64 != s.bytes || self.revision(&s.origin, raw.as_bytes()) != s.hash {
             return Err("Содержимое снимка не соответствует ревизии".into());
         }
@@ -136,18 +159,7 @@ impl Vault {
         let mut extra = vec![];
         let mut views = vec![];
         for (label, raw) in [("Сейчас", &original), ("В снимке", &replacement)] {
-            let yaml = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-            let root: Value = parse(yaml)?;
-            let definition: super::super::Definition = parse(yaml)?;
-            if definition.views.is_empty()
-                || definition.views.len() > 128
-                || definition
-                    .views
-                    .iter()
-                    .any(|v| !v.is_object() || !v["type"].is_string())
-            {
-                return Err("Неподдерживаемая структура представлений базы".into());
-            }
+            let (root, definition) = inspect_definition(raw)?;
             views.push(definition.views);
             extra.extend(
                 fields(&root)

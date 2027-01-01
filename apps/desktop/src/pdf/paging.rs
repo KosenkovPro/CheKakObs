@@ -52,17 +52,7 @@ impl Pdf {
         if view.width <= px(0.) || view.height <= px(0.) {
             return None;
         }
-        let expected = match self.zoom {
-            vault::PdfState::FIT_WIDTH => size(
-                view.width,
-                view.width * (p.height as f32 / p.width.max(1) as f32),
-            ),
-            0 => view,
-            code => {
-                let scale = Self::zoom_scale(code);
-                size(px(p.width as f32 * scale), px(p.height as f32 * scale))
-            }
-        };
+        let expected = self.extent(p, view);
         if (sheet.width - expected.width).abs() > px(1.)
             || (sheet.height - expected.height).abs() > px(1.)
         {
@@ -75,15 +65,23 @@ impl Pdf {
         let t = self.active.as_ref()?;
         let (view, _) = self.measured_page(t)?;
         let limit = f32::from(self.scroll.max_offset().y).max(0.);
-        Some(step(
+        let count = self.page_count(t)?;
+        let action = step(
             t.page,
-            self.page_count(t)?,
+            count,
             -f32::from(self.scroll.offset().y),
             limit,
             f32::from(view.height),
             back,
             screen,
-        ))
+        );
+        Some(match action {
+            Step::Turn(_) => self
+                .spread()
+                .turn(t.page, count, back)
+                .map_or(Step::Boundary, Step::Turn),
+            other => other,
+        })
     }
 
     // Only the destination knows its final height. Apply this once, before

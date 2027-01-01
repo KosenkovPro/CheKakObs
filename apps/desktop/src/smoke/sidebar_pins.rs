@@ -4,7 +4,7 @@ use gpui::{
     Context, Focusable, MouseButton, MouseMoveEvent, Pixels, PlatformInput, Point, point, px,
 };
 use std::{fs, path::Path, sync::Arc};
-use vault::RightTab::{Outline, Properties};
+use vault::RightTab::{Outline, Outgoing, Properties};
 
 const ROOT: &str = "Панели";
 const A: &str = "А.md";
@@ -140,9 +140,10 @@ pub(super) fn advance(
         173 => click(19, w),
         174 => {
             assert_eq!(s.panel_path(Properties).as_deref(), Some(B));
+            s.action(Cmd::PinLinks, w, cx);
             s.edit_note(C.into(), w, cx);
             s.action(Cmd::Outgoing, w, cx);
-            s.action(Cmd::PinLinks, w, cx);
+            s.action(Cmd::PinPanel(Outgoing), w, cx);
             s.action(Cmd::Properties, w, cx);
             assert!(s.save_session(w, cx), "{:?}", s.layout_error);
             s.apply_layout(s.v.layouts().unwrap().last.unwrap(), w, cx);
@@ -151,7 +152,8 @@ pub(super) fn advance(
             assert_eq!(s.tabs[s.active].n.path, C);
             assert_eq!(s.panel_path(Properties).as_deref(), Some(B));
             assert_eq!(s.panel_path(Outline).as_deref(), Some(A));
-            assert_eq!(s.pinned_path().as_deref(), Some(C));
+            assert_eq!(s.pinned_path().as_deref(), Some(B));
+            assert_eq!(s.panel_path(Outgoing).as_deref(), Some(C));
             click(188600, w);
         }
         176 => {
@@ -192,7 +194,8 @@ pub(super) fn advance(
         }
         180 => {
             assert!(s.panel_path(Outline).is_none());
-            assert_eq!(s.pinned_path().as_deref(), Some(C));
+            assert_eq!(s.pinned_path().as_deref(), Some(B));
+            assert_eq!(s.panel_path(Outgoing).as_deref(), Some(C));
             assert_eq!(s.panel_path(Properties).as_deref(), Some(B));
             s.edit_note(C.into(), w, cx);
             s.action(Cmd::Properties, w, cx);

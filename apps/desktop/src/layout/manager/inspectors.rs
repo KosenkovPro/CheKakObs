@@ -29,6 +29,10 @@ fn tab(key: &str, l: vault::UiLanguage) -> &'static str {
         "tags" => l.text("Теги", "Tags"),
         "footnotes" => l.text("Сноски", "Footnotes"),
         "history" => l.text("История версий", "Version history"),
+        "search" => l.text("Поиск", "Search"),
+        "files" => l.text("Проводник", "Files"),
+        "bookmarks" => l.text("Закладки", "Bookmarks"),
+        "navigation" => l.text("Навигация", "Navigation"),
         "panel" => l.text("Инспектор", "Inspector"),
         _ => l.text("По умолчанию", "Default"),
     }
@@ -73,9 +77,108 @@ fn preview_text(s: &str) -> String {
     text
 }
 
+fn explorer(
+    owner: Owner,
+    file_order: Option<vault::TreeOrder>,
+    follow_file: Option<bool>,
+    l: vault::UiLanguage,
+) -> Option<Inspector> {
+    let mut labels = Vec::new();
+    if let Some(order) = file_order {
+        labels.push(order.label_in(l));
+    }
+    if let Some(follow) = follow_file {
+        labels.push(if follow {
+            l.text("Автопоказ включён", "Auto-reveal on")
+        } else {
+            l.text("Автопоказ выключен", "Auto-reveal off")
+        });
+    }
+    (!labels.is_empty()).then(|| Inspector {
+        owner,
+        section: "files",
+        state: json!({"order":file_order,"followActive":follow_file}),
+        label: labels.join(" · "),
+        changed: Vec::new(),
+    })
+}
+
+fn search_display(
+    owner: Owner,
+    display: vault::LayoutSearch,
+    l: vault::UiLanguage,
+) -> Option<Inspector> {
+    if display.inherited() {
+        return None;
+    }
+    let mut labels = Vec::new();
+    if let Some(order) = display.order {
+        labels.push(order.label_in(l).to_owned());
+    }
+    for (name, value) in [
+        (l.text("Объяснение", "Explain"), display.explain),
+        (l.text("Сворачивание", "Collapse"), display.collapsed),
+        (l.text("Контекст", "Extra context"), display.extended),
+    ] {
+        if let Some(enabled) = value {
+            labels.push(format!(
+                "{} {}",
+                name,
+                if enabled {
+                    l.text("вкл.", "on")
+                } else {
+                    l.text("выкл.", "off")
+                }
+            ));
+        }
+    }
+    Some(Inspector {
+        owner,
+        section: "search",
+        state: json!(display),
+        label: labels.join(" · "),
+        changed: Vec::new(),
+    })
+}
+
 pub(super) fn rows(data: &Layout, l: vault::UiLanguage) -> Vec<Inspector> {
     let mut out = Vec::new();
     let main = &data.main_panel;
+    out.extend(search_display(Owner::Main, main.search_display, l));
+    out.extend(explorer(Owner::Main, main.file_order, main.follow_file, l));
+    let navigation = data
+        .window_searches
+        .iter()
+        .map(|(&i, nav)| (Owner::Editor(i + 1), nav))
+        .chain(
+            data.blank_windows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, w)| Some((Owner::Blank(i + 1), w.search.as_ref()?))),
+        );
+    for (owner, nav) in navigation {
+        out.extend(search_display(owner, nav.search_display, l));
+        out.extend(explorer(owner, nav.file_order, nav.follow_file, l));
+        let active = nav.navigation_key();
+        if active.is_none() && nav.width.is_none() {
+            continue;
+        }
+        let visible = nav.files_visible || nav.bookmarks_visible || nav.visible;
+        let mut label = tab(active.unwrap_or_default(), l).to_owned();
+        if !visible {
+            label.push_str(l.text(" · скрыта", " · hidden"));
+        }
+        if let Some(px) = nav.width {
+            label.push_str(&format!(" · {px} px"));
+        }
+        out.push(Inspector {
+            owner,
+            section: "navigation",
+            state: json!({"active":active,"visible":visible,"width":nav.width}),
+            label,
+            changed: Vec::new(),
+        });
+    }
     let windows = std::iter::once((Owner::Main, None))
         .chain(
             data.window_panels
@@ -103,7 +206,7 @@ pub(super) fn rows(data: &Layout, l: vault::UiLanguage) -> Vec<Inspector> {
         let visible = p.map_or(data.right, |p| p.visible);
         let width = p.map_or(Some(data.widths[1]), |p| p.width);
         let percent = p.map_or(data.navigation_percent, |p| p.navigation_percent);
-        let pin = p.and_then(|p| p.pin.as_deref());
+        let pin = p.and_then(|p| p.target(p.kind)).map(String::as_str);
         let docked = p.map(|p| &p.docked);
         let title = |t| tab(json!(t).as_str().unwrap_or_default(), l);
         let mut label = title(active).to_owned();
@@ -130,7 +233,7 @@ pub(super) fn rows(data: &Layout, l: vault::UiLanguage) -> Vec<Inspector> {
         push(
             "panel",
             json!({"active":active,"companion":companion,"visible":visible,"width":width,
-            "navigationPercent":percent,"pin":pin,"docked":docked}),
+            "navigationPercent":percent,"pin":pin,"pins":p.map(|p| &p.pins),"docked":docked}),
             label,
         );
 
@@ -227,11 +330,9 @@ pub(super) fn rows(data: &Layout, l: vault::UiLanguage) -> Vec<Inspector> {
                 &main.mention_options,
             ),
         };
-        let linked_pin = if p.is_none() {
-            data.link_pin.as_deref()
-        } else {
-            None
-        };
+        let linked_pin = p.map_or(data.link_pin.as_ref(), |p| {
+            p.target(vault::RightTab::Backlinks)
+        });
         for (section, filter, shown, options) in [
             ("backlinks", back, show_back, Some(opts)),
             ("mentions", mentions, show_mentions, mopts.as_ref()),
@@ -305,27 +406,42 @@ pub(super) fn rows(data: &Layout, l: vault::UiLanguage) -> Vec<Inspector> {
                 l.text(" · Подсказки ▾", " · Suggestions ▾")
             });
         }
+        let outgoing_pin = p.map_or(data.outgoing_target(), |p| {
+            p.target(vault::RightTab::Outgoing)
+        });
+        if let Some(path) = outgoing_pin {
+            label.push_str(&format!(" · 📌 {}", preview_text(path)));
+        }
         push(
             "outgoing",
-            json!({"query":query,"folded":folded,"position":position,"suggestion":suggestion}),
+            json!({"query":query,"folded":folded,"position":position,"suggestion":suggestion,"pin":outgoing_pin}),
             label,
         );
-        for (section, i, main_filter, main_pin) in [
+        for (section, kind, i, main_filter, main_pin) in [
             (
                 "properties",
+                vault::RightTab::Properties,
                 3,
                 main.properties.as_str(),
                 &data.property_pin,
             ),
-            ("footnotes", 2, main.footnotes.as_str(), &data.footnote_pin),
-            ("outline", 0, "", &data.outline_pin),
+            (
+                "footnotes",
+                vault::RightTab::Footnotes,
+                2,
+                main.footnotes.as_str(),
+                &data.footnote_pin,
+            ),
+            (
+                "outline",
+                vault::RightTab::Outline,
+                0,
+                "",
+                &data.outline_pin,
+            ),
         ] {
             let filter = p.map_or(main_filter, |p| p.filters[i].as_str());
-            let pin = if p.is_none() {
-                main_pin.as_deref()
-            } else {
-                None
-            };
+            let pin = p.map_or(main_pin.as_ref(), |p| p.target(kind));
             let outline = p
                 .filter(|_| section == "outline")
                 .and_then(|p| p.outline.as_ref());

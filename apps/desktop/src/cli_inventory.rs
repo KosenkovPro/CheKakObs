@@ -1,6 +1,6 @@
 use super::{Args, BTreeMap, Output, Result, VaultReader, json};
 
-fn record(format: &str, fields: &[&str]) -> String {
+pub(super) fn record(format: &str, fields: &[&str]) -> String {
     if format == "csv" {
         fields
             .iter()

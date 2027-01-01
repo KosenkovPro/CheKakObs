@@ -215,7 +215,13 @@ fn destination(
             }
             match a.get("destination").map(Value::as_str) {
                 None | Some(Some("current")) => (),
-                Some(Some("tab")) if link.kind == vault::FileKind::Note => m.control = true,
+                Some(Some("tab")) if d.can_open_document_tab(&link.path) => m.control = true,
+                Some(Some("below"))
+                    if crate::navigation::LinkOpen::supports_split(link.kind)
+                        && d.can_split_document(&link.path) =>
+                {
+                    return Ok((Destination::Below(link), m));
+                }
                 Some(Some("split")) if d.can_split_document(&link.path) => {
                     m = crate::navigation::LinkOpen::property_modifiers(link.kind, Some("split"))
                         .ok_or("Unsupported split destination")?;
@@ -331,6 +337,9 @@ pub(super) fn inspect(
             return Ok(out);
         }
     };
+    let only = yaml::values_only(&fields);
+    out["valuesOnly"] = json!(only);
+    out["canAddProperty"] = json!(snap.writable || mirror.is_some());
     if follow {
         use crate::properties::mirror::Jump;
         if d.v.changed(&snap.tab.n.path, &snap.tab.n.rev) {
@@ -499,6 +508,7 @@ pub(super) fn inspect(
                     "searchQuery":field.search_query(Some(i)),
                     "tagName":vault::tags::property_tag(key, &v.text),
                     "webLink":v.web_link(),
+                    "canOpenTab":link.as_ref().is_some_and(|l| d.can_open_document_tab(&l.path)),
                     "canOpenWindow":link.as_ref().is_some_and(|l| d.can_window_document(l.kind, &l.path)),
                     "canSplit":link.as_ref().is_some_and(|l| crate::navigation::LinkOpen::supports_split(l.kind)
                         && d.can_split_document(&l.path)),
@@ -510,7 +520,7 @@ pub(super) fn inspect(
     } else {
         let rows=fields.iter().enumerate().skip(offset).take(limit).map(|(index,f)|{
             json!({"property":f.key,"index":index,"searchQuery":f.search_query(None),"line":f.row+1,"format":f.format(),"list":f.list,"readOnly":f.read_only,
-                "count":f.values.len(),"canAppendHere":(mirror.is_some() || snap.writable) && !f.read_only && (f.list || f.values.is_empty()),
+                "count":f.values.len(),"canRemoveProperty":snap.writable && yaml::can_delete_field(&fields,&f.key),"canRenameHere":(mirror.is_some() || snap.writable) && !f.read_only,"canAppendHere":(mirror.is_some() || snap.writable) && !f.read_only && (f.list || f.values.is_empty()),
                 "conversionTarget":f.conversion_target(&d.workspace),"suggestedFormat":d.workspace.property_type(&f.key),"typeMismatch":f.type_mismatch(&d.workspace).is_some()})
         });
         (fields.len(), record_page(a, offset, fields.len(), rows)?)

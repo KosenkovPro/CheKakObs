@@ -1,6 +1,37 @@
 use super::*;
 use gpui_component::menu::PopupMenu;
 
+pub(crate) type CopyReply = tokio::sync::oneshot::Receiver<vault::Result<String>>;
+
+pub(crate) fn window_label(lang: vault::UiLanguage) -> &'static str {
+    if cfg!(target_os = "macos") {
+        lang.text("Открыть в новом окне · ⇧⌘↵", "Open in new window · ⇧⌘↵")
+    } else {
+        lang.text(
+            "Открыть в новом окне · Ctrl+Shift+Enter",
+            "Open in new window · Ctrl+Shift+Enter",
+        )
+    }
+}
+
+pub(crate) fn folder_trash_label(lang: vault::UiLanguage) -> &'static str {
+    if cfg!(target_os = "macos") {
+        lang.text(
+            "Переместить папку в корзину… · ⌘⌫",
+            "Move folder to trash… · ⌘⌫",
+        )
+    } else {
+        lang.text(
+            "Переместить папку в корзину… · Delete",
+            "Move folder to trash… · Delete",
+        )
+    }
+}
+
+pub(crate) fn external_label(lang: vault::UiLanguage) -> &'static str {
+    lang.text("Открыть во внешней программе", "Open in default app")
+}
+
 pub(crate) fn system_label(lang: vault::UiLanguage) -> &'static str {
     if cfg!(target_os = "macos") {
         lang.text("Показать в Finder · ⌥↵", "Show in Finder · ⌥↵")
@@ -90,6 +121,32 @@ pub(super) fn folder_items(
                     });
                 },
             ),
+        );
+    }
+    if s.can_request_folder_trash(folder, &s.selection.files) {
+        let path = folder.to_owned();
+        let desk = desk.clone();
+        let source = source.clone();
+        menu = menu.item(
+            PopupMenuItem::new(folder_trash_label(lang)).on_click(move |_, _, cx| {
+                let _ = desk.update(cx, |s, cx| {
+                    if source.ptr_eq(&Arc::downgrade(&s.v))
+                        && s.term.is_empty()
+                        && tree_selection::selectable(&s.v, &path, &s.collapsed)
+                        && s.tree_rows_current()
+                        && s.can_request_folder_trash(&path, &s.selection.files)
+                        && s.request_batch_trash([path.clone()].into(), cx).is_err()
+                    {
+                        s.status = lang
+                            .text(
+                                "Закройте файлы папки и завершите операции",
+                                "Close files in the folder and finish pending operations",
+                            )
+                            .into();
+                        cx.notify();
+                    }
+                });
+            }),
         );
     }
     for action in tree_selection::FolderAction::ALL {
@@ -226,12 +283,73 @@ impl Desk {
         }
     }
 
+    pub(crate) fn tree_external_supported(&self, path: &str) -> bool {
+        self.workspace.files_enabled
+            && self.v.document_kind_at(path).is_some()
+            && !self.v.is_other_file(path)
+            && !self.file_openings.contains_key(path)
+            && self.move_progress.is_none()
+            && self.review.is_none()
+    }
+
+    // Check every writer at dispatch. Never save, focus or create a tab just
+    // to hand a file to its association. Unknown types stay reveal-only.
+    pub(crate) fn tree_external(&self, path: &str, cx: &mut App) -> chekakobs_mcp::Reply {
+        if !self.tree_external_supported(path) || self.deleting.is_some() || self.rename.is_some() {
+            return Err("File unavailable or operation pending");
+        }
+        let busy = "Finish editing and refresh changed files before opening externally";
+        if self.v.contains_note(path) {
+            self.ensure_external_note_ready(path, cx)
+                .map_err(|_| busy)?;
+        } else if self.v.is_board(path) || self.v.is_base(path) {
+            let ready = |owner: &Desk| {
+                if self.v.is_board(path) {
+                    owner.board.as_ref().is_some_and(|view| {
+                        let rev = view.data.file_revision();
+                        view.path == path
+                            && view.graph_source_current(rev)
+                            && self.v.board_revision_matches(path, rev)
+                    })
+                } else {
+                    owner.base.as_ref().is_some_and(|view| {
+                        view.path == path
+                            && view
+                                .external_open_revision()
+                                .is_some_and(|rev| !self.v.base_changed(path, rev))
+                    })
+                }
+            };
+            if ((self.board.as_ref().is_some_and(|v| v.path == path)
+                || self.base.as_ref().is_some_and(|v| v.path == path))
+                && !ready(self))
+                || self
+                    .files_out
+                    .links(path)
+                    .iter()
+                    .any(|link| !ready(link.view.read(cx)))
+            {
+                return Err(busy);
+            }
+        }
+        let target = self
+            .v
+            .explorer_target(path)
+            .map_err(|_| "Refresh the file explorer")?;
+        cx.open_with_system(&target);
+        Ok(serde_json::json!({"dispatched":true,"path":path}))
+    }
+
     pub(crate) fn tree_note_target(&self, path: &str) -> bool {
         self.v.contains_note(path)
             && !self
                 .tabs
                 .iter()
                 .any(|t| t.n.path == path && (t.opening || t.conflict.is_some()))
+    }
+
+    pub(crate) fn tree_note_write_available(&self, path: &str) -> bool {
+        self.tree_editor(path).is_some() || !self.linked_sources.values().any(|t| t.n.path == path)
     }
 
     pub(crate) fn tree_editor(&self, path: &str) -> Option<(EntityId, Option<AnyWindowHandle>)> {
@@ -289,6 +407,20 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> chekakobs_mcp::Reply {
+        self.tree_note_action_with_reply(path, cmd, w, cx, None)
+    }
+
+    pub(crate) fn tree_note_action_with_reply(
+        &mut self,
+        path: &str,
+        cmd: Cmd,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+        wait: Option<&mut Option<CopyReply>>,
+    ) -> chekakobs_mcp::Reply {
+        if matches!(cmd, Cmd::ExportNote | Cmd::Publish) {
+            return self.prepare_tree_edition(path, matches!(cmd, Cmd::Publish), w, cx);
+        }
         if !self.tree_note_target(path)
             || !matches!(cmd, Cmd::Duplicate | Cmd::Delete | Cmd::Compose(false))
             || (matches!(cmd, Cmd::Compose(false)) && !self.workspace.composer)
@@ -297,6 +429,35 @@ impl Desk {
         }
         let duplicate = matches!(cmd, Cmd::Duplicate);
         let trash = matches!(cmd, Cmd::Delete);
+        if (duplicate || trash) && self.tree_editor(path).is_none() {
+            if !self.tree_note_write_available(path) {
+                return Err("Finish editing the linked note first");
+            }
+            if trash {
+                return self.request_batch_trash([path.to_owned()].into(), cx);
+            }
+            if self.mcp_dialog_open() || self.jump_busy(cx) || cx.has_active_drag() {
+                return Err("Finish the current operation before duplicating a note");
+            }
+            let source = path.to_owned();
+            let job = self
+                .start_attachment_write(true, move |v| v.duplicate_closed_note(&source), cx)
+                .map_err(|_| "Cannot duplicate the note during another file operation")?;
+            if let Some(wait) = wait {
+                // A disconnected MCP caller must not cancel the write or its UI cleanup.
+                let (send, receive) = tokio::sync::oneshot::channel();
+                *wait = Some(receive);
+                cx.spawn(async move |_, _| {
+                    if let Some(result) = job.await {
+                        let _ = send.send(result.map(|(created, _)| created));
+                    }
+                })
+                .detach();
+            } else {
+                job.detach();
+            }
+            return Ok(serde_json::json!({"state":"pending","dispatched":true,"source":path}));
+        }
         let detached = self.detached_tree_editor(path);
         let mut created = None;
         if let Some((id, window)) = detached {
@@ -503,6 +664,7 @@ impl TreeCopy {
 #[derive(Clone, Copy)]
 enum FileAction {
     Open,
+    External,
     RevealSystem,
     NewTab,
     SplitDocument(bool),
@@ -510,28 +672,18 @@ enum FileAction {
     Paths,
     CopyAs(TreeCopy),
     DuplicateGroup,
+    TrashGroup,
     Attachment(bool),
     Duplicate,
     Delete,
     Merge,
+    ExportNote,
+    PublishNote,
+    Versions,
     Clear,
+    Rename,
     Move,
     Bookmark,
-}
-
-// Delete only the one explicitly selected or focused visible row. Never
-// substitute the first row when the cursor vanished during a refresh.
-pub(crate) fn delete_target<'a>(
-    selected: &'a std::collections::BTreeSet<String>,
-    cursor: Option<&'a str>,
-    rows: &[String],
-) -> Option<&'a str> {
-    let path = match selected.len() {
-        0 => cursor?,
-        1 => selected.first()?.as_str(),
-        _ => return None,
-    };
-    (!path.ends_with('/') && rows.iter().any(|r| r == path)).then_some(path)
 }
 
 pub(crate) fn attachment_command(op: &str) -> Option<bool> {
@@ -562,6 +714,8 @@ pub(crate) fn note_command(op: &str) -> Option<Cmd> {
         "duplicateNote" => Some(Cmd::Duplicate),
         "requestTrash" => Some(Cmd::Delete),
         "mergeNote" => Some(Cmd::Compose(false)),
+        "exportNote" => Some(Cmd::ExportNote),
+        "publishNote" => Some(Cmd::Publish),
         _ => None,
     }
 }
@@ -591,8 +745,10 @@ pub(super) fn file_items(
         PopupMenuItem::new(title.to_owned()).on_click(move |_, w, cx| {
             let _ = desk.update(cx, |s, cx| {
                 if !source.ptr_eq(&Arc::downgrade(&s.v))
-                    || (matches!(action, Duplicate | Delete | Merge)
-                        && editor != s.tree_editor(&path))
+                    || (matches!(
+                        action,
+                        Duplicate | Delete | Merge | ExportNote | PublishNote | External
+                    ) && editor != s.tree_editor(&path))
                     || s.move_progress.is_some()
                     || s.review.is_some()
                     || !s.term.is_empty()
@@ -619,11 +775,22 @@ pub(super) fn file_items(
                 match action {
                     Open => s.action(Cmd::Open(path.clone()), w, cx),
                     RevealSystem => s.reveal_tree_entry_in_system(&path, cx),
+                    External => {
+                        if s.tree_external(&path, cx).is_err() {
+                            s.status = lang.text(
+                                "Проверьте файл и завершите редактирование перед открытием во внешней программе",
+                                "Check the file and finish editing before opening it externally",
+                            ).into();
+                        } else {
+                            s.status = lang.text("Запрос передан системе", "Request sent to the system").into();
+                        }
+                        cx.notify();
+                    }
                     NewTab | SplitDocument(_) => {
                         let result = if let SplitDocument(down) = action {
                             s.split_document(&path, down, w, cx)
                         } else {
-                            s.new_note_tab(path.clone(), w, cx)
+                            s.open_document_tab(&path, w, cx)
                         };
                         if let Err(message) = result {
                             s.status = message;
@@ -653,7 +820,13 @@ pub(super) fn file_items(
                     Paths if group => s.action(Cmd::CopyTreePaths, w, cx),
                     Paths => s.copy_tree_files(&[&path], false, cx),
                     Clear => s.action(Cmd::ClearSelection, w, cx),
-                    Move => s.action(Cmd::RenameEntry(path.clone()), w, cx),
+                    Rename => s.action(Cmd::RenameEntry(path.clone()), w, cx),
+                    Move => {
+                        if !s.mcp_dialog_open() && !s.jump_busy(cx)
+                            && (!group || s.enabled(&Cmd::MoveTreeFiles)) {
+                            s.review_folder_picker(path.clone(), selected.as_ref().clone(), w, cx);
+                        }
+                    }
                     Bookmark => s.action(
                         if group {
                             Cmd::MarkSelection
@@ -663,6 +836,7 @@ pub(super) fn file_items(
                         w,
                         cx,
                     ),
+                    TrashGroup => s.review_selected_trash(cx),
                     DuplicateGroup => {
                         if s.request_tree_copy(s.selection.files.clone(), cx).is_err() {
                             s.status = lang.text("Проверьте выделение", "Check selection").into();
@@ -680,13 +854,40 @@ pub(super) fn file_items(
                             cx.notify();
                         }
                     }
+                    Versions => {
+                        if s.tree_history(&path, w, cx).is_err() {
+                            s.status = lang
+                                .text(
+                                    "Завершите текущее действие и откройте историю повторно",
+                                    "Finish the current operation and reopen version history",
+                                )
+                                .into();
+                            cx.notify();
+                        }
+                    }
+                    ExportNote | PublishNote => {
+                        if s.prepare_tree_edition(&path, matches!(action, PublishNote), w, cx)
+                            .is_err()
+                        {
+                            s.status = lang
+                                .text(
+                                    "Завершите правку и проверьте доступность заметки",
+                                    "Finish editing and check the note is available",
+                                )
+                                .into();
+                            cx.notify();
+                        }
+                    }
                     Duplicate | Delete | Merge => {
                         let cmd = match action {
                             Duplicate => Cmd::Duplicate,
                             Delete => Cmd::Delete,
                             _ => Cmd::Compose(false),
                         };
-                        let _ = s.tree_note_action(&path, cmd, w, cx);
+                        if let Err(message) = s.tree_note_action(&path, cmd, w, cx) {
+                            s.status = message.into();
+                            cx.notify();
+                        }
                     }
                 }
             });
@@ -740,6 +941,15 @@ pub(super) fn file_items(
             lang.text("Дублировать в новую папку…", "Duplicate into new folder…"),
             DuplicateGroup,
         ));
+        if s.can_trash_files(&s.selection.files) {
+            menu = menu.item(item(
+                lang.text(
+                    "Удалить выбранные файлы с резервной копией…",
+                    "Archive and remove selected files…",
+                ),
+                TrashGroup,
+            ));
+        }
         if s.enabled(&Cmd::CopyTreeLinks) {
             menu = links(menu)
         }
@@ -774,9 +984,13 @@ pub(super) fn file_items(
             ));
     }
     menu = menu.item(item(lang.text("Открыть", "Open"), Open));
-    if note {
+    if s.can_open_document_tab(path) {
         menu = menu.item(item(
-            lang.text("Открыть в новой вкладке", "Open in new tab"),
+            if s.can_new_document_tab(path) {
+                lang.text("Открыть в новой вкладке", "Open in new tab")
+            } else {
+                lang.text("Открыть во вкладке", "Open in tab")
+            },
             NewTab,
         ));
     }
@@ -792,13 +1006,13 @@ pub(super) fn file_items(
             ));
     }
     if s.tree_window_available(path) {
-        menu = menu.item(item(
-            lang.text("Открыть в новом окне", "Open in new window"),
-            Window,
-        ));
+        menu = menu.item(item(window_label(lang), Window));
     }
     if s.v.visible_file(path, &s.collapsed) {
         menu = links(menu)
+    }
+    if s.tree_external_supported(path) {
+        menu = menu.item(item(external_label(lang), External));
     }
     menu = menu.item(item(system_label(lang), RevealSystem));
     menu = locations(menu.item(item(
@@ -816,9 +1030,20 @@ pub(super) fn file_items(
         ))
     }
     if s.can_move_tree() && (note || s.v.movable_entry(path)) {
+        menu = menu
+            .item(item(
+                lang.text("Переименовать файл…", "Rename file…"),
+                Rename,
+            ))
+            .item(item(
+                lang.text("Переместить файл в папку…", "Move file to folder…"),
+                Move,
+            ));
+    }
+    if s.tree_history_available(path) {
         menu = menu.item(item(
-            lang.text("Переименовать или переместить…", "Rename or move…"),
-            Move,
+            lang.text("Открыть историю версий…", "Open version history…"),
+            Versions,
         ));
     }
     for (title, _, duplicate) in attachment_items(lang) {
@@ -827,17 +1052,32 @@ pub(super) fn file_items(
         }
     }
     if s.tree_note_target(path) {
-        menu = menu.item(item(lang.text("Создать дубликат", "Duplicate"), Duplicate));
+        let writable = s.tree_note_write_available(path);
+        if writable {
+            menu = menu.item(item(lang.text("Создать дубликат", "Duplicate"), Duplicate));
+        }
+        menu = menu.item(item(
+            lang.text("Экспорт в PDF или HTML…", "Export to PDF or HTML…"),
+            ExportNote,
+        ));
+        if s.workspace.publish {
+            menu = menu.item(item(
+                lang.text("Подготовить публикацию…", "Prepare publication…"),
+                PublishNote,
+            ));
+        }
         if s.workspace.composer {
             menu = menu.item(item(
                 lang.text("Объединить с другой заметкой…", "Merge with another note…"),
                 Merge,
             ))
         }
-        menu = menu.item(item(
-            lang.text("Переместить в корзину…", "Move to trash…"),
-            Delete,
-        ));
+        if writable {
+            menu = menu.item(item(
+                lang.text("Переместить в корзину…", "Move to trash…"),
+                Delete,
+            ));
+        }
     }
     menu
 }

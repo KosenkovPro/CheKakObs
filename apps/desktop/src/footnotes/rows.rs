@@ -1,4 +1,5 @@
 use super::*;
+use crate::search_panel::{SearchOpen, SearchPlace};
 use crate::sidebar::link_cursor::{Cursor, EXCERPTS, Step};
 mod menu;
 pub(crate) use menu::{describe_menu, part_range};
@@ -8,8 +9,21 @@ pub(crate) enum Action {
     Copy(std::ops::Range<usize>),
     Jump(u32, std::ops::Range<usize>, bool),
     Duplicate(u32, std::ops::Range<usize>),
+    Place(u32, std::ops::Range<usize>, SearchPlace),
     Page(usize, usize),
 }
+impl Action {
+    fn open(row: u32, range: std::ops::Range<usize>, body: bool, modifiers: Modifiers) -> Self {
+        match crate::sidebar::link_menu::source_open(modifiers) {
+            SearchOpen::Place(place) => Self::Place(row, range, place),
+            SearchOpen::Duplicate if body => Self::Duplicate(row, range),
+            // Preserve Ctrl/Cmd on a marker as edit-in-place.
+            SearchOpen::Duplicate => Self::Jump(row, range, true),
+            SearchOpen::Current => Self::Jump(row, range, body),
+        }
+    }
+}
+
 pub(crate) struct Entry {
     pub(crate) note: vault::Footnote,
     pub(crate) label: String,
@@ -87,7 +101,7 @@ impl Entries {
         cursor: &Cursor,
         start: usize,
         limit: usize,
-        secondary: bool,
+        modifiers: Modifiers,
     ) -> Option<Action> {
         let hits = (!query.is_empty()).then(|| self.results(query));
         let (id, occ) = cursor.selected.unwrap_or((
@@ -107,11 +121,9 @@ impl Entries {
         let n = &self.data.get(id)?.note;
         Some(if let Some(j) = occ {
             let (row, range) = n.uses.get(j)?;
-            Action::Jump(*row, range.clone(), secondary)
-        } else if secondary {
-            Action::Duplicate(n.row, n.body.clone())
+            Action::open(*row, range.clone(), false, modifiers)
         } else {
-            Action::Jump(n.row, n.body.clone(), true)
+            Action::open(n.row, n.body.clone(), true, modifiers)
         })
     }
     #[expect(
@@ -284,12 +296,7 @@ impl Desk {
             let jump = |row: u32, range: std::ops::Range<usize>, body: bool| {
                 let action = action.clone();
                 cx.listener(move |d, event: &ClickEvent, w, cx| {
-                    let secondary = event.modifiers().control || event.modifiers().platform;
-                    let target = if body && secondary {
-                        Action::Duplicate(row, range.clone())
-                    } else {
-                        Action::Jump(row, range.clone(), body || secondary)
-                    };
+                    let target = Action::open(row, range.clone(), body, event.modifiers());
                     action(d, target, w, cx)
                 })
             };

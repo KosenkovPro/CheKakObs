@@ -1100,6 +1100,7 @@ impl Desk {
                 let destinations = [
                     (lang.text("Открыть", "Open"), Current),
                     (lang.text("Открытые вкладки", "Open tabs"), Views),
+                    (lang.text("Меню файла…", "File menu…"), FileMenu),
                     (lang.text("Открыть в новой вкладке", "Open in new tab"), Tab),
                     (lang.text("Открыть справа", "Open to the right"), Right),
                     (lang.text("Открыть снизу", "Open below"), Down),
@@ -1111,6 +1112,7 @@ impl Desk {
                 .into_iter()
                 .filter(|(_, target)| match target {
                     Views => has_views,
+                    FileMenu => desk.read_with(cx, |d,_| d.workspace.quick_switcher).unwrap_or(false),
                     Right | Down => note || split_file,
                     Tab => note,
                     Current | Window => true,

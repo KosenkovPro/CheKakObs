@@ -94,6 +94,7 @@ impl Desk {
                 p.review_id,
                 page,
                 p.clip.url,
+                self.appearance.language.key(),
                 p.source_digest,
                 p.draft.as_ref().map(|_| &p.draft_digest),
                 self.workspace.journal.templates,
@@ -145,11 +146,15 @@ impl Desk {
                 "page":page,"pages":pages,"pageOffset":if phase == "templates" { page * CHOICES_PER_PAGE } else { page },
                 "title":title,"folder":if folder.is_empty(){"/"}else{&folder},"template":p.template,
                 "templatesEnabled":self.workspace.journal.templates,"structured":p.clip.is_structured(),
+                "readerLinkCount":p.reader_variant.as_ref().map(|(_, count)| count),
+                "formatAction":if phase == "input" && !busy && p.reader_variant.is_some() {
+                    Some(if p.clip.is_structured() { "plainText" } else { "withLinks" })
+                } else { None },
                 "csvCount":p.clip.csv_count(),"csvPaths":p.draft.as_ref().map(|d| d.csv_paths().collect::<Vec<_>>()),
                 "taskCount":p.clip.task_counts().1,"completedTaskCount":p.clip.task_counts().0,
                 "pdfPages":p.clip.pdf_pages(),"pdfPath":p.draft.as_ref().and_then(ClipDraft::pdf_path),
                 "imageCount":p.clip.image_count(),"imagePaths":p.draft.as_ref().map(|d| d.image_paths().collect::<Vec<_>>()),
-                "path":path,"savedRule":rule,"ruleStatus":p.rule_status,"error":p.error,
+                "path":path,"savedRule":rule,"ruleStatus":crate::web::messages::display(&p.rule_status,self.appearance.language),"error":crate::web::messages::display(&p.error,self.appearance.language),
                 "total":total,"items":items,"nextOffset":next}),
             );
         }
@@ -173,6 +178,15 @@ impl Desk {
         }
         match op {
             "close" => self.close_clip(w, cx),
+            "withLinks" | "plainText"
+                if phase == "input"
+                    && p.reader_variant.is_some()
+                    && p.clip.is_structured() == (op == "plainText") =>
+            {
+                if !self.clip.as_mut().is_some_and(Panel::switch_reader_format) {
+                    return Err("Clip format unavailable");
+                }
+            }
             "showPage" => {
                 let index = a["index"].as_u64().ok_or("Missing page index")? as usize;
                 if !self.clip.as_mut().unwrap().show_page(index) {

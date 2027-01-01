@@ -1,5 +1,5 @@
 use super::*;
-use references::{Heading, heading_range};
+use references::{NavigationHeading, navigation_outline, navigation_range};
 
 pub(super) fn breaks(s: &str) -> usize {
     s.bytes().filter(|&b| b == b'\n').count()
@@ -10,17 +10,23 @@ pub(super) fn breaks(s: &str) -> usize {
 pub(super) struct Routes {
     blocks: blocks::Blocks,
     cache: std::collections::HashMap<(bool, bool, String), Option<(bool, String)>>,
-    source: Vec<Heading>,
-    dest: Vec<Heading>,
-    remaining: Vec<Heading>,
-    result: Vec<Heading>,
+    source: Vec<NavigationHeading>,
+    dest: Vec<NavigationHeading>,
+    remaining: Vec<NavigationHeading>,
+    result: Vec<NavigationHeading>,
     first: usize,
     last: usize,
     moved: usize,
     base: usize,
     base_first: usize,
     suffix: usize,
-    checks: std::collections::BTreeSet<(bool, String, usize)>,
+    merge: bool,
+    checks: std::collections::BTreeSet<(bool, String, Option<usize>)>,
+}
+
+fn heading_at(headings: &[NavigationHeading], row: usize) -> Option<&NavigationHeading> {
+    let i = headings.binary_search_by_key(&row, |h| h.row).ok()?;
+    Some(&headings[i])
 }
 
 impl Routes {
@@ -48,7 +54,7 @@ impl Routes {
         let remaining = if span == (0..source.len()) {
             vec![]
         } else {
-            outline(&format!(
+            navigation_outline(&format!(
                 "{}{}{}",
                 &source[..span.start],
                 replacement,
@@ -66,9 +72,9 @@ impl Routes {
                 replacement,
                 merge,
             )?,
-            source: outline(source),
-            dest: outline(dest),
-            result: outline(result),
+            source: navigation_outline(source),
+            dest: navigation_outline(dest),
+            result: navigation_outline(result),
             remaining,
             first,
             last,
@@ -77,6 +83,7 @@ impl Routes {
             base_first: breaks(&dest[..dest.len() - properties::body(dest).len()]),
             suffix: prefix + breaks(replacement) + complete,
             cache: Default::default(),
+            merge,
             checks: Default::default(),
         })
     }
@@ -99,7 +106,7 @@ impl Routes {
         &self,
         source: bool,
         fragment: &str,
-        final_headings: &[Heading],
+        final_headings: &[NavigationHeading],
     ) -> bool {
         if let Ok(id) = percent_encoding::percent_decode_str(fragment).decode_utf8()
             && id.starts_with('^')
@@ -107,8 +114,8 @@ impl Routes {
             return self.blocks.moved(&id);
         }
         let old = if source { &self.source } else { &self.dest };
-        let before = heading_range(old, fragment);
-        let after = heading_range(final_headings, fragment);
+        let before = navigation_range(old, fragment);
+        let after = navigation_range(final_headings, fragment);
         match (before, after) {
             (Some(a), Some(b)) => self.position(source, a.start) != (!source, b.start),
             (None, None) => false,
@@ -155,7 +162,13 @@ impl Routes {
         } else {
             &self.dest
         };
-        let Some(section) = heading_range(old, fragment) else {
+        let Some(section) = navigation_range(old, fragment) else {
+            // An unresolved fragment must not start pointing at unrelated
+            // content introduced by an extraction or a merge.
+            if !needle.trim().is_empty() {
+                self.checks
+                    .insert((!from_source || self.merge, fragment.to_owned(), None));
+            }
             return Ok(None);
         };
         let row = section.start;
@@ -165,7 +178,7 @@ impl Routes {
         } else {
             &self.remaining
         };
-        let matches = |s: &str| heading_range(headings, s).is_some_and(|r| r.start == target);
+        let matches = |s: &str| navigation_range(headings, s).is_some_and(|r| r.start == target);
         let fail = || {
             format!(
                 "Нельзя сохранить ссылку «{raw}». Уточните заголовок или добавьте отдельный родительский раздел"
@@ -187,7 +200,10 @@ impl Routes {
                 if h.depth + chain.len() != headings[index].depth {
                     continue;
                 }
-                if h.title.is_empty() || h.title.contains(['|', '[', ']', '\r', '\n']) {
+                if chain.len() == 64
+                    || h.title.is_empty()
+                    || h.title.contains(['|', '[', ']', '\r', '\n'])
+                {
                     break;
                 }
                 chain.push(h.title.as_str());
@@ -200,7 +216,7 @@ impl Routes {
                 return Err(fail());
             }
         }
-        self.checks.insert((to_dest, encoded.clone(), target));
+        self.checks.insert((to_dest, encoded.clone(), Some(target)));
         Ok(Some((to_dest, encoded)))
     }
 
@@ -209,11 +225,32 @@ impl Routes {
         if self.checks.is_empty() {
             return Ok(());
         }
-        let result = outline(result);
-        let remaining = outline(remaining);
+        let result = navigation_outline(result);
+        let remaining = navigation_outline(remaining);
         for (dest, name, row) in &self.checks {
             let headings = if *dest { &result } else { &remaining };
-            if heading_range(headings, name).is_none_or(|r| r.start != *row) {
+            let resolved = navigation_range(headings, name);
+            if let Some(target) = row {
+                let planned = if *dest { &self.result } else { &self.remaining };
+                let before = heading_at(planned, *target);
+                let after = heading_at(headings, *target);
+                if !before.zip(after).is_some_and(|(a, b)| {
+                    a.title == b.title
+                        && a.nested == b.nested
+                        && a.end == b.end
+                        && a.level == b.level
+                        && a.depth == b.depth
+                        && a.underline == b.underline
+                }) {
+                    return Err(format!("Изменились границы или название раздела «{name}»"));
+                }
+            }
+            if row.is_none() && resolved.is_some() {
+                return Err(format!(
+                    "Перенос перехватывает ранее неразрешённую ссылку «{name}»"
+                ));
+            }
+            if resolved.as_ref().map(|r| r.start) != *row {
                 return Err(format!(
                     "После пересчёта ссылок изменился заголовок «{name}»"
                 ));

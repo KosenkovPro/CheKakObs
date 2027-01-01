@@ -58,9 +58,112 @@ fn distinct(text: &str, skip: Option<&Range<usize>>) -> Vec<String> {
         .collect()
 }
 
-impl Cache {
-    pub(super) fn complete<'a>(
-        &mut self,
+/// One committed text input, scoped to an exact board revision. None
+/// identifies a new text card or group without a persistent object ID.
+#[derive(Clone)]
+pub struct CanvasTagDraft {
+    pub path: String,
+    pub revision: String,
+    pub target: Option<CanvasMatch>,
+    pub text: String,
+}
+
+fn canvas_names(
+    v: &Vault,
+    path: &str,
+    drafts: &[CanvasTagDraft],
+) -> Option<(Vec<String>, std::collections::HashSet<String>)> {
+    let board = v.board(path).ok()?;
+    let mut changes = HashMap::<(bool, &str), Option<&str>>::new();
+    let mut added = tags::NoteTags::default();
+    fn key(target: &CanvasMatch) -> (bool, &str) {
+        match target {
+            CanvasMatch::Node(id) => (false, id),
+            CanvasMatch::Edge(id) => (true, id),
+        }
+    }
+    for draft in drafts
+        .iter()
+        .filter(|d| d.revision == board.file_revision())
+    {
+        let Some(target) = &draft.target else {
+            added.extend_text(&draft.text);
+            continue;
+        };
+        let editable = match target {
+            CanvasMatch::Node(id) => board
+                .index
+                .get(id)
+                .and_then(|i| board.nodes.get(*i))
+                .is_some_and(|node| {
+                    matches!(
+                        &node.kind,
+                        board::Kind::Text { .. } | board::Kind::Group { .. }
+                    )
+                }),
+            CanvasMatch::Edge(id) => board.edges.iter().any(|edge| edge.id == *id),
+        };
+        if !editable {
+            continue;
+        }
+        // No arbitrary window precedence when the same field diverges.
+        changes
+            .entry(key(target))
+            .and_modify(|previous| {
+                if *previous != Some(draft.text.as_str()) {
+                    *previous = None;
+                }
+            })
+            .or_insert(Some(&draft.text));
+    }
+    let mut tags = tags::NoteTags::default();
+    v.canvas_document(path, &board, true)
+        .visit_canvas_fields(|target, text, _, _| {
+            if !matches!(changes.get(&key(target)), Some(Some(_))) {
+                tags.extend_text(text);
+            }
+        });
+    // Empty labels have no search anchor, so include replacements separately.
+    for text in changes.into_values().flatten() {
+        added.extend_text(text);
+    }
+    let mut names = tags.direct_names();
+    let mut seen: std::collections::HashSet<_> =
+        names.iter().map(|name| name.to_lowercase()).collect();
+    let mut edited = std::collections::HashSet::new();
+    for name in added.direct_names() {
+        let folded = name.to_lowercase();
+        edited.insert(folded.clone());
+        if seen.insert(folded) {
+            names.push(name);
+        }
+    }
+    Some((names, edited))
+}
+
+struct TagHit {
+    name: String,
+    notes: usize,
+    drafts: usize,
+    canvases: usize,
+    canvas_drafts: usize,
+    hidden: bool,
+}
+
+impl super::Cache {
+    pub fn with_canvas_tag_drafts(mut self, drafts: impl Iterator<Item = CanvasTagDraft>) -> Self {
+        self.canvas_drafts.clear();
+        for draft in drafts {
+            self.canvas_drafts
+                .entry(draft.path.clone())
+                .or_default()
+                .push(draft);
+        }
+        self
+    }
+
+    pub(super) fn complete_tags<'a>(
+        &self,
         v: &Vault,
         from: &'a str,
         draft: &str,
@@ -68,55 +171,81 @@ impl Cache {
         excluded: &Exclusions,
         cancel: impl Fn() -> bool,
     ) -> Option<Ranked<'a>> {
-        if self.root != v.root {
-            self.root = v.root.clone();
-            self.files.clear();
+        let mut disk = self.tags.lock().unwrap();
+        let cache = &mut *disk;
+        if cache.root != v.root {
+            cache.root = v.root.clone();
+            cache.files.clear();
         }
         let mut scan = Scan::default();
         let needle = q.input.to_lowercase();
-        let mut hits = HashMap::<String, (String, usize, bool)>::new();
-        // Property suggestions omit values already present in the tag list.
-        // Do this before ranking so a long list cannot crowd out new values.
+        let mut hits = HashMap::<String, TagHit>::new();
+        // Property forms exclude values already present in YAML, but tags
+        // found only in the Markdown body must remain selectable.
         let mut existing = std::collections::HashSet::new();
-        if q.range.is_empty()
-            && let Ok(fields) = properties::fields(draft)
-        {
-            for field in fields.into_iter().filter(|f| tags::tag_key(&f.key)) {
-                for value in field.values {
-                    if let Some(name) = tags::property_tag(&field.key, &value.text) {
-                        existing.insert(name.to_lowercase());
-                    }
-                }
+        if q.range.is_empty() {
+            let end = draft.len() - properties::body(draft).len();
+            if end > 0 {
+                existing.extend(
+                    distinct(&draft[..end], None)
+                        .into_iter()
+                        .map(|name| name.to_lowercase()),
+                );
             }
         }
-        for path in &v.paths {
+        for path in v.paths.iter().chain(&v.canvases) {
             if cancel() {
                 return None;
             }
+            let canvas = v.is_board(path);
             let local;
+            let mut unsaved = false;
+            let mut edited_tags = None;
             let names = if path == from {
                 local = distinct(draft, Some(&q.range));
                 &local
+            } else if canvas && let Some(drafts) = self.canvas_drafts.get(path) {
+                let Some((names, changed)) = canvas_names(v, path, drafts) else {
+                    continue;
+                };
+                local = names;
+                edited_tags = Some(changed);
+                &local
+            } else if let Some(target) = self.documents.get(path) {
+                let Some(text) = (target.read)() else {
+                    continue;
+                };
+                unsaved = true;
+                local = distinct(&text, None);
+                &local
             } else {
                 let stamp = scan.stamp(&v.root, path);
-                if let Some((old, time, names)) = self.files.get(path)
+                if let Some((old, time, names)) = cache.files.get(path)
                     && Some(*old) == stamp
                     && time.elapsed() < Duration::from_secs(300)
                 {
                     names
                 } else {
-                    let Ok(file) = v.checked(path) else { continue };
-                    let Ok(raw) = fs::read_to_string(file) else {
-                        continue;
+                    local = if canvas {
+                        let Ok(tags) = v.tags_for_file(path) else {
+                            continue;
+                        };
+                        tags.direct_names()
+                    } else {
+                        let Ok(file) = v.checked(path) else { continue };
+                        let Ok(raw) = fs::read_to_string(file) else {
+                            continue;
+                        };
+                        distinct(
+                            &raw.trim_start_matches('\u{feff}').replace("\r\n", "\n"),
+                            None,
+                        )
                     };
-                    local = distinct(
-                        &raw.trim_start_matches('\u{feff}').replace("\r\n", "\n"),
-                        None,
-                    );
                     if let Some(stamp) = stamp
-                        && (self.files.len() < 200_000 || self.files.contains_key(path))
+                        && (cache.files.len() < 200_000 || cache.files.contains_key(path))
                     {
-                        self.files
+                        cache
+                            .files
                             .insert(path.clone(), (stamp, Instant::now(), local.clone()));
                     }
                     &local
@@ -128,25 +257,36 @@ impl Cache {
                 if !key.contains(&needle) || existing.contains(&key) {
                     continue;
                 }
-                let row = hits.entry(key).or_insert_with(|| (name.clone(), 0, hidden));
-                if row.2 && !hidden {
-                    row.0.clone_from(name);
+                let edited = edited_tags.as_ref().is_some_and(|tags| tags.contains(&key));
+                let row = hits.entry(key).or_insert_with(|| TagHit {
+                    name: name.clone(),
+                    notes: 0,
+                    drafts: 0,
+                    canvases: 0,
+                    canvas_drafts: 0,
+                    hidden,
+                });
+                if row.hidden && !hidden {
+                    row.name.clone_from(name);
                 }
-                row.1 += 1;
-                row.2 &= hidden;
+                row.notes += usize::from(!canvas);
+                row.canvases += usize::from(canvas);
+                row.canvas_drafts += usize::from(edited);
+                row.drafts += usize::from(unsaved);
+                row.hidden &= hidden;
             }
         }
+        drop(disk);
         let mut ranked = Vec::new();
         let segment = format!("/{needle}");
         let current = draft
             .get(q.range.clone())
             .unwrap_or_default()
             .to_lowercase();
-        for (key, (name, count, hidden)) in hits {
+        for (key, hit) in hits {
             if cancel() {
                 return None;
             }
-            let link = format!("#{name}");
             let exact = if q.range.is_empty() {
                 needle == key
             } else {
@@ -159,13 +299,23 @@ impl Cache {
             } else {
                 2
             };
-            ranked.push((!exact, hidden, rank, Reverse(count), key, link));
+            let order = (
+                !exact,
+                hit.hidden,
+                rank,
+                Reverse(hit.notes + hit.canvases),
+                key,
+            );
+            ranked.push((order, hit));
         }
-        ranked.sort_unstable();
+        ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let matched = ranked.len();
         let mut bytes = 0;
-        let rows = ranked.into_iter().enumerate().map_while(
-            move |(i, (_, excluded, _, Reverse(count), _, link))| {
+        let rows = ranked
+            .into_iter()
+            .enumerate()
+            .map_while(move |(i, (_, hit))| {
+                let link = format!("#{}", hit.name);
                 bytes += 2 * std::mem::size_of::<Choice>() + from.len() + 2 * link.len();
                 if bytes > ranking::RESULT_BYTES && i > 0 {
                     return None;
@@ -174,16 +324,19 @@ impl Cache {
                     path: from.into(),
                     label: link.clone(),
                     link,
-                    excluded,
-                    tag_count: Some(count),
+                    excluded: hit.hidden,
+                    tag_count: Some(hit.notes),
+                    tag_draft_count: hit.drafts,
+                    tag_canvas_count: hit.canvases,
+                    tag_canvas_draft_count: hit.canvas_drafts,
                     alias: None,
+                    draft_digest: None,
                     fragment: None,
                     anchor: None,
                     target_rows: None,
                     rev: None,
                 })
-            },
-        );
+            });
         Some((matched, Box::new(rows)))
     }
 }

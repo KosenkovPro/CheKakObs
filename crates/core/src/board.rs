@@ -1,5 +1,7 @@
 //! JSON Canvas 1.0. Never serialize this projection over the source.
 mod edit;
+mod export;
+pub(crate) const CANVAS_LIMIT: usize = 8 * 1024 * 1024;
 pub use edit::{
     Arrangement, ArrangementDraft, ArrangementImpact, BackgroundDraft, BackgroundMode,
     CanvasHistory, CanvasObjectCounts, CanvasRestore, CanvasRestoreSummary, CanvasSnapshot,
@@ -9,7 +11,7 @@ pub use edit::{
 mod card;
 mod transclusion;
 use super::{Result, Vault, err};
-pub use card::{CardBlock, CardCode, CardObject, CardPreview, CardStyle, NoteExcerpt};
+pub use card::{CardBlock, CardCode, CardFold, CardObject, CardPreview, CardStyle, NoteExcerpt};
 pub use edit::{CanvasFragment, CanvasFragmentIndex, CardTask, CardTasks};
 use serde::Deserialize;
 use std::{
@@ -275,11 +277,18 @@ impl Vault {
                 return CardPreview::from(line);
             }
             if let Kind::File { file, subpath } = kind {
+                let revision = source.map(|(note, _)| note.rev.as_str());
                 let mut preview = if subpath.as_deref().is_none_or(str::is_empty) {
                     let clean = raw.replace("\r\n", "\n");
-                    card::render_with(Some(self), file, crate::properties::body(&clean), truncated)
+                    card::render_sourced(
+                        self,
+                        file,
+                        crate::properties::body(&clean),
+                        truncated,
+                        revision,
+                    )
                 } else {
-                    card::render_with(Some(self), file, raw, truncated)
+                    card::render_sourced(self, file, raw, truncated, revision)
                 };
                 if let Some((note, start)) = source {
                     preview.note_tasks = crate::Task::for_card(note, start, &preview.blocks);
@@ -287,7 +296,8 @@ impl Vault {
                 preview.truncated = truncated;
                 return preview;
             }
-            let mut preview = card::render_with(Some(self), path, raw, truncated);
+            let mut preview =
+                card::render_sourced(self, path, raw, truncated, Some(board.file_revision()));
             if let Kind::Text { text } = kind {
                 preview.tasks = CardTasks::parse(text);
                 preview.truncated = truncated;
@@ -392,6 +402,8 @@ impl Vault {
         let mut fragment_budget = 2 * 1024 * 1024usize;
         let mut extra_chars = if link_tasks { 2 * 1024 * 1024usize } else { 0 };
         let mut task_budget = if link_tasks { 2 * 1024 * 1024usize } else { 0 };
+        // Resolving a Bases fence must not exhaust the budget for later checkboxes.
+        let mut base_budget = task_budget;
         let mut output = HashMap::new();
         for n in &board.nodes {
             let mut source = None;
@@ -403,7 +415,7 @@ impl Vault {
                         continue;
                     };
                     files += 1;
-                    let Ok(mut f) = fs::File::open(path) else {
+                    let Ok(mut f) = self.open_move_input(&path) else {
                         continue;
                     };
                     let mut buf = Vec::new();
@@ -442,18 +454,26 @@ impl Vault {
                         {
                             continue;
                         }
-                        if link_tasks
+                        let tasks = link_tasks
                             && buf
                                 .windows(3)
-                                .any(|s| matches!(s, b"[ ]" | b"[x]" | b"[X]"))
-                        {
-                            let limit = task_budget.min(256 * 1024);
+                                .any(|s| matches!(s, b"[ ]" | b"[x]" | b"[X]"));
+                        let fence = link_tasks
+                            && buf.windows(4).any(|s| s.eq_ignore_ascii_case(b"base"))
+                            && buf.windows(3).any(|s| matches!(s, b"```" | b"~~~"));
+                        if tasks || fence {
+                            let budget = if tasks {
+                                &mut task_budget
+                            } else {
+                                &mut base_budget
+                            };
+                            let limit = (*budget).min(256 * 1024);
                             if limit >= buf.len() {
                                 let mut full = buf.clone();
                                 let read = f
                                     .take((limit + 1 - buf.len()) as u64)
                                     .read_to_end(&mut full);
-                                task_budget = task_budget.saturating_sub(full.len());
+                                *budget = budget.saturating_sub(full.len());
                                 if read.is_ok()
                                     && full.len() <= limit
                                     && let Ok(raw) = std::str::from_utf8(&full)
@@ -548,16 +568,8 @@ impl Vault {
         if !self.is_board(path) {
             return Err("Холст не найден".into());
         }
-        const LIMIT: u64 = 8 * 1024 * 1024;
-        let mut bytes = Vec::new();
-        self.open_indexed_input(path)?
-            .take(LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map_err(err)?;
-        if bytes.len() as u64 > LIMIT {
-            return Err("Холст больше 8 МиБ".into());
-        }
-        Ok(bytes)
+        const LIMIT: u64 = CANVAS_LIMIT as u64;
+        self.structured_bytes(path, LIMIT, "Холст больше 8 МиБ")
     }
     pub(crate) fn decode_board(&self, path: &str, bytes: &[u8]) -> Result<Board> {
         let mut board: Board =

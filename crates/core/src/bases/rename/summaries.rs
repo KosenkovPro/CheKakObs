@@ -152,42 +152,14 @@ impl Vault {
         let mut before = String::new();
         let mut after = String::new();
         if let Some((name, expression, create)) = definition {
-            if name.trim().is_empty()
-                || name.trim() != name
-                || name.chars().any(char::is_control)
-                || name.chars().count() > 128
-                || name.contains(" · ")
-            {
-                return Err("Укажите имя до 128 символов без разделителя « · »".into());
+            check_name(&definitions.summaries, name, create, None)?;
+            // Creating a definition must never silently make a dangling
+            // reference in a different view start evaluating this expression.
+            if create && definitions.views.iter().any(|v| uses(v, name)) {
+                return Err("Это имя уже назначено столбцу базы".into());
             }
             if expression.trim().is_empty() || expression.contains(['\n', '\r', '\0']) {
                 return Err("Введите выражение в одну строку".into());
-            }
-            if create
-                && (definitions
-                    .summaries
-                    .keys()
-                    .any(|k| k.to_lowercase() == name.to_lowercase())
-                    || [
-                        "Empty",
-                        "Filled",
-                        "Unique",
-                        "Checked",
-                        "Unchecked",
-                        "Earliest",
-                        "Latest",
-                        "Sum",
-                        "Average",
-                        "Median",
-                        "Min",
-                        "Max",
-                        "Range",
-                        "Stddev",
-                    ]
-                    .iter()
-                    .any(|k| k.eq_ignore_ascii_case(name)))
-            {
-                return Err("Это имя сводки уже используется".into());
             }
             if !rules.values().any(|n| n == name) {
                 return Err("Назначьте сводку столбцу для проверки".into());
@@ -261,13 +233,7 @@ impl Vault {
             serde_json::to_value(rules).map_err(err)?
         };
         if &previous != rules {
-            changed = patch::patch(
-                "summaries",
-                &changed,
-                Some(*index),
-                &selected["summaries"],
-                &next,
-            )?;
+            changed = names::patch_entries(&changed, Some(*index), &selected["summaries"], &next)?;
             if next.is_null() {
                 selected
                     .as_object_mut()
@@ -307,4 +273,51 @@ pub(super) fn uses(view: &Value, name: &str) -> bool {
     view["summaries"]
         .as_object()
         .is_some_and(|map| map.values().any(|v| v.as_str() == Some(name)))
+}
+
+mod names;
+
+fn check_name(
+    definitions: &BTreeMap<String, Value>,
+    name: &str,
+    check_unique: bool,
+    except: Option<&str>,
+) -> Result<()> {
+    if name.trim().is_empty()
+        || name.trim() != name
+        || name.chars().any(char::is_control)
+        || name.chars().count() > 128
+        || name.contains(" · ")
+    {
+        return Err("Укажите имя до 128 символов без разделителя « · »".into());
+    }
+    use unicode_normalization::UnicodeNormalization;
+    let normalized = |s: &str| s.to_lowercase().nfc().collect::<String>();
+    let lower = normalized(name);
+    if check_unique
+        && (definitions
+            .keys()
+            .any(|k| Some(k.as_str()) != except && normalized(k) == lower)
+            || [
+                "Empty",
+                "Filled",
+                "Unique",
+                "Checked",
+                "Unchecked",
+                "Earliest",
+                "Latest",
+                "Sum",
+                "Average",
+                "Median",
+                "Min",
+                "Max",
+                "Range",
+                "Stddev",
+            ]
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(name)))
+    {
+        return Err("Это имя сводки уже используется".into());
+    }
+    Ok(())
 }

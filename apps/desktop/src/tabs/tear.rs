@@ -12,8 +12,9 @@ pub(super) fn outside(local: Point<Pixels>, w: &mut Window, cx: &mut App) {
         });
     } else if active::<file_tabs::Drag>(w, cx) {
         detach::<file_tabs::Drag>(local, w, cx, |d, s, at, w, cx| {
-            if let Some((_, path)) = d.grid_origin(s) {
-                s.detach_file(path, Some(at), w, cx)
+            if let Some((other, path)) = d.grid_origin(s) {
+                let group = Arc::downgrade(&s.main_links[other as usize].group);
+                s.detach_from_strip(path, group, Some(at), w, cx);
             }
         });
     } else if active::<empty_tabs::EmptyDrag>(w, cx) {
@@ -60,18 +61,41 @@ fn drop_placement(w: &Window, local: Point<Pixels>, cx: &App) -> Option<Placemen
 
 #[cfg(not(windows))]
 fn drop_placement(w: &Window, local: Point<Pixels>, cx: &App) -> Option<Placement> {
-    let screen = w.bounds().origin + local;
-    let primary = cx.primary_display().map(|d| d.id());
-    let second = std::env::var_os("CK_SECOND").is_some();
-    let display = cx
-        .displays()
-        .into_iter()
-        .find(|d| d.bounds().contains(&screen) && (!second || Some(d.id()) != primary))
-        .or_else(|| w.display(cx));
-    let display = display?;
-    let offset = screen - display.visible_bounds().origin;
+    #[cfg(target_os = "macos")]
+    let (id, screen) = {
+        let at = hit::screen_position(w, local)?;
+        gpui_platform_macos::appkit_display_point(at.x, at.y)?
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (id, screen) = {
+        #[cfg(target_os = "linux")]
+        let local = local.map(|v| v * gpui_platform_linux::interface_zoom_factor());
+        let screen = w.bounds().origin + local;
+        #[cfg(target_os = "linux")]
+        let compositor_local = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            matches!(
+                HasWindowHandle::window_handle(w).ok()?.as_raw(),
+                RawWindowHandle::Wayland(_)
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let compositor_local = false;
+        let display = if compositor_local {
+            w.display(cx)
+        } else {
+            cx.displays()
+                .into_iter()
+                .find(|d| d.bounds().contains(&screen))
+                .or_else(|| w.display(cx))
+        }?;
+        (display.id(), screen)
+    };
+    let screens = crate::placement::screens(Some(id), cx);
+    let display = screens.iter().find(|s| s.allowed && s.id == id)?;
+    let offset = screen - display.work.origin;
     Some(Placement {
-        display: display.uuid().ok().map(|v| v.to_string()),
+        display: display.uuid.clone(),
         offset: [offset.x - px(80.), offset.y - px(18.)].map(|v| f32::from(v).round() as i32),
         size: [740, 600],
         maximized: false,

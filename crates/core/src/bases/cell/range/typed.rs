@@ -102,7 +102,7 @@ impl Vault {
         for (i, &row) in rows.iter().enumerate() {
             let draft =
                 self.read_base_cell(doc.range_request(base, &revision, row, *columns.start())?)?;
-            let fields = properties::fields(&draft.note.text)?;
+            let fields = properties::panel_fields(&draft.note.text)?;
             if i > 0 {
                 output.push_str("\r\n");
             }

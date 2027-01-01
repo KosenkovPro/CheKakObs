@@ -103,7 +103,7 @@ impl Destination {
                 Some(PreviewTarget::File(path.clone(), None))
             }
             Self::Resolved(path, f) if f.starts_with('#') => {
-                Some(PreviewTarget::Link(path.clone(), f.clone()))
+                Some(PreviewTarget::Fragment(path.clone(), f.clone()))
             }
             _ => None,
         }

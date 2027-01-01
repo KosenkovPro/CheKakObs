@@ -9,6 +9,7 @@ const STALE: &str = "Search changed. Refresh desktop_search.";
 const INVALID: &str = "Unavailable search action or arguments";
 
 pub(crate) struct Surface<'a> {
+    pub window_display: Option<vault::LayoutSearch>,
     pub query: &'a str,
     pub editor: Option<Entity<EditorState>>,
     pub selection: std::ops::Range<usize>,
@@ -87,6 +88,8 @@ impl Surface<'_> {
             return Err("Enable vault search first");
         }
         let p = &d.workspace.search;
+        let display = d.search_view_for(self.window_display);
+        let local = d.sidebar.saved.search_display;
         let ready = self.visible && !self.waiting && self.turning.is_none();
         let data = self.rows.filter(|_| ready && !self.query.trim().is_empty());
         let state = if !self.visible {
@@ -129,7 +132,7 @@ impl Surface<'_> {
             .map(|menu| {
                 let complete =
                     data.is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
-                d.search_menu_items(self.query, self.case, menu, complete)
+                d.search_menu_items(self.window_display, self.query, self.case, menu, complete)
             })
             .unwrap_or_default();
         let menu_index = self.menu_cursor.index(&menu_items);
@@ -147,6 +150,7 @@ impl Surface<'_> {
                     Action::Explain => json!({"operation":"explain","enabled":!*checked}),
                     Action::Collapse => json!({"operation":"foldAll","enabled":!*checked}),
                     Action::More => json!({"operation":"extended","enabled":!*checked}),
+                    Action::InheritDisplay => json!({"operation":"inheritDisplay"}),
                     Action::History => json!({"operation":"history","enabled":!*checked}),
                     Action::Forget => json!({"operation":"forget","requiresReview":true}),
                     Action::Copy(format) => json!({"operation":"copy","format":format.id()}),
@@ -198,6 +202,8 @@ impl Surface<'_> {
                 entries,
                 signature,
                 data.and_then(|r| r.path_digest),
+                local,
+                self.window_display,
                 p
             ])
             .to_string(),
@@ -264,7 +270,7 @@ impl Surface<'_> {
                     .get(index)
                     .filter(|h| h.match_bytes() > 0)
                     .ok_or(INVALID)?;
-                if part != MatchPart::Text && !d.v.contains_note(&group.path) {
+                if part.needs_note() && !d.v.contains_note(&group.path) {
                     return Err(INVALID);
                 }
                 return Ok(Step::ReadMatch(group.path.clone(), hit.clone()));
@@ -277,8 +283,8 @@ impl Surface<'_> {
                 return Err(INVALID);
             }
             let mut out = json!({"state":state,"menu":menu,"menuIndex":menu_index,"menuItems":entries,"token":token,"caseSensitive":self.case,"query":(self.query.len()<=16384).then_some(self.query),
-                "page":self.start/self.page_size,"pageSize":self.page_size,"order":p.order,"extended":p.extended,"explain":p.explain,
-                "collapsed":p.collapsed,"historyEnabled":!p.history_off,"section":section});
+                "page":self.start/self.page_size,"pageSize":self.page_size,"order":display.order,"extended":display.extended,"explain":display.explain,
+                "collapsed":display.collapsed,"windowDisplay":self.window_display,"layoutDisplay":local,"vaultDisplay":vault::LayoutSearch::default().resolve(p),"historyEnabled":!p.history_off,"section":section});
             out["lastMatchCopy"] = json!(
                 d.search_panel
                     .match_copy
@@ -401,7 +407,7 @@ impl Surface<'_> {
                             let closed=(self.closed)(&g.path);
                             let choice=first;
                             first+=group_rows(g,closed);
-                            json!({"path":g.path,"canOpenWindow":d.tree_window_available(&g.path),"canSplit":d.can_split_document(&g.path),"headerRow":header,
+                            json!({"path":g.path,"canOpenTab":d.can_open_document_tab(&g.path),"tabBehavior":d.document_tab_behavior(&g.path),"canOpenWindow":d.tree_window_available(&g.path),"canSplit":d.can_split_document(&g.path),"headerRow":header,
                                 "headerInViewport":viewport.as_ref().and_then(|v| v.contains(v.headers[i])),
                                 "canPreview":d.workspace.page_preview && d.previewable_file(&g.path),"count":g.count,"folded":closed,"firstChoice":choice,
                                 "pathMatches":g.path_matches,"hitStart":g.line_offset,"hitCount":g.lines.len(),"moreHits":g.more_lines})
@@ -518,7 +524,7 @@ impl Surface<'_> {
             "copy" => &["wiki", "format"],
             "copyResult" => &["part", "hit"],
             "copyQuery" | "copyUri" | "copyObsidianUri" | "bookmark" | "refresh" | "show"
-            | "hide" => &[],
+            | "hide" | "inheritDisplay" => &[],
             _ => return Err(INVALID),
         };
         let mut allowed = vec!["view"];
@@ -666,8 +672,9 @@ impl Surface<'_> {
                     serde_json::from_value(a["order"].clone()).map_err(|_| INVALID)?,
                 )));
             }
-            "extended" => return toggle(p.extended, Action::More),
-            "explain" => return toggle(p.explain, Action::Explain),
+            "inheritDisplay" => return Ok(Step::Setting(Action::InheritDisplay)),
+            "extended" => return toggle(display.extended, Action::More),
+            "explain" => return toggle(display.explain, Action::Explain),
             "foldAll" => return Ok(Step::Setting(Action::FoldAll(enabled()?))),
             "history" => return toggle(!p.history_off, Action::History),
             "copyUri" | "copyObsidianUri" if ready => {
@@ -799,7 +806,7 @@ impl Surface<'_> {
                 | "window"
                 | "select"
                 | "preview"
-        ) || op == "duplicate" && !d.v.contains_note(&g.path)
+        ) || op == "duplicate" && !d.can_open_document_tab(&g.path)
             || matches!(op, "right" | "down") && !d.can_split_document(&g.path)
             || op == "window" && !d.tree_window_available(&g.path)
         {
@@ -825,7 +832,7 @@ impl Surface<'_> {
         if op == "copyResult" {
             let part = a["part"].as_str().ok_or(INVALID)?;
             if let Some(part) = MatchPart::parse(part) {
-                if part != MatchPart::Text && !d.v.contains_note(&g.path) {
+                if part.needs_note() && !d.v.contains_note(&g.path) {
                     return Err(INVALID);
                 }
                 return Ok(Step::Checked(
@@ -889,6 +896,7 @@ impl Desk {
         let text = self.q.read(cx).value();
         let visible = self.left && !self.bookmarks && self.main_search_visible(w, cx);
         let step = Surface {
+            window_display: None,
             identity: self.q.entity_id(),
             focused: visible && self.q.read(cx).focus_handle(cx).is_focused(w),
             editor: if let Some(link) = self.selected_link(false) {

@@ -1,15 +1,25 @@
 //! Manual decisions with optional three-way suggestions from a verified archive.
 use super::*;
+use crate::comparison::BlockChoice;
+
+fn side(peer: bool) -> BlockChoice {
+    if peer {
+        BlockChoice::Disk
+    } else {
+        BlockChoice::Local
+    }
+}
 
 // None leaves the default local text in place without marking the block reviewed.
-type Decisions = Vec<(usize, Option<bool>)>;
+type Decisions = Vec<(usize, Option<BlockChoice>)>;
 
 // Only decisions are kept in the current plan. Re-read both originals before
 // restoring, since textual diff boundaries can change on a timed-out diff.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Staged {
     layout: [u8; 32],
-    decisions: Vec<Option<bool>>,
+    decisions: Vec<Option<BlockChoice>>,
+    pending: PendingMerge,
     three_way: bool,
     token: [u8; 32],
 }
@@ -20,16 +30,38 @@ impl Row {
     }
     pub fn staged_counts(&self) -> Option<(usize, usize)> {
         let saved = self.staged.as_ref()?;
-        Some((
-            saved.decisions.len(),
-            saved.decisions.iter().filter(|d| d.is_none()).count(),
-        ))
+        Some((saved.decisions.len(), saved.pending.total()))
+    }
+    pub fn selected_pending_merge(&self) -> bool {
+        self.selected()
+            && self.issue().is_none()
+            && self.staged_pending().is_some_and(|s| s.total() > 0)
+    }
+    pub fn staged_pending(&self) -> Option<&PendingMerge> {
+        self.staged.as_ref().map(|saved| &saved.pending)
+    }
+}
+
+/// Consequences of previewing undecided blocks with the local default.
+/// Omissions are a subset, not an additional category.
+#[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingMerge {
+    pub local_only: usize,
+    pub peer_only: usize,
+    pub uncertain: usize,
+    pub omissions: usize,
+}
+
+impl PendingMerge {
+    pub fn total(&self) -> usize {
+        self.local_only + self.peer_only + self.uncertain
     }
 }
 
 pub struct Merge {
     layout: [u8; 32],
-    baseline: Option<Vec<Option<bool>>>,
+    baseline: Option<Vec<Option<BlockChoice>>>,
     reviewed: Vec<bool>,
     suggestions: Option<Vec<Option<bool>>>,
     undo: Vec<Decisions>,
@@ -55,7 +87,7 @@ impl Merge {
             saved
                 .iter()
                 .enumerate()
-                .any(|(i, pick)| *pick != self.reviewed(i).then(|| self.chosen(i)))
+                .any(|(i, pick)| *pick != self.choice(i))
         })
     }
     pub fn restore_plan(&mut self) {
@@ -63,9 +95,7 @@ impl Merge {
             let decisions = saved
                 .iter()
                 .enumerate()
-                .filter_map(|(i, &pick)| {
-                    (pick != self.reviewed(i).then(|| self.chosen(i))).then_some((i, pick))
-                })
+                .filter_map(|(i, &pick)| (pick != self.choice(i)).then_some((i, pick)))
                 .collect();
             self.record(decisions);
         }
@@ -75,14 +105,15 @@ impl Merge {
         digest.update(&self.layout);
         let decisions = (0..self.sections())
             .map(|i| {
-                let choice = self.reviewed(i).then(|| self.chosen(i));
-                digest.update(&[choice.map_or(2, u8::from)]);
+                let choice = self.choice(i);
+                digest.update(&[self.choice_code(i)]);
                 choice
             })
             .collect();
         Staged {
             layout: self.layout,
             decisions,
+            pending: self.pending_summary(),
             three_way: self.has_ancestor(),
             token: *digest.finalize().as_bytes(),
         }
@@ -107,6 +138,35 @@ impl Merge {
             range.start + context
         })
     }
+    pub fn choice(&self, block: usize) -> Option<BlockChoice> {
+        if self.reviewed(block) {
+            self.diff.choice(block)
+        } else {
+            None
+        }
+    }
+    pub fn choice_code(&self, block: usize) -> u8 {
+        match self.choice(block) {
+            Some(BlockChoice::Local) => 0,
+            Some(BlockChoice::Disk) => 1,
+            None => 2,
+            Some(BlockChoice::LocalThenDisk) => 3,
+            Some(BlockChoice::DiskThenLocal) => 4,
+            Some(BlockChoice::Inline) => 5,
+        }
+    }
+    pub fn can_merge_line(&self, block: usize) -> bool {
+        self.inline_preview(block).is_some()
+    }
+    pub fn inline_preview(&self, block: usize) -> Option<&str> {
+        if !self.has_ancestor() {
+            return None;
+        }
+        self.diff.inline_preview(block)
+    }
+    pub fn can_combine(&self, block: usize) -> bool {
+        self.has_ancestor() && self.diff.can_combine(block)
+    }
     pub fn chosen(&self, block: usize) -> bool {
         self.diff.from_disk(block)
     }
@@ -128,11 +188,35 @@ impl Merge {
     pub fn remaining(&self) -> usize {
         self.reviewed.iter().filter(|&&done| !done).count()
     }
+    pub fn pending_summary(&self) -> PendingMerge {
+        let mut summary = PendingMerge::default();
+        for i in (0..self.sections()).filter(|&i| !self.reviewed(i)) {
+            match self.suggested_peer(i) {
+                Some(true) => summary.peer_only += 1,
+                Some(false) => summary.local_only += 1,
+                None => summary.uncertain += 1,
+            }
+            summary.omissions += usize::from(self.empty_side(i, false));
+        }
+        summary
+    }
     pub fn next_pending(&self, start: usize) -> Option<usize> {
+        self.next_matching(start, |_| true)
+    }
+    pub fn next_peer_edit(&self, start: usize) -> Option<usize> {
+        self.next_matching(start, |i| self.suggested_peer(i) == Some(true))
+    }
+    pub fn next_uncertain(&self, start: usize) -> Option<usize> {
+        self.next_matching(start, |i| self.suggested_peer(i).is_none())
+    }
+    pub fn next_omission(&self, start: usize) -> Option<usize> {
+        self.next_matching(start, |i| self.empty_side(i, false))
+    }
+    fn next_matching(&self, start: usize, predicate: impl Fn(usize) -> bool) -> Option<usize> {
         let start = start.min(self.sections());
         (start..self.sections())
             .chain(0..start)
-            .find(|&i| !self.reviewed(i))
+            .find(|&i| !self.reviewed(i) && predicate(i))
     }
     pub fn revision(&self) -> u64 {
         self.revision
@@ -145,11 +229,9 @@ impl Merge {
     }
     fn swap(&mut self, decisions: &mut Decisions) {
         for (i, pick) in decisions {
-            let previous = self.reviewed[*i].then(|| self.chosen(*i));
+            let previous = self.choice(*i);
             self.reviewed[*i] = pick.is_some();
-            if self.chosen(*i) != pick.unwrap_or(false) {
-                self.diff.toggle(*i);
-            }
+            self.diff.choose(*i, pick.unwrap_or(BlockChoice::Local));
             *pick = previous;
         }
         self.revision += 1;
@@ -181,9 +263,22 @@ impl Merge {
         Some(block)
     }
     pub fn choose(&mut self, block: usize, peer: Option<bool>) {
-        if block < self.sections() && self.reviewed(block).then(|| self.chosen(block)) != peer {
-            self.record(vec![(block, peer)]);
+        self.select(block, peer.map(side));
+    }
+    pub fn select(&mut self, block: usize, choice: Option<BlockChoice>) -> bool {
+        if block >= self.sections()
+            || (choice == Some(BlockChoice::Inline) && !self.can_merge_line(block))
+            || (matches!(
+                choice,
+                Some(BlockChoice::LocalThenDisk | BlockChoice::DiskThenLocal)
+            ) && !self.can_combine(block))
+        {
+            return false;
         }
+        if self.choice(block) != choice {
+            self.record(vec![(block, choice)]);
+        }
+        true
     }
     pub fn has_ancestor(&self) -> bool {
         self.suggestions.is_some()
@@ -200,14 +295,14 @@ impl Merge {
     pub fn choose_independent(&mut self) {
         let decisions = (0..self.sections())
             .filter(|&i| !self.reviewed(i))
-            .filter_map(|i| Some((i, Some(self.suggested_peer(i)?))))
+            .filter_map(|i| Some((i, Some(side(self.suggested_peer(i)?)))))
             .collect();
         self.record(decisions);
     }
     pub fn choose_remaining(&mut self, peer: bool) {
         let decisions = (0..self.sections())
             .filter(|&i| !self.reviewed(i))
-            .map(|i| (i, Some(peer)))
+            .map(|i| (i, Some(side(peer))))
             .collect();
         self.record(decisions);
     }
@@ -234,6 +329,24 @@ impl Merge {
 }
 
 impl Pair {
+    pub fn selected_pending(&self) -> PendingMerge {
+        let mut sum = PendingMerge::default();
+        // An unchanged result is staged as a side selection but can still
+        // discard peer edits by default. Include those decisions too.
+        for pending in self
+            .rows()
+            .iter()
+            .filter(|row| row.selected())
+            .filter_map(Row::staged_pending)
+        {
+            sum.local_only += pending.local_only;
+            sum.peer_only += pending.peer_only;
+            sum.uncertain += pending.uncertain;
+            sum.omissions += pending.omissions;
+        }
+        sum
+    }
+
     fn merge_ancestor(&self, row: &Row, local: &Note, offset: usize) -> Option<Note> {
         if row.interrupted || row.staged.as_ref().is_some_and(|s| !s.three_way) {
             return None;
@@ -364,8 +477,12 @@ impl Pair {
             }
             for (i, pick) in saved.decisions.iter().enumerate() {
                 merge.reviewed[i] = pick.is_some();
-                if *pick == Some(true) {
-                    merge.diff.toggle(i);
+                if let Some(choice) = pick
+                    && !merge.diff.choose(i, *choice)
+                {
+                    return Err(
+                        "Не удалось восстановить порядок вставок. Обновите сравнение".into(),
+                    );
                 }
             }
             let expected = row.merged().or_else(|| values.get(row.choice?)?.as_deref());
@@ -402,24 +519,36 @@ impl Pair {
     pub(super) fn write_merge(trees: &[Vault; 2], row: &Row, data: &str) -> Result<String> {
         let path = &row.path;
         let expected = hash(data.as_bytes());
-        for (i, v) in trees.iter().enumerate() {
-            Self::verified(v, row, i)?;
-        }
-        for (i, v) in trees.iter().enumerate() {
-            if i == 1 && digest(&stamp(&trees[0], path)?) != Some(&expected) {
-                return Err(format!("Местная версия изменилась · {path}"));
-            }
-            if has_draft(v, path)? || v.root.canonicalize().map_err(err)? != v.root {
-                return Err(format!("Проверьте папку и черновики · {path}"));
-            }
+        // Acquire both claims before publishing either half. write_document_guarded
+        // moves each claim to the replacement, so the second pass protects the
+        // newly merged local file as well as the original peer.
+        let mut local = NoteLock::acquire(&trees[0].checked(path)?)?;
+        let mut peer = NoteLock::acquire(&trees[1].checked(path)?)?;
+        for i in 0..2 {
+            let v = &trees[i];
             let old = row.copies[i].as_ref().ok_or("Нет версии")?;
-            v.save_checked(path, &old.rev, |_| Ok(data.to_owned()))?;
+            let (claim, other, digest, length) = if i == 0 {
+                let prior = row.copies[1].as_ref().ok_or("Нет второй версии")?;
+                (&mut local, &peer, &prior.digest, prior.length)
+            } else {
+                (&mut peer, &local, &expected, data.len())
+            };
+            let guard =
+                markdown::Counterpart::open(&trees[1 - i], path, other, digest, length, i == 0)?;
+            guard.verify(v)?;
+            v.write_document_guarded(
+                path,
+                &old.rev,
+                Some(claim),
+                DocumentKind::Note,
+                |_| Ok(data.to_owned()),
+                |_| guard.verify(v),
+            )?;
         }
-        for v in trees {
-            if digest(&stamp(v, path)?) != Some(&expected) {
-                return Err(format!("Проверьте результат объединения · {path}"));
-            }
-        }
+        let first = media::hold_copy(&trees[0], path, &expected, data.len())?;
+        let second = media::hold_copy(&trees[1], path, &expected, data.len())?;
+        local.verify_file(&first)?;
+        peer.verify_file(&second)?;
         Ok(expected)
     }
 }

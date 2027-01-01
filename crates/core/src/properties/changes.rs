@@ -57,15 +57,33 @@ pub fn fill_blank(
     format: Format,
     value: &str,
 ) -> Result<(Range<usize>, String)> {
-    let data = fields(src)?;
+    let (data, anchors) = match fields(src) {
+        Ok(fields) => (fields, None),
+        Err(error) => {
+            let (fields, anchors) = super::leaves::located_leaves(src).ok_or(error)?;
+            (fields, Some(anchors))
+        }
+    };
     let field = data
         .iter()
         .find(|f| f.key == key && !f.list && !f.read_only && f.values.is_empty())
         .ok_or("Свойство уже заполнено или доступно только для чтения")?;
-    let start = line_start(src, field.row)?;
-    let pos = start + key.len() + 1;
-    let rest = src[pos..].split('\n').next().unwrap_or("");
-    if !rest.is_empty()
+    let pos = if let Some(anchors) = &anchors {
+        anchors
+            .get(&key.to_lowercase())
+            .ok_or("Нет позиции свойства")?
+            .end
+            + 1
+    } else {
+        line_start(src, field.row)? + key.len() + 1
+    };
+    let rest = src[pos..]
+        .split('\n')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('\r');
+    if anchors.is_none()
+        && !rest.is_empty()
         && (!rest.starts_with(' ')
             || !(rest.trim().is_empty() || rest.trim_start().starts_with('#')))
     {
@@ -74,13 +92,18 @@ pub fn fill_blank(
     let token = format!(" {}", encode(format, value)?);
     let mut next = src.to_owned();
     next.insert_str(pos, &token);
-    let after = fields(&next)?;
+    let after = super::panel_fields(&next)?;
     if body(src) != body(&next)
         || data.len() != after.len()
         || data.iter().zip(&after).any(|(a, b)| {
             a.key != b.key
                 || if a.key == key {
                     b.format() != Some(format)
+                        || if format == Format::List && value.is_empty() {
+                            !b.values.is_empty()
+                        } else {
+                            b.values.len() != 1 || b.values[0].text != value
+                        }
                 } else {
                     a.list != b.list
                         || a.values.len() != b.values.len()
@@ -123,7 +146,7 @@ pub(super) fn check_name(data: &[Field], name: &str, old: Option<&str>) -> Resul
     Ok(())
 }
 
-fn remove(src: &str, field: &Field, start: usize) -> Result<(Range<usize>, String)> {
+pub(super) fn remove(src: &str, field: &Field, start: usize) -> Result<(Range<usize>, String)> {
     // Keep standalone comments and detach end-of-line comments from removed values.
     let last = field.values.last().map_or(start, |v| v.span.end);
     let end = src[last..].find('\n').ok_or("Не найден конец свойства")? + last + 1;
@@ -133,6 +156,9 @@ fn remove(src: &str, field: &Field, start: usize) -> Result<(Range<usize>, Strin
         if before.trim().is_empty() {
             keep.push_str(line);
         } else if let Some(comment) = comment {
+            if field.key.contains('.') {
+                keep.push_str(&before[..before.len() - before.trim_start().len()]);
+            }
             keep.push('#');
             keep.push_str(comment);
         }
@@ -171,9 +197,14 @@ fn append(
         + 1;
     let prefix = &src[line..last.span.start];
     let i = src[last.span.end..].find('\n').ok_or("Нет конца строки")? + last.span.end + 1;
+    let newline = if src[..i].ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let lines = tokens
         .iter()
-        .map(|value| format!("{prefix}{value}\n"))
+        .map(|value| format!("{prefix}{value}{newline}"))
         .collect();
     Ok((i..i, lines))
 }
@@ -211,10 +242,10 @@ impl Field {
 
 /// Convert the shape of one field without reserializing adjacent keys.
 /// Keep the lexical value intact, even for leading zeros or escaped strings.
-fn convert(
+pub(super) fn convert(
     src: &str,
     field: &Field,
-    start: usize,
+    pos: usize,
     format: Format,
 ) -> Result<(Range<usize>, String)> {
     if field.format() == Some(format) {
@@ -246,17 +277,18 @@ fn convert(
         return Ok((v.span.clone(), token));
     }
 
-    let pos = start + field.key.len() + 1;
-    let first = src[pos..].lines().next().ok_or("Нет строки свойства")?;
-    let header = split(first, '#')
-        .ok_or("Не удалось отделить комментарий")?
-        .0
-        .trim_end();
-    if header.ends_with(']') {
-        return Ok((
-            pos + header.len() - header.trim_start().len()..pos + header.len(),
-            token,
-        ));
+    let prefix = src.get(pos..v.span.start).ok_or("Нет начала списка")?;
+    if prefix.trim() == "[" {
+        let suffix = src[v.span.end..].trim_start_matches(' ');
+        let close = suffix
+            .strip_prefix(',')
+            .unwrap_or(suffix)
+            .trim_start_matches(' ');
+        if !close.starts_with(']') {
+            return Err("Не удалось отделить конец списка".into());
+        }
+        let open = pos + prefix.find('[').ok_or("Нет начала списка")?;
+        return Ok((open..src.len() - close.len() + 1, token));
     }
 
     // One block item. Retain the header comment, intervening blank lines and
@@ -264,7 +296,7 @@ fn convert(
     replace_block_item(src, v, Some((pos, &token)))
 }
 
-fn replace_block_item(
+pub(super) fn replace_block_item(
     src: &str,
     v: &Value,
     header: Option<(usize, &str)>,
@@ -291,7 +323,11 @@ fn replace_block_item(
 
 /// Delete a whole property or a single list item, preserving every surviving token.
 pub fn removal(src: &str, key: &str, index: Option<usize>) -> Result<(Range<usize>, String)> {
-    let data = fields(src)?;
+    let data = match fields(src) {
+        Ok(fields) => fields,
+        Err(_) if index.is_some() => return super::leaves::list_edit(src, key, index, &[]),
+        Err(_) => return super::leaves::delete_leaf(src, key),
+    };
     let field = data
         .iter()
         .find(|f| f.key == key && !f.read_only)
@@ -386,11 +422,46 @@ pub fn change_staged(
     if let Action::Value(index) = action {
         return edit(src, key, index, value);
     }
-    let data = fields(src)?;
     let mut items: Vec<&str> = staged.iter().map(String::as_str).collect();
     if !value.is_empty() || staged.is_empty() {
         items.push(value);
     }
+    let data = match fields(src) {
+        Ok(fields) => fields,
+        Err(_) if matches!(action, Action::Add(_)) => {
+            let Action::Add(format) = action else {
+                unreachable!()
+            };
+            let encoded = if staged.is_empty() {
+                encode(format, value)?
+            } else {
+                let tokens = items
+                    .iter()
+                    .map(|s| encode(Format::Text, s))
+                    .collect::<Result<Vec<_>>>()?;
+                format!("[{}]", tokens.join(", "))
+            };
+            return super::leaves::add_leaf(src, key, format, &encoded);
+        }
+        Err(_) if matches!(action, Action::Convert(_)) => {
+            let Action::Convert(format) = action else {
+                unreachable!()
+            };
+            return super::leaves::convert_leaf(src, key, format);
+        }
+        Err(_) if action == Action::Rename => return super::leaves::rename_leaf(src, key, value),
+        Err(_) if action == Action::Append => {
+            if staged.is_empty()
+                && super::panel_fields(src)?
+                    .iter()
+                    .any(|f| f.key == key && !f.list && f.values.is_empty())
+            {
+                return fill_blank(src, key, Format::Text, value);
+            }
+            return super::leaves::list_edit(src, key, None, &items);
+        }
+        Err(e) => return Err(e),
+    };
     let tokens = || {
         items
             .iter()
@@ -404,18 +475,24 @@ pub fn change_staged(
         } else {
             format!("[{}]", tokens()?.join(", "))
         };
-        let line = format!("{key}: {encoded}\n");
-        if src.starts_with("---\n") {
+        let first = src.split_inclusive('\n').next().unwrap_or_default();
+        let newline = if first.ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let line = format!("{key}: {encoded}{newline}");
+        if matches!(first, "---\n" | "---\r\n") {
             let i = src
                 .split_inclusive('\n')
                 .skip(1)
-                .take_while(|line| !matches!(line.trim_end_matches('\n'), "---" | "..."))
+                .take_while(|line| !matches!(line.trim_end_matches(['\r', '\n']), "---" | "..."))
                 .map(str::len)
                 .sum::<usize>()
-                + 4;
+                + first.len();
             (i..i, line)
         } else {
-            (0..0, format!("---\n{line}---\n"))
+            (0..0, format!("---{newline}{line}---{newline}"))
         }
     } else {
         let field = data
@@ -424,7 +501,7 @@ pub fn change_staged(
             .ok_or("Свойство не найдено")?;
         let start = line_start(src, field.row)?;
         match action {
-            Action::Convert(format) => convert(src, field, start, format)?,
+            Action::Convert(format) => convert(src, field, start + field.key.len() + 1, format)?,
             Action::Rename => {
                 check_name(&data, value, Some(key))?;
                 (start..start + key.len(), value.into())
@@ -538,4 +615,20 @@ mod tests {
         );
         assert!(change(&s, Action::Append, "status", "x").is_err());
     }
+}
+
+#[test]
+fn flat_add_and_append_keep_crlf() {
+    let mut src = "---\r\ntags:\r\n  - a # original\r\n...\r\nBody\r\n".to_owned();
+    for (action, key, value) in [
+        (Action::Append, "tags", "b"),
+        (Action::Add(Format::Number), "n", "3"),
+    ] {
+        let (span, token) = change(&src, action, key, value).unwrap();
+        src.replace_range(span, &token);
+    }
+    assert_eq!(
+        src,
+        "---\r\ntags:\r\n  - a # original\r\n  - \"b\"\r\nn: 3\r\n...\r\nBody\r\n"
+    );
 }

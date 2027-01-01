@@ -3,6 +3,7 @@ use std::sync::Weak;
 
 pub(super) enum Source {
     Clipboard(Vec<u8>),
+    ClipboardFiles(Vec<std::path::PathBuf>),
     Picker,
     Files(vault::AttachmentSources),
 }
@@ -136,6 +137,47 @@ impl Desk {
                 )
                 .into());
         }
+        let review = if let Source::ClipboardFiles(paths) = &source {
+            if !(1..=32).contains(&paths.len()) {
+                return Err(lang
+                    .text("Выберите от 1 до 32 вложений", "Choose 1 to 32 attachments")
+                    .into());
+            }
+            let mut list = String::new();
+            for path in paths {
+                let name =
+                    path.to_str()
+                        .filter(|name| {
+                            path.is_absolute() && !name.chars().any(|c| {
+                                c.is_control()
+                                    || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                            })
+                        })
+                        .ok_or_else(|| {
+                            lang.text("Недопустимый путь вложения", "Invalid attachment path")
+                                .to_owned()
+                        })?;
+                list.push('\n');
+                list.push_str(name);
+            }
+            Some(
+                rfd::AsyncMessageDialog::new()
+                    .set_parent(&*w)
+                    .set_title(lang.text("Вставка вложений", "Paste attachments"))
+                    .set_description(format!(
+                        "{}\n{}\n{}",
+                        lang.text(
+                            "Скопировать файлы из буфера в хранилище для заметки?",
+                            "Copy clipboard files to the vault for this note?"
+                        ),
+                        t.n.path,
+                        list
+                    ))
+                    .set_buttons(rfd::MessageButtons::OkCancel),
+            )
+        } else {
+            None
+        };
         let epoch = e.selection_epoch();
         let text = e.value();
         let path = t.n.path.clone();
@@ -164,7 +206,8 @@ impl Desk {
                         ),
                         &[
                             "png", "jpg", "jpeg", "bmp", "webp", "gif", "svg", "pdf", "mp3", "ogg",
-                            "wav", "m4a", "flac", "mp4", "webm", "3gp", "ogv", "mov", "mkv",
+                            "opus", "wav", "m4a", "flac", "mp4", "webm", "3gp", "ogv", "mov",
+                            "mkv",
                         ],
                     )
                     .pick_files(),
@@ -186,6 +229,14 @@ impl Desk {
                             .collect(),
                     ))
                 })
+            } else if let Source::ClipboardFiles(paths) = source {
+                if let Some(dialog) = review
+                    && dialog.show().await == rfd::MessageDialogResult::Ok
+                {
+                    Some(Source::Files(vault::AttachmentSources::Local(paths)))
+                } else {
+                    None
+                }
             } else {
                 Some(source)
             };
@@ -238,7 +289,7 @@ impl Desk {
                         Source::Files(paths) => v
                             .prepare_attachments(&path, &rev, &text, range.clone(), paths)
                             .map(Prepared::Files),
-                        Source::Picker => unreachable!(),
+                        Source::Picker | Source::ClipboardFiles(_) => unreachable!(),
                     });
                     (copy, path, rev, text, range)
                 })

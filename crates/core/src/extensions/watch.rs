@@ -52,7 +52,7 @@ impl Scope {
         {
             return None;
         }
-        let name = text.replace('\\', "/");
+        let name = crate::file_paths::disk_relative(relative)?;
         if name.split('/').any(|s| {
             s.starts_with('.') || s.is_empty() || s.ends_with(['.', ' ']) || s.contains(':')
         }) || name.chars().any(|c| {

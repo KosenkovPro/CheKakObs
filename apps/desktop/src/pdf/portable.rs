@@ -4,11 +4,55 @@ use hayro::{
     PixmapSettings, RenderCache, hayro_syntax::Pdf, vello_cpu::color::palette::css::WHITE,
 };
 
+use hayro::hayro_syntax::{
+    object::{Dict, Rect},
+    page::{Page, Rotation},
+};
+
+// Render dimensions use the cropped area and can fall back to A4. Only
+// report a physical sheet when the PDF actually declares a MediaBox.
+fn physical_sheet(page: &Page<'_>) -> Option<[f64; 2]> {
+    let raw = page.raw();
+    let unit = if raw.contains_key(b"UserUnit") {
+        f64::from(raw.get::<f32>(b"UserUnit")?)
+    } else {
+        1.
+    };
+    let mut node = raw.clone();
+    for _ in 0..32 {
+        if node.contains_key(b"MediaBox") {
+            let rect = node.get::<Rect>(b"MediaBox")?;
+            return physical_size(
+                rect,
+                unit,
+                matches!(
+                    page.rotation(),
+                    Rotation::Horizontal | Rotation::FlippedHorizontal
+                ),
+            );
+        }
+        node = node.get::<Dict<'_>>(b"Parent")?;
+    }
+    None
+}
+
+fn physical_size(rect: Rect, unit: f64, swap: bool) -> Option<[f64; 2]> {
+    let mut mm = [rect.width(), rect.height()].map(|pt| pt * unit * 25.4 / 72.);
+    if unit <= 0. || !mm.iter().all(|x| x.is_finite() && *x > 0.) {
+        return None;
+    }
+    if swap {
+        mm.swap(0, 1);
+    }
+    Some(mm)
+}
+
 pub(super) fn raster(
     bytes: Vec<u8>,
     number: u32,
     bounds: [f32; 2],
     geometry: bool,
+    proof: bool,
 ) -> vault::Result<Frame> {
     let doc = Pdf::new(bytes)
         .map_err(|_| "Не удалось открыть PDF · проверьте документ и защиту паролем")?;
@@ -59,8 +103,24 @@ pub(super) fn raster(
         None
     };
     Ok(Frame {
+        sheet_mm: if proof { physical_sheet(page) } else { None },
         png,
         count,
         metadata,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof_uses_physical_units_and_page_rotation() {
+        let rect = Rect::new(-20., 15., 286., 411.);
+        let [w, h] = physical_size(rect, 2., true).unwrap();
+        assert!((w - 279.4).abs() < 0.001 && (h - 215.9).abs() < 0.001);
+        assert_eq!(physical_size(rect, f64::NAN, false), None);
+        assert_eq!(physical_size(rect, 0., false), None);
+        assert_eq!(physical_size(Rect::ZERO, 1., true), None);
+    }
 }

@@ -686,15 +686,18 @@ impl Desk {
                     .contains(item.title),
                 |d| d.child(self.glyph(Icon::PinView, 14.)),
             )
-            .when(!self.files_out.contains_key(item.title), |d| {
-                d.child(self.group_close_button(
-                    div().id(("close-file-spine", position)),
-                    &self.main_links[other as usize],
-                    grid::Pick::File(path.clone()),
-                    item.active,
-                    cx,
-                ))
-            })
+            .when(
+                !self.file_parked_in(item.title, &self.main_links[other as usize]),
+                |d| {
+                    d.child(self.group_close_button(
+                        div().id(("close-file-spine", position)),
+                        &self.main_links[other as usize],
+                        grid::Pick::File(path.clone()),
+                        item.active,
+                        cx,
+                    ))
+                },
+            )
             .child(self.labels.title(item.title, position, item.active, !other))
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(move |s, _, w, cx| s.activate_file(path.clone(), other, w, cx)))
@@ -992,18 +995,18 @@ impl Desk {
             .min_w_0()
             .child(self.tab_strip(other, Some(area), cx))
     }
-    pub(super) fn editor_widths(&self, w: &Window, widths: [f32; 2]) -> (f32, f32) {
-        let mut area = f32::from(w.viewport_size().width);
-        area -= self.ribbon_width();
-        if self.left {
-            area -= widths[0] + 5.;
+    pub(super) fn active_content_width(&self, width: f32, stack: Option<StackView>) -> f32 {
+        if let Some(view) = stack {
+            return view.widths.editor;
         }
-        if self.inspector_strip() {
-            area -= 40.;
-        }
-        if self.sidebar_visible() && !self.inspector_docked() {
-            area -= widths[1] + 5.;
-        }
+        let Some(pane) = self.split.as_ref().filter(|_| !self.group_zoomed()) else {
+            return width;
+        };
+        self.grid.widths(&pane.state, width)[usize::from(pane.state.second_active)]
+    }
+
+    pub(super) fn editor_widths(&self, w: &Window, widths: [Pixels; 2]) -> (f32, f32) {
+        let area = f32::from(self.center_width(w, widths));
         let linked = self.linked_selected(None).map_or(0., |l| {
             let preferred = l
                 .sizes

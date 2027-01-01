@@ -948,22 +948,7 @@ impl Platform for LinuxPlatform {
     }
 
     fn open_with_system(&self, path: &Path) {
-        let path = path.to_owned();
-        let environment = self.connection.borrow().graphical_environment();
-        self.background_executor()
-            .spawn(async move {
-                let mut command = new_std_command("xdg-open");
-                command.arg(path);
-                if let Some(environment) = environment {
-                    environment.apply_to(&mut command);
-                }
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "running on a background thread, so blocking is fine"
-                )]
-                command.status().context("invoking xdg-open").log_err();
-            })
-            .detach();
+        self.connection.borrow().open_file(path.to_owned());
     }
 
     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
@@ -1246,6 +1231,99 @@ pub(super) fn open_uri_internal(
 }
 
 #[cfg(any(feature = "x11", feature = "wayland"))]
+fn stop_file_request(error: &ashpd::Error) -> bool {
+    matches!(
+        error,
+        ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)
+            | ashpd::Error::Portal(
+                ashpd::PortalError::Cancelled(_)
+                    | ashpd::PortalError::NotAllowed(_)
+                    | ashpd::PortalError::WindowDestroyed(_)
+            )
+            | ashpd::Error::NoResponse
+    )
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
+fn open_portal_item(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
+pub(super) fn open_file_internal(
+    executor: BackgroundExecutor,
+    path: PathBuf,
+    activation_token: Option<String>,
+    environment: GraphicalEnvironment,
+) {
+    executor
+        .spawn(async move {
+            use std::os::unix::fs::MetadataExt;
+            if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                return;
+            }
+            let Some(file) = open_portal_item(&path).log_err() else {
+                return;
+            };
+            let Ok(original) = file.metadata() else {
+                return;
+            };
+            if !original.is_file() {
+                return;
+            }
+            match ashpd::desktop::open_uri::OpenFileRequest::default()
+                .activation_token(activation_token.clone().map(ashpd::ActivationToken::from))
+                .send_file(&file)
+                .await
+                .and_then(|request| request.response())
+            {
+                Ok(()) => return,
+                Err(error) if stop_file_request(&error) => return,
+                Err(error) => log::debug!("OpenFile unavailable: {}", error),
+            }
+            // Native launchers accept paths. Do not hand them a different
+            // object if the note was replaced while waiting for the portal.
+            if path.symlink_metadata().is_ok_and(|now| {
+                now.is_file() && now.dev() == original.dev() && now.ino() == original.ino()
+            }) {
+                run_open_commands(path.as_os_str(), activation_token.as_deref(), &environment).await;
+            }
+        })
+        .detach();
+}
+
+// Some desktops have a file manager but no working OpenDirectory portal.
+// ShowItems takes an array of file URIs, including for directories. Keep
+// startup notification IDs separate from Wayland activation tokens.
+#[cfg(any(feature = "x11", feature = "wayland"))]
+async fn show_item(path: &Path) -> bool {
+    let Ok(uri) = url::Url::from_file_path(path) else {
+        return false;
+    };
+    let Ok(connection) = ashpd::zbus::Connection::session().await else {
+        return false;
+    };
+    let Ok(manager) = ashpd::zbus::Proxy::new(
+        &connection,
+        "org.freedesktop.FileManager1",
+        "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1",
+    )
+    .await
+    else {
+        return false;
+    };
+    manager
+        .call::<_, _, ()>("ShowItems", &(vec![uri.as_str()], ""))
+        .await
+        .is_ok()
+}
+
+#[cfg(any(feature = "x11", feature = "wayland"))]
 pub(super) fn reveal_path_internal(
     executor: BackgroundExecutor,
     path: PathBuf,
@@ -1254,27 +1332,44 @@ pub(super) fn reveal_path_internal(
 ) {
     executor
         .spawn(async move {
-            if let Some(dir) = File::open(path.clone()).log_err() {
+            if !path.is_absolute() {
+                return;
+            }
+            let Ok(metadata) = path.symlink_metadata() else {
+                return;
+            };
+            // Selecting a symlink must not open the target. Avoid blocking on
+            // named pipes, including a replacement between stat and open.
+            if (metadata.is_file() || metadata.is_dir())
+                && let Ok(item) = open_portal_item(&path)
+            {
                 match ashpd::desktop::open_uri::OpenDirectoryRequest::default()
                     .activation_token(activation_token.clone().map(ashpd::ActivationToken::from))
-                    .send(&dir.as_fd())
+                    .send(&item.as_fd())
                     .await
+                    .and_then(|request| request.response())
                 {
-                    Ok(_) => return,
-                    Err(e) => log::error!("Failed to open with dbus: {}", e),
+                    Ok(()) => return,
+                    Err(error) if stop_file_request(&error) => return,
+                    Err(e) => log::debug!("OpenDirectory unavailable: {}", e),
                 }
-                let directory = if path.is_dir() {
-                    path.as_path()
-                } else {
-                    path.parent().unwrap_or(Path::new(""))
-                };
-                run_open_commands(
-                    directory.as_os_str(),
-                    activation_token.as_deref(),
-                    &environment,
-                )
-                .await;
             }
+            if show_item(&path).await {
+                return;
+            }
+            let directory = if metadata.is_dir() {
+                path.as_path()
+            } else if let Some(parent) = path.parent() {
+                parent
+            } else {
+                return;
+            };
+            run_open_commands(
+                directory.as_os_str(),
+                activation_token.as_deref(),
+                &environment,
+            )
+            .await;
         })
         .detach();
 }

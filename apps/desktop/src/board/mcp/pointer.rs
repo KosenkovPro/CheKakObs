@@ -51,24 +51,39 @@ pub(super) fn position(
     Ok(point(px(x), px(y + BAR)))
 }
 
-pub(super) fn resize_handle(view: &View, node: &Node) -> Value {
-    View::resize_handle(view.screen(node))
-        .map(bounds_json)
-        .unwrap_or(Value::Null)
+pub(super) fn resize_handles(view: &View, node: &Node) -> Value {
+    Value::Object(
+        View::resize_handles(view.screen(node))
+            .map(|(grip, bounds)| (grip.name().to_owned(), bounds_json(bounds)))
+            .collect(),
+    )
 }
 
 pub(super) fn preview(v: &mut View, a: &Value, options: Options) -> Result<(), &'static str> {
     let bounds = v.bounds.get();
     let end = position(bounds, a, "endX", "endY")?;
     let op = a["operation"].as_str().ok_or("Missing operation")?;
+    let flag = |key: &str| {
+        a.get(key)
+            .map(|v| v.as_bool().ok_or("Expected boolean modifier"))
+            .transpose()
+            .map(|b| b.unwrap_or(false))
+    };
+    let modifiers = geometry::Modifiers {
+        constrain: flag("constrain")?,
+        free: flag("disableSnap")?,
+    };
     if op == "updateDrag" {
-        mcp_session::check_parameters(a, &["endX", "endY"])?;
-        v.adjust_drag(end, options)
+        mcp_session::check_parameters(a, &["endX", "endY", "constrain", "disableSnap"])?;
+        v.adjust_drag(end, options, modifiers)
     } else {
-        mcp_session::check_parameters(a, &["node", "x", "y", "endX", "endY"])?;
+        mcp_session::check_parameters(
+            a,
+            &["node", "x", "y", "endX", "endY", "constrain", "disableSnap"],
+        )?;
         let start = position(bounds, a, "x", "y")?;
         let id = a["node"].as_str().ok_or("Specify the card ID")?;
-        v.preview_drag(start, end, id, op, options)
+        v.preview_drag(start, end, id, op, options, modifiers)
     }
 }
 

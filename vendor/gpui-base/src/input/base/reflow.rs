@@ -3,6 +3,58 @@
 //! so those use the progress through their enclosing source block.
 use super::*;
 
+/// The source line occupies three consecutive bands. Reserved media rows use
+/// the editor baseline even when the text between them is a scaled heading.
+/// Keep computations local to the block to avoid rounding large scroll offsets.
+pub(super) struct BlockRows {
+    pub text: Range<usize>,
+    pub all: Range<usize>,
+    pub ratio: f64,
+}
+
+impl BlockRows {
+    fn height(&self) -> f64 {
+        (self.all.len() - self.text.len()) as f64 + self.text.len() as f64 * self.ratio
+    }
+
+    pub(super) fn position(&self, fraction: u16) -> (usize, u16) {
+        let y = f64::from(fraction) * self.height() / 10000.;
+        let above = (self.text.start - self.all.start) as f64;
+        let bottom = above + self.text.len() as f64 * self.ratio;
+        let (first, rows) = if y < above {
+            (self.all.start, y)
+        } else if y < bottom {
+            (self.text.start, (y - above) / self.ratio)
+        } else {
+            (self.text.end, y - bottom)
+        };
+        let units = (rows * 10000.).round() as usize;
+        let row = first + units / 10000;
+        if row >= self.all.end {
+            (self.all.end - 1, 9999)
+        } else {
+            (row, (units % 10000) as u16)
+        }
+    }
+
+    pub(super) fn fraction(&self, row: usize, part: u16) -> Option<u16> {
+        if !self.all.contains(&row) {
+            return None;
+        }
+        let text_before = row.clamp(self.text.start, self.text.end) - self.text.start;
+        let reserved_before = row - self.all.start - text_before;
+        let scale = if self.text.contains(&row) {
+            self.ratio
+        } else {
+            1.
+        };
+        let y = reserved_before as f64
+            + text_before as f64 * self.ratio
+            + f64::from(part) / 10000. * scale;
+        Some((y * 10000. / self.height()).round().clamp(0., 9999.) as u16)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PaintedTop {
     revision: u64,
@@ -31,6 +83,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 old.line_height != height
                     || old.list_gaps.step != self.list_gaps.step
                     || !Rc::ptr_eq(&old.list_gaps.rows, &self.list_gaps.rows)
+                    || !Rc::ptr_eq(&old.list_gaps.heights, &self.list_gaps.heights)
             })
     }
 
@@ -40,7 +93,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         let (row, part) = self.display_anchor(self.painted_top?.anchor)?;
         let h = f64::from(f32::from(height));
-        Some(-self.list_gaps.y(row, h) - f64::from(part) / 10000. * h)
+        Some(-self.list_gaps.y(row, h) - f64::from(part) / 10000. * self.list_gaps.height(row, h))
     }
 
     // Reusing the byte prevents slowly drifting up a long paragraph as
@@ -57,7 +110,10 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     pub(crate) fn remember_painted_top(&mut self, keep: bool) {
         let old = self.painted_top.take();
-        if self.extras.spacer_provider().is_none()
+        if (self.extras.spacer_provider().is_none()
+            && self.paragraph_spacing.is_none()
+            && self.heading_heights.is_none()
+            && self.list_spacing.is_none())
             || self.is_composing()
             || self.auto_scroll.is_active()
         {

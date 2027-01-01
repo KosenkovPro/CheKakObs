@@ -30,6 +30,7 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Ivar, Sel},
     sel,
 };
+use objc2_app_kit::NSApplicationTerminateReply;
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
     NSAppearanceNameVibrantLight, NSApplication, NSApplicationActivationPolicy,
@@ -89,6 +90,12 @@ unsafe fn build_classes() {
             decl.add_method(
                 sel!(applicationShouldHandleReopen:hasVisibleWindows:),
                 should_handle_reopen as extern "C-unwind" fn(_, Sel, *mut AnyObject, Bool) -> Bool,
+            );
+            // CheKakObs must be able to veto a system quit before GPUI shutdown.
+            decl.add_method(
+                sel!(applicationShouldTerminate:),
+                should_terminate
+                    as extern "C-unwind" fn(_, Sel, *mut AnyObject) -> NSApplicationTerminateReply,
             );
             decl.add_method(
                 sel!(applicationWillTerminate:),
@@ -1026,11 +1033,14 @@ impl Platform for MacPlatform {
             .lock()
             .background_executor
             .spawn(async move {
+                if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                    return;
+                }
                 #[allow(
                     clippy::disallowed_methods,
                     reason = "running on a background thread, so blocking is fine"
                 )]
-                new_std_command("open")
+                new_std_command("/usr/bin/open")
                     .arg("--")
                     .arg(path)
                     .status()
@@ -1434,6 +1444,60 @@ extern "C-unwind" fn should_handle_reopen(
         }
     }
     Bool::YES
+}
+
+// CheKakObs: the system Quit action bypasses windowShouldClose:. Run the
+// application guard on the next main queue turn, outside any GPUI borrow.
+// A successful guard can hold recovery file handles until AppKit has replied.
+type TerminationGuard = Rc<dyn Fn() -> Option<Box<dyn std::any::Any>>>;
+thread_local! {
+    static TERMINATION_GUARD: std::cell::RefCell<Option<TerminationGuard>>=const {std::cell::RefCell::new(None)};
+    static TERMINATION_PENDING: Cell<bool>=const {Cell::new(false)};
+}
+
+/// Install the main window's session guard on the AppKit thread.
+pub fn set_termination_guard<T: 'static>(guard: impl Fn() -> Option<T> + 'static) {
+    let _main = main_thread_marker().expect("termination guard requires AppKit thread");
+    TERMINATION_GUARD.with_borrow_mut(|slot| {
+        *slot = Some(Rc::new(move || {
+            guard().map(|value| Box::new(value) as Box<dyn std::any::Any>)
+        }));
+    });
+}
+
+/// A closed main window has already completed its own save protocol.
+pub fn clear_termination_guard() {
+    TERMINATION_GUARD.with_borrow_mut(|slot| *slot = None);
+}
+
+extern "C-unwind" fn should_terminate(
+    _: &AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+) -> NSApplicationTerminateReply {
+    if TERMINATION_PENDING.get() {
+        return NSApplicationTerminateReply::TerminateLater;
+    }
+    if TERMINATION_GUARD.with_borrow(Option::is_none) {
+        return NSApplicationTerminateReply::TerminateNow;
+    }
+    TERMINATION_PENDING.set(true);
+    extern "C" fn decide(_: *mut c_void) {
+        let Some(main) = main_thread_marker() else {
+            return;
+        };
+        let guard = TERMINATION_GUARD.with_borrow(Clone::clone);
+        let saved = guard.map(|check| check());
+        let allow = !matches!(&saved, Some(None));
+        TERMINATION_PENDING.set(false);
+        NSApplication::sharedApplication(main).replyToApplicationShouldTerminate(allow);
+        drop(saved);
+    }
+    // SAFETY: the callback has no borrowed context and runs on AppKit's queue.
+    unsafe {
+        DispatchQueue::main().exec_async_f(ptr::null_mut(), decide);
+    }
+    NSApplicationTerminateReply::TerminateLater
 }
 
 extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject) {

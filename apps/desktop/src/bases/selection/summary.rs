@@ -333,6 +333,46 @@ impl Desk {
         cx.notify();
     }
 
+    pub(in crate::bases) fn open_embedded_lanes(
+        &mut self,
+        at: Location,
+        generation: &Weak<()>,
+        movement: Option<(usize, usize)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.embedded_settings(at, generation, None, w, cx);
+        let Some(panel) = self
+            .panel_mut(at, generation)
+            .and_then(|v| v.summary.as_ref())
+            .filter(|p| p.at == at && p.error.is_none())
+        else {
+            return;
+        };
+        let stage = Arc::downgrade(&panel.stage);
+        self.summary_action(at, generation, &stage, Action::OpenGrouping, w, cx);
+        let Some((from, to)) = movement else {
+            return;
+        };
+        let Some(panel) = self
+            .panel_mut(at, generation)
+            .and_then(|v| v.summary.as_mut())
+            .filter(|p| p.at == at && p.error.is_none())
+        else {
+            return;
+        };
+        let Some(group) = panel.layout.as_mut().and_then(|l| l.grouping.as_mut()) else {
+            return;
+        };
+        if let Err(message) = group.reorder_lanes(from, to, w, cx) {
+            panel.error = Some(message);
+            cx.notify();
+            return;
+        }
+        let stage = Arc::downgrade(&panel.stage);
+        self.summary_action(at, generation, &stage, Action::ReviewLayout, w, cx);
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "GPUI window and entity contexts are passed separately from view state"
@@ -531,6 +571,7 @@ impl Desk {
                         Some("table") => lang.text("Таблица", "Table"),
                         Some("list") => lang.text("Список", "List"),
                         Some("cards") => lang.text("Карточки", "Cards"),
+                        Some("kanban") => lang.text("Канбан", "Kanban"),
                         _ => {
                             return rename::duplicate_title(&doc.views, view.index, lang)
                                 .ok_or("Не удалось подобрать имя".into());
@@ -635,7 +676,10 @@ impl Desk {
                         Ok((columns, Some(dirs), None, None))
                     } else {
                         let grouping = matches!(action, Action::OpenGrouping)
-                            .then(|| doc.grouping_at(view.index))
+                            .then(|| {
+                                doc.grouping_at(view.index)
+                                    .map(|g| (g, doc.group_choices().cloned()))
+                            })
                             .transpose()?;
                         let style = matches!(action, Action::OpenStyle)
                             .then(|| doc.appearance_at(view.index))
@@ -658,8 +702,15 @@ impl Desk {
                             return;
                         }
                     };
-                    let grouping =
-                        grouping.map(|value| rename::grouping::Editor::new(value, w, cx));
+                    let grouping = grouping.map(|(value, choices)| {
+                        rename::grouping::Editor::new(
+                            value,
+                            choices,
+                            self.appearance.language,
+                            w,
+                            cx,
+                        )
+                    });
                     let initial = grouping
                         .as_ref()
                         .map(|g| g.property.clone())
@@ -856,10 +907,12 @@ impl Desk {
                     Some(name) => name.clone(),
                     None => return,
                 },
-                Action::Delete(i) => match panel.formulas.as_ref().and_then(|items| items.get(i)) {
-                    Some(key) => key.clone(),
-                    None => return,
-                },
+                Action::Delete(i) => {
+                    match panel.formulas.as_ref().unwrap_or(&panel.custom).get(i) {
+                        Some(key) => key.clone(),
+                        None => return,
+                    }
+                }
                 Action::Remove | Action::ReviewLayout | Action::RemoveView => String::new(),
                 _ => return,
             };
@@ -936,6 +989,20 @@ impl Desk {
                             _ => return Err("Выберите действие с формулой".into()),
                         };
                         return self.plan_named_formula(at, &name, change, cx);
+                    }
+                    if let (None, Action::Delete(_)) = (&panel.draft, action) {
+                        return self.plan_summary_name(at, &name, None, cx);
+                    }
+                    if let Some(draft) = &panel.draft
+                        && draft.rename
+                        && matches!(action, Action::Preview)
+                    {
+                        return self.plan_summary_name(
+                            at,
+                            &name,
+                            Some(draft.name.read(cx).value().trim()),
+                            cx,
+                        );
                     }
                     let change = definition
                         .as_ref()
@@ -1158,7 +1225,7 @@ impl Desk {
                     )
                     .child(
                         div()
-                            .font_family(crate::fonts::mono())
+                            .map(crate::fonts::code_style)
                             .child(removed.to_owned()),
                     )
                 })
@@ -1186,7 +1253,7 @@ impl Desk {
                 )))
                 .child(
                     div()
-                        .font_family(crate::fonts::mono())
+                        .map(crate::fonts::code_style)
                         .child(review.preview().to_owned()),
                 );
             if matches!(p.evaluation, Some(Ok(_))) {
@@ -1224,6 +1291,17 @@ impl Desk {
                         .child(div().py_1().child(lang.text("Выражение", "Expression")))
                         .child(Input::new(&draft.expression));
                 }
+            } else if draft.rename {
+                content = content
+                    .child(format!(
+                        "{} · {}",
+                        lang.text(
+                            "Переименовать во всех представлениях",
+                            "Rename in all views"
+                        ),
+                        draft.existing.as_deref().unwrap_or_default()
+                    ))
+                    .child(Input::new(&draft.name));
             } else {
                 if let Some(existing) = &draft.existing {
                     content=content.child(div().child(format!("{} · {existing}",lang.text("Общая сводка","Shared summary"))))
@@ -1247,6 +1325,7 @@ impl Desk {
         } else if let Some(d) = &p.view_draft {
             let description = match d.form {
                 ViewForm::New(Some("cards")) => lang.text("Новые карточки", "New cards"),
+                ViewForm::New(Some("kanban")) => lang.text("Новая доска", "New board"),
                 ViewForm::New(Some("list")) => lang.text("Новый список", "New list"),
                 ViewForm::New(Some(_)) => lang.text("Новая таблица", "New table"),
                 ViewForm::New(None) => {
@@ -1670,7 +1749,7 @@ impl Desk {
                 true,
             ));
         } else {
-            let first = 3 + rename::summaries::FUNCTIONS.len() + 2 * p.custom.len();
+            let first = 3 + rename::summaries::FUNCTIONS.len() + 4 * p.custom.len();
             content = content.child(
                 div()
                     .flex()
@@ -1749,6 +1828,7 @@ impl Desk {
                     (Some("table"), lang.text("Таблица", "Table")),
                     (Some("cards"), lang.text("Карточки", "Cards")),
                     (Some("list"), lang.text("Список", "List")),
+                    (Some("kanban"), lang.text("Канбан", "Kanban")),
                     (None, lang.text("Дублировать текущее", "Duplicate current")),
                 ]
                 .into_iter()
@@ -1812,6 +1892,18 @@ impl Desk {
                                     lang.text("Изменить…", "Edit…").into(),
                                     Action::Define(Some(i)),
                                     false,
+                                ))
+                                .child(button(
+                                    index + 3 + 2 * p.custom.len(),
+                                    lang.text("Переименовать…", "Rename…").into(),
+                                    Action::Rename(i),
+                                    false,
+                                ))
+                                .child(button(
+                                    index + 3 + 3 * p.custom.len(),
+                                    lang.text("Удалить…", "Delete…").into(),
+                                    Action::Delete(i),
+                                    false,
                                 )),
                         );
                     }
@@ -1858,8 +1950,8 @@ impl Desk {
         let group_fields = p.layout.as_ref().and_then(|l| {
             l.grouping
                 .as_ref()
-                .map(|g| g.inputs())
-                .or_else(|| l.style.as_ref().map(|s| s.inputs()))
+                .map(|g| Vec::from(g.inputs()))
+                .or_else(|| l.style.as_ref().map(|s| Vec::from(s.inputs())))
         });
         let rename = p.draft.as_ref().is_some_and(|d| d.rename);
         let inputs = p

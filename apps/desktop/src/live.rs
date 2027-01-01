@@ -35,6 +35,7 @@ pub(crate) mod selection_matches;
 use selection_matches::MatchLayer;
 
 struct Snapshot {
+    link_index: std::sync::Weak<Vault>,
     brackets: Option<vault::BracketIndex>,
     panels: Arc<[callouts::Panel]>,
     digest: [u8; 32],
@@ -61,6 +62,8 @@ struct Snapshot {
     inline_index: vault::InlineIndex,
     items: Vec<vault::LiveListItem>,
     list_rows: Arc<[usize]>,
+    paragraph_rows: Arc<[Range<usize>]>,
+    heading_rows: Arc<[(usize, usize, bool)]>,
     indents: Arc<[(Range<usize>, usize)]>,
     parts: projection::Parts,
     active: Vec<Range<usize>>,
@@ -1522,6 +1525,23 @@ impl Desk {
 
     pub(super) fn sync_live_media(&self, cx: &mut Context<Self>) {
         self.poll_live_notes(false, cx);
+        // File creation and deletion can change styles without changing text.
+        // Refresh each visible editor once per index, including source mode.
+        if colors::styles_missing(self.appearance.light) {
+            let index = Arc::downgrade(&self.v);
+            for t in self.card_sources() {
+                let changed = t.live.0.borrow_mut().as_mut().is_some_and(|snapshot| {
+                    if snapshot.link_index.ptr_eq(&index) {
+                        return false;
+                    }
+                    snapshot.link_index = index.clone();
+                    true
+                });
+                if changed {
+                    t.e.update(cx, |_, cx| cx.notify());
+                }
+            }
+        }
         for (host, link) in self.mirror_hosts() {
             link.sync_visuals(self, host, cx);
             if let Some(cards) = link.cards() {
@@ -1601,7 +1621,7 @@ impl Desk {
                             &s.window,
                             s.projected.then_some(&s.active),
                             self.appearance.light,
-                            self.appearance.font,
+                            self.appearance.note_font(),
                             e,
                             cx,
                         );
@@ -1645,6 +1665,7 @@ impl Desk {
                 | t.live.1.replace(tiles)
                 | t.live.1.cards.replace(
                     cards,
+                    &self.v,
                     self.appearance.light,
                     self.workspace.show_indent_guides(),
                     &self.figures,
@@ -1658,6 +1679,40 @@ impl Desk {
 }
 type Spans = Vec<(Range<usize>, LiveStyle)>;
 
+// Do not retain obsolete vault indexes just for a render cache key.
+#[derive(Clone)]
+struct LinkContext {
+    index: std::sync::Weak<Vault>,
+    path: String,
+}
+
+impl PartialEq for LinkContext {
+    fn eq(&self, other: &Self) -> bool {
+        self.index.ptr_eq(&other.index) && self.path == other.path
+    }
+}
+
+impl LinkContext {
+    fn new(index: &Arc<Vault>, path: &str, light: bool) -> Option<Self> {
+        colors::styles_missing(light).then(|| Self {
+            index: Arc::downgrade(index),
+            path: path.to_owned(),
+        })
+    }
+
+    fn for_editor(d: &Desk, id: EntityId) -> Option<Self> {
+        let path = d.link_source(id).map(|t| t.n.path.as_str()).or_else(|| {
+            d.split
+                .iter()
+                .chain(d.grid.branches.iter().map(|(_, p)| p))
+                .find(|pane| pane.mirror.entity_id() == id)
+                .map(|pane| pane.state.selected.as_str())
+        })?;
+        Self::new(&d.v, path, d.appearance.light)
+    }
+}
+
+#[cfg(test)]
 fn decorate(
     spans: &Spans,
     window: &Range<usize>,
@@ -1665,7 +1720,7 @@ fn decorate(
     light: bool,
     em: f32,
 ) -> Vec<TextDecoration> {
-    markdown_styles(spans, window, Some(active), light, em)
+    markdown_styles(spans, window, Some(active), light, em, None)
 }
 
 fn markdown_styles(
@@ -1674,8 +1729,14 @@ fn markdown_styles(
     preview: Option<&[Range<usize>]>,
     light: bool,
     em: f32,
+    links: Option<&LinkContext>,
 ) -> Vec<TextDecoration> {
+    let vault = links.and_then(|ctx| ctx.index.upgrade());
+    let source = vault.as_deref().zip(links.map(|ctx| ctx.path.as_str()));
     let theme = colors::tasks(light);
+    // Spans are ordered by source position. Keep the enclosing block's
+    // weight while processing inline runs, including clipped viewport rows.
+    let mut parent_weight = (0, FontWeight(theme.body_weight()));
     spans
         .iter()
         .take_while(|(r, _)| r.start < window.end)
@@ -1698,7 +1759,12 @@ fn markdown_styles(
             {
                 return None;
             }
-            if !matches!(
+            let heading_marker = if matches!(kind, LiveStyle::HeadingMarker) {
+                colors::get(light, "--heading-formatting")
+            } else {
+                None
+            };
+            let active_syntax = !matches!(
                 kind,
                 LiveStyle::Task(_)
                     | LiveStyle::Link(_)
@@ -1707,11 +1773,12 @@ fn markdown_styles(
                     | LiveStyle::Heading(_)
                     | LiveStyle::Inline(_)
             ) && preview
-                .is_some_and(|active| active.iter().any(|a| a.start < r.end && r.start < a.end))
-            {
+                .is_some_and(|active| active.iter().any(|a| a.start < r.end && r.start < a.end));
+            if active_syntax && heading_marker.is_none() {
                 return None;
             }
             let mut style = HighlightStyle::default();
+            let mut underline_pattern = None;
             match kind {
                 LiveStyle::Tag(_) => {
                     let color = colors::color(
@@ -1725,15 +1792,15 @@ fn markdown_styles(
                     );
                 }
                 LiveStyle::Link(target) => {
-                    style.color = Some(
-                        colors::link(light, target, rgb(if light { 0x6034a0 } else { 0xc4a7ff }))
-                            .into(),
+                    (style, underline_pattern) = colors::link_style(
+                        light,
+                        target,
+                        source,
+                        rgb(if light { 0x6034a0 } else { 0xc4a7ff }),
+                        false,
+                        true,
+                        em,
                     );
-                    style.underline = Some(UnderlineStyle {
-                        thickness: px(1.),
-                        color: None,
-                        wavy: false,
-                    });
                 }
                 LiveStyle::Footnote { .. } => {
                     style.font_weight = Some(FontWeight::SEMIBOLD);
@@ -1761,7 +1828,7 @@ fn markdown_styles(
                 } => {
                     let color = reading::callout_color(kind, identifier, light);
                     style.color = Some(color.into());
-                    style.font_weight = Some(FontWeight::SEMIBOLD);
+                    style.font_weight = Some(FontWeight(theme.semibold_weight()));
                 }
                 LiveStyle::HorizontalRule | LiveStyle::SetextUnderline { .. } => return None,
                 LiveStyle::TableRule(_) => {
@@ -1770,20 +1837,28 @@ fn markdown_styles(
                 LiveStyle::Comment => {
                     style.color = Some(rgb(if light { 0x707078 } else { 0x9996a3 }).into())
                 }
-                LiveStyle::Marker if preview.is_some() => style.fade_out = Some(1.0),
+                LiveStyle::Marker | LiveStyle::HeadingMarker
+                    if preview.is_some() && !active_syntax =>
+                {
+                    style.fade_out = Some(1.0);
+                }
                 LiveStyle::Bullet(_) | LiveStyle::OrderedMarker => {
                     style.color = Some(colors::list_marker(light, false).into());
                 }
-                LiveStyle::Marker => {
+                LiveStyle::Marker | LiveStyle::HeadingMarker => {
                     let muted = rgb(if light { 0x707078 } else { 0x9996a3 });
-                    style.color = Some(colors::color(light, "--text-muted", muted).into());
+                    style.color = Some(
+                        heading_marker
+                            .unwrap_or_else(|| colors::color(light, "--text-muted", muted))
+                            .into(),
+                    );
                 }
                 LiveStyle::Heading(level) => {
                     style.font_weight = Some(
                         theme
                             .heading_weight(*level)
                             .map(FontWeight)
-                            .unwrap_or(FontWeight::BOLD),
+                            .unwrap_or_else(|| FontWeight(theme.semibold_weight())),
                     );
                     style.font_style = theme.heading_italic(*level).map(|italic| {
                         if italic {
@@ -1802,7 +1877,7 @@ fn markdown_styles(
                     );
                 }
                 LiveStyle::TableHeader => {
-                    style.font_weight = Some(FontWeight::BOLD);
+                    style.font_weight = Some(FontWeight(theme.semibold_weight()));
                     style.color = Some(
                         colors::color(
                             light,
@@ -1817,19 +1892,37 @@ fn markdown_styles(
                     );
                 }
                 LiveStyle::Inline(f) => {
-                    style = reading::format_style(*f, light);
+                    let weight = if parent_weight.0 >= r.end {
+                        parent_weight.1
+                    } else {
+                        FontWeight(theme.body_weight())
+                    };
+                    style = reading::format_with_weight(*f, light, weight);
                     if *f == Format::Code && colors::get(light, "--code-background").is_none() {
                         style.background_color =
                             Some(rgb(if light { 0xeae5fa } else { 0x413755 }).into());
                     }
                 }
             }
+            if matches!(
+                kind,
+                LiveStyle::Heading(_) | LiveStyle::TableHeader | LiveStyle::Callout { .. }
+            ) && let Some(weight) = style.font_weight
+            {
+                parent_weight = (r.end, weight);
+            }
             let mut decoration =
                 TextDecoration::new(r.start.max(window.start)..r.end.min(window.end), style);
+            decoration.underline_pattern = underline_pattern;
             if matches!(kind, LiveStyle::Inline(Format::Code)) {
                 decoration.font_family = Some(crate::fonts::mono().into());
+                decoration.font_fallbacks = Some(crate::fonts::Family::Code.fallbacks());
             }
             if let LiveStyle::Heading(level) = kind {
+                if let Some((name, fallbacks)) = crate::fonts::heading(*level) {
+                    decoration.font_family = Some(name.into());
+                    decoration.font_fallbacks = Some(fallbacks);
+                }
                 decoration.line_scale = Some(reading::lists::editor_scale(theme, *level, em));
             }
             Some(decoration)
@@ -2182,6 +2275,8 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                     items,
                     indents,
                     list_rows,
+                    paragraph_rows,
+                    heading_rows,
                     inline_index,
                     brackets,
                 ) = cx
@@ -2247,7 +2342,7 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                         );
                         let suppressed = folds::apply_preferences(&mut folds, folding, leaves);
                         let samples = live_table::samples(&src, &tables, &parts);
-                        let setext = spans
+                        let setext: Vec<(Range<usize>, usize)> = spans
                             .iter()
                             .filter_map(|(marker, style)| {
                                 let LiveStyle::SetextUnderline { title_start } = style else {
@@ -2255,6 +2350,37 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                                 };
                                 let row = input.byte_to_line_idx(marker.start, LineType::LF);
                                 (row > 0).then_some((*title_start..marker.end, row))
+                            })
+                            .collect();
+                        // Keep all physical heading lines, including Setext titles,
+                        // even when decoration shaping is limited to the viewport.
+                        let mut heading_rows = spans
+                            .iter()
+                            .filter_map(|(range, kind)| {
+                                let LiveStyle::Heading(level) = kind else {
+                                    return None;
+                                };
+                                let next =
+                                    setext.partition_point(|(title, _)| title.end <= range.start);
+                                let first = setext
+                                    .get(next)
+                                    .is_none_or(|(title, _)| title.start >= range.start);
+                                Some((
+                                    input.byte_to_line_idx(range.start, LineType::LF),
+                                    *level,
+                                    first,
+                                ))
+                            })
+                            .collect::<Vec<_>>();
+                        heading_rows.sort_unstable();
+                        heading_rows.dedup_by_key(|row| row.0);
+                        let heading_rows: Arc<[(usize, usize, bool)]> = heading_rows.into();
+                        let paragraph_rows: Arc<[Range<usize>]> = inline_index
+                            .paragraph_breaks()
+                            .iter()
+                            .map(|bytes| {
+                                input.byte_to_line_idx(bytes.start, LineType::LF)
+                                    ..input.byte_to_line_idx(bytes.end, LineType::LF)
                             })
                             .collect();
                         let panels = callouts::index(&spans);
@@ -2276,6 +2402,8 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                             items,
                             indents,
                             list_rows,
+                            paragraph_rows,
+                            heading_rows,
                             inline_index,
                             vault::BracketIndex::build(&src),
                         )
@@ -2284,11 +2412,14 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                 let _ = weak.update(cx, |s, cx| {
                     if ropes_are_instances(s.text(), &source) {
                         let mut parsed = Snapshot {
+                            link_index: Default::default(),
                             brackets,
                             panels,
                             items,
                             indents,
                             list_rows,
+                            paragraph_rows,
+                            heading_rows,
                             digest,
                             waiting_folds: Default::default(),
                             code: code.clone(),
@@ -2364,11 +2495,25 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
             return;
         }
         let style = colors::tasks(desk.appearance.light);
-        let em = desk.appearance.font as f32;
+        let em = desk.appearance.note_font() as f32;
         e.update(cx, |editor, cx| {
             editor.set_list_indents(
                 current.indents.clone(),
                 style.editor_step(live, em).map(px),
+                cx,
+            );
+            let heights = std::array::from_fn(|i| {
+                reading::lists::editor_heading_height(style, i + 1, em).map(px)
+            });
+            editor.set_paragraph_spacing(
+                current.paragraph_rows.clone(),
+                reading::lists::paragraph_gap(style, em).map(px),
+                cx,
+            );
+            editor.set_heading_heights(
+                current.heading_rows.clone(),
+                heights,
+                px(reading::lists::heading_gap(style, em).unwrap_or_default()),
                 cx,
             );
             editor.set_list_spacing(
@@ -2384,6 +2529,8 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
         brackets.refresh(current, &e, desk.appearance.light, cx);
         let state = e.read(cx);
         let text = state.text();
+        current.link_index = Arc::downgrade(&desk.v);
+        let links = LinkContext::for_editor(desk, e.entity_id());
         if !current.code.is_empty() || (!live && !current.spans.is_empty()) {
             let window = if text.len() < 64 * 1024 {
                 0..text.len()
@@ -2394,13 +2541,17 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                 window,
                 desk.appearance.light,
                 colors::version(),
-                crate::fonts::mono(),
+                crate::fonts::generation(),
                 current.code_ready,
-                desk.appearance.font,
+                desk.appearance.note_font(),
+                links.clone(),
             );
             if last_code.as_ref() != Some(&key) {
                 if !live {
-                    layer.set(markdown_styles(&current.spans, &key.0, None, key.1, em), cx);
+                    layer.set(
+                        markdown_styles(&current.spans, &key.0, None, key.1, em, links.as_ref()),
+                        cx,
+                    );
                 }
                 code_layer.set(
                     syntax::editor::decorations(&current.code, &key.0, key.1, key.4),
@@ -2500,9 +2651,10 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
             endpoints,
             window,
             colors::version(),
-            crate::fonts::mono(),
+            crate::fonts::generation(),
             current.hovered_list,
-            desk.appearance.font,
+            desk.appearance.note_font(),
+            links,
         );
         let arrows = current.sync_arrows(state, &mut choices.borrow_mut());
         if mode == vault::PropertyDisplay::Visible
@@ -2560,7 +2712,14 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                     state.set_preview_blocks(current.preview_ranges(&inline_media), cx);
                 }
             });
-            let mut styles = decorate(&current.spans, &key.3, &key.0, key.1, em);
+            let mut styles = markdown_styles(
+                &current.spans,
+                &key.3,
+                Some(&key.0),
+                key.1,
+                em,
+                key.8.as_ref(),
+            );
             current.style_lists(&mut styles, key.1);
             current.style_task_labels(&inline_media, &mut styles, key.1);
             let size = current.style_table_cells(&mut styles, &key.3, key.2.as_ref(), key.1);
@@ -2599,7 +2758,7 @@ fn inline_marker_hit(
     projected: bool,
     m: Modifiers,
 ) -> Option<Hit> {
-    let follow = m.control || m.platform;
+    let follow = crate::hotkeys::primary(m);
     match style {
         LiveStyle::Tag(name) if projected => Some(Hit::Tag(name.clone(), follow)),
         LiveStyle::Tag(name) if follow && !m.alt => Some(Hit::Tag(name.clone(), m.shift)),
@@ -2779,6 +2938,20 @@ impl Surface<'_> {
     }
 }
 
+// A soft wrap can put the start and end on different visual rows, or put
+// the caret inside a long token for a click in the empty right margin.
+pub(crate) fn inline_contains(
+    state: &EditorState,
+    row: usize,
+    range: &Range<usize>,
+    position: Point<Pixels>,
+) -> bool {
+    state
+        .row_range_fragments(row, std::slice::from_ref(range))
+        .into_iter()
+        .any(|(_, bounds)| bounds.contains(&position))
+}
+
 struct InlinePress {
     position: Point<Pixels>,
     modifiers: Modifiers,
@@ -2795,7 +2968,7 @@ impl Surface<'_> {
         if ev.button != MouseButton::Left
             || ev.click_count != 1
             || (ev.modifiers.alt || ev.modifiers.shift)
-                && !(ev.modifiers.shift && (ev.modifiers.control || ev.modifiers.platform))
+                && !(ev.modifiers.shift && crate::hotkeys::primary(ev.modifiers))
         {
             return;
         }
@@ -2862,7 +3035,7 @@ impl Surface<'_> {
         if hit.spacer {
             return None;
         }
-        let follow = m.control || m.platform;
+        let follow = crate::hotkeys::primary(m);
         // A projected play glyph occupies only the original exclamation mark.
         // Leave the caption and the active Markdown source editable.
         if !follow {
@@ -2875,7 +3048,7 @@ impl Surface<'_> {
                     || r.len() != 1
                     || !current.window.contains(&r.start)
                     || current.active.iter().any(|a| a.contains(&r.start))
-                    || !e.range_to_bounds(r).is_some_and(|b| b.contains(&position))
+                    || !inline_contains(e, hit.row?, r, position)
                 {
                     continue;
                 }
@@ -2892,9 +3065,12 @@ impl Surface<'_> {
                 }
             }
         }
+        let start = current
+            .inline_index
+            .hit_scan_start(source.line_to_byte_idx(hit.row?, LineType::LF));
         let i = spans.partition_point(|(r, _)| r.start <= offset);
         for (r, style) in spans[..i].iter().rev() {
-            if r.start < source.line_to_byte_idx(hit.row?, LineType::LF) {
+            if r.start < start {
                 break;
             }
             if r.end < offset {
@@ -2915,11 +3091,7 @@ impl Surface<'_> {
                 }
                 _ => continue,
             };
-            // The input clamps clicks in trailing whitespace to the end of the line.
-            // At either boundary require the pointer to lie on the token itself.
-            if (offset == r.end || offset == r.start)
-                && !e.range_to_bounds(r).is_some_and(|b| b.contains(&position))
-            {
+            if !inline_contains(e, hit.row?, r, position) {
                 continue;
             }
             return Some(action);
@@ -3680,12 +3852,16 @@ mod tests {
         assert!(d[3].style.background_color.is_some());
         assert_eq!(&src[d[4].range.clone()], "z");
         assert!(d[4].font_family.is_some());
+        assert_eq!(
+            d[4].font_fallbacks,
+            Some(crate::fonts::Family::Code.fallbacks())
+        );
         let first = decorate(&s, &(0..src.len()), &[lines(&text, 0..0)], true, 16.);
         assert_eq!(first.len(), 7);
         assert_eq!(&src[first[0].range.clone()], "A");
         assert!(first[0].style.font_weight.is_some());
         let (raw, _) = vault::source_editor_model(src);
-        let source = super::markdown_styles(&raw, &(0..src.len()), None, true, 16.);
+        let source = super::markdown_styles(&raw, &(0..src.len()), None, true, 16., None);
         assert_eq!(source.len(), 9);
         assert!(source.iter().all(|d| d.style.fade_out.is_none()));
         assert!(source[7].font_family.is_some());

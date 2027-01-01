@@ -59,11 +59,18 @@ impl CardPreview {
     /// Keep original block indices so nested folds and actions remain stable.
     pub fn visible_blocks(&self) -> impl Iterator<Item = (usize, &CardBlock)> {
         let mut hidden = None;
+        let mut until = 0;
         self.blocks.iter().enumerate().filter(move |(i, block)| {
+            if *i < until {
+                return false;
+            }
             if let Some(root) = hidden
                 && block.parent.is_some_and(|p| p >= root)
             {
                 return false;
+            }
+            if block.range_folded {
+                until = block.fold_end;
             }
             hidden =
                 matches!(&block.style,CardStyle::Callout(c) if c.fold==Some(true)).then_some(*i);
@@ -136,6 +143,72 @@ impl From<ReadingLine> for CardPreview {
 pub enum CardObject {
     Pdf(crate::PdfTarget),
     Base(crate::bases::Embed),
+    InlineBase {
+        definition: crate::bases::Embed,
+        revision: String,
+    },
+}
+
+impl CardObject {
+    pub fn base_definition(&self) -> Option<&crate::bases::Embed> {
+        match self {
+            Self::Pdf(_) => None,
+            Self::Base(def)
+            | Self::InlineBase {
+                definition: def, ..
+            } => Some(def),
+        }
+    }
+}
+
+// Use the same complete-fence rules as Live Preview. Only attach a query
+// when the actual rendered code and the parsed definition agree verbatim.
+pub(super) fn render_sourced(
+    vault: &crate::Vault,
+    from: &str,
+    raw: &str,
+    truncated: bool,
+    revision: Option<&str>,
+) -> CardPreview {
+    let mut preview = render_with(Some(vault), from, raw, truncated);
+    let Some(revision) = revision.filter(|r| !r.is_empty()) else {
+        return preview;
+    };
+    if !preview.blocks.iter().any(|b| matches!(&b.style, CardStyle::Code(c) if c.info.language.as_ref()=="base" && !c.partial)) {
+        return preview;
+    }
+    let blocks = crate::bases::live_bases(raw);
+    for block in &mut preview.blocks {
+        let CardStyle::Code(code) = &mut block.style else {
+            continue;
+        };
+        if code.partial || !code.info.fenced || code.info.language.as_ref() != "base" {
+            continue;
+        }
+        let Some(base) = blocks
+            .iter()
+            .find(|b| b.first == code.info.start as usize && b.is_inline())
+        else {
+            continue;
+        };
+        let definition = base.bind(from);
+        if matches!(&definition, crate::bases::Embed::Block { source, .. } if source == &code.info.contents)
+        {
+            code.base_source = Some(false);
+            block.objects.push(CardObject::InlineBase {
+                definition,
+                revision: revision.to_owned(),
+            });
+        }
+    }
+    preview
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CardFold {
+    List,
+    Heading(usize),
+    Callout(Arc<str>),
 }
 
 pub struct CardBlock {
@@ -145,11 +218,20 @@ pub struct CardBlock {
     pub parent: Option<usize>,
     /// Bytes reserved for text-only markers in the searchable preview.
     pub marker: usize,
+    /// Ordinary quotes use themed borders. Callouts own their frame instead.
+    pub quote_depth: usize,
+    pub list_depth: usize,
+    pub list_marker: Option<crate::ListMarker>,
+    /// Exclusive end in blocks, zero for leaf items and other rows.
+    pub(super) fold_end: usize,
+    pub(super) range_folded: bool,
 }
 pub struct CardCode {
     pub info: crate::LiveCode,
     pub folded: bool,
     pub partial: bool,
+    /// Some only for complete, revision-bound Bases fences.
+    pub base_source: Option<bool>,
 }
 impl CardCode {
     pub fn foldable(&self) -> bool {
@@ -158,7 +240,9 @@ impl CardCode {
 }
 impl CardBlock {
     pub fn visible_objects(&self) -> &[CardObject] {
-        if matches!(&self.style, CardStyle::Callout(c) if c.fold == Some(true)) {
+        if matches!(&self.style, CardStyle::Callout(c) if c.fold == Some(true))
+            || matches!(&self.style, CardStyle::Code(c) if c.folded || c.base_source == Some(true))
+        {
             &[]
         } else {
             &self.objects
@@ -173,10 +257,32 @@ impl CardBlock {
             body
         }
     }
+    pub fn list_fold(&self) -> Option<bool> {
+        (self.fold_end != 0 && self.list_depth > 0).then_some(self.range_folded)
+    }
+
+    pub fn fold_control(&self) -> Option<(CardFold, bool)> {
+        if let Some(closed) = self.list_fold() {
+            return Some((CardFold::List, closed));
+        }
+        match &self.style {
+            CardStyle::Heading(level) if self.fold_end != 0 => {
+                Some((CardFold::Heading(*level), self.range_folded))
+            }
+            CardStyle::Callout(c) => Some((CardFold::Callout(c.identifier.clone()), c.fold?)),
+            _ => None,
+        }
+    }
+
+    pub fn hides_later_block(&self, index: usize) -> bool {
+        self.range_folded && index < self.fold_end
+    }
+
     pub fn set_fold(&mut self, closed: bool) -> bool {
         match &mut self.style {
             CardStyle::Code(c) if c.foldable() => c.folded = closed,
             CardStyle::Callout(c) if c.fold.is_some() => c.fold = Some(closed),
+            _ if self.fold_end != 0 => self.range_folded = closed,
             _ => return false,
         }
         true
@@ -201,19 +307,43 @@ pub enum CardStyle {
     },
 }
 
+fn finish_ranges(
+    pending: &mut Vec<(usize, usize)>,
+    at: usize,
+    blocks: &mut [CardBlock],
+    text: &str,
+) {
+    while pending.last().is_some_and(|(_, until)| *until <= at) {
+        let (index, _) = pending.pop().unwrap();
+        let mut end = blocks.len();
+        while end > index + 1 && text[blocks[end - 1].text.clone()].trim().is_empty() {
+            end -= 1;
+        }
+        if end > index + 1 {
+            blocks[index].fold_end = end;
+        }
+    }
+}
+
 fn push_block(
     blocks: &mut Vec<CardBlock>,
     text: Range<usize>,
     style: CardStyle,
     parent: Option<usize>,
     marker: usize,
+    quote_depth: usize,
+    list: (usize, Option<crate::ListMarker>),
 ) {
-    if parent.is_none()
+    if list.0 == 0
+        && quote_depth == 0
+        && parent.is_none()
         && matches!(style, CardStyle::Paragraph)
         && let Some(CardBlock {
             text: previous,
             style: CardStyle::Paragraph,
             parent: None,
+            quote_depth: 0,
+            list_depth: 0,
             ..
         }) = blocks.last_mut()
     {
@@ -225,6 +355,11 @@ fn push_block(
             style,
             parent,
             marker,
+            quote_depth,
+            list_depth: list.0,
+            list_marker: list.1,
+            fold_end: 0,
+            range_folded: false,
         });
     }
 }
@@ -331,7 +466,10 @@ pub(super) fn render_with(
     let mut layout = Vec::new();
     let mut tables = crate::markdown_rows(raw).into_iter().peekable();
     let mut blocks = Vec::new();
-    let visible = references::scan_code(raw, Some(&mut blocks));
+    let mut structure = crate::reading_layout::Structure::default();
+    let visible = references::scan_code_and_lists(raw, Some(&mut blocks), Some(&mut structure));
+    let mut list_at = structure.card_lists();
+    let mut pending_lists = Vec::<(usize, usize)>::new();
     let tasks = reading::visible_tasks(raw, &visible);
     let html = references::block_html_comments(&visible, 0);
     let mut quotes = crate::callouts::Quotes::default();
@@ -340,12 +478,15 @@ pub(super) fn render_with(
     let mut tags = tags.into_iter().peekable();
     let mut underlines = std::collections::BTreeSet::new();
     let mut titles = std::collections::BTreeMap::new();
-    if raw.contains('\n') && raw.contains(['=', '-']) {
-        for h in references::outline(raw) {
-            if let Some(end) = h.underline {
-                underlines.insert(end);
-                titles.extend((h.row..end).map(|i| (i, h.level)));
-            }
+    let mut sections = std::collections::BTreeMap::new();
+    let mut pending_sections = Vec::new();
+    for h in references::section_folds(original) {
+        if h.body_row > h.header_row + 1 {
+            underlines.insert(h.body_row - 1);
+            titles.extend((h.row..=h.header_row).map(|i| (i, h.level)));
+        }
+        if h.end > h.body_row {
+            sections.insert(h.header_row, h.end);
         }
     }
     let defined = crate::defined_links::Defined::parse(raw);
@@ -360,6 +501,10 @@ pub(super) fn render_with(
     for (row, line) in raw.lines().enumerate() {
         let start = line.as_ptr() as usize - raw.as_ptr() as usize;
         let end = start + line.len();
+        finish_ranges(&mut pending_lists, start, &mut layout, &result.text);
+        finish_ranges(&mut pending_sections, row, &mut layout, &result.text);
+        let (list_depth, item) = list_at(start..end);
+        let mut list_marker = item.map(|(marker, _)| marker);
         let table = tables.next_if(|t| t.row == row);
         if row < skip
             || table.as_ref().is_some_and(|t| t.divider())
@@ -404,7 +549,15 @@ pub(super) fn render_with(
             result
                 .spans
                 .push((range.clone(), Inline::Formula(f.figure)));
-            push_block(&mut layout, range, CardStyle::Illustrated, quote.parent, 0);
+            push_block(
+                &mut layout,
+                range,
+                CardStyle::Illustrated,
+                quote.parent,
+                0,
+                0,
+                (list_depth, None),
+            );
             continue;
         }
         if in_code {
@@ -432,9 +585,12 @@ pub(super) fn render_with(
                         info,
                         folded: false,
                         partial: truncated && block.end >= total_rows,
+                        base_source: None,
                     })),
                     quote.parent,
                     0,
+                    0,
+                    (list_depth, None),
                 );
             }
             continue;
@@ -445,7 +601,12 @@ pub(super) fn render_with(
             prefix.push_str("│ ");
             rest = tail.trim_start();
         }
-        let mut marker = 0;
+        let quote_depth = if quote.parent.is_none() && quote.header.is_none() && table.is_none() {
+            prefix.len() / "│ ".len()
+        } else {
+            0
+        };
+        let mut marker = quote_depth * "│ ".len();
         let mut task = None;
         let mut heading = titles.get(&row).copied();
         let body = if table.is_some() {
@@ -460,10 +621,35 @@ pub(super) fn render_with(
             marker = prefix.len() - quote.fallback.len();
             &line[quote.prefix..]
         } else if let Some(&(col, done)) = tasks.get(&row) {
+            list_marker = None;
             prefix.push_str(if done { "☑ " } else { "☐ " });
             marker = prefix.len();
             task = Some(done);
             line[col + 2..].trim_start()
+        } else if let Some(kind) = list_marker {
+            let tail = match kind {
+                crate::ListMarker::Bullet => rest.strip_prefix(['-', '*', '+']),
+                crate::ListMarker::Number(_) => rest
+                    .trim_start_matches(|c: char| c.is_ascii_digit())
+                    .strip_prefix(['.', ')']),
+            };
+            if let Some(tail) = tail.filter(|s| s.is_empty() || s.starts_with([' ', '\t'])) {
+                let body = tail.trim_start_matches([' ', '\t']);
+                if prefix.is_empty() {
+                    prefix.push_str(&line[..line.len() - rest.len()]);
+                }
+                match kind {
+                    crate::ListMarker::Bullet => prefix.push_str("• "),
+                    crate::ListMarker::Number(_) => {
+                        prefix.push_str(&rest[..rest.len() - body.len()])
+                    }
+                }
+                marker = prefix.len();
+                body
+            } else {
+                list_marker = None;
+                rest
+            }
         } else if let Some((level, title)) = references::heading(rest) {
             heading = Some(level);
             references::atx_title(title)
@@ -477,6 +663,28 @@ pub(super) fn render_with(
             rest
         } else {
             line
+        };
+        if quote.parent.is_some()
+            && quote.header.is_none()
+            && task.is_none()
+            && list_marker.is_none()
+        {
+            marker = prefix.strip_prefix("│ ").map_or(0, |_| "│ ".len());
+        }
+        let body = if list_depth > 0
+            && list_marker.is_none()
+            && task.is_none()
+            && quote.header.is_none()
+            && heading.is_none()
+            && table.is_none()
+        {
+            let trimmed = body.trim_start_matches([' ', '\t']);
+            let whitespace = &body[..body.len() - trimmed.len()];
+            prefix.push_str(whitespace);
+            marker += whitespace.len();
+            trimmed
+        } else {
+            body
         };
         // ATX closers can shorten both ends. Keep token coordinates in the
         // original buffer until we know the exact title slice.
@@ -685,15 +893,20 @@ pub(super) fn render_with(
                     cells: t.cells.into_iter().map(shift).collect(),
                     object_columns,
                 };
-                push_block(&mut layout, base..result.text.len(), style, quote.parent, 0);
+                push_block(
+                    &mut layout,
+                    base..result.text.len(),
+                    style,
+                    quote.parent,
+                    0,
+                    0,
+                    (list_depth, None),
+                );
                 if let Some(block) = layout.last_mut() {
                     block.objects = documents;
                 }
             }
             continue;
-        }
-        if quote.parent.is_some() && quote.header.is_none() && task.is_none() {
-            marker = prefix.strip_prefix("│ ").map_or(0, |_| "│ ".len());
         }
         let mut markup = Markup::parse(body, 0);
         if !comments.is_empty() {
@@ -727,6 +940,22 @@ pub(super) fn render_with(
                 .map(|name| (layout.len(), from.to_owned(), name, None)),
         );
         result.text.push_str(&out.text);
+        if let Some((_, until)) = item
+            && (task.is_some() || list_marker.is_some())
+            && quote.header.is_none()
+        {
+            pending_lists.push((layout.len(), until));
+        } else if heading.is_some()
+            && list_depth == 0
+            && quote.parent.is_none()
+            && quote.header.is_none()
+            && task.is_none()
+            && let Some(&until) = sections.get(&row)
+        {
+            // The final Setext title row owns the control. Earlier title
+            // rows and embedded captions cannot start a second section.
+            pending_sections.push((layout.len(), until));
+        }
         push_block(
             &mut layout,
             base..result.text.len(),
@@ -759,6 +988,8 @@ pub(super) fn render_with(
             },
             quote.parent,
             marker,
+            quote_depth,
+            (list_depth, list_marker),
         );
         if !objects.is_empty()
             && let Some(block) = layout.last_mut()
@@ -781,16 +1012,20 @@ pub(super) fn render_with(
                 .map(|(r, a)| (base + r.start..base + r.end, a)),
         );
     }
-    if layout
-        .iter()
-        .all(|block| matches!(block.style, CardStyle::Paragraph))
-    {
+    finish_ranges(&mut pending_lists, usize::MAX, &mut layout, &result.text);
+    finish_ranges(&mut pending_sections, usize::MAX, &mut layout, &result.text);
+    if layout.iter().all(|block| {
+        block.quote_depth == 0
+            && block.list_depth == 0
+            && matches!(block.style, CardStyle::Paragraph)
+    }) {
         layout.clear()
     }
     let fold_source = layout
         .iter()
         .any(|b| {
-            matches!(&b.style, CardStyle::Callout(c) if c.fold.is_some())
+            b.fold_end != 0
+                || matches!(&b.style, CardStyle::Callout(c) if c.fold.is_some())
                 || matches!(&b.style,CardStyle::Code(c) if c.foldable())
         })
         .then(|| {
@@ -913,6 +1148,156 @@ mod tests {
             .map(|(r, _)| &card.text[r.clone()])
             .collect::<Vec<_>>();
         assert_eq!(labels, ["Видно"]);
+    }
+
+    #[test]
+    fn section_folds_preserve_title_rows_and_nested_selection() {
+        let mut card = render(
+            "A.canvas",
+            "First\nTitle\n=====\n## Sub\n- Parent\n  - [[Hidden]]\n# Next\n[[Visible]]",
+        );
+        assert!(card.blocks[0].fold_control().is_none());
+        assert_eq!(
+            card.blocks[1].fold_control(),
+            Some((CardFold::Heading(1), false))
+        );
+        assert_eq!(
+            card.blocks[2].fold_control(),
+            Some((CardFold::Heading(2), false))
+        );
+        assert_eq!(card.blocks[3].fold_control(), Some((CardFold::List, false)));
+        assert!(card.blocks[3].set_fold(true));
+        assert!(card.blocks[2].set_fold(true));
+        assert!(card.blocks[1].set_fold(true));
+        assert_eq!(
+            card.visible_blocks().map(|(i, _)| i).collect::<Vec<_>>(),
+            [0, 1, 5, 6]
+        );
+        assert_eq!(
+            card.visible_spans()
+                .map(|(r, _)| &card.text[r.clone()])
+                .collect::<Vec<_>>(),
+            ["Visible"]
+        );
+        assert!(card.blocks[1].set_fold(false));
+        assert_eq!(
+            card.blocks[2].fold_control(),
+            Some((CardFold::Heading(2), true))
+        );
+        assert!(card.blocks[2].set_fold(false));
+        assert_eq!(card.visible_spans().count(), 1);
+        assert!(card.blocks[3].set_fold(false));
+        assert_eq!(card.visible_spans().count(), 2);
+    }
+
+    #[test]
+    fn quoted_titles_and_standalone_embeds_do_not_end_sections() {
+        let mut card = render(
+            "A.canvas",
+            "# Section\n> # Quote\n![[Inner]]\n[[Child]]\n# Empty\n# Last",
+        );
+        assert_eq!(
+            card.blocks
+                .iter()
+                .filter(|b| b.fold_control().is_some())
+                .count(),
+            1
+        );
+        assert!(card.blocks[0].set_fold(true));
+        let titles = card
+            .visible_blocks()
+            .map(|(_, b)| b.displayed(&card.text))
+            .collect::<Vec<_>>();
+        assert_eq!(titles, ["Section", "Empty", "Last"]);
+    }
+
+    #[test]
+    fn list_folds_keep_nested_state_and_hide_inline_actions() {
+        let mut card = render(
+            "A.canvas",
+            "- Parent\n  - [ ] Child\n    - [[Hidden]]\n  - [[Sibling]]\n- [[Other]]",
+        );
+        assert!(card.fold_source.is_some());
+        assert_eq!(card.blocks[0].list_fold(), Some(false));
+        assert_eq!(card.blocks[1].list_fold(), Some(false));
+        assert!(!card.blocks[2].set_fold(true));
+        assert!(card.blocks[1].set_fold(true));
+        assert!(card.blocks[0].set_fold(true));
+        assert_eq!(
+            card.visible_blocks().map(|(i, _)| i).collect::<Vec<_>>(),
+            [0, 4]
+        );
+        assert_eq!(card.visible_spans().count(), 1);
+        assert!(card.blocks[0].set_fold(false));
+        assert_eq!(
+            card.visible_blocks().map(|(i, _)| i).collect::<Vec<_>>(),
+            [0, 1, 3, 4]
+        );
+        assert_eq!(card.visible_spans().count(), 2);
+        assert!(card.blocks[1].set_fold(false));
+        assert_eq!(card.visible_spans().count(), 3);
+    }
+
+    #[test]
+    fn card_list_numbers_depth_and_continuation_keep_link_ranges() {
+        use crate::ListMarker::{Bullet, Number};
+        let card = render(
+            "A.canvas",
+            "3. First\n   - [[Port|Берег]]\n     see [[Bay]]\n   - [x] Done\n1. Last",
+        );
+        assert_eq!(
+            card.blocks
+                .iter()
+                .map(|b| (b.list_depth, b.list_marker))
+                .collect::<Vec<_>>(),
+            [
+                (1, Some(Number(3))),
+                (2, Some(Bullet)),
+                (2, None),
+                (2, None),
+                (1, Some(Number(4)))
+            ]
+        );
+        let captions = card
+            .blocks
+            .iter()
+            .map(|b| &card.text[b.text.start + b.marker..b.text.end])
+            .collect::<Vec<_>>();
+        assert_eq!(captions, ["First", "Берег", "see Bay", "Done", "Last"]);
+        assert!(matches!(
+            card.blocks[3].style,
+            CardStyle::Task {
+                line: 4,
+                done: true
+            }
+        ));
+        assert_eq!(&card.text[card.spans[1].0.clone()], "Bay");
+        let quoted = render("A.canvas", "> - item\n>   - child\n\n```\n- code\n```");
+        assert_eq!(
+            (quoted.blocks[1].quote_depth, quoted.blocks[1].list_depth),
+            (1, 2)
+        );
+        assert_eq!(quoted.blocks.last().unwrap().list_depth, 0);
+    }
+
+    #[test]
+    fn nested_quote_markers_do_not_shift_card_links_or_merge_neighbors() {
+        let card = render("A.canvas", "Before\n> Outer\n> > [[Port|Берег]]\nAfter");
+        assert_eq!(
+            card.blocks
+                .iter()
+                .map(|b| b.quote_depth)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 0]
+        );
+        let nested = &card.blocks[2];
+        assert_eq!(
+            &card.text[nested.text.start + nested.marker..nested.text.end],
+            "Берег"
+        );
+        assert_eq!(&card.text[card.spans[0].0.clone()], "Берег");
+        let quote = render("A.canvas", "> Only");
+        assert_eq!(quote.blocks[0].quote_depth, 1);
     }
 
     #[test]

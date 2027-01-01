@@ -6,6 +6,7 @@ pub struct AttachmentPlan {
     root: PathBuf,
     path: String,
     old: Stamp,
+    key: [u64; 3],
     destination: Option<String>,
 }
 
@@ -79,6 +80,7 @@ impl AttachmentPlan {
             root: v.root.clone(),
             path: path.into(),
             old,
+            key: NoteLock::file_key(&file)?,
             destination,
         })
     }
@@ -91,6 +93,40 @@ impl AttachmentPlan {
     }
     pub fn destination(&self) -> Option<&str> {
         self.destination.as_deref()
+    }
+
+    pub(crate) fn key(&self) -> [u64; 3] {
+        self.key
+    }
+
+    pub(crate) fn claim_removal(&self, v: &Vault) -> Result<NoteLock> {
+        if self.destination.is_some() || self.root != v.root || !v.assets.contains(&self.path) {
+            return Err("Проверьте хранилище и исходный путь".into());
+        }
+        let file = v.canonical_file(&self.path)?;
+        let lock = NoteLock::acquire(&file)?;
+        if lock.key()? != self.key || file.metadata().map_err(err)?.permissions().readonly() {
+            return Err(format!(
+                "Вложение заменено или защищено от записи · {}",
+                self.path
+            ));
+        }
+        verify(v, &self.path, Some(&self.old))?;
+        Ok(lock)
+    }
+
+    pub(crate) fn archive_removal(&self, v: &Vault, lock: NoteLock) -> Result<PreparedRemoval> {
+        PreparedRemoval::archive(v, &self.path, &self.old, lock)
+    }
+
+    pub(crate) fn verify_removal(&self, v: &Vault, prepared: &PreparedRemoval) -> Result<()> {
+        prepared.verify(v, &self.path, &self.old)
+    }
+
+    pub(crate) fn finish_removal(&self, v: &mut Vault, prepared: PreparedRemoval) -> Result<()> {
+        prepared.finish(v, &self.path, &self.old, || Ok(()))?;
+        v.assets.remove(&self.path);
+        Ok(())
     }
 
     pub fn commit(&self, v: &mut Vault) -> Result<String> {
@@ -108,10 +144,10 @@ impl AttachmentPlan {
                 Ok(())
             })
         } else {
-            // retire holds the verified archive and checks the displaced file
-            // before unlinking it. A replacement at the public name survives.
-            retire(v, &self.path, &self.old, || Ok(()), || Ok(()))?;
-            v.assets.remove(&self.path);
+            let lock = self.claim_removal(v)?;
+            let prepared = self.archive_removal(v, lock)?;
+            self.verify_removal(v, &prepared)?;
+            self.finish_removal(v, prepared)?;
             Ok(self.path.clone())
         }
     }

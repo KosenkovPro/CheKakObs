@@ -63,8 +63,18 @@ impl Vault {
     }
 
     pub fn checked_match_uri(&self, path: &str, hit: &Hit, block: bool) -> Option<Result<String>> {
+        self.checked_match_uri_for(path, hit, block, false)
+    }
+
+    pub fn checked_match_uri_for(
+        &self,
+        path: &str,
+        hit: &Hit,
+        block: bool,
+        obsidian: bool,
+    ) -> Option<Result<String>> {
         self.checked_address(path, hit, block, |mark, body| {
-            self.note_fragment_uri(mark, body)
+            self.note_fragment_uri(mark, body, obsidian)
         })
     }
 
@@ -118,11 +128,56 @@ impl Vault {
         })
     }
 
+    /// Read one Markdown block from the exact document used for the hit.
+    /// Spans crossing Canvas fields or Markdown blocks have no single paragraph.
+    pub fn with_checked_paragraph<T>(
+        &self,
+        path: &str,
+        hit: &Hit,
+        consume: impl FnOnce(&str) -> T,
+    ) -> Option<T> {
+        self.checked_source(path, hit, |text, _, canvas| {
+            let (field, range) = if let Some(doc) = canvas {
+                let raw = hit.canvas_raw_span.as_ref()?;
+                let (_, _, field) = doc.anchors.iter().find(|(_, id, span)| {
+                    Some(id) == hit.canvas.as_ref()
+                        && span.start <= raw.start
+                        && raw.end <= span.end
+                })?;
+                (
+                    &text[field.clone()],
+                    raw.start - field.start..raw.end - field.start,
+                )
+            } else {
+                (text, hit.span.clone())
+            };
+            let span = crate::mentions::context::paragraphs(field)(&range)?;
+            let paragraph = field.get(span)?;
+            if paragraph.contains('\0') {
+                return None;
+            }
+            Some(if paragraph.contains("\r\n") {
+                consume(&paragraph.replace("\r\n", "\n"))
+            } else {
+                consume(paragraph)
+            })
+        })?
+    }
+
     fn with_checked_document<T>(
         &self,
         path: &str,
         hit: &Hit,
         consume: impl FnOnce(&str, &str) -> T,
+    ) -> Option<T> {
+        self.checked_source(path, hit, |source, matched, _| consume(source, matched))
+    }
+
+    fn checked_source<T>(
+        &self,
+        path: &str,
+        hit: &Hit,
+        consume: impl FnOnce(&str, &str, Option<&SearchDocument>) -> T,
     ) -> Option<T> {
         if hit.span.is_empty() || !(self.contains_note(path) || self.is_board(path)) {
             return None;
@@ -146,11 +201,11 @@ impl Vault {
             } else {
                 slice.into()
             };
-            return Some(consume(&doc.text, &matched));
+            return Some(consume(&doc.text, &matched, Some(&doc)));
         }
         let body = search_body(&doc.text);
         let matched = body.get(hit.selection_in(&body)?)?;
-        (!matched.contains('\0')).then(|| consume(&body, matched))
+        (!matched.contains('\0')).then(|| consume(&body, matched, None))
     }
 
     pub fn search_attachment(&self, path: &str) -> Result<PathBuf> {
@@ -286,6 +341,35 @@ impl Vault {
     }
 }
 impl SearchDocument {
+    /// Follow the same field boundaries and normalization as tag: queries.
+    /// Fences, YAML and comments in one card cannot affect another card.
+    pub(crate) fn canvas_tags(&self) -> crate::tags::NoteTags {
+        let mut tags = crate::tags::NoteTags::default();
+        self.visit_canvas_fields(|_, text, _, _| tags.extend_text(text));
+        tags
+    }
+
+    pub(crate) fn visit_canvas_fields(
+        &self,
+        mut visit: impl FnMut(&CanvasMatch, &str, &str, usize),
+    ) {
+        for (_, target, range) in &self.anchors {
+            let raw = &self.text[range.clone()];
+            // The search projection removes a BOM at the document start only.
+            let bom = if range.start == 0 && raw.starts_with('\u{feff}') {
+                3
+            } else {
+                0
+            };
+            let text = &raw[bom..];
+            if text.contains("\r\n") {
+                visit(target, &text.replace("\r\n", "\n"), raw, bom);
+            } else {
+                visit(target, text, raw, bom);
+            }
+        }
+    }
+
     // Anchors use original byte offsets for editing. Query evaluation sees
     // normalized LF and no leading BOM. Walk CRLF pairs once across all fields.
     pub(super) fn normalized_fields(&self) -> Vec<std::ops::Range<usize>> {

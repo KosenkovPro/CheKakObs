@@ -117,10 +117,88 @@ impl Heading {
     }
 }
 
+struct BlockInsertion {
+    editor: EntityId,
+    at: usize,
+    line: usize,
+    marker: String,
+}
+
+struct CursorSource {
+    insertion: Option<BlockInsertion>,
+    writer: EntityId,
+    path: String,
+    revision: String,
+    text: gpui_component::input::Rope,
+}
+
+impl CursorSource {
+    fn current(&self, d: &Desk, cx: &App) -> bool {
+        d.link_source(self.writer).is_some_and(|t| {
+            let e = t.e.read(cx);
+            !t.opening
+                && t.conflict.is_none()
+                && !e.is_composing()
+                && t.n.path == self.path
+                && t.n.rev == self.revision
+                && e.committed_text() == &self.text
+        })
+    }
+}
+
+// End offsets are exclusive. A selection ending at column zero must not
+// include the next paragraph or heading, even in a reversed selection.
+fn bookmark_spans(editor: &EditorState, text: &str) -> Vec<(usize, usize)> {
+    let line = |byte| editor.text().byte_to_line_idx(byte, ropey::LineType::LF);
+    editor
+        .selections()
+        .into_iter()
+        .map(|(range, _)| {
+            let last = if range.is_empty() {
+                range.start
+            } else {
+                text.floor_char_boundary(range.end - 1)
+            };
+            (line(range.start), line(last))
+        })
+        .collect()
+}
+
+struct ReadingSource {
+    path: String,
+    revision: String,
+}
+
+impl ReadingSource {
+    // Match the exact bytes behind the displayed row. A completed autosave
+    // of that same buffer is safe, as is closing an unchanged embedded note.
+    fn current(&self, d: &Desk, cx: &App) -> bool {
+        let Some(t) = d
+            .tabs
+            .iter()
+            .chain(d.linked_sources.values())
+            .find(|t| t.n.path == self.path)
+        else {
+            return !d.v.changed(&self.path, &self.revision);
+        };
+        let field = t.e.read(cx);
+        !t.opening
+            && t.conflict.is_none()
+            && !field.is_composing()
+            && !d.v.changed(&self.path, &t.n.rev)
+            && d.v
+                .buffer_revision(&t.n, &field.value())
+                .is_ok_and(|rev| rev == self.revision)
+    }
+}
+
 pub(super) struct Edit {
+    reading_source: Option<ReadingSource>,
+    cursor_source: Option<CursorSource>,
     pub window: AnyWindowHandle,
     focus: FocusHandle,
     outline: Option<Heading>,
+    launch: Option<(vault::launch::BookmarkRequest, Option<String>)>,
     pub input: Entity<InputState>,
     pub key: Option<MarkItem>,
     pub title: String,
@@ -133,6 +211,9 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    fn insertion(&self) -> Option<&BlockInsertion> {
+        self.cursor_source.as_ref()?.insertion.as_ref()
+    }
     pub(crate) fn in_window(&self, w: &Window) -> bool {
         self.window == w.window_handle()
     }
@@ -290,6 +371,15 @@ impl Desk {
         self.save_mark_change(change, cx);
     }
     pub(super) fn save_mark_change(&mut self, change: MarkChange, cx: &mut Context<Self>) -> bool {
+        self.commit_marks(change, None, cx)
+    }
+
+    fn commit_marks(
+        &mut self,
+        change: MarkChange,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.workspace.bookmarks_enabled {
             return false;
         }
@@ -302,9 +392,32 @@ impl Desk {
             None
         };
         let mut next = self.workspace.clone();
-        let result = next
-            .organize(change)
-            .and_then(|_| self.v.save_workspace(&self.workspace, &next));
+        let result = next.organize(change).and_then(|_| {
+            let insert = window.is_some()
+                && self
+                    .mark_edit
+                    .as_ref()
+                    .and_then(|e| e.insertion())
+                    .is_some();
+            if let Some(w) = window.filter(|_| insert) {
+                self.insert_bookmark_id(w, cx)?;
+            }
+            self.v
+                .save_workspace(&self.workspace, &next)
+                .map_err(|error| {
+                    if insert {
+                        format!(
+                            "{} · {error}",
+                            self.appearance.language.text(
+                                "ID добавлен в редактор, закладка не сохранена",
+                                "ID added to editor, bookmark not saved"
+                            )
+                        )
+                    } else {
+                        error
+                    }
+                })
+        });
         let saved = result.is_ok();
         match result {
             Ok(()) => {
@@ -331,6 +444,251 @@ impl Desk {
         cx.notify();
         saved
     }
+    fn bookmark_source_clean(&self, item: &MarkItem, rev: Option<&str>, cx: &App) -> bool {
+        let Some(rev) = rev else { return true };
+        let MarkItem::Target(
+            vault::Bookmark::Heading { path, .. } | vault::Bookmark::Block { path, .. },
+        ) = item
+        else {
+            return false;
+        };
+        self.tabs
+            .iter()
+            .chain(self.linked_sources.values())
+            .filter(|tab| &tab.n.path == path)
+            .all(|tab| {
+                tab.n.rev == rev
+                    && !tab.opening
+                    && tab.conflict.is_none()
+                    && tab.draft.is_none()
+                    && !tab.e.read(cx).is_composing()
+                    && !self.buffer_dirty(tab, cx)
+            })
+    }
+
+    pub(super) fn launch_bookmark(
+        &mut self,
+        request: vault::launch::BookmarkRequest,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let lang = self.appearance.language;
+        if !self.workspace.bookmarks_enabled
+            || self.jump_busy(cx)
+            || self.mcp_dialog_open()
+            || cx.has_active_drag()
+        {
+            return Err(lang
+                .text(
+                    "Закладки выключены или открыто другое окно действий",
+                    "Bookmarks disabled or another operation is active",
+                )
+                .into());
+        }
+        let (item, revision) = request.resolve(&self.v)?;
+        if !self.bookmark_source_clean(&item, revision.as_deref(), cx) {
+            return Err(lang
+                .text(
+                    "Сохраните заметку перед созданием закладки",
+                    "Save the note before bookmarking",
+                )
+                .into());
+        }
+        self.place_marks(vec![item], w, cx);
+        let edit = self
+            .mark_edit
+            .as_mut()
+            .ok_or("Не удалось открыть форму закладки")?;
+        if let Some(title) = &request.title {
+            edit.input.update(cx, |input, cx| {
+                input.set_value(title.clone(), w, cx);
+                input.select_all(w, cx);
+            });
+        }
+        edit.launch = Some((request, revision));
+        cx.notify();
+        Ok(())
+    }
+
+    fn bookmark_editor(
+        &self,
+        handle: AnyWindowHandle,
+        cx: &App,
+    ) -> Option<(&Tab, Entity<EditorState>)> {
+        let (t, editor) = if self.has_window(handle) {
+            if let Some(i) = self
+                .window_blanks
+                .get(&handle.window_id())
+                .and_then(|b| b.iter().position(|v| *v))
+            {
+                let link = self.linked_tab(handle, i)?;
+                (
+                    self.link_source(link.source)?,
+                    self.linked_input(&link, cx).ok()?.1,
+                )
+            } else {
+                let t = self.window_tab(handle)?;
+                (t, t.e.clone())
+            }
+        } else {
+            if !self.workspace.bookmarks_enabled {
+                return None;
+            }
+            let t = self.visible_note()?;
+            let editor = match self.selected_link(false) {
+                Some(link) => self.linked_input(link, cx).ok()?.1,
+                None => t.e.clone(),
+            };
+            (t, editor)
+        };
+        let e = editor.read(cx);
+        if t.opening || t.conflict.is_some() || e.is_composing() || (t.e == editor && t.reading) {
+            return None;
+        }
+        Some((t, editor))
+    }
+
+    fn insert_bookmark_id(&mut self, w: &mut Window, cx: &mut Context<Self>) -> vault::Result<()> {
+        let stale = self.appearance.language.text(
+            "Блок изменился. Откройте закладку заново",
+            "Block changed. Reopen the bookmark dialog",
+        );
+        let source = self
+            .mark_edit
+            .as_ref()
+            .and_then(|e| e.cursor_source.as_ref())
+            .ok_or(stale)?;
+        let plan = source.insertion.as_ref().ok_or(stale)?;
+        let (t, editor) = self.bookmark_editor(w.window_handle(), cx).ok_or(stale)?;
+        let field = editor.read(cx);
+        if !source.current(self, cx)
+            || t.e.entity_id() != source.writer
+            || editor.entity_id() != plan.editor
+            || field.committed_text() != &source.text
+            || !field.is_editable()
+            || t.picture_paste.pending()
+            || self.review.is_some()
+            || self.move_progress.is_some()
+            || self.v.changed(&source.path, &source.revision)
+        {
+            return Err(stale.into());
+        }
+        let at = plan.at;
+        let adjust = |byte: usize| {
+            if byte <= at {
+                byte
+            } else {
+                byte + plan.marker.len()
+            }
+        };
+        let selections = field
+            .selections()
+            .into_iter()
+            .map(|(r, rev)| (adjust(r.start)..adjust(r.end), rev))
+            .collect();
+        if !editor.update(cx, |field, cx| {
+            field.replace_exact_selection_edit(at..at, plan.marker.clone(), selections, w, cx)
+        }) {
+            return Err(stale.into());
+        }
+        // A failed profile write must not insert the same ID on retry.
+        if let Some(source) = self
+            .mark_edit
+            .as_mut()
+            .and_then(|e| e.cursor_source.as_mut())
+        {
+            source.insertion = None;
+            source.text = editor.read(cx).committed_text().clone();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mark_editor_cursor(
+        &mut self,
+        writer: EntityId,
+        editor: Entity<EditorState>,
+        block: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let lang = self.appearance.language;
+        let unavailable = lang.text("Редактор недоступен", "Editor unavailable");
+        if !self.workspace.bookmarks_enabled || self.mark_edit.is_some() {
+            return Err(unavailable.into());
+        }
+        let t = self.link_source(writer).ok_or(unavailable)?;
+        let e = editor.read(cx);
+        let mut source = CursorSource {
+            insertion: None,
+            writer,
+            path: t.n.path.clone(),
+            revision: t.n.rev.clone(),
+            text: e.committed_text().clone(),
+        };
+        if e.is_composing() || !source.current(self, cx) {
+            return Err(lang
+                .text(
+                    "Завершите ввод и дождитесь обновления заметки",
+                    "Finish typing and wait for the note to update",
+                )
+                .into());
+        }
+        let text = e.value();
+        let spans = bookmark_spans(e, &text);
+        let marks = match vault::Bookmark::selection_targets(&source.path, &text, &spans, block) {
+            Ok(marks) => marks,
+            Err(_) if block && spans.len() == 1 && e.is_editable() => {
+                let (first, last) = spans[0];
+                let (mark, at, marker) =
+                    vault::Bookmark::plan_block_id(&source.path, &text, first, last)?;
+                if self.workspace.targets.contains(&mark) || !e.can_replace_exact_range(&(at..at)) {
+                    return Err(unavailable.into());
+                }
+                let mut proposed = text.to_string();
+                proposed.insert_str(at, &marker);
+                t.n.encoded(&proposed)?;
+                source.insertion = Some(BlockInsertion {
+                    editor: editor.entity_id(),
+                    at,
+                    marker,
+                    line: e.text().byte_to_line_idx(at, ropey::LineType::LF) + 1,
+                });
+                vec![mark]
+            }
+            Err(message) => return Err(message),
+        };
+        self.place_marks(marks.into_iter().map(MarkItem::Target).collect(), w, cx);
+        if let Some(edit) = self.mark_edit.as_mut() {
+            edit.cursor_source = Some(source);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn place_reading_mark(
+        &mut self,
+        mark: vault::Bookmark,
+        origin: &vault::ReadingOrigin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let unavailable = self
+            .appearance
+            .language
+            .text("Закладки недоступны", "Bookmarks unavailable");
+        if !self.workspace.bookmarks_enabled
+            || self.mark_edit.is_some()
+            || origin.revision.is_empty()
+        {
+            return Err(unavailable.into());
+        }
+        self.place_marks(vec![MarkItem::Target(mark)], w, cx);
+        self.mark_edit.as_mut().ok_or(unavailable)?.reading_source = Some(ReadingSource {
+            path: origin.path.clone(),
+            revision: origin.revision.clone(),
+        });
+        Ok(())
+    }
+
     pub(super) fn place_marks(
         &mut self,
         mut items: Vec<MarkItem>,
@@ -419,6 +777,9 @@ impl Desk {
             window: w.window_handle(),
             focus: modal_focus.clone(),
             outline: None,
+            reading_source: None,
+            cursor_source: None,
+            launch: None,
             input: input.clone(),
             key,
             title,
@@ -488,6 +849,45 @@ impl Desk {
                 }
             }
             Action::Apply => {
+                if self.mark_edit.as_ref().is_some_and(|edit| {
+                    edit.cursor_source
+                        .as_ref()
+                        .is_some_and(|source| !source.current(self, cx))
+                        || edit
+                            .reading_source
+                            .as_ref()
+                            .is_some_and(|source| !source.current(self, cx))
+                }) {
+                    self.mark_edit.as_mut().unwrap().error = self
+                        .appearance
+                        .language
+                        .text(
+                            "Заметка изменилась. Выберите раздел или блок заново",
+                            "Note changed. Select the heading or block again",
+                        )
+                        .into();
+                    cx.notify();
+                    return;
+                }
+                if let Some(edit) = &self.mark_edit
+                    && let Some((request, revision)) = &edit.launch
+                    && !request.resolve(&self.v).is_ok_and(|(item, rev)| {
+                        rev == *revision
+                            && edit.items.as_slice() == std::slice::from_ref(&item)
+                            && self.bookmark_source_clean(&item, rev.as_deref(), cx)
+                    })
+                {
+                    self.mark_edit.as_mut().unwrap().error = self
+                        .appearance
+                        .language
+                        .text(
+                            "Цель закладки изменилась. Отмените и повторите команду",
+                            "Bookmark target changed. Cancel and run the command again",
+                        )
+                        .into();
+                    cx.notify();
+                    return;
+                }
                 if self
                     .mark_edit
                     .as_ref()
@@ -545,7 +945,7 @@ impl Desk {
                         },
                     }
                 };
-                self.organize_marks(change, cx);
+                self.commit_marks(change, Some(w), cx);
                 if self.mark_edit.is_none() {
                     if !self.has_window(w.window_handle()) {
                         self.selection = Default::default();
@@ -613,6 +1013,25 @@ impl Desk {
                     ),
                 };
                 form = form.child(div().truncate().text_color(self.accent()).child(target));
+            }
+            if let Some(plan) = edit.insertion() {
+                form = form.child(div().text_sm().child(format!(
+                    "{} {} · {} · {}",
+                    if plan.marker.starts_with('\n') {
+                        lang.text(
+                            "Добавить отдельный ID после строки",
+                            "Add standalone ID after line",
+                        )
+                    } else {
+                        lang.text("Добавить ID в строку", "Add ID on line")
+                    },
+                    plan.line,
+                    plan.marker.trim(),
+                    lang.text(
+                        "Заметка изменится при подтверждении",
+                        "Confirmation edits the note"
+                    )
+                )));
             }
             if edit.items.len() <= 1 {
                 form = form.child(Input::new(&edit.input));
@@ -705,6 +1124,8 @@ impl Desk {
                             80044,
                             if edit.removing {
                                 lang.text("Удалить", "Remove")
+                            } else if edit.insertion().is_some() {
+                                lang.text("Добавить ID и закладку", "Add ID and bookmark")
                             } else {
                                 lang.text("Сохранить", "Save")
                             }

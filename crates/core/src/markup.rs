@@ -21,6 +21,8 @@ enum Edit {
     CodePart(Range<usize>),
     Action(String, Inline),
     Caption(Box<Output>),
+    OpenLink(usize, Box<Inline>),
+    CloseLink,
 }
 
 // pulldown-cmark excludes the escaping backslash from the following
@@ -65,6 +67,7 @@ impl TextSyntax {
 pub(crate) struct Markup {
     edits: std::collections::VecDeque<(Range<usize>, Edit)>,
     active: Vec<Format>,
+    continued: Option<(usize, Box<Inline>)>,
 }
 
 #[derive(Default)]
@@ -113,16 +116,32 @@ pub(crate) fn spreadsheet_text(source: &str) -> std::borrow::Cow<'_, str> {
     text.push_str(&source[at..]);
     text.into()
 }
+// Padding is syntax only when removing exactly one space on each side
+// reproduces the parser's value. Whitespace-only code retains all spaces.
+pub(crate) fn code_delimiter(raw: &str, value: &str) -> Option<usize> {
+    let ticks = raw.bytes().take_while(|&b| b == b'\x60').count();
+    if ticks == 0 || raw.contains('\n') {
+        return None;
+    }
+    let inner = raw[ticks..].strip_suffix(&raw[..ticks])?;
+    if inner == value {
+        Some(ticks)
+    } else if inner.strip_prefix(' ')?.strip_suffix(' ')? == value {
+        Some(ticks + 1)
+    } else {
+        None
+    }
+}
+
 // The Markdown parser gives us the normalized code, but reading rows are
 // rendered separately. Only split a span when the literal bytes plus the
 // synthetic spaces reproduce that value exactly. Keep those spaces out of
 // the editable source map.
-fn multiline_code(
+pub(crate) fn multiline_code(
     raw: &str,
     base: usize,
     value: &str,
-    structure: &mut crate::reading_layout::Structure,
-    edits: &mut Vec<(Range<usize>, Edit)>,
+    mut emit: impl FnMut(Range<usize>, Range<usize>, Option<bool>),
 ) {
     let ticks = raw.bytes().take_while(|&b| b == b'\x60').count();
     if ticks == 0 || !raw.ends_with(&raw[..ticks]) {
@@ -188,14 +207,12 @@ fn multiline_code(
             } else {
                 base + whole.start
             };
-            edits.push((
+            let join = at + inner.len();
+            emit(
                 from..base + whole.end,
-                Edit::CodePart(start + lo..start + hi),
-            ));
-            if whole.end < raw.len() {
-                let join = at + inner.len();
-                structure.code_break(base + whole.end, join >= pad && join < limit);
-            }
+                start + lo..start + hi,
+                (whole.end < raw.len()).then_some(join >= pad && join < limit),
+            );
         }
         return;
     }
@@ -263,7 +280,12 @@ impl Markup {
                     if raw.contains('\n')
                         && let Some(layout) = structure.as_deref_mut()
                     {
-                        multiline_code(raw, start, &code, layout, &mut edits);
+                        multiline_code(raw, start, &code, |whole, content, join| {
+                            if let Some(space) = join {
+                                layout.code_break(whole.end, space);
+                            }
+                            edits.push((whole, Edit::CodePart(content)));
+                        });
                     } else {
                         edits.push((start..end, Edit::Code(code.into_string())));
                     }
@@ -288,6 +310,7 @@ impl Markup {
         Self {
             edits: edits.into(),
             active: vec![],
+            continued: None,
         }
     }
 
@@ -304,8 +327,63 @@ impl Markup {
         }
         self.edits.make_contiguous().sort_by_key(|(r, _)| r.start);
     }
+    /// Keep the address out of the display while allowing ordinary Markdown
+    /// edits inside each caption row to retain their absolute source map.
+    pub(crate) fn continued_links(
+        &mut self,
+        src: &str,
+        base: usize,
+        path: &str,
+        links: &[crate::defined_links::Link<'_>],
+    ) {
+        let mut budget = 4 * 1024 * 1024usize;
+        let mut added = false;
+        for (r, _, target) in links {
+            if r.start < base {
+                continue;
+            }
+            let raw = &src[r.clone()];
+            if !raw.contains('\n') || link_caption(raw, target).is_none() {
+                continue;
+            }
+            let Some(label) = graph::caption_range(raw) else {
+                continue;
+            };
+            if raw[label.end..].contains(['\r', '\n']) {
+                continue;
+            }
+            let size = path.len() + target.len() + std::mem::size_of::<Inline>();
+            let Some(left) = budget.checked_sub(size.saturating_mul(raw.lines().count())) else {
+                continue;
+            };
+            budget = left;
+            let link = Inline::Link {
+                from: path.to_owned(),
+                target: (*target).into(),
+            };
+            let end = r.start + label.end;
+            self.edits.push_back((
+                r.start..r.start + label.start,
+                Edit::OpenLink(end, Box::new(link)),
+            ));
+            self.edits.push_back((end..r.end, Edit::CloseLink));
+            added = true;
+        }
+        if added {
+            self.edits.make_contiguous().sort_by_key(|(r, _)| r.start);
+        }
+    }
+
+    pub(crate) fn link_continues(&self, end: usize) -> bool {
+        self.continued
+            .as_ref()
+            .is_some_and(|(until, _)| *until >= end)
+    }
+
     fn transition(&mut self, edit: Edit) {
         match edit {
+            Edit::OpenLink(end, link) => self.continued = Some((end, link)),
+            Edit::CloseLink => self.continued = None,
             Edit::Begin(f) => self.active.push(f),
             Edit::End(f) => {
                 if let Some(i) = self.active.iter().rposition(|v| *v == f) {
@@ -364,6 +442,17 @@ impl Markup {
                 edits.push((r, e))
             }
         }
+        if self.continued.as_ref().is_some_and(|(end, _)| *end < base) {
+            self.continued = None;
+        }
+        let mut link_start = out.text.len();
+        let finish_link = |out: &mut Output, start: usize, link: &Option<(usize, Box<Inline>)>| {
+            if start < out.text.len()
+                && let Some((_, action)) = link
+            {
+                out.spans.push((start..out.text.len(), (**action).clone()));
+            }
+        };
         let mut pictures = std::collections::BTreeMap::new();
         for (r, s, a) in tokens {
             if matches!(&a, Inline::Picture(pic) if pic.link.is_some()) {
@@ -480,11 +569,20 @@ impl Markup {
                     }
                     out.spans.push((from..out.text.len(), a));
                 }
+                Edit::OpenLink(end, link) => {
+                    link_start = out.text.len();
+                    self.continued = Some((end, link));
+                }
+                Edit::CloseLink => {
+                    finish_link(&mut out, link_start, &self.continued);
+                    self.continued = None;
+                }
                 other => self.transition(other),
             }
             cursor = j;
         }
         out.literal(&source[cursor..], base + cursor, &self.active);
+        finish_link(&mut out, link_start, &self.continued);
         out
     }
 }
@@ -660,7 +758,14 @@ pub(crate) fn visible_inline(
         .filter_map(|(r, _, target)| {
             let span = r.start - base..r.end - base;
             let source = raw.get(span.clone())?;
-            let label = link_caption(source, target)?;
+            let mut label = link_caption(source, target)?;
+            if source.starts_with("[[")
+                && span.start > 0
+                && raw.as_bytes()[span.start - 1] == b'!'
+                && !crate::delimiters::escaped(raw, span.start - 1)
+            {
+                label = crate::references::link_label(target);
+            }
             let label = if cell {
                 label.replace("\\|", "|")
             } else {

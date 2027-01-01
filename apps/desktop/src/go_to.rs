@@ -285,7 +285,10 @@ impl Target {
             column,
             byte,
             end,
-            heading_only: self.is_indexed() && !self.blocks,
+            // Nested titles render inside ordinary quote or list rows.
+            heading_only: self.is_indexed()
+                && !self.blocks
+                && !matches!(self.index(), Some(JumpIndex::Headings(index)) if index.nested_line(line)),
         })
     }
 

@@ -8,10 +8,15 @@ mod header;
 pub(crate) use csv::CsvDownloads;
 use csv::CsvScope;
 mod cards;
+mod remote;
+pub(crate) use remote::{RemoteCovers, remote_image};
+pub(crate) mod compact;
 mod find;
 mod folds;
 mod formula_icons;
+mod kanban;
 pub(crate) use cell::CellPlan;
+pub(crate) use kanban::CardPlan;
 mod cell_links;
 mod selection;
 pub(crate) use selection::{DefinitionPlan, FileRequest, PastePlan, PropertySteps};
@@ -42,17 +47,33 @@ fn view_label(doc: &Document, index: usize, lang: vault::UiLanguage) -> (Icon, S
     let Some(issue) = doc.view_issue(index) else {
         return (icon, label.to_owned());
     };
+    let detail = view_issue_text(issue, doc.view_kind(index), lang);
+    (icon, format!("{label} · {detail}"))
+}
+
+pub(crate) fn view_issue_text(
+    issue: &vault::bases::ViewIssue,
+    kind: Option<&str>,
+    lang: vault::UiLanguage,
+) -> String {
     let detail = if lang == vault::UiLanguage::Ru {
         issue.message.clone()
     } else {
         match issue.code {
+            "changedView" => "The view list changed. Select a view again".into(),
+            "missingView" => "The linked view was not found. Choose another view".into(),
+            "ambiguousView" => "Multiple views share this name. Choose a view by position".into(),
             "invalidType" => "Expected a text value for type".into(),
-            "unsupportedType" => format!(
-                "Unsupported view type · {}",
-                doc.view_kind(index).unwrap_or("—")
-            ),
+            "unsupportedType" => format!("Unsupported view type · {}", kind.unwrap_or("—")),
             "invalidName" => "Expected a text value for name".into(),
-            "presentation" => "Check card dimensions, imageFit or list markers".into(),
+            "presentation" if issue.path.ends_with(".cardSize") => {
+                "Card width must be between 60 and 1200".into()
+            }
+            "presentation" if issue.path.ends_with(".imageAspectRatio") => {
+                "Image aspect ratio must be between 0.1 and 10".into()
+            }
+            "presentation" if issue.path.ends_with(".imageFit") => "Use cover or contain".into(),
+            "presentation" => "Use bullet, number or none".into(),
             "groupOrder" => "Check groupBy and groupOrder for invalid or duplicate keys".into(),
             "settingsLimit" => "Limit sorting to 16 properties and separator to 128 bytes".into(),
             "summaries" => "Summaries require a table view".into(),
@@ -60,13 +81,14 @@ fn view_label(doc: &Document, index: usize, lang: vault::UiLanguage) -> (Icon, S
             _ => issue.message.clone(),
         }
     };
-    (icon, format!("{label} · views[{index}] · {detail}"))
+    format!("{} · {detail}", issue.path)
 }
 
 fn view_style(kind: Option<&str>, lang: vault::UiLanguage) -> (Icon, &'static str) {
     match kind {
         Some("table") => (Icon::Table, lang.text("Таблица", "Table")),
         Some("cards") => (Icon::Cards, lang.text("Карточки", "Cards")),
+        Some("kanban") => (Icon::SelectColumns, lang.text("Канбан", "Kanban")),
         Some("list") => (Icon::PropertyList, lang.text("Список", "List")),
         _ => (Icon::Layout, lang.text("Другой тип", "Other view type")),
     }
@@ -82,7 +104,8 @@ pub(crate) fn summary_text(value: &str, lang: vault::UiLanguage) -> String {
     }
 }
 
-use vault::bases::PAGE_SIZE as PAGE;
+use vault::bases::{PAGE_SIZE as PAGE, TabRequest};
+
 pub(super) struct View {
     pub path: String,
     pub index: usize,
@@ -102,11 +125,14 @@ pub(super) struct View {
     interrupted_range: bool,
     history_focus: Option<FocusHandle>,
     paste: Option<std::rc::Rc<selection::PasteReview>>,
+    item_review: Option<std::rc::Rc<vault::bases::KanbanCard>>,
     summary: Option<selection::summary::Panel>,
     selection: Option<selection::Selection>,
-    link_page: Option<(usize, usize, usize)>,
+    link_page: Option<cell_links::Page>,
+    link_keys: Option<cell_links::Keys>,
     pub scroll: ScrollHandle,
     pub choices: ScrollHandle,
+    catalog_cursor: Option<usize>,
     raw_scroll: ScrollHandle,
     choice_geometry: ChoiceGeometry,
     cards: cards::Shared,
@@ -120,9 +146,19 @@ pub(super) struct View {
     csv_separator: vault::bases::CsvSeparator,
     formatted_csv: std::collections::BTreeSet<usize>,
     formats: display::Formats,
+    pending_tab: Option<TabRequest>,
+    unresolved: Option<Arc<embedded::Unresolved>>,
     embedded_separators: std::collections::BTreeMap<usize, vault::bases::CsvSeparator>,
 }
 impl View {
+    fn catalog_revision(&self) -> Option<&str> {
+        self.data
+            .as_ref()?
+            .as_ref()
+            .ok()
+            .and_then(Document::file_revision)
+            .or_else(|| self.unresolved.as_ref().map(|u| u.revision.as_str()))
+    }
     fn random_sample(&self) -> Option<&str> {
         self.data
             .as_ref()?
@@ -172,20 +208,38 @@ impl View {
         self.move_page(0);
         true
     }
-    fn capture(&self, state: &mut vault::BaseState) {
+    pub(crate) fn capture(&self, state: &mut vault::BaseState) {
         if state.view != self.index {
             state.view = self.index;
             state.view_name = None;
+            state.view_revision = None;
             state.position = None
         }
-        if let Some(Ok(doc)) = &self.data
-            && let Ok(table) = &doc.table
+        if let Some(TabRequest::Named(name)) = &self.pending_tab
+            && vault::bases::valid_saved_name(name)
         {
+            state.view_name = Some(name.clone());
+            state.view_revision = None;
+            state.position = None;
+        }
+        if let Some(TabRequest::Numbered(revision)) = &self.pending_tab {
+            state.view_name = None;
+            state.view_revision = Some(revision.clone());
+        }
+        if let Some(Ok(doc)) = &self.data {
+            state.view_name = doc.saved_view_name().map(str::to_owned);
+            state.view_revision = doc
+                .file_revision()
+                .filter(|_| state.view_name.is_none())
+                .map(str::to_owned);
+            let Ok(table) = &doc.table else {
+                state.position = None;
+                return;
+            };
+            state.position = self.capture_position(doc);
             doc.capture_csv_display(state, self.csv_separator, self.csv_formatted(), |i| {
                 self.column_format(table, i)
             });
-            state.view_name = doc.saved_view_name().map(str::to_owned);
-            state.position = self.capture_position(doc);
         }
     }
     fn capture_position(&self, doc: &Document) -> Option<vault::bases::Position> {
@@ -215,9 +269,11 @@ impl View {
         self.cards = Default::default();
         self.resize = None;
         self.paste = None;
+        self.item_review = None;
         self.summary = None;
         self.selection = None;
         self.link_page = None;
+        self.link_keys = None;
         let mut paths = Vec::new();
         if let Some(Ok(doc)) = &self.data
             && let Ok(table) = &doc.table
@@ -226,7 +282,7 @@ impl View {
                 if self.folds.hidden(table, i) {
                     continue;
                 }
-                cards::queue_images(item, &mut paths);
+                cards::queue_images(item, i, &self.cards.borrow(), &mut paths);
                 if paths.len() == 32 {
                     break;
                 }
@@ -270,6 +326,9 @@ impl Desk {
             w.remove_window();
             return;
         }
+        if self.return_parked_file(w, cx) {
+            return;
+        }
         let visual = self.remember_file();
         if self.close_shared(visual, w, cx) {
             return;
@@ -297,6 +356,30 @@ impl Desk {
         self.focus_document(w, cx);
         cx.notify()
     }
+    fn choose_tab_view(
+        &mut self,
+        token: &std::sync::Weak<()>,
+        index: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.watched_bases(false).find_map(|(view, embed)| {
+            if embed.is_some() || !token.ptr_eq(&Arc::downgrade(&view.generation)) {
+                return None;
+            }
+            Some((view.path.clone(), view.catalog_revision()?.to_owned()))
+        });
+        if let Some((path, revision)) = target {
+            self.open_base_request(
+                path,
+                Some(index),
+                Some(TabRequest::Numbered(revision)),
+                w,
+                cx,
+            );
+        }
+    }
+
     pub(super) fn show_base(
         &mut self,
         path: String,
@@ -304,7 +387,12 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_base_selection(path, selected, None, w, cx)
+        let request = selected.and_then(|_| {
+            let view = self.base.as_ref().filter(|v| v.path == path)?;
+            let revision = view.catalog_revision()?;
+            Some(TabRequest::Numbered(revision.to_owned()))
+        });
+        self.open_base_request(path, selected, request, w, cx)
     }
     pub(super) fn show_base_link(
         &mut self,
@@ -329,6 +417,16 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_base_request(path, selected, name.map(TabRequest::Named), w, cx)
+    }
+    fn open_base_request(
+        &mut self,
+        path: String,
+        selected: Option<usize>,
+        request: Option<TabRequest>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.focus_file_group(&path, w, cx) {
             return;
         }
@@ -347,6 +445,7 @@ impl Desk {
             b.active = true;
             if let Some(index) = selected {
                 b.view_name = None;
+                b.view_revision = None;
                 if index != b.view {
                     b.view = index;
                     b.position = None;
@@ -356,6 +455,7 @@ impl Desk {
         } else {
             let state = vault::BaseState {
                 display: None,
+                view_revision: None,
                 view_name: None,
                 path: path.clone(),
                 view: selected.unwrap_or(0),
@@ -368,7 +468,8 @@ impl Desk {
         self.visit_document(&path);
         self.status = format!("{path} · Базы");
         self.view_focus.focus(w, cx);
-        self.base = Some(Self::load_selection(self.v.clone(), &state, name, cx));
+        let request = request.or_else(|| selected.map(|_| TabRequest::Explicit));
+        self.base = Some(Self::load_selection(self.v.clone(), &state, request, cx));
         cx.notify();
     }
     pub(super) fn load_base(&self, state: &vault::BaseState, cx: &mut Context<Self>) -> View {
@@ -380,14 +481,14 @@ impl Desk {
     fn load_selection(
         vault: Arc<Vault>,
         state: &vault::BaseState,
-        name: Option<String>,
+        request: Option<TabRequest>,
         cx: &mut Context<Self>,
     ) -> View {
         let path = state.path.clone();
         let index = state.view;
         let saved = state.position.clone();
         let display = state.display.clone();
-        let remembered = state.view_name.clone();
+        let request = request.or_else(|| TabRequest::saved(state));
         let generation = Arc::new(());
         let token = Arc::downgrade(&generation);
         let view = View {
@@ -402,6 +503,7 @@ impl Desk {
             edit: None,
             sort: None,
             choices: ScrollHandle::default(),
+            catalog_cursor: None,
             raw_scroll: ScrollHandle::default(),
             choice_geometry: Default::default(),
             scroll: ScrollHandle::default(),
@@ -413,9 +515,11 @@ impl Desk {
             interrupted_range: false,
             history_focus: None,
             paste: None,
+            item_review: None,
             summary: None,
             selection: None,
             link_page: None,
+            link_keys: None,
             cards: Default::default(),
             images: Arc::default(),
             generation,
@@ -427,35 +531,43 @@ impl Desk {
             csv_separator: Default::default(),
             formatted_csv: Default::default(),
             formats: Default::default(),
+            pending_tab: request.clone(),
+            unresolved: None,
             embedded_separators: Default::default(),
         };
-        let retry = (state.clone(), name.clone());
+        let retry = (state.clone(), request.clone());
         let task = cx.background_executor().spawn(async move {
             let mut selected = index;
             let cancelled = || token.strong_count() == 0;
-            let mut data = if name.is_none() && remembered.is_some() {
-                vault.refresh_base(&path, index, remembered.as_deref(), cancelled)
-            } else {
-                vault.base_selected(&path, index, name.as_deref(), cancelled)
-            }
-            .map(|(i, doc)| {
+            let mut unresolved = None;
+            let preview = vault.preview_base(&path, index, request.as_ref(), cancelled);
+            let mut data = embedded::unpack_preview(preview, &mut unresolved).map(|(_, i, doc)| {
                 selected = i;
                 doc
             });
-            let fallback = name.is_none()
-                && remembered.is_some()
-                && data
-                    .as_ref()
-                    .is_ok_and(|doc| doc.saved_view_name() != remembered.as_deref());
-            let restored = data
-                .as_mut()
-                .ok()
-                .and_then(|doc| doc.restore_position(saved));
+            let restored = data.as_mut().ok().and_then(|doc| {
+                let pos = if selected == index && saved.is_some() {
+                    saved
+                } else {
+                    display
+                        .as_ref()
+                        .and_then(|state| doc.remembered_position(state))
+                };
+                doc.restore_position(pos)
+            });
             let interrupted = vault.pending_base_range().unwrap_or(true);
-            (token, data, restored, selected, interrupted, fallback)
+            (
+                token,
+                data,
+                restored,
+                selected,
+                interrupted,
+                unresolved,
+                display,
+            )
         });
         cx.spawn(async move |this, cx| {
-            let (token, data, restored, selected, interrupted, fallback) = task.await;
+            let (token, data, restored, selected, interrupted, unresolved, display) = task.await;
             let _ = this.update(cx, |s, cx| {
                 let other = s
                     .split
@@ -479,8 +591,13 @@ impl Desk {
                     }
                     v.interrupted_range = interrupted;
                     v.index = selected;
-                    if !fallback && let (Some(saved), Ok(doc)) = (&display, &data)
-                        && let Some((separator, formatted, columns)) = doc.restored_csv_display(saved)
+                    v.unresolved = unresolved;
+                    if data.is_ok() {
+                        v.pending_tab = None;
+                    }
+                    if let (Some(saved), Ok(doc)) = (&display, &data)
+                        && let Some((separator, formatted, columns)) =
+                            doc.restored_csv_display(saved)
                         && let Ok(table) = &doc.table
                     {
                         v.csv_separator = separator;
@@ -489,21 +606,19 @@ impl Desk {
                         }
                         for &(column, format) in columns {
                             if let Some(key) = table.column_key(column) {
-                                v.formats.entry(selected).or_default().insert(key.to_owned(), format);
+                                v.formats
+                                    .entry(selected)
+                                    .or_default()
+                                    .insert(key.to_owned(), format);
                             }
                         }
                     }
-                    let range = restored.and_then(|pos| v.install_position(pos, data.as_ref().ok()?));
+                    let range =
+                        restored.and_then(|pos| v.install_position(pos, data.as_ref().ok()?));
                     v.data = Some(data);
                     v.refresh_images();
-                    if !fallback && let Some(range) = range {
+                    if let Some(range) = range {
                         v.restore_range(range, cx);
-                    }
-                    if fallback {
-                        s.status = s.appearance.language.text(
-                            "Сохранённое имя представления не найдено или повторяется. Проверьте выбранную вкладку базы",
-                            "Saved view name is missing or ambiguous. Check the selected base tab",
-                        ).into();
                     }
                     cx.notify()
                 }
@@ -535,6 +650,9 @@ impl Desk {
     fn base_panel(&self, view: &View, at: Option<(Host, usize)>, cx: &Context<Self>) -> Div {
         let token = || Arc::downgrade(&view.generation);
         let lang = self.appearance.language;
+        if let Some(item) = &view.item_review {
+            return self.base_item_review(view, at, item, cx);
+        }
         if let Some(search) = self.inline_search_panel(view, at, cx) {
             return search;
         }
@@ -611,7 +729,14 @@ impl Desk {
                 .as_ref()
                 .and_then(|d| d.as_ref().ok())
                 .map(|_| index);
-            if selected.is_some() && self.v.is_base(&path) {
+            if let Some(revision) = view
+                .data
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .and_then(Document::file_revision)
+                .map(str::to_owned)
+                && self.v.is_base(&path)
+            {
                 let p = path.clone();
                 bar = bar.child(
                     self.base_icon(
@@ -622,13 +747,18 @@ impl Desk {
                     .on_click(cx.listener(move |s, _, w, cx| {
                         cx.stop_propagation();
                         match loc.0 {
-                            Host::Pane(pane) if s.focus_base_host(pane, w, cx) => {
-                                s.show_base(p.clone(), Some(index), w, cx)
-                            }
+                            Host::Pane(pane) if s.focus_base_host(pane, w, cx) => s
+                                .open_base_request(
+                                    p.clone(),
+                                    Some(index),
+                                    Some(TabRequest::Numbered(revision.clone())),
+                                    w,
+                                    cx,
+                                ),
                             Host::Window(editor) => s.open_window_target(
                                 editor,
                                 p.clone(),
-                                WindowAction::Base(Some(index)),
+                                WindowAction::Base(index, revision.clone()),
                                 w,
                                 cx,
                             ),
@@ -728,9 +858,24 @@ impl Desk {
                 .child(lang.text("Чтение базы…", "Loading base…"));
         };
         let doc = match data {
-            Err(e) => return area.child(bar).child(e.clone()),
+            Err(e) => {
+                if let Some(panel) = self.unresolved_base_panel(view, at, cx) {
+                    return area.child(bar).child(panel);
+                }
+                return area.child(bar).child(e.clone());
+            }
             Ok(d) => d,
         };
+        if !view.source
+            && !view.interrupted_range
+            && view.mcp_idle()
+            && view.selection.is_none()
+            && doc.table.is_ok()
+            && !view.row_writes.pending()
+            && self.workspace.bases
+        {
+            bar = bar.child(self.base_item_button(view, at, cx));
+        }
         if !view.source && self.workspace.properties && !view.interrupted_range {
             bar = self.history_buttons(bar, view, at, doc, cx);
         }
@@ -932,10 +1077,28 @@ impl Desk {
                     "Export all rows including collapsed groups to a new CSV file…",
                 )
             };
-            bar = bar
-                .child(
+            let summaries_hint = lang.text(
+                "Экспортировать сводки всех групп в CSV…",
+                "Export summaries for all groups to CSV…",
+            );
+            for (scope, key, caption, hint) in [
+                (CsvScope::View, "base-export-csv", "CSV", hint),
+                (
+                    CsvScope::Summaries,
+                    "base-export-summaries",
+                    "Σ CSV",
+                    summaries_hint,
+                ),
+            ] {
+                if scope == CsvScope::Summaries
+                    && !doc.table.as_ref().is_ok_and(|t| !t.summaries.is_empty())
+                {
+                    continue;
+                }
+                let id = id.clone();
+                bar = bar.child(
                     div()
-                        .id("base-export-csv")
+                        .id(key)
                         .role(Role::Button)
                         .aria_label(hint)
                         .text_xs()
@@ -943,7 +1106,7 @@ impl Desk {
                         .py_1()
                         .rounded_md()
                         .cursor_pointer()
-                        .child("CSV")
+                        .child(caption)
                         .tooltip(move |w, cx| {
                             gpui_component::tooltip::Tooltip::new(hint).build(w, cx)
                         })
@@ -956,44 +1119,43 @@ impl Desk {
                             if id.ptr_eq(&Arc::downgrade(&v.generation))
                                 && separator == v.csv_separator
                                 && formatted == v.csv_formatted()
-                                && let Err(message) = v.start_csv(vault, CsvScope::View, cx)
+                                && let Err(message) = v.start_csv(vault, scope, cx)
                             {
                                 s.status = message.into();
                                 cx.notify();
                             }
                         })),
-                )
-                .child(
-                    div()
-                        .id("base-csv-separator")
-                        .role(Role::Button)
-                        .aria_label(label)
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .bg(tint)
-                        .child(separator.symbol().to_string())
-                        .tooltip(move |w, cx| {
-                            gpui_component::tooltip::Tooltip::new(label).build(w, cx)
-                        })
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            cx.stop_propagation();
-                            if let Some(v) = s.panel_mut(at, &current)
-                                && current.ptr_eq(&Arc::downgrade(&v.generation))
-                                && v.csv_separator == separator
-                                && v.set_csv_separator(next, cx).is_err()
-                            {
-                                s.status = lang
-                                    .text(
-                                        "Дождитесь окончания экспорта или обновления базы",
-                                        "Wait for export or refresh to finish",
-                                    )
-                                    .into();
-                                cx.notify();
-                            }
-                        })),
                 );
+            }
+            bar = bar.child(
+                div()
+                    .id("base-csv-separator")
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(tint)
+                    .child(separator.symbol().to_string())
+                    .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label).build(w, cx))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(v) = s.panel_mut(at, &current)
+                            && current.ptr_eq(&Arc::downgrade(&v.generation))
+                            && v.csv_separator == separator
+                            && v.set_csv_separator(next, cx).is_err()
+                        {
+                            s.status = lang
+                                .text(
+                                    "Дождитесь окончания экспорта или обновления базы",
+                                    "Wait for export or refresh to finish",
+                                )
+                                .into();
+                            cx.notify();
+                        }
+                    })),
+            );
             if doc
                 .table
                 .as_ref()
@@ -1192,7 +1354,6 @@ impl Desk {
                 Some(n) => format!("{name} · {kind} · {n}"),
                 None => format!("{name} · {kind}"),
             };
-            let p = path.clone();
             let id = token();
             choices = choices.child(
                 div()
@@ -1242,7 +1403,7 @@ impl Desk {
                             cx.stop_propagation();
                             s.inline_reload(loc, &id, Some(i), cx)
                         } else {
-                            s.show_base(p.clone(), Some(i), w, cx)
+                            s.choose_tab_view(&id, i, w, cx)
                         }
                     })),
             );
@@ -1314,7 +1475,6 @@ impl Desk {
                     && view.external.is_none()
                     && let Some(i) = (0..doc.views.len()).find(|&i| doc.view_issue(i).is_none())
                 {
-                    let p = path.clone();
                     let id = token();
                     let title = format!(
                         "{} · #{} {}",
@@ -1336,7 +1496,7 @@ impl Desk {
                                 if let Some(loc) = at {
                                     s.inline_reload(loc, &id, Some(i), cx)
                                 } else {
-                                    s.show_base(p.clone(), Some(i), w, cx)
+                                    s.choose_tab_view(&id, i, w, cx)
                                 }
                             })),
                     );
@@ -1351,14 +1511,93 @@ impl Desk {
                     .overflow_scroll()
                     .p_3()
                     .bg(panel)
-                    .font_family(crate::fonts::mono())
+                    .map(crate::fonts::code_style)
                     .whitespace_nowrap()
                     .child(doc.source.clone()),
             );
         }
         let table = doc.table.as_ref().unwrap();
         let total = table.rows.len();
-        let (grid, card_width) = view.card_grid(div(), table, cx);
+        let lanes = (table.kanban
+            && view.selection.is_none()
+            && self.workspace.bases
+            && view.external.is_none())
+        .then_some((view, at));
+        // Formula and computed file properties can be reordered through
+        // the grouping menu only, never by dragging their headers.
+        let draggable = lanes.filter(|_| table.kanban_folder() || table.kanban_key().is_some());
+        if lanes.is_some() && view.mcp_idle() {
+            let generation = token();
+            let title = if let Some(label) = table.group_label.as_ref() {
+                format!("{} · {label}", lang.text("Колонки", "Columns"))
+            } else {
+                lang.text(
+                    "Выбрать свойство для колонок",
+                    "Choose a property for columns",
+                )
+                .to_owned()
+            };
+            let hover = self.chrome_hover();
+            area = area.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(
+                        div()
+                            .id("kanban-columns")
+                            .role(Role::Button)
+                            .aria_label(title.clone())
+                            .cursor_pointer()
+                            .rounded_md()
+                            .flex()
+                            .gap_1()
+                            .items_center()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .text_color(self.accent())
+                            .hover(move |d| d.bg(hover))
+                            .child(self.glyph(Icon::SelectColumns, 15.))
+                            .child(div().truncate().child(title))
+                            .on_click(cx.listener(move |desk, _, w, cx| {
+                                cx.stop_propagation();
+                                if !desk.panel_mut(at, &generation).is_some_and(|v| {
+                                    v.mcp_idle() && !v.source && v.selection.is_none()
+                                }) {
+                                    return;
+                                }
+                                if at.is_some() {
+                                    desk.open_embedded_lanes(at, &generation, None, w, cx);
+                                } else {
+                                    desk.rename_step(rename::Step::Grouping, w, cx);
+                                }
+                            })),
+                    )
+                    .when(
+                        draggable.is_some() && table.group_choices.values.len() > 1,
+                        |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.muted_text())
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(lang.text(
+                                        "Перетащите заголовок для ручной сортировки",
+                                        "Drag a header to set manual order",
+                                    )),
+                            )
+                        },
+                    ),
+            );
+        }
+        let movable = lanes.filter(|_| {
+            table.kanban_folder() || (self.workspace.properties && table.kanban_key().is_some())
+        });
+        let (grid, card_width, board) = view.card_grid(div(), table, cx);
         let mut grid = grid
             .id(("base-grid", view.offset))
             .track_scroll(&view.scroll)
@@ -1384,10 +1623,12 @@ impl Desk {
         let row = || div().flex().w(px(width)).border_b_1().border_color(line);
         let summary = |start: usize, cells: &[String]| {
             row()
+                .when(table.kanban, |d| d.w_full().flex_col())
                 .bg(panel)
                 .text_sm()
                 .children(cells.iter().enumerate().map(|(i, value)| {
-                    let label = summary_text(value, lang);
+                    let formatted = table.summary_display(i, value, view.column_format(table, i));
+                    let label = summary_text(formatted.as_deref().unwrap_or(value), lang);
                     let tip = if label.is_empty() {
                         format!(
                             "{} · {}",
@@ -1398,6 +1639,7 @@ impl Desk {
                         format!("{} · {label}", table.headers[i])
                     };
                     cell(i, &label)
+                        .when(table.kanban, |d| d.w_full().py_1())
                         .id(("base-summary", start * table.headers.len() + i))
                         .map(|d| {
                             let generation = token();
@@ -1479,12 +1721,21 @@ impl Desk {
             );
             pinned = Some(view.pinned_header(headings));
         }
+        let mut grid = cards::Flow::new(grid, board);
         let mut hidden = false;
         for (i, item) in table.rows.iter().enumerate().skip(view.offset).take(PAGE) {
+            if let Some(strip) = self.empty_group_strip(table, i, draggable, cx) {
+                grid = grid.empty(strip, table.empty_groups_before(i).len());
+            }
             if let Some(group) = item.group.as_deref()
                 && (i == view.offset || !table.rows[i - 1].same_group(item))
             {
+                grid = grid.next();
                 let label = table.group_label.as_deref().unwrap_or_default();
+                let formatted = table
+                    .group_column()
+                    .and_then(|col| table.group_display(item, view.column_format(table, col)));
+                let group = formatted.as_deref().unwrap_or(group);
                 let value = if group.is_empty() {
                     lang.text("Без значения", "No value")
                 } else {
@@ -1495,7 +1746,11 @@ impl Desk {
                 let collapse = !hidden;
                 let id = token();
                 let version = view.folds.version;
-                let title = format!("{label}  ·  {value}");
+                let title = if table.kanban {
+                    value.to_owned()
+                } else {
+                    format!("{label}  ·  {value}")
+                };
                 let tip = format!(
                     "{} · {title} ({})",
                     if hidden {
@@ -1509,6 +1764,15 @@ impl Desk {
                 grid = grid.child(
                     div()
                         .id(("base-group", i))
+                        .when_some(
+                            draggable.zip(table.row_group_choice(i)),
+                            |d, ((v, at), choice)| {
+                                self.column_move_target(d, v, at, choice, value, cx)
+                            },
+                        )
+                        .when_some(movable.zip(table.row_group_choice(i)), |d, (v, choice)| {
+                            kanban::drop_zone(d, v, choice, self, cx)
+                        })
                         .role(Role::Button)
                         .aria_label(tip.clone())
                         .flex()
@@ -1538,7 +1802,7 @@ impl Desk {
                                     .flex()
                                     .items_center()
                                     .min_w_0()
-                                    .child(format!("{label}  ·  "))
+                                    .when(!table.kanban, |d| d.child(format!("{label}  ·  ")))
                                     .child(self.formula_strip(
                                         value,
                                         &item.group_icons,
@@ -1555,6 +1819,16 @@ impl Desk {
                                 .text_color(self.muted_text())
                                 .child(range.len().to_string()),
                         )
+                        .when_some(
+                            movable.zip(
+                                table
+                                    .row_group_choice(i)
+                                    .filter(|&c| table.can_create_in_lane(c, &self.workspace)),
+                            ),
+                            |d, (v, choice)| {
+                                d.child(self.card_button(v, choice, kanban::CreateAt::Header, cx))
+                            },
+                        )
                         .tooltip(move |w, cx| {
                             gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                         })
@@ -1563,6 +1837,17 @@ impl Desk {
                             s.fold_base(at, &id, version, Some(i), collapse, cx);
                         })),
                 );
+                if !hidden
+                    && let Some((board, choice)) = movable.zip(table.row_group_choice(i))
+                    && table.can_create_in_lane(choice, &self.workspace)
+                {
+                    grid = grid.with_footer(self.card_button(
+                        board,
+                        choice,
+                        kanban::CreateAt::Bottom,
+                        cx,
+                    ));
+                }
                 if !hidden
                     && let Some((start, values)) = table.summaries.range(..=i).next_back()
                     && table.rows[*start].same_group(item)
@@ -1574,10 +1859,7 @@ impl Desk {
                 continue;
             }
             let path = item.path.clone();
-            let open = self.v.contains_note(&path)
-                || self.v.is_board(&path)
-                || self.v.is_base(&path)
-                || self.v.local_media(&path) == Some(vault::LocalMedia::Pdf);
+            let open = self.base_row_available(&path);
             let tip = if at.is_none()
                 && self.workspace.properties
                 && self.v.contains_note(&path)
@@ -1597,7 +1879,7 @@ impl Desk {
                 format!(
                     "{tip}
 {}",
-                    cell_links::placement_tip(lang, self.v.contains_note(&path))
+                    self.base_placement_tip(&path)
                 )
             } else {
                 tip
@@ -1759,7 +2041,9 @@ impl Desk {
                         .overflow_hidden();
                     if let Some(cover) = &item.cover {
                         let mut frame = self.base_cover_frame(cover, *aspect, *contain);
-                        if let Cover::Image(image) = cover {
+                        if let Cover::Image(image) | Cover::Remote(image) = cover
+                            && (matches!(cover, Cover::Image(_)) || self.can_load_image(image))
+                        {
                             frame = frame
                                 .relative()
                                 .child(self.cover_button(view, at, i, &item.path, image, None, cx));
@@ -1803,6 +2087,7 @@ impl Desk {
             grid = grid.child(
                 entry
                     .id(("base-row", i))
+                    .when_some(movable, |d, v| kanban::card(d, v, table, i, self, cx))
                     .when(view.found.as_ref() == Some(&item.path), |d| {
                         d.bg(tint)
                             .when(table.presentation != Presentation::Table, |d| d.border_1())
@@ -1855,7 +2140,12 @@ impl Desk {
                     }),
             );
         }
-        if table.group_label.is_none()
+        if view.offset + PAGE >= total
+            && let Some(strip) = self.empty_group_strip(table, total, draggable, cx)
+        {
+            grid = grid.empty(strip, table.empty_groups_before(total).len());
+        }
+        if (table.group_label.is_none() || total == 0)
             && view.offset + PAGE >= total
             && let Some(s) = table.summaries.get(&0)
         {
@@ -1932,6 +2222,7 @@ impl Desk {
                 footer = footer.child(self.range_page_button(view, at, i == 1, button, cx));
             }
         }
+        let mut grid = grid.finish();
         if let Some(header) = pinned {
             // Reserve horizontal extent even when every group is collapsed or
             // there are no results. A trailing spacer leaves row indices intact.
@@ -1949,19 +2240,17 @@ impl Desk {
         } else {
             area = area.child(grid);
         }
-        if let Some((index, column, start)) = view.link_page
-            && let Some(row) = table.rows.get(index)
-            && let Some(links) = row.link_cells.get(&column)
+        if let Some(
+            page @ cell_links::Page {
+                position: (index, column, _),
+                ..
+            },
+        ) = view.link_page
+            && let Some((_, links)) = view.visible_links(index, column)
             && !links.is_empty()
         {
-            area = area.child(self.base_link_panel(
-                view,
-                at,
-                (index, column, start),
-                &table.headers[column],
-                links,
-                cx,
-            ));
+            area =
+                area.child(self.base_link_panel(view, at, page, &table.headers[column], links, cx));
         }
         area.child(footer)
     }
@@ -1978,6 +2267,7 @@ impl Desk {
             .justify_center();
         match cover {
             Cover::Color(c) => frame.bg(rgb(*c)),
+            Cover::Remote(url) => self.remote_cover_frame(frame, url, contain),
             Cover::Unavailable => frame.text_sm().child(
                 self.appearance
                     .language

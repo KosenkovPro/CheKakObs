@@ -151,7 +151,7 @@ impl ClipDraft {
             .map(|(name, _)| name.as_str())
             .find(|name| name.ends_with(".pdf"))
     }
-    pub(super) fn attach(&mut self, v: &Vault, clip: &Clip) -> Result<()> {
+    pub(super) fn attach(&mut self, v: &Vault, clip: &Clip, lang: crate::UiLanguage) -> Result<()> {
         let prefix = self
             .path
             .rsplit_once('/')
@@ -182,8 +182,10 @@ impl ClipDraft {
                 }
                 if ext == "csv" {
                     let number = i + 1 - clip.images.0.len();
-                    self.body
-                        .push_str(&format!("\n\n[Таблица {number} · CSV]({name})\n"));
+                    self.body.push_str(&format!(
+                        "\n\n[{} {number} · CSV]({name})\n",
+                        lang.text("Таблица", "Table")
+                    ));
                 } else {
                     self.body.push_str(&format!("\n\n![]({name})\n"));
                 }
@@ -200,9 +202,19 @@ impl ClipDraft {
 }
 
 impl Vault {
-    pub(super) fn create_clip_files(&mut self, draft: &ClipDraft) -> Result<()> {
+    pub(super) fn create_clip_files(
+        &mut self,
+        draft: &ClipDraft,
+        template: Option<&crate::RecoveryPin>,
+    ) -> Result<()> {
+        let source = draft
+            .template
+            .as_ref()
+            .map(|(path, rev)| (path.as_str(), rev.as_str()));
         if draft.images.is_empty() {
-            return self.create(&draft.path, &draft.body);
+            return self.create_recovery_checked(&draft.path, &draft.body, |v| {
+                v.verify_template_pin(source, template)
+            });
         }
         let mut created = Vec::new();
         let result = self.create_recovery_checked(&draft.path, &draft.body, |v| {
@@ -235,17 +247,38 @@ impl Vault {
             {
                 return Err("Шаблон изменился. Повторите просмотр".into());
             }
+            crate::RecoveryPin::verify_optional(template)?;
             let mut guards = Vec::new();
+            #[cfg(unix)]
+            let mut stamps = Vec::with_capacity(staged.len());
             for (path, tmp, data) in staged {
                 let dest = v.entry_destination(path)?;
                 drop(tmp.persist_noclobber(&dest).map_err(crate::err)?);
                 created.push(path.clone());
                 let pinned = crate::access::pinned_copy(&dest)?;
+                #[cfg(unix)]
+                stamps.push(crate::access::change_stamp(&pinned)?);
                 if !crate::access::matches_bytes(&pinned, data)? {
                     return Err(format!("Вложение изменилось при записи · {path}"));
                 }
                 guards.push(pinned);
             }
+            // Unix open handles do not deny replacement or in-place edits.
+            // Revalidate the whole set after staging the last attachment.
+            v.verify_template_pin(source, template)?;
+            #[cfg(unix)]
+            {
+                for (((path, _), pinned), before) in draft.images.iter().zip(&guards).zip(stamps) {
+                    let dest = v.entry_destination(path)?;
+                    crate::access::verify_identity(&dest, pinned)?;
+                    if crate::access::change_stamp(pinned)? != before
+                        || !crate::reader::unique(pinned)
+                    {
+                        return Err(format!("Вложение изменилось при записи · {path}"));
+                    }
+                }
+            }
+            crate::RecoveryPin::verify_optional(template)?;
             // Keep these handles through publication of the note.
             Ok(guards)
         });

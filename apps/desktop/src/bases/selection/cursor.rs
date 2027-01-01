@@ -437,7 +437,7 @@ impl Desk {
                             )))
                             .child(
                                 div()
-                                    .font_family(crate::fonts::mono())
+                                    .map(crate::fonts::code_style)
                                     .child(review.preview().to_owned()),
                             ),
                     )

@@ -219,6 +219,8 @@ pub(super) fn groups(
                 "remove-link",
                 "copy-section-uri",
                 "copy-block-uri",
+                "copy-section-obsidian-uri",
+                "copy-block-obsidian-uri",
                 "copy-block-link",
                 "copy-block-embed",
                 "insert-footnote",

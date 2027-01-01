@@ -1,5 +1,5 @@
 //! Rename only the reviewed keys. The recovery journal holds no note bodies.
-use super::{Action, CatalogKey, change, fields};
+use super::{Action, CatalogKey, change, panel_fields};
 use crate::{Claims, Result, Vault, preferences};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -78,6 +78,31 @@ impl TypeMove {
 }
 
 impl PropertyRename {
+    pub(crate) fn recovery_states(
+        &self,
+        vault: &Vault,
+        cancel: &impl Fn() -> bool,
+    ) -> Result<std::collections::BTreeMap<String, &'static str>> {
+        let mut states = std::collections::BTreeMap::new();
+        for entry in &self.entries {
+            if cancel() {
+                return Err("Сбор свойств отменён".into());
+            }
+            let state = match vault.read(&entry.path) {
+                Err(_) => "unavailable",
+                Ok(note) if note.rev == entry.before => "original",
+                Ok(note) if note.rev != entry.after => "conflict",
+                Ok(_) => match crate::pair::has_draft(vault, &entry.path) {
+                    Ok(false) => "applied",
+                    Ok(true) => "draft",
+                    Err(_) => "unavailable",
+                },
+            };
+            states.insert(entry.path.clone(), state);
+        }
+        Ok(states)
+    }
+
     pub fn setting(&self) -> Option<(&str, super::Format)> {
         self.setting
             .as_ref()
@@ -140,11 +165,21 @@ impl PropertyRename {
 
 fn renamed(text: &str, from: &str, to: &str) -> Result<String> {
     let (span, token) = change(text, Action::Rename, from, to)?;
-    if text.get(span.clone()) != Some(from) || token != to {
-        return Err("Не удалось проверить границы ключа".into());
+    let invalid = "Не удалось проверить границы ключа";
+    if let Some((_, anchors)) = super::located_leaves(text) {
+        if anchors.get(&from.to_lowercase()) != Some(&span) || super::sibling_name(from, to)? != to
+        {
+            return Err("Для массовой правки укажите полный путь в исходной группе".into());
+        }
+    } else if text.get(span.clone()) != Some(from) || token != to {
+        return Err(invalid.into());
     }
     let mut next = text.to_string();
-    next.replace_range(span, to);
+    next.replace_range(span, &token);
+    let parsed = panel_fields(&next)?;
+    if !parsed.iter().any(|f| f.key == to) || super::body(text) != super::body(&next) {
+        return Err(invalid.into());
+    }
     Ok(next)
 }
 
@@ -174,7 +209,7 @@ impl Vault {
             }
             let prepare = || -> Result<Option<Entry>> {
                 let note = self.read(path)?;
-                let data = fields(&note.text)?;
+                let data = panel_fields(&note.text)?;
                 let field = data
                     .iter()
                     .find(|f| f.key.to_lowercase() == key.folded)
@@ -225,6 +260,7 @@ impl Vault {
         target: &str,
         undo: bool,
         claims: &mut Claims,
+        uncertain: &mut bool,
     ) -> Result<()> {
         let (from, to, expected, result) = if undo {
             (target, entry.original.as_str(), &entry.after, &entry.before)
@@ -238,6 +274,9 @@ impl Vault {
         if note.rev != *expected {
             return Err("Ревизия изменилась".into());
         }
+        if crate::pair::has_draft(self, &entry.path)? {
+            return Err("Проверьте черновик заметки".into());
+        }
         let text = renamed(&note.text, from, to)?;
         if self.revision(&entry.path, note.encoded(&text)?.as_bytes()) != *result {
             return Err("Изменение не совпадает с просмотром".into());
@@ -245,7 +284,7 @@ impl Vault {
         let claim = claims
             .get_mut(&entry.path)
             .ok_or("Нет блокировки заметки")?;
-        self.save_claimed(&entry.path, expected, &text, claim)?;
+        self.save_journaled(&entry.path, expected, &text, claim, uncertain)?;
         Ok(())
     }
 
@@ -269,6 +308,9 @@ impl Vault {
         let dir = self.property_journal()?;
         let _guard = Vault::writer(&dir.join("operation"))?;
         let journal = Some(plan.clone());
+        if !undo && self.pending_tag_rename()?.is_some() {
+            return Err("Сначала завершите восстановление тегов".into());
+        }
         if !undo && self.pending_base_range()? {
             return Err("Проверьте прерванную вставку в Bases".into());
         }
@@ -279,6 +321,9 @@ impl Vault {
         if !undo {
             self.claim_notes(plan.entries.iter().map(|e| &e.path).collect(), &mut claims)?;
             for e in &plan.entries {
+                if crate::pair::has_draft(self, &e.path)? {
+                    return Err(format!("Проверьте черновик · {}", e.path));
+                }
                 if self.changed(&e.path, &e.before) {
                     return Err(format!(
                         "{} · ревизия изменилась. Повторите просмотр",
@@ -293,10 +338,20 @@ impl Vault {
         }
         let mut done = 0;
         let mut failure = None;
+        let mut unresolved = Vec::new();
+        let mut problems = Vec::new();
         if !undo {
             for entry in &plan.entries {
-                if let Err(err) = self.patch_key(entry, &plan.target, false, &mut claims) {
-                    failure = Some(format!("{} · {err}", entry.path));
+                let mut uncertain = false;
+                if let Err(err) =
+                    self.patch_key(entry, &plan.target, false, &mut claims, &mut uncertain)
+                {
+                    let reason = format!("{} · {err}", entry.path);
+                    if uncertain {
+                        unresolved.push(entry.clone());
+                        problems.push(reason.clone());
+                    }
+                    failure = Some(reason);
                     break;
                 }
                 done += 1;
@@ -304,16 +359,17 @@ impl Vault {
         } else {
             done = plan.entries.len();
         }
-        if !undo && failure.is_none() {
+        let types_attempted = !undo && failure.is_none();
+        if types_attempted {
             failure = plan.persist_types(self, false).err();
         }
         if undo || failure.is_some() {
-            let mut problems = Vec::new();
-            let mut unresolved = Vec::new();
             for entry in plan.entries[..done].iter().rev() {
                 let restored = self
                     .claim_notes([&entry.path].into_iter().collect(), &mut claims)
-                    .and_then(|_| self.patch_key(entry, &plan.target, true, &mut claims));
+                    .and_then(|_| {
+                        self.patch_key(entry, &plan.target, true, &mut claims, &mut false)
+                    });
                 if undo {
                     claims.remove(&entry.path);
                 }
@@ -326,12 +382,16 @@ impl Vault {
                 unresolved.reverse();
                 let remaining = Some(PropertyRename {
                     target: plan.target.clone(),
-                    setting: if undo { plan.setting.clone() } else { None },
+                    setting: if undo || types_attempted {
+                        plan.setting.clone()
+                    } else {
+                        None
+                    },
                     entries: unresolved,
                 });
                 preferences::store(&dir, &journal, &remaining)?;
                 return Err(format!(
-                    "Не восстановлено файлов · {}. {}",
+                    "Проверьте журнал восстановления свойств · файлов без подтверждения возврата · {}. {}",
                     problems.len(),
                     problems[0]
                 ));
@@ -339,11 +399,33 @@ impl Vault {
         }
         if undo {
             plan.persist_types(self, true)?;
+        } else if types_attempted
+            && plan.setting.is_some()
+            && let Some(reason) = &failure
+        {
+            // A concurrent settings edit can look exactly like our planned move.
+            // Leave it for explicit review unless the original mapping is intact.
+            let current = self.workspace()?;
+            let mut original = current.clone();
+            if plan.update_types(&mut original, true).is_err() || original != current {
+                return Err(format!("Проверьте восстановление типа свойства · {reason}"));
+            }
         }
         preferences::store(&dir, &journal, &None).map_err(|e| format!("Журнал не закрыт · {e}"))?;
         if let Some(reason) = failure {
             return Err(format!("Изменения отменены · {reason}"));
         }
         Ok(())
+    }
+}
+
+#[test]
+fn batch_rename_keeps_group_and_key_quotes() {
+    let src = "---\r\nmeta: {'old': 3, x: 4} # note\r\n---\r\nBody";
+    let next = renamed(src, "meta.old", "meta.new").unwrap();
+    assert_eq!(next, src.replace("'old'", "'new'"));
+    assert_eq!(renamed(&next, "meta.new", "meta.old").unwrap(), src);
+    for invalid in ["meta.X", "other.new", "new"] {
+        assert!(renamed(src, "meta.old", invalid).is_err());
     }
 }

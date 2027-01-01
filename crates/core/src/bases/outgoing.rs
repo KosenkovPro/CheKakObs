@@ -8,19 +8,33 @@ pub(super) struct Links {
     ordered: Vec<String>,
     path_lengths: Vec<usize>,
     paths: BTreeSet<String>,
-    addresses: BTreeSet<String>,
+    addresses: BTreeSet<(String, usize)>,
 }
 
 impl Links {
+    pub(super) fn has_address(&self, path: &str, part: &str) -> bool {
+        if part.is_empty() {
+            return self.paths.contains(path);
+        }
+        self.addresses
+            .contains(&(format!("{path}{part}"), path.len()))
+    }
+
     pub(super) fn has_target(&self, file: &File<'_>, query: &str) -> bool {
         if self.ordered.is_empty() {
             return false;
         }
-        if self.paths.contains(query) || self.addresses.contains(query) {
+        if self.paths.contains(query)
+            || self
+                .addresses
+                .range((query.to_owned(), 0)..)
+                .next()
+                .is_some_and(|(raw, _)| raw == query)
+        {
             return true;
         }
         file.target(query)
-            .is_some_and(|(_, full)| self.paths.contains(&full) || self.addresses.contains(&full))
+            .is_some_and(|(path, full)| self.has_address(&path, &full[path.len()..]))
     }
     pub(super) fn targets(&self) -> impl Iterator<Item = &str> {
         self.paths.iter().map(String::as_str)
@@ -31,7 +45,7 @@ impl Links {
     }
 
     fn insert(&mut self, path: String, full: String) -> Result<()> {
-        if self.addresses.insert(full.clone()) {
+        if self.addresses.insert((full.clone(), path.len())) {
             self.bytes += full.len();
             if self.bytes > 1_048_576 || self.ordered.len() >= 16384 {
                 return Err("Слишком много исходящих ссылок".into());
@@ -51,7 +65,11 @@ impl Links {
     }
 
     pub(super) fn value(&self) -> Value {
-        Value::Array(self.ordered.iter().cloned().map(Value::String).collect())
+        Value::Array(
+            self.destinations()
+                .map(|(p, f)| super::computed::indexed(p, f))
+                .collect(),
+        )
     }
 }
 
@@ -136,5 +154,25 @@ impl File<'_> {
             self.add_link(raw)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::Links;
+
+    #[test]
+    fn canvas_literal_and_same_spelling_with_heading_are_distinct() {
+        let mut links = Links::default();
+        let raw = "Б.md#Part.md";
+        links.insert(raw.into(), raw.into()).unwrap();
+        assert!(!links.has_address("Б.md", "#Part.md"));
+        links.insert("Б.md".into(), raw.into()).unwrap();
+        links.insert("Б.md".into(), raw.into()).unwrap();
+        assert!(links.has_address("Б.md", "#Part.md"));
+        assert_eq!(
+            links.destinations().collect::<Vec<_>>(),
+            [(raw, ""), ("Б.md", "#Part.md")]
+        );
     }
 }

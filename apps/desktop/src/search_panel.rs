@@ -11,20 +11,31 @@ pub(crate) use viewport::{Restore as ViewportRestore, ResultsScroll};
 mod style;
 pub(crate) use style::Style;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SearchOpen {
     Current,
     Duplicate,
     Place(SearchPlace),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SearchPlace {
     Split { down: bool },
     Window,
 }
 
 impl SearchOpen {
+    /// File results opened from a secondary window must retain the originating
+    /// main group across asynchronous handoff. Notes keep their own editor.
+    pub(crate) fn file_placement(self, vault: &vault::Vault, path: &str) -> bool {
+        matches!(self, Self::Place(_))
+            || (self == Self::Duplicate
+                && (vault.indexed_page_source(path)
+                    || vault.is_board(path)
+                    || vault.is_base(path)
+                    || vault.local_media(path) == Some(vault::LocalMedia::Pdf)))
+    }
+
     pub(crate) const WINDOW: Self = Self::Place(SearchPlace::Window);
 
     pub(crate) fn split(down: bool) -> Self {
@@ -77,6 +88,7 @@ pub(super) enum Action {
     Toggle(Menu),
     Operator(Operator),
     Order(SearchOrder),
+    InheritDisplay,
     Explain,
     Collapse,
     FoldAll(bool),
@@ -209,7 +221,7 @@ impl Desk {
                 }
                 cx.notify();
             }
-            Order(_) | Explain | Collapse | FoldAll(_) | More => {
+            Order(_) | Explain | Collapse | FoldAll(_) | More | InheritDisplay => {
                 self.search_display(action, cx);
             }
             Bookmark => {
@@ -285,29 +297,59 @@ impl Desk {
         self.search_history_epoch = Arc::new(());
         self.save_search(p)
     }
+    pub(crate) fn search_presentation(&self) -> vault::SearchView {
+        self.search_view_for(None)
+    }
+
+    pub(crate) fn search_view_for(&self, window: Option<vault::LayoutSearch>) -> vault::SearchView {
+        window
+            .unwrap_or_default()
+            .over(self.sidebar.saved.search_display)
+            .resolve(&self.workspace.search)
+    }
+
+    pub(crate) fn search_preferences(&self) -> SearchPreferences {
+        self.sidebar
+            .saved
+            .search_display
+            .preferences(&self.workspace.search)
+    }
+
     pub(crate) fn search_display(&mut self, action: Action, cx: &mut Context<Self>) -> bool {
         use self::Action::*;
-        let mut p = self.workspace.search.clone();
+        let before = self.search_presentation();
+        let mut local = self.sidebar.saved.search_display;
+        let mut base = self.workspace.search.clone();
+        let fold = matches!(action, Collapse | FoldAll(_));
+        fn set<T>(local: &mut Option<T>, base: &mut T, value: T) {
+            if local.is_some() {
+                *local = Some(value);
+            } else {
+                *base = value;
+            }
+        }
         match action {
-            Order(order) => p.order = order,
-            Explain => p.explain = !p.explain,
-            FoldAll(value) => p.collapsed = value,
-            Collapse => p.collapsed = !p.collapsed,
-            More => p.extended = !p.extended,
+            Order(order) => set(&mut local.order, &mut base.order, order),
+            Explain => set(&mut local.explain, &mut base.explain, !before.explain),
+            FoldAll(value) => set(&mut local.collapsed, &mut base.collapsed, value),
+            Collapse => set(&mut local.collapsed, &mut base.collapsed, !before.collapsed),
+            More => set(&mut local.extended, &mut base.extended, !before.extended),
+            InheritDisplay => local = Default::default(),
             _ => return false,
         }
-        let reload =
-            p.extended != self.workspace.search.extended || p.order != self.workspace.search.order;
-        if self.save_search(p) {
-            if reload {
-                self.refresh(cx)
-            } else if matches!(action, Collapse | FoldAll(_)) {
-                self.fold_all_results(cx);
-            }
-            true
-        } else {
-            false
+        if !self.save_search(base) {
+            return false;
         }
+        self.sidebar.saved.search_display = local;
+        let after = self.search_presentation();
+        if fold || before.collapsed != after.collapsed {
+            self.fold_all_results(cx);
+        }
+        if before.extended != after.extended || before.order != after.order {
+            self.refresh(cx);
+        }
+        cx.notify();
+        true
     }
     pub(crate) fn forget_query_button(&self, index: usize, query: &str) -> Stateful<Div> {
         let lang = self.appearance.language;
@@ -395,6 +437,7 @@ impl Desk {
                 .as_ref()
                 .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
         self.search_toolbar(
+            None,
             &term,
             self.case_sensitive,
             self.search_panel.menu,

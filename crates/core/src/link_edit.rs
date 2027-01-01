@@ -1,4 +1,4 @@
-use crate::{FormatEdit, Result, delimiters, formatting, properties, references, templates};
+use crate::{FormatEdit, Result, delimiters, formatting, graph, properties, references, templates};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use std::ops::Range;
 
@@ -297,12 +297,26 @@ pub fn edit_link(
         {
             return Err("Для ссылки выберите текст одной ячейки".into());
         }
-        if raw.contains(['\n', '\r']) || (!raw.is_empty() && raw.trim().is_empty()) {
-            return Err("Выделите текст в одной строке".into());
+        if !raw.is_empty() && raw.trim().is_empty() {
+            return Err("Выделите текст ссылки".into());
         }
         let start = range.start + raw.len() - raw.trim_start().len();
         let label = raw.trim();
         let target = start..start + label.len();
+        if raw.contains(['\n', '\r'])
+            && (!matches!(
+                action,
+                LinkEdit::Select
+                    | LinkEdit::Edit
+                    | LinkEdit::Remove
+                    | LinkEdit::Caption
+                    | LinkEdit::Paste(_)
+            ) || !links.iter().any(|(r, ..)| {
+                r.start <= target.start && target.end <= r.end && src[r.clone()].contains('\n')
+            }))
+        {
+            return Err("Выберите подпись одной ссылки или текст в одной строке".into());
+        }
         if matches!(action, LinkEdit::Edit)
             && selections.len() == 1
             && let Some((address, ..)) = defined
@@ -347,6 +361,11 @@ pub fn edit_link(
             let embed = full.start != outer.start;
             let source = &src[outer.clone()];
             let wiki = source.starts_with("[[");
+            if source.contains('\n')
+                && matches!(action, LinkEdit::ToggleEmbed | LinkEdit::ImageSize(_))
+            {
+                return Err("Для вложения нужна однострочная подпись".into());
+            }
             let in_cell = tables.get(at).is_some_and(|row| row.contains_span(&full));
             if src[..full.start].ends_with(['\\', '!'])
                 || protected.iter().any(|r| intersects(&full, r))
@@ -453,16 +472,19 @@ pub fn edit_link(
                         && !matches!(action, LinkEdit::ImageSize(ImageSize::Reset) if crate::pictures::sized_caption(&source[caption.clone()]).is_none())
                     {
                         replacement.truncate(caption.end + 1);
-                        replacement.push_str(&source[..caption.end + 1]);
+                        if source.contains('\n') {
+                            replacement.push_str(
+                                defined
+                                    .explicit_key(src, *pos)
+                                    .ok_or("Проверьте ключ общего определения ссылки")?,
+                            );
+                        } else {
+                            replacement.push_str(&source[..caption.end + 1]);
+                        }
                     }
                     caption
                 } else {
-                    let prefix = &src[outer.start + 1..*pos];
-                    let label = prefix
-                        .strip_suffix("](<")
-                        .or_else(|| prefix.strip_suffix("]("))
-                        .ok_or("Не удалось определить подпись")?;
-                    1..1 + label.len()
+                    graph::inline_caption(source).ok_or("Не удалось определить подпись")?
                 };
                 let (replacement, caption) = if let LinkEdit::ImageSize(size) = action {
                     size_edit(replacement, caption, false, in_cell, size)?
@@ -526,10 +548,9 @@ pub fn edit_link(
                     } else if wiki {
                         dest.split_once('|').map_or(&src[address], |(_, s)| s)
                     } else {
-                        let head = &src[outer.start + 1..*pos];
-                        head.strip_suffix("](<")
-                            .or_else(|| head.strip_suffix("]("))
-                            .ok_or("Не удалось определить подпись")?
+                        let source = &src[outer.clone()];
+                        &source[graph::inline_caption(source)
+                            .ok_or("Не удалось определить подпись")?]
                     };
                     let replacement = if caption.is_empty() { *dest } else { caption };
                     edits.push((
@@ -540,9 +561,10 @@ pub fn edit_link(
                     ));
                 }
                 LinkEdit::Paste(url) => {
-                    let selected_caption = target.start == outer.start + 1
-                        && target.end <= *pos
-                        && matches!(&src[target.end..*pos], "](" | "](<");
+                    let selected_caption = !wiki
+                        && graph::inline_caption(&src[outer.clone()]).is_some_and(|caption| {
+                            target == (outer.start + caption.start..outer.start + caption.end)
+                        });
                     if wiki || embed || (*outer != target && target != address && !selected_caption)
                     {
                         return Err("Для смены адреса используйте Ctrl+K".into());
@@ -611,7 +633,7 @@ pub fn edit_link(
         edit.range = 0..0;
         edit.text.clear();
     }
-    Ok(edit)
+    delimiters::safe_result(src, edit)
 }
 
 // Match the actual index grammar, including adjacent tokens and markup.
@@ -649,6 +671,16 @@ fn verify_inserted_tags(src: &str, edit: &FormatEdit) -> Result<()> {
 /// Resolve against the live buffer. Do not follow a link hidden by code,
 /// frontmatter or an Obsidian comment.
 pub fn cursor_link(src: &str, selections: &[(Range<usize>, bool)]) -> Result<String> {
+    cursor_link_where(src, selections, |_| true)
+}
+
+/// Pointer callers can reject a clamped caret or disambiguate adjacent
+/// captions using the actual visible fragments of each absolute byte range.
+pub fn cursor_link_where(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    accept: impl Fn(Range<usize>) -> bool,
+) -> Result<String> {
     let [(range, _)] = selections else {
         return Err("Выберите одну ссылку".into());
     };
@@ -659,7 +691,9 @@ pub fn cursor_link(src: &str, selections: &[(Range<usize>, bool)]) -> Result<Str
         return Err("Недопустимое положение курсора".into());
     }
     let selection = range.start - base..range.end - base;
-    let contains = |r: &Range<usize>| r.start <= selection.start && selection.end <= r.end;
+    let contains = |r: &Range<usize>| {
+        r.start <= selection.start && selection.end <= r.end && accept(base + r.start..base + r.end)
+    };
     let visible = references::mask_code(body);
     if delimiters::comments(&visible, 0)
         .iter()
@@ -691,9 +725,9 @@ pub fn cursor_link(src: &str, selections: &[(Range<usize>, bool)]) -> Result<Str
     for (event, span) in
         Parser::new_ext(body, Options::ENABLE_TABLES | Options::ENABLE_MATH).into_offset_iter()
     {
-        if contains(&span)
-            && let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event
+        if let Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) = event
             && !dest_url.is_empty()
+            && contains(&span)
         {
             return Ok(dest_url.to_string());
         }
@@ -702,6 +736,80 @@ pub fn cursor_link(src: &str, selections: &[(Range<usize>, bool)]) -> Result<Str
 }
 
 impl crate::Vault {
+    /// Insert indexed vault links at a drop point, never replacing the
+    /// previous selection. All paths must resolve before any edit is returned.
+    pub fn drop_document_links(
+        &self,
+        from: &str,
+        source: &str,
+        at: usize,
+        paths: &[&str],
+        format: crate::LinkFormat,
+        embed: bool,
+    ) -> Result<FormatEdit> {
+        if paths.is_empty() || paths.len() > 256 || !source.is_char_boundary(at) {
+            return Err("Выберите от 1 до 256 файлов и место вставки".into());
+        }
+        templates::check_body_position(source, at)?;
+        if source.contains('[')
+            && crate::defined_links::outgoing_markup(source)
+                .into_iter()
+                .any(|(span, ..)| {
+                    (span.start < at && at < span.end)
+                        || (at == span.start && source[..at].ends_with('!'))
+                })
+        {
+            return Err("Вставьте документы за пределами существующей ссылки".into());
+        }
+        let rows = if source.contains('|') {
+            crate::markdown_rows(source)
+        } else {
+            Vec::new()
+        };
+        let cell = crate::in_cell(&rows, at);
+        if !cell && rows.iter().any(|r| r.source.contains(&at)) {
+            return Err("Выберите место внутри ячейки или вне таблицы".into());
+        }
+        let mut text = String::new();
+        let mut expected = std::collections::BTreeSet::new();
+        let mut unique = std::collections::BTreeSet::new();
+        for &path in paths {
+            if self.document_kind_at(path).is_none() || !unique.insert(path) {
+                return Err("Выберите разные документы из дерева файлов".into());
+            }
+            self.explorer_target(path)?;
+            let link = self.new_link(from, path, "", None, format)?;
+            if !text.is_empty() {
+                text.push(if cell { ' ' } else { '\n' });
+            }
+            if embed {
+                text.push('!');
+            }
+            let start = at + text.len();
+            text.push_str(&link);
+            expected.insert((start, at + text.len()));
+        }
+        let ranges = [(at..at, false)];
+        let edit = if cell {
+            crate::paste_live_cells(source, &ranges, crate::CellPaste::Repeat(&text))?
+                .ok_or("Недоступная ячейка")?
+        } else {
+            paste_note_text(source, &ranges, &text, false)?
+        };
+        if edit.range != (at..at) || edit.text != text || !edit.body_only(source) {
+            return Err("Вставка изменит границы документа".into());
+        }
+        let mut next = source.to_owned();
+        next.insert_str(at, &text);
+        for (span, ..) in crate::defined_links::occurrences(&next) {
+            expected.remove(&(span.start, span.end));
+        }
+        if !expected.is_empty() {
+            return Err("В этом месте разметка не образует отдельные ссылки".into());
+        }
+        Ok(edit)
+    }
+
     /// A suggestion only. The normal create command rechecks the destination.
     pub fn missing_note_path(&self, from: &str, link: &str) -> Option<String> {
         if !self.paths.contains(from) {

@@ -66,6 +66,7 @@ pub(super) struct Cache {
     other_generation: Weak<vault::ReadingSources>,
     branch_pages: Vec<Weak<vault::ReadingSources>>,
     entries: Entries,
+    pub(super) remote_covers: crate::bases::RemoteCovers,
     checking: bool,
     paths: Vec<String>,
     pub(super) window_paths: std::collections::HashMap<WindowId, Vec<String>>,
@@ -241,6 +242,7 @@ impl Cache {
     pub(super) fn reset_vault(&mut self, cx: &mut Context<Desk>) {
         let request = self.request.wrapping_add(1);
         self.clear(cx);
+        self.remote_covers.clear(cx);
         *self = Self {
             request,
             ..Default::default()
@@ -343,6 +345,9 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         if let Some(file) = path.as_deref() {
+            if self.block_removing_file(file, cx) {
+                return;
+            }
             self.visit_document(file);
         }
         self.pictures.viewport = Default::default();
@@ -558,6 +563,15 @@ impl Desk {
             }
         }
         live_paths.extend(self.pictures.window_paths.values().cloned());
+        let visible: Vec<_> = self
+            .displayed_pages()
+            .map(|i| &self.web.items[i])
+            .filter(|p| !p.suspended && p.media_kind() == Some(vault::LocalMedia::Picture))
+            .filter_map(|p| p.video.clone())
+            .collect();
+        if !visible.is_empty() {
+            live_paths.insert(0, visible);
+        }
         if !self.workspace.canvas {
             for paths in &mut live_paths {
                 paths.retain(|p| !self.v.is_board(p));
@@ -575,25 +589,26 @@ impl Desk {
             .values()
             .map(|show| &show.images)
             .collect::<Vec<_>>();
+        let canvas_images: Vec<_> = self
+            .board
+            .iter()
+            .chain(
+                self.split
+                    .iter()
+                    .chain(self.grid.branches.iter().map(|(_, p)| p))
+                    .filter_map(|p| match p.file.as_ref()? {
+                        pane_file::Preview::Board(view) => Some(view.as_ref()),
+                        _ => None,
+                    }),
+            )
+            .flat_map(|board| board.base_cover_images())
+            .collect();
         let nested = self
             .grid
             .branches
             .iter()
             .filter_map(|(_, p)| p.file.as_ref()?.images())
-            .chain(
-                self.board
-                    .iter()
-                    .chain(
-                        self.split
-                            .iter()
-                            .chain(self.grid.branches.iter().map(|(_, p)| p))
-                            .filter_map(|p| match p.file.as_ref()? {
-                                pane_file::Preview::Board(view) => Some(view.as_ref()),
-                                _ => None,
-                            }),
-                    )
-                    .flat_map(|board| board.base_cover_images()),
-            )
+            .chain(canvas_images.iter())
             .chain(shows.iter().copied())
             .chain(
                 self.window_blocks

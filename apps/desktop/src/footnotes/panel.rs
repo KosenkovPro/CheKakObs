@@ -17,7 +17,7 @@ struct Snapshot {
     path: String,
     text: Rope,
     token: Arc<()>,
-    enter: Option<sidebar::Enter>,
+    enter: Option<sidebar::Enter<Modifiers>>,
     pending: Option<Task<()>>,
     _watch: Subscription,
     rows: Entries,
@@ -239,6 +239,13 @@ impl Desk {
                 return;
             }
             Action::Duplicate(_, range) => return self.duplicate_range(id, text, range, w, cx),
+            Action::Place(_, range, place) => {
+                if let Err(message) = self.place_source_range(id, text, range, place, w, cx) {
+                    self.status = message;
+                    cx.notify();
+                }
+                return;
+            }
             Action::Jump(row, range, edit) => (row, range, edit),
             Action::Page(..) => return,
         };
@@ -267,7 +274,7 @@ impl Desk {
     fn first_footnote(
         &mut self,
         input: &Entity<InputState>,
-        duplicate: bool,
+        modifiers: Modifiers,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -276,7 +283,7 @@ impl Desk {
             Some((
                 s.token.clone(),
                 s.rows
-                    .action(&query, &s.cursor, s.start, s.limit, duplicate)?,
+                    .action(&query, &s.cursor, s.start, s.limit, modifiers)?,
             ))
         });
         if let Some((token, action)) = hit {
@@ -337,7 +344,7 @@ impl Desk {
             }
             "enter" if !e.is_held => {
                 self.sync_footnotes(w, cx);
-                let action = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
+                let action = e.keystroke.modifiers;
                 let queued = {
                     if let Some(panel) = self
                         .footnote_list
@@ -620,6 +627,11 @@ impl Desk {
             Effect::Note(Action::Copy(range)) => {
                 let text = editor.read(cx).committed_text().clone();
                 return self.copy_footnote_range(&text, range, cx);
+            }
+            Effect::Note(Action::Place(_, range, place)) => {
+                let text = editor.read(cx).committed_text().clone();
+                self.place_source_range(t.e.entity_id(), text, range, place, w, cx)
+                    .map_err(|_| WAIT)?;
             }
             Effect::Note(action) => self.footnote_action(&token, action, w, cx),
             Effect::More => {

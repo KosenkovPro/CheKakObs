@@ -12,6 +12,10 @@ pub(super) struct Geometry {
     pub edges: Rc<[Pixels]>,
 }
 
+pub(super) fn container_inset(row: &vault::MarkdownRow, gutter: Pixels) -> Pixels {
+    gutter * (1.5 * row.quote_depth as f32).max(row.list_columns as f32)
+}
+
 // The input layer supplies sorted, non-overlapping edits. Work against the
 // original rope for every cursor and reject the batch before touching text.
 pub(super) fn typed_pipes(
@@ -293,13 +297,13 @@ pub(super) fn align(
     width: Pixels,
     w: &Window,
 ) {
-    let Ok(i) = rows.binary_search_by_key(&start, |r| r.source.start) else {
+    let Ok(i) = rows.binary_search_by_key(&start, |r| r.line_start) else {
         return;
     };
     let row = &rows[i];
     let mut layout = aligned.borrow_mut();
-    layout.rows.remove(&start);
-    if row.source.len() != line.len()
+    layout.rows.remove(&row.source.start);
+    if row.source.end - start != line.len()
         || row.cells.is_empty()
         || !line
             .runs
@@ -311,7 +315,12 @@ pub(super) fn align(
         return;
     }
     let gutter = line.font_size;
-    let col = (width - gutter) / row.cells.len() as f32;
+    let prefix = row.source.start - start;
+    let inset = container_inset(row, gutter);
+    if prefix > 0 && line.x_for_index(prefix) > inset {
+        return;
+    }
+    let col = (width - inset - gutter) / row.cells.len() as f32;
     if col < gutter * 2. {
         return;
     }
@@ -320,15 +329,19 @@ pub(super) fn align(
         .iter()
         .map(|cell| line.x_for_index(cell.end - start) - line.x_for_index(cell.start - start))
         .collect();
-    let geometry = layout.observe(row.header, width, gutter, &needs, changed, w);
+    let geometry = layout.observe(row.header, width - inset, gutter, &needs, changed, w);
     let gutter = geometry.gutter;
     let mut shifts = Vec::new();
-    let mut prev = 0;
+    // Keep list markers, indentation and quote markers at their original positions.
+    if prefix > 0 {
+        shifts.push((0..prefix, px(0.)));
+    }
+    let mut prev = prefix;
     for (j, cell) in row.cells.iter().enumerate() {
         let l = cell.start - start;
         let r = cell.end - start;
-        let x = geometry.edges[j];
-        let col = geometry.edges[j + 1] - x;
+        let x = inset + geometry.edges[j];
+        let col = geometry.edges[j + 1] - geometry.edges[j];
         let left = line.x_for_index(l);
         let right = line.x_for_index(r);
         let free = col - gutter - (right - left);
@@ -366,7 +379,7 @@ pub(super) fn align(
             })
             .collect();
     }
-    layout.rows.insert(start, geometry);
+    layout.rows.insert(row.source.start, geometry);
     **line = Arc::new(LineLayout {
         font_size: line.font_size,
         width,

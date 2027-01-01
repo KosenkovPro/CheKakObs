@@ -112,6 +112,7 @@ impl Viewport {
         MediaWindowState {
             window,
             audio_segment: None,
+            audio_position: None,
             zoom_milli,
             scroll,
         }
@@ -173,6 +174,7 @@ struct Transfer {
     origin: Option<Origin>,
 }
 pub(super) struct Slot {
+    resume: Option<vault::AudioPosition>,
     segment: Option<vault::MediaTime>,
     origin: Option<Origin>,
     viewport: Rc<Viewport>,
@@ -263,6 +265,8 @@ impl Desk {
                 let mut state = slot.viewport.capture(window);
                 if self.v.local_media(path) == Some(LocalMedia::Audio) {
                     state.audio_segment = slot.segment.map(vault::MediaTime::fragment);
+                    let time = slot.segment.unwrap_or_default();
+                    state.audio_position = self.audio.resume_position(path, time).or(slot.resume);
                 }
                 Some((path.clone(), state))
             })
@@ -279,10 +283,15 @@ impl Desk {
         let (start, end) = time.milliseconds();
         let shared = self.audio.current_path() == Some(path)
             && (slot.segment.is_none() || self.audio.current(path, time));
-        let key = crate::mcp_session::digest_hex(&format!("{id:?}:{:?}:{path}", slot.segment));
+        let key = crate::mcp_session::digest_hex(&format!(
+            "{id:?}:{:?}:{:?}:{path}",
+            slot.segment, slot.resume
+        ));
         Some(
-            serde_json::json!({"startMs":start,"endMs":end,"sharedControls":shared,
+            serde_json::json!({"explicitTime":slot.segment.is_some(),"startMs":start,"endMs":end,"sharedControls":shared,
             "segmentToken":slot.segment.map(|_| &key[32..]),
+            "resumeMs":slot.resume.map(vault::AudioPosition::milliseconds),
+            "canResume":!shared && slot.resume.is_some(),
             "playToken":(!shared).then_some(&key[..32])}),
         )
     }
@@ -316,16 +325,26 @@ impl Desk {
         } else if let Some(slot) = self.media_out.get_mut(path) {
             // Changing the next start must not stop or seek the shared player.
             slot.segment = None;
+            slot.resume = None;
         }
         cx.refresh_windows();
         cx.notify();
         Ok(())
     }
 
+    pub(super) fn clear_audio_resume(&mut self, path: &str, time: vault::MediaTime) {
+        if let Some(slot) = self.media_out.get_mut(path)
+            && slot.segment.unwrap_or_default() == time
+        {
+            slot.resume = None;
+        }
+    }
+
     pub(crate) fn play_audio_window(
         &mut self,
         path: &str,
         token: &str,
+        resume: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
@@ -343,7 +362,16 @@ impl Desk {
                 .into());
         }
         let time = self.media_out[path].segment.unwrap_or_default();
-        self.play_audio(Ok(path.to_owned()), time, None, w, cx)
+        let position = if resume {
+            Some(self.media_out[path].resume.ok_or_else(|| {
+                self.appearance
+                    .language
+                    .text("Нет сохранённой позиции", "No saved position")
+            })?)
+        } else {
+            None
+        };
+        self.begin_audio(path.to_owned(), time, None, position, w, cx)
     }
 
     pub(super) fn launch_audio_at(
@@ -357,7 +385,8 @@ impl Desk {
         let Some(slot) = self.media_out.get_mut(&path) else {
             return Err(self.status.clone());
         };
-        slot.segment = segment;
+        slot.segment = segment.map(vault::MediaTime::with_explicit_start);
+        slot.resume = None;
         cx.refresh_windows();
         Ok(())
     }
@@ -375,6 +404,7 @@ impl Desk {
             && let Some(slot) = self.media_out.get_mut(&path)
         {
             slot.segment = None;
+            slot.resume = None;
         }
         self.start_media_window(path, kind, saved, None, w, cx)
     }
@@ -582,6 +612,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.block_removing_file(&path, cx) {
+            return;
+        }
         if let Some(slot) = self.media_out.get(&path) {
             if let Some(h) = slot.window
                 && saved.is_none()
@@ -631,7 +664,10 @@ impl Desk {
         self.media_out.insert(
             path,
             Slot {
-                segment: saved.and_then(MediaWindowState::segment),
+                segment: saved
+                    .and_then(MediaWindowState::segment)
+                    .map(vault::MediaTime::with_explicit_start),
+                resume: saved.and_then(|s| s.audio_position),
                 origin: None,
                 viewport: viewport.clone(),
                 path: token.clone(),
@@ -641,9 +677,11 @@ impl Desk {
         );
         let key = token.clone();
         let lease = Rc::downgrade(&self.window_openings);
+        let cli_focus = self.cli_focus.clone();
         let pending = cx.open_window(options, move |w, cx| {
             let h = w.window_handle();
             let view = cx.new(|cx| {
+                cli_focus.track(w, cx);
                 if let Some(parent) = desk.upgrade() {
                     cx.observe(&parent, |_, _, cx| cx.notify()).detach();
                     cx.observe_release(&parent, move |_, _, cx| {
@@ -1030,15 +1068,37 @@ impl Render for Viewer {
                     .and_then(|v| v["playToken"].as_str())
                     .unwrap_or_default()
                     .to_owned();
-                body = body.child(
-                    button("play", lang.text("▶ Воспроизвести", "▶ Play")).on_click(cx.listener(
-                        move |v, _, _, cx| {
-                            v.with_owner(cx, |s, w, cx, path| {
-                                s.play_audio_window(&path, &token, w, cx)
-                            });
-                        },
-                    )),
-                );
+                let saved = d.media_out.get(&path).and_then(|slot| slot.resume);
+                if let Some(position) = saved {
+                    let resume_token = token.clone();
+                    body = body.child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                button("resume-window", lang.text("▶ Продолжить", "▶ Resume"))
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.with_owner(cx, |s, w, cx, path| {
+                                            s.play_audio_window(&path, &resume_token, true, w, cx)
+                                        });
+                                    })),
+                            )
+                            .child(position.label()),
+                    );
+                }
+                let label = if saved.is_some() {
+                    lang.text("С начала", "From start")
+                } else {
+                    lang.text("▶ Воспроизвести", "▶ Play")
+                };
+                body = body.child(button("play", label).on_click(cx.listener(
+                    move |v, _, _, cx| {
+                        v.with_owner(cx, |s, w, cx, path| {
+                            s.play_audio_window(&path, &token, false, w, cx)
+                        });
+                    },
+                )));
                 if let Some(message) = d.audio.playback_error(&path, time) {
                     body = body.child(message.to_owned())
                 }
@@ -1120,9 +1180,10 @@ impl Render for Viewer {
         area.on_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
             let k = &e.keystroke;
             if let Some(chord) = hotkeys::chord(k)
-                && let Ok(Some(cmd @ (Cmd::Quick | Cmd::FindTabs | Cmd::RecentTabs))) = v
-                    .desk
-                    .read_with(cx, |s, _| hotkeys::resolve(&s.workspace, &chord))
+                && let Ok(Some(cmd @ (Cmd::Quick | Cmd::FindTabs | Cmd::RecentTabs))) =
+                    v.desk.read_with(cx, |s, _| {
+                        hotkeys::resolve_window(&s.workspace, &s.layouts, &chord)
+                    })
             {
                 cx.stop_propagation();
                 w.prevent_default();
@@ -1131,8 +1192,7 @@ impl Render for Viewer {
                 }
                 return;
             }
-            if k.key == "escape" || (k.key == "w" && (k.modifiers.control || k.modifiers.platform))
-            {
+            if k.key == "escape" || crate::hotkeys::close_view(k) {
                 cx.stop_propagation();
                 w.prevent_default();
                 if !e.is_held {

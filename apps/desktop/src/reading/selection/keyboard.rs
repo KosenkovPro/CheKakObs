@@ -209,6 +209,7 @@ impl Selection {
         // Reader gestures edit the primary span only. The original set of
         // editor carets stays intact when the reader is closed.
         self.multiple.clear();
+        self.requested_ranges = None;
         let (r, b) = self.head;
         let line = &rows[r];
         let forward = matches!(dir, Right | Down | WordRight | DocumentEnd);

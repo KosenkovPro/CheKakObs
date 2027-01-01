@@ -18,14 +18,22 @@ impl Preferences {
         self.css_pending = Some(stamp.clone());
         self.error.clear();
         let dialog = rfd::AsyncFileDialog::new()
-            .set_title(self.language.text(
-                "Выберите тему и фрагменты CSS",
-                "Select a theme and CSS snippets",
-            ))
-            .add_filter("CSS", &["css"])
-            .pick_files();
+            .set_title(if operation == Operation::Catalog {
+                self.language
+                    .text("Выберите тему CSS", "Select a CSS theme")
+            } else {
+                self.language.text(
+                    "Выберите тему и фрагменты CSS",
+                    "Select a theme and CSS snippets",
+                )
+            })
+            .add_filter("CSS", &["css"]);
         cx.spawn(async move |this, cx| {
-            let selection = dialog.await;
+            let selection = if operation == Operation::Catalog {
+                dialog.pick_file().await.map(|file| vec![file])
+            } else {
+                dialog.pick_files().await
+            };
             let _ = this.update(cx, |s, cx| {
                 if !s
                     .css_pending
@@ -39,12 +47,32 @@ impl Preferences {
                     cx.notify();
                     return;
                 };
-                let paths = files.iter().map(|f| f.path().to_owned()).collect();
+                let paths: Vec<_> = files.iter().map(|f| f.path().to_owned()).collect();
                 s.load_css(
                     stamp,
                     baseline,
                     move |base| {
+                        let folder = paths
+                            .first()
+                            .and_then(|path| path.parent()?.file_name()?.to_str())
+                            .filter(|s| !s.starts_with('.'))
+                            .map(str::to_owned);
                         let files = theme_colors::files::read_files(paths)?;
+                        if operation == Operation::Catalog {
+                            let [(filename, text)] = files.as_slice() else {
+                                return Err(READ_ERROR);
+                            };
+                            let stem = &filename[..filename.len() - 4];
+                            let name = if stem.eq_ignore_ascii_case("theme") {
+                                folder.as_deref().unwrap_or(stem)
+                            } else {
+                                stem
+                            };
+                            let mut plan =
+                                Review::catalog_edit(base, name, Some(text), None, false)?;
+                            plan.files.push(filename.clone());
+                            return Ok(plan);
+                        }
                         if operation == Operation::Snippets {
                             return Review::add_snippets(base, files);
                         }

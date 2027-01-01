@@ -1,5 +1,6 @@
 use super::{Args, Output, Path, Result, VaultReader, json};
 use vault::{NoteHistory, RecoveryVersion};
+mod timeline;
 
 fn select<'a>(
     versions: &'a [RecoveryVersion],
@@ -107,6 +108,26 @@ fn diff(
     Ok(())
 }
 
+pub(super) fn archive_path(
+    a: &Args,
+    reader: &mut VaultReader,
+    history: &mut NoteHistory,
+) -> Result<String> {
+    match (a.get("path"), a.get("file")) {
+        (Some(path), None) => Ok(path.to_owned()),
+        (None, Some(file))
+            if NoteHistory::is_structured_path(file)
+                || file.to_ascii_lowercase().ends_with(".md") =>
+        {
+            let (path, omitted) = history.archive_file(file)?;
+            skipped(omitted);
+            Ok(path)
+        }
+        (None, Some(_)) => a.note_path(reader),
+        _ => Err("Укажите file или точный путь path к заметке, холсту или базе".into()),
+    }
+}
+
 pub(super) fn run(
     root: &Path,
     a: &Args,
@@ -114,6 +135,45 @@ pub(super) fn run(
     out: &mut Output<'_>,
 ) -> Result<()> {
     let mut history = NoteHistory::open(root, reader)?;
+    if a.cmd == "trash:folder" {
+        let path = a
+            .get("path")
+            .filter(|p| p.ends_with('/'))
+            .ok_or("Укажите путь папки из trash с завершающим /")?;
+        let n = a
+            .get("version")
+            .unwrap_or("1")
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or("Номер версии начинается с 1")?;
+        let listing = history.trash()?;
+        skipped(listing.skipped);
+        let item = listing
+            .entries
+            .iter()
+            .filter(|e| e.path == path)
+            .nth(n - 1)
+            .ok_or("Папка или версия отсутствует в корзине")?;
+        let to = a.get("to");
+        let confirm = a.get("confirm");
+        let (tree, token) = history.folder(item, to, confirm)?;
+        if out.json {
+            let report = json!({"path":path,"version":n,"to":to,"written":confirm.is_some(),
+                "keptInTrash":true,"token":token,"entries":tree.lines().collect::<Vec<_>>()});
+            return out.write(&format!("{report}\n"));
+        }
+        if let Some(to) = to
+            && confirm.is_some()
+        {
+            return out.write(&format!("Создана копия · {to}\n"));
+        }
+        out.write(&format!("{tree}\n"))?;
+        if let (Some(to), Some(token)) = (to, token) {
+            out.write(&format!("Создать копию · {to}\nconfirm={token}\n"))?;
+        }
+        return Ok(());
+    }
     if a.cmd == "trash" {
         let listing = history.trash()?;
         skipped(listing.skipped);
@@ -136,13 +196,26 @@ pub(super) fn run(
         }
         return out.finish(count);
     }
-    if a.cmd == "history:paths" {
+    if matches!(a.cmd.as_str(), "history:paths" | "history:list") {
+        let current = a.get("currentPath");
+        if let Some(path) = current {
+            if a.has("query") {
+                return Err("Выберите currentPath или query".into());
+            }
+            history.validate_archive_path(path)?;
+        }
         let catalog = history.paths()?;
         skipped(catalog.skipped());
-        let query = a.get("query").unwrap_or("").trim().to_lowercase();
+        let query = a.get("query").unwrap_or("").trim().replace('\\', "/");
         let mut count = 0;
         for path in catalog.paths() {
-            if !path.to_ascii_lowercase().ends_with(".md") || !catalog.matches_path(path, &query) {
+            if !(NoteHistory::is_structured_path(path)
+                || path.to_ascii_lowercase().ends_with(".md"))
+                || !current.map_or_else(
+                    || catalog.matches_path(path, &query),
+                    |target| catalog.matches_current_path(path, target),
+                )
+            {
                 continue;
             }
             out.row(
@@ -154,11 +227,10 @@ pub(super) fn run(
         return out.finish(count);
     }
     // Old names and deleted files no longer occur in the live file index.
-    let path = match (a.get("path"), a.get("file")) {
-        (Some(path), None) => path.to_owned(),
-        (None, Some(_)) => a.note_path(reader)?,
-        _ => return Err("Укажите file или точный путь path к заметке".into()),
-    };
+    let path = archive_path(a, reader, &mut history)?;
+    if a.cmd == "diff" {
+        return timeline::run(a, &path, &mut history, out);
+    }
     let list = history.versions(&path)?;
     skipped(list.skipped);
     let versions = &list.entries;
@@ -178,7 +250,11 @@ pub(super) fn run(
         }
         return out.finish(versions.len());
     }
-    let (version, item) = select(versions, a.get("version"))?;
+    let (version, item) = select(
+        versions,
+        a.get("version")
+            .or_else(|| (a.cmd == "history:read").then_some("1")),
+    )?;
     let raw = history.read(item)?;
     if a.cmd == "history:diff" {
         let (against, right) = if let Some(number) = a.get("against") {
@@ -198,10 +274,20 @@ pub(super) fn run(
         data["text"] = json!(raw);
         return out.write(&format!("{data}\n"));
     }
-    let to = a.get("to").ok_or("Укажите свободный путь to=копия.md")?;
+    let structured = NoteHistory::is_structured_path(&path);
+    let to = a
+        .get("to")
+        .ok_or("Укажите свободный путь to с исходным расширением")?;
+    if a.has("reviewed") && (!structured || !a.has("confirm")) {
+        return Err("Укажите reviewed вместе с confirm после просмотра полей документа".into());
+    }
     data["to"] = json!(to);
     if let Some(token) = a.get("confirm") {
-        history.restore(item, to, token, &raw)?;
+        if structured {
+            history.restore_structured(item, to, token, &raw, a.has("reviewed"))?;
+        } else {
+            history.restore(item, to, token, &raw)?;
+        }
         data["written"] = json!(true);
         let message = if out.json {
             format!("{data}\n")
@@ -212,13 +298,32 @@ pub(super) fn run(
             .write(&message)
             .map_err(|e| format!("Копия создана, ошибка вывода · {e}"));
     }
-    let token = history.copy_token(item, to, &raw)?;
+    let (review, token) = if structured {
+        let (fields, token) = history.preview_structured_copy(item, to, &raw)?;
+        if out.json {
+            let key = if NoteHistory::is_canvas_path(&path) {
+                "canvasFields"
+            } else {
+                "baseFields"
+            };
+            data[key] = json!(fields);
+            data["requiresFieldReview"] = json!(true);
+        } else {
+            out.write(&format!(
+                "Проверьте дополнительные поля документа · {fields:?}
+"
+            ))?;
+        }
+        ("reviewed ", token)
+    } else {
+        ("", history.copy_token(item, to, &raw)?)
+    };
     if out.json {
         data["token"] = json!(token);
         data["written"] = json!(false);
         data["text"] = json!(raw);
         out.write(&format!("{data}\n"))
     } else {
-        out.write(&format!("Предпросмотр · {path} · {} · версия {version} → {to}\n{raw:?}\nДля создания копии повторите команду с confirm={token}\n", item.label()))
+        out.write(&format!("Предпросмотр · {path} · {} · версия {version} → {to}\n{raw:?}\nДля создания копии повторите команду с {review}confirm={token}\n", item.label()))
     }
 }

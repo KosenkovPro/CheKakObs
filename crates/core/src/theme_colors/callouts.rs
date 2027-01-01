@@ -34,7 +34,7 @@ pub(super) fn rules(list: &[&str]) -> Vec<(String, [u8; 2])> {
         let ranks = if prefix.is_empty() {
             [1, 1]
         } else if prefix.ends_with(char::is_whitespace) {
-            scope::root(prefix.trim()).map(scope::descendant_rank)
+            scope::palette(prefix.trim()).map(|rank| rank & !scope::BODY)
         } else {
             continue;
         };

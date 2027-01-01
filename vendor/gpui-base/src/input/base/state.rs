@@ -480,6 +480,10 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(crate) list_indents: Option<(u64, gpui::Pixels, std::sync::Arc<[(Range<usize>, usize)]>)>,
     pub(crate) list_spacing: Option<(u64, gpui::Pixels, std::sync::Arc<[usize]>)>,
     pub(crate) list_gaps: super::layout::ListGaps,
+    pub(super) spacing_pending: bool,
+    spacing_revision: u64,
+    pub(super) paragraph_spacing: Option<(u64, gpui::Pixels, std::sync::Arc<[Range<usize>]>)>,
+    pub(super) heading_heights: Option<super::layout::HeadingHeights>,
     pub(super) document_revision: u64,
     /// The document and decorations revisions, and whether masked, that soft wrap's font
     /// spans were last worked out from. See `sync_font_spans`.
@@ -618,6 +622,7 @@ pub struct InputBaseState<M: InputModeKind> {
     /// when the palette changes after the state was built.
     pub(super) editor_style: InputEditorStyle,
     // CheKakObs: optional palette lookup at paint time, independent of style projection.
+    pub(super) note_fold_width: Option<fn(f32) -> Option<f32>>,
     pub(super) note_colors: Option<fn(&str) -> Option<Hsla>>,
     pub(super) guide_color: Option<fn(bool) -> Option<Hsla>>,
     pub(super) fold_click: Option<Rc<dyn Fn(&mut Self, usize, bool, &mut Context<Self>)>>,
@@ -851,7 +856,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         let layout = self.last_layout.as_ref()?;
         let mut bounds = layout.cursor_bounds?;
         bounds.origin.y -= self.scroll_handle.offset().y;
-        Some((bounds, layout.line_height))
+        let row = self.text.offset_to_point(self.cursor().min(self.text.len())).row;
+        Some((bounds, layout.list_gaps.line_height(row, layout.line_height)))
     }
 
     /// Caret geometry from the latest prepaint, for caret-anchored popups.
@@ -1126,7 +1132,11 @@ impl<M: InputModeKind> InputBaseState<M> {
             project_row: None,
             list_indents: None,
             list_spacing: None,
+            paragraph_spacing: None,
+            heading_heights: None,
             list_gaps: Default::default(),
+            spacing_pending: false,
+            spacing_revision: 0,
             document_revision: 0,
             font_spans_key: None,
             paint_fonts: std::rc::Rc::from([]),
@@ -1196,6 +1206,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             mask_pattern: MaskPattern::default(),
             mask_pattern_set: false,
             editor_style: InputEditorStyle::default(),
+            note_fold_width: None,
             note_colors: None,
             guide_color: None,
             fold_click: None,
@@ -1307,6 +1318,12 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Install a default adapter without replacing an application-provided one.
     pub fn ensure_highlighter_factory(&mut self, factory: InputHighlighterFactory) {
         self.mode.ensure_highlighter_factory(factory);
+    }
+
+    /// Resolve the fold column from the current editor font size on each layout.
+    pub fn note_fold_width(mut self, resolve: fn(f32) -> Option<f32>) -> Self {
+        self.note_fold_width = Some(resolve);
+        self
     }
 
     /// Optional per-frame palette for document editors. Other inputs inherit the theme.
@@ -1476,7 +1493,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 let pos = line
                     .position_for_index(local_offset, last_layout, false)
                     .unwrap_or_else(|| point(px(0.), px(0.)));
-                let sub_line_index = (pos.y / line_height) as usize;
+                let sub_line_index = (pos.y / line.row_height.unwrap_or(line_height)).round() as usize;
                 let adjusted_pos = point(pos.x + last_layout.text_origin_x, pos.y + y_offset);
                 return (vi, sub_line_index, Some(adjusted_pos));
             }
@@ -1939,6 +1956,24 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.pipe_input = Some(Box::new(handler));
     }
 
+    // Recover only the bytes displaced by the marked range. Never roll
+    // unrelated edits back to an old snapshot when the platform cancels IME.
+    fn preedit_original(&self, range: &Range<usize>) -> Option<String> {
+        let original = self.ime_original_text.as_ref()?;
+        let suffix = self.text.len().checked_sub(range.end)?;
+        let end = original.len().checked_sub(suffix)?;
+        if range.start > range.end || end < range.start
+            || !self.text.is_char_boundary(range.start) || !self.text.is_char_boundary(range.end)
+            || !original.is_char_boundary(range.start) || !original.is_char_boundary(end)
+        {
+            return None;
+        }
+        let previous = original.slice(range.start..end).to_string();
+        let mut restored = self.text.clone();
+        restored.replace(range.clone(), &previous);
+        (&restored == original).then_some(previous)
+    }
+
     // Preedit can itself change the parsed cell boundaries. Only use the
     // committed rope when replacing precisely one contiguous composition.
     fn composed_pipe_input(&self, range: &Range<usize>, text: &str) -> Option<Result<String, String>> {
@@ -1951,16 +1986,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             return None;
         }
         let original = self.ime_original_text.as_ref()?;
-        let end = original.len().checked_sub(self.text.len().checked_sub(range.end)?)?;
-        if end < range.start || !original.is_char_boundary(range.start) || !original.is_char_boundary(end) {
-            return None;
-        }
-        let before = original.slice(range.start..end);
-        if before == text { return None; }
-        let mut restored = self.text.clone();
-        let previous = before.to_string();
-        restored.replace(range.clone(), &previous);
-        if &restored != original { return None; }
+        let previous = self.preedit_original(range)?;
+        if previous == text { return None; }
+        let end = range.start + previous.len();
         let mut edits = [(range.start..end, text.to_owned())];
         if !adapt(original, &mut edits) {
             // End the IME transaction without committing a rejected candidate.
@@ -2022,24 +2050,131 @@ impl<M: InputModeKind> InputBaseState<M> {
             _ => {}
         }
         self.list_spacing = next;
-        self.list_gaps = Default::default();
+        self.spacing_pending = true;
         cx.notify();
     }
 
-    pub(super) fn sync_list_spacing(&mut self) {
-        let Some((revision, gap, lines)) = &self.list_spacing else { return };
-        if *revision != self.document_revision {
+    /// Each half-open range of blank lines shares one paragraph gap.
+    pub fn set_paragraph_spacing(
+        &mut self,
+        rows: std::sync::Arc<[Range<usize>]>,
+        gap: Option<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = gap.filter(|v| !rows.is_empty() && f32::from(*v).is_finite() && *v >= gpui::px(0.))
+            .map(|v| (self.document_revision, v, rows));
+        match (&self.paragraph_spacing, &next) {
+            (None, None) => return,
+            (Some((a, x, left)), Some((b, y, right)))
+                if a == b && x == y && std::sync::Arc::ptr_eq(left, right) => return,
+            _ => {}
+        }
+        self.paragraph_spacing = next;
+        self.spacing_pending = true;
+        cx.notify();
+    }
+
+    /// One-based heading levels, sorted by buffer line. Recompute the display
+    /// spans after folding and wrapping, without expanding long wrapped lines.
+    pub fn set_heading_heights(
+        &mut self,
+        lines: std::sync::Arc<[(usize, usize, bool)]>,
+        sizes: [Option<gpui::Pixels>; 6],
+        gap: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = self.document_revision;
+        let sizes = sizes.map(|size| size.filter(|v| f32::from(*v).is_finite() && *v > gpui::px(0.)));
+        let gap = if f32::from(gap).is_finite() { gap.max(gpui::px(0.)) } else { gpui::px(0.) };
+        if lines.is_empty() || (gap == gpui::px(0.) && sizes.iter().all(Option::is_none)) {
+            if self.heading_heights.take().is_none() { return; }
+        } else {
+            if self.heading_heights.as_ref().is_some_and(|old| {
+                old.revision == revision && old.sizes == sizes && old.gap == gap && std::sync::Arc::ptr_eq(&old.lines, &lines)
+            }) { return; }
+            self.heading_heights = Some(super::layout::HeadingHeights { revision, lines, sizes, gap });
+        }
+        self.spacing_pending = true;
+        cx.notify();
+    }
+
+    pub(super) fn sync_list_spacing(&mut self, base: gpui::Pixels) {
+        if self.list_spacing.as_ref().is_some_and(|(r, _, _)| *r != self.document_revision) {
             self.list_spacing = None;
-            self.list_gaps = Default::default();
-            return;
+            self.spacing_pending = true;
+        }
+        if self.paragraph_spacing.as_ref().is_some_and(|(r, _, _)| *r != self.document_revision) {
+            self.paragraph_spacing = None;
+            self.spacing_pending = true;
+        }
+        if self.heading_heights.as_ref().is_some_and(|h| h.revision != self.document_revision) {
+            self.heading_heights = None;
+            self.spacing_pending = true;
         }
         let version = self.display_map.version();
-        if self.list_gaps.version == Some(version) { return; }
-        self.list_gaps.rows = lines.iter().filter_map(|&line| {
-            let range = self.display_map.buffer_line_to_display_row_range(line)?;
-            (!range.is_empty()).then_some((line, range.start))
-        }).collect();
-        self.list_gaps.step = f64::from(f32::from(*gap));
+        // Preserve the last painted geometry until the next prepaint. A
+        // mode change between notification and layout still needs those rows.
+        if !self.spacing_pending && self.list_gaps.version == Some(version) && self.list_gaps.base == base {
+            return;
+        }
+        self.spacing_pending = false;
+        self.spacing_revision = self.spacing_revision.wrapping_add(1);
+        self.list_gaps = Default::default();
+        if let Some((_, gap, lines)) = &self.list_spacing {
+            self.list_gaps.rows = lines.iter().filter_map(|&line| {
+                let range = self.display_map.buffer_line_to_display_row_range(line)?;
+                (!range.is_empty()).then_some((line, range.start))
+            }).collect();
+            self.list_gaps.step = f64::from(f32::from(*gap));
+        }
+        if self.heading_heights.is_some() || self.paragraph_spacing.is_some() {
+            let mut metrics = Vec::new();
+            if let Some(headings) = &self.heading_heights {
+                metrics.extend(headings.lines.iter().filter_map(|&(line, level, first)| {
+                    let size = headings.sizes.get(level.checked_sub(1)?)?.unwrap_or(base);
+                    let gap = if first { f64::from(f32::from(headings.gap)) } else { 0. };
+                    Some((line..line + 1, size, gap))
+                }));
+            }
+            if let Some((_, spacing, lines)) = &self.paragraph_spacing {
+                // Even a zero CSS gap must leave a clickable editor line.
+                metrics.extend(lines.iter().map(|run| {
+                    let height = (*spacing / run.len().max(1) as f32).max(gpui::px(4.));
+                    (run.clone(), height, 0.)
+                }));
+                if self.heading_heights.is_some() {
+                    metrics.sort_unstable_by_key(|m| m.0.start);
+                }
+            }
+            let mut prior = 0.;
+            let mut end = 0;
+            let mut heights: Vec<super::layout::HeightSpan> = Vec::new();
+            for (lines, size, gap) in metrics {
+                if size == base && gap == 0. { continue; }
+                let height = f64::from(f32::from(size));
+                let first = lines.start;
+                for line in lines {
+                    let Some(rows) = self.display_map.buffer_line_to_display_row_range(line) else { continue };
+                    if rows.is_empty() || rows.start < end { continue; }
+                    end = rows.end;
+                    let delta = gap + rows.len() as f64 * (height - f64::from(f32::from(base)));
+                    // One span per contiguous visible part of a blank run.
+                    if line != first && let Some(last) = heights.last_mut()
+                        && last.line >= first && last.line_end == line && last.rows.end == rows.start
+                    {
+                        last.line_end = line + 1;
+                        last.rows.end = end;
+                    } else {
+                        heights.push(super::layout::HeightSpan {
+                            line, line_end: line + 1, rows, height, prior, gap,
+                        });
+                    }
+                    prior += delta;
+                }
+            }
+            self.list_gaps.heights = heights.into();
+        }
+        self.list_gaps.base = base;
         self.list_gaps.version = Some(version);
     }
 
@@ -4043,7 +4178,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let mut target_y_f64 = super::element::reveal_row_f64(
             was_y_f64,
             row_offset_y_f64,
-            line_height_f64,
+            self.list_gaps.height(display_row, line_height_f64),
             f64::from(f32::from(bounds.size.height)),
             f64::from(f32::from(edge_height)),
         );
@@ -4803,6 +4938,41 @@ impl<M: InputModeKind> InputBaseState<M> {
         active.reversed = false;
     }
 
+    /// Current viewport in content pixels, including a pending scroll request.
+    /// The third value is the height of one wrapped row.
+    pub fn display_viewport_f64(&self) -> Option<(f64, f64, f64)> {
+        let height = f64::from(f32::from(self.text_bounds()?.size.height));
+        let line = f64::from(f32::from(self.line_height()?));
+        let top = -self.deferred_scroll_y_f64.unwrap_or_else(|| self.scroll_y_f64());
+        (height.is_finite() && height > 0. && line.is_finite() && line > 0. && top.is_finite())
+            .then_some((top.max(0.), height, line))
+    }
+
+    /// Layout generation for commands that depend on the position of individual
+    /// rows. Equal document and viewport heights need not imply equal positions.
+    pub fn row_spacing_revision(&self) -> u64 {
+        self.spacing_revision
+    }
+
+    /// Content coordinate of a display row, including list item gaps.
+    pub fn display_row_top_f64(&self, row: usize) -> Option<f64> {
+        let (_, _, line) = self.display_viewport_f64()?;
+        (row < self.display_map.display_row_count()).then(|| self.list_gaps.y(row, line))
+    }
+
+    /// Height in logical pixels of this visual row, including wrapped headings.
+    pub fn display_row_height_f64(&self, row: usize) -> Option<f64> {
+        let (_, _, line) = self.display_viewport_f64()?;
+        (row < self.display_map.display_row_count()).then(|| self.list_gaps.height(row, line))
+    }
+
+    /// Display row at a content coordinate. This can be a media spacer.
+    pub fn display_row_at_y_f64(&self, y: f64) -> Option<usize> {
+        let (_, _, line) = self.display_viewport_f64()?;
+        let last = self.display_map.display_row_count().checked_sub(1)?;
+        y.is_finite().then(|| self.list_gaps.row_at(y.max(0.), line).min(last))
+    }
+
     /// Visible row range in the last laid-out viewport, `None` before first layout.
     pub fn visible_row_range(&self) -> Option<std::ops::Range<usize>> {
         self.last_layout.as_ref().map(|l| l.visible_range.clone())
@@ -4832,12 +5002,19 @@ impl<M: InputModeKind> InputBaseState<M> {
             .then_some((*offset, *fraction, *block))
     }
 
-    fn block_rows(&self, line: usize) -> Option<std::ops::Range<usize>> {
-        let mut rows = self.display_map.buffer_line_to_display_row_range(line)?;
+    fn block_rows(&self, line: usize) -> Option<reflow::BlockRows> {
+        let text = self.display_map.buffer_line_to_display_row_range(line)?;
         let (above, below) = self.display_map.spacer_rows_beside(line);
-        rows.start = rows.start.saturating_sub(above);
-        rows.end = (rows.end + below).min(self.display_map.display_row_count());
-        (!rows.is_empty()).then_some(rows)
+        let all = text.start.saturating_sub(above)
+            ..text.end.saturating_add(below).min(self.display_map.display_row_count());
+        if text.is_empty() || all.end < text.end { return None; }
+        let base = f64::from(f32::from(self.list_gaps.base));
+        let ratio = if base > 0. && base.is_finite() {
+            self.list_gaps.height(text.start, base) / base
+        } else {
+            1.
+        };
+        Some(reflow::BlockRows { text, all, ratio })
     }
 
     pub(crate) fn pending_display_anchor(&self) -> Option<(usize, u16)> {
@@ -4846,8 +5023,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     fn display_anchor(&self, (offset, fraction, block): (usize, u16, bool)) -> Option<(usize, u16)> {
         if block && let Some(rows) = self.block_rows(self.text.offset_to_point(offset).row) {
-            let progress = usize::from(fraction) * rows.len();
-            return Some((rows.start + progress / 10000, (progress % 10000) as u16));
+            return Some(rows.position(fraction));
         }
         Some((self.display_map.offset_to_display_row(offset, false), fraction))
     }
@@ -4895,15 +5071,13 @@ impl<M: InputModeKind> InputBaseState<M> {
             let height = f64::from(f32::from(self.line_height()?));
             if height <= 0. || !height.is_finite() { return None; }
             let row = self.list_gaps.row_at(y, height);
-            let part = (y - self.list_gaps.y(row, height)) / height;
+            let part = (y - self.list_gaps.y(row, height)) / self.list_gaps.height(row, height);
             (row, (part * 10000.).clamp(0., 9999.) as u16)
         };
         if row >= self.display_map.display_row_count() { return None; }
         let line = self.display_map.display_row_to_buffer_line(row);
         let rows = self.block_rows(line)?;
-        if !rows.contains(&row) { return None; }
-        let progress = ((row - rows.start) * 10000 + usize::from(part)) / rows.len();
-        Some((self.text.line_start_offset(line), progress as u16))
+        Some((self.text.line_start_offset(line), rows.fraction(row, part)?))
     }
 
     /// Resolve a source line against the next frame, after its media is measured.
@@ -4926,7 +5100,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let y = -self.scroll_y_f64();
         let row = self.list_gaps.row_at(y, height);
         // Anchor a fractional margin to the item that follows it.
-        let top = ((y - self.list_gaps.y(row, height)) / height).max(0.);
+        let top = ((y - self.list_gaps.y(row, height)) / self.list_gaps.height(row, height)).max(0.);
         let map = &self.display_map;
         if !top.is_finite() || y <= 0.0 || row >= map.display_row_count()
             || map.is_spacer_row(row)
@@ -5296,6 +5470,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             let line_start_offset = last_layout.visible_line_byte_offsets[vi];
             let (spacer_above, spacer_below) = last_layout.spacers(vi);
             y_offset += spacer_above;
+            let line_height = line_layout.row_height.unwrap_or(line_height);
             let height = line_layout.size(line_height).height;
             let ghost_height = match last_layout.ghost_lines {
                 Some((ghost_row, ghost_height)) if ghost_row == buffer_line => ghost_height,
@@ -5350,6 +5525,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             .zip(last_line_pos)
             .zip(last_layout.visible_line_byte_offsets.last())
             .map(|((line_layout, pos), line_start)| {
+                let line_height = line_layout.row_height.unwrap_or(line_height);
                 let last_row_top = (line_layout.size(line_height).height - line_height).max(px(0.));
                 let pos = point(pos.x, last_row_top);
                 (
@@ -5876,7 +6052,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         };
 
         let (_, _, start_pos) = self.line_and_position_for_offset(range.start);
-        let (_, _, end_pos) = self.line_and_position_for_offset(range.end);
+        let (end_ix, _, end_pos) = self.line_and_position_for_offset(range.end);
 
         let Some(start_pos) = start_pos else {
             return None;
@@ -5887,7 +6063,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         Some(Bounds::from_corners(
             last_bounds.origin + start_pos,
-            last_bounds.origin + end_pos + point(px(0.), last_layout.line_height),
+            last_bounds.origin + end_pos + point(px(0.), last_layout.lines.get(end_ix)?.row_height.unwrap_or(last_layout.line_height)),
         ))
     }
 
@@ -5915,7 +6091,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             let start = offset;
             offset += part.len;
             let top = y;
-            y += layout.line_height;
+            y += line.row_height.unwrap_or(layout.line_height);
             if top >= self.input_bounds.bottom() {
                 break;
             }
@@ -5937,7 +6113,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 let right = left + part.x_for_index(b - start);
                 out.push((j, Bounds::new(
                     point(x.min(right), top),
-                    gpui::size((right - x).abs().max(px(1.)), layout.line_height),
+                    gpui::size((right - x).abs().max(px(1.)), line.row_height.unwrap_or(layout.line_height)),
                 )));
             }
         }
@@ -7047,6 +7223,28 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         if !self.is_editable() {
             return;
         }
+        // An empty preedit cancels composition. It can arrive after a
+        // commit or focus change, when the current selection is unrelated.
+        let cancelled = new_text.is_empty();
+        let normalized = if self.replaying_history {
+            Cow::Borrowed(new_text)
+        } else {
+            self.normalize_input(new_text)
+        };
+        if !cancelled && normalized.is_empty() {
+            return;
+        }
+        let restore = if cancelled {
+            let Some(mark) = self.ime_marked_range else { return };
+            let range = mark.start..mark.end;
+            if range_utf16.as_ref().is_some_and(|r| self.range_from_utf16(r) != range) {
+                return;
+            }
+            let Some(previous) = self.preedit_original(&range) else { return };
+            Some((range, previous))
+        } else {
+            None
+        };
         let selection_before = *self.active_selection();
 
         // A change in editability can discard the transaction for a live preedit.
@@ -7064,13 +7262,8 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
 
         M::reset_language_features(self);
 
-        // See the same NOTE in `replace_text_in_range`.
-        let new_text = if self.replaying_history {
-            Cow::Borrowed(new_text)
-        } else {
-            self.normalize_input(new_text)
-        };
-        let new_text: &str = &new_text;
+        let new_text = restore.as_ref()
+            .map_or(normalized.as_ref(), |(_, previous)| previous.as_str());
 
         let range = range_utf16
             .as_ref()
@@ -7080,7 +7273,10 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 self.range_from_utf16(&range)
             }))
             .unwrap_or(self.selected_range());
-        let range = self.typing_range(self.normalize_token_range(range));
+        let range = match restore.as_ref() {
+            Some((marked, _)) => marked.clone(),
+            None => self.typing_range(self.normalize_token_range(range)),
+        };
 
         let auto_closed_pairs_before = self.mode.auto_closed_pairs().clone();
         let old_text = self.text.clone();
@@ -7134,10 +7330,10 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
 
         self.update_fold_candidates_incremental(&range, new_text);
         M::refresh_language_features(self, window, cx);
-        if new_text.is_empty() {
-            // Cancel selection, when cancel IME input.
-            self.set_cursor_to(range.start);
+        if cancelled {
             self.ime_marked_range = None;
+            self.ime_original_text = None;
+            self.set_selection(range.start, range.start + new_text.len());
         } else {
             self.ime_marked_range = Some((range.start..range.start + new_text.len()).into());
             let new_range = new_selected_range_utf16
@@ -7168,7 +7364,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 self.mode.auto_closed_pairs().clone(),
             );
         }
-        if new_text.is_empty() {
+        if cancelled {
             self.undo_manager.commit_transaction();
             self.update_search(cx);
         }
@@ -7245,7 +7441,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         Some(Bounds::from_corners(
             bounds.origin + text_origin + start_origin,
             // + line_height for show IME panel under the cursor line.
-            bounds.origin + text_origin + point(end_origin.x, end_origin.y + line_height),
+            bounds.origin + text_origin + point(end_origin.x, end_origin.y + last_layout.list_gaps.line_height(start_row, line_height)),
         ))
     }
 
@@ -12881,6 +13077,40 @@ mod tests {
 
                 state.undo(&Undo, window, cx);
                 assert_eq!(state.value(), "");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn cancelled_preedit_preserves_selected_heading_and_late_cancel_is_inert(cx: &mut TestAppContext) {
+        let text = "# 🧭 Полевой дневник · 0\n\nмаяк";
+        let view = InputView::build_textarea(cx, |state| state.default_value(text));
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                let tail = text.find("ник").unwrap()..text.find('\n').unwrap();
+                state.set_selected_range(tail.clone(), cx);
+                state.replace_and_mark_text_in_range(None, "", None, window, cx);
+                assert_eq!(state.selected_range(), tail);
+                assert_eq!(state.value(), text);
+                for preedit in ["n", "に", "日本"] {
+                    state.replace_and_mark_text_in_range(None, preedit, None, window, cx);
+                    assert_eq!(state.committed_text().to_string(), text);
+                }
+                let marked = state.marked_text_range(window, cx).unwrap();
+                state.replace_and_mark_text_in_range(Some(marked), "", None, window, cx);
+                assert!(!state.is_composing());
+                assert_eq!(state.value(), text);
+                assert_eq!(state.selected_range(), tail);
+                assert!(!state.undo_manager.has_undos());
+                state.replace_and_mark_text_in_range(None, "a", None, window, cx);
+                state.replace_text_in_range(None, "語", window, cx);
+                let committed = state.value().to_string();
+                assert_eq!(committed, text.replace("ник · 0", "語"));
+                state.set_selected_range(0..1, cx);
+                state.replace_and_mark_text_in_range(None, "", None, window, cx);
+                assert_eq!(state.value().as_ref(), committed.as_str());
+                assert_eq!(state.selected_range(), 0..1);
             });
         });
     }

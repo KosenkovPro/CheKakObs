@@ -1,5 +1,6 @@
 """Stage the four native CheKakObs archives or Windows alone locally without extracting or running them."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import configparser
 import plistlib
 import platform as native_platform
@@ -29,6 +30,16 @@ BINS = ("CheKakObs", "ckobs", "chekakobs-mcp")
 # Texts from the crates pinned in Cargo.lock. The binding and vendored C
 # library have distinct notices, including a separate file for Fiat.
 TLS_NOTICES = json.loads(Path(__file__).with_name("tls-notices.json").read_text("utf-8"))
+
+
+# opusic-sys statically builds the vendored Opus library for every target.
+BUNDLED_NOTICES = {
+    **TLS_NOTICES,
+    "opusic-sys-0.7.9": {
+        "opus/COPYING": "01e1167d54a096d123cf6dfbbeb19587278845c6481d2d66d545669846079551",
+        "opus/AUTHORS": "f9fd849e652219ce98e008303370b352d37663d0ffb27b8dc514ad93c9c7438b",
+    },
+}
 
 
 def require_native(target):
@@ -75,22 +86,26 @@ def check_notices(records, hashes):
         for relative in files:
             if f"licenses/{folder}/{relative}" not in hashes:
                 raise ValueError(f"Missing packaged notice: {folder}/{relative}")
-        for relative, digest in TLS_NOTICES.get(folder, {}).items():
+        for relative, digest in BUNDLED_NOTICES.get(folder, {}).items():
             if relative not in files or hashes.get(f"licenses/{folder}/{relative}") != digest:
-                raise ValueError(f"Missing or changed TLS notice: {folder}/{relative}")
-    if missing := TLS_NOTICES.keys() - seen:
-        raise ValueError(f"Review TLS license inventory: {sorted(missing)}")
+                raise ValueError(f"Missing or changed bundled notice: {folder}/{relative}")
+    if missing := BUNDLED_NOTICES.keys() - seen:
+        raise ValueError(f"Review bundled license inventory: {sorted(missing)}")
 
 
-def check_windows_inventory(notices, hashes, required):
-    """Match the scope and bounds used by the installed Windows checker."""
-    resources = Path(__file__).with_name("package-resources.txt").read_text("utf-8").splitlines()
-    if not resources or len(set(resources)) != len(resources):
-        raise ValueError("Invalid Windows resource inventory")
-    expected = (required - {"SHA256SUMS"}) | set(resources)
+def check_inventory(notices, hashes, required, platform):
+    """Match the installed license inventory on every native target."""
+    expected = {"licenses/dependencies.json"}
+    if platform == "windows-x64":
+        resources = Path(__file__).with_name("package-resources.txt").read_text("utf-8").splitlines()
+        if not resources or len(set(resources)) != len(resources):
+            raise ValueError("Invalid Windows resource inventory")
+        expected.update((required - {"SHA256SUMS"}) | set(resources))
+    else:
+        hashes = {name: digest for name, digest in hashes.items() if name.startswith("licenses/")}
     packages = notices["packages"]
     if not 1 <= len(packages) <= 8192:
-        raise ValueError("Invalid number of Windows notice records")
+        raise ValueError("Invalid number of notice records")
     folders, manual = set(), set()
     upstream_index = Path(__file__).resolve().parents[1] / "docs/upstream/index.json"
     pins = {folder: entry for entry in json.loads(upstream_index.read_text("utf-8"))
@@ -120,15 +135,15 @@ def check_windows_inventory(notices, hashes, required):
             expected.add(f"licenses/{folder}/{relative}")
             count += 1
     if count > 32768:
-        raise ValueError("Too many Windows notice files")
+        raise ValueError("Too many notice files")
     declared = notices["manual_review"]
     if (not isinstance(declared, list) or len(declared) != len(set(declared))
             or not manual <= set(declared) <= folders):
-        raise ValueError("Inconsistent Windows license review list")
+        raise ValueError("Inconsistent license review list")
     if missing := expected - hashes.keys():
-        raise ValueError(f"Missing Windows package files: {sorted(missing)}")
+        raise ValueError(f"Missing package files: {sorted(missing)}")
     if extra := hashes.keys() - expected:
-        raise ValueError(f"Unexpected Windows package files: {sorted(extra)}")
+        raise ValueError(f"Unexpected package files: {sorted(extra)}")
 
 
 def check_windows_report(report, files, manifest):
@@ -166,6 +181,42 @@ def check_windows_report(report, files, manifest):
             or report["licenses"]["complete"] is not True
             or report["licenses"]["matched"] != len(notices) or report["licenses"]["files"] != len(notices)):
         raise ValueError("Installed Windows inventory differs from the verified ZIP")
+
+
+def check_installation(report, platform, version, files=None):
+    """Common contract for the installed CLI, independent of the host running the audit."""
+    scope = {"windows-x64": "windowsCoreNoticesAndResources",
+             "linux-x64": "linuxPackage"}.get(platform, "macOSBundle")
+    licenses = report.get("licenses") if isinstance(report, dict) else None
+    if (not isinstance(licenses, dict) or licenses.get("complete") is not True
+            or type(licenses.get("packages")) is not int or licenses["packages"] <= 0
+            or type(licenses.get("files")) is not int or licenses["files"] <= 0
+            or licenses.get("matched") != licenses["files"] or licenses.get("firstIssue") is not None
+            or report.get("checkedScope") != scope
+            or report.get("consistent") is not True or report.get("publisherVerified") is not False
+            or report.get("target") != TARGETS[platform] or report.get("version") != version
+            or report.get("nativeImages") != len(BINS) or report.get("missing") != []
+            or report.get("problems") != [] or type(report.get("checkedFiles")) is not int
+            or report["checkedFiles"] < len(BINS)):
+        raise ValueError(f"{platform}: installed CLI did not confirm the expected native distribution")
+    contents = report.get("contents")
+    if (not isinstance(contents, dict) or contents.get("complete") is not True
+            or any(type(contents.get(field)) is not int or contents[field] != 0
+                   for field in ("extraFiles", "extraDirectories", "extraBinaries"))
+            or type(contents.get("directories")) is not int or contents["directories"] <= 0
+            or type(contents.get("files")) is not int or contents["files"] != report["checkedFiles"]):
+        raise ValueError(f"{platform}: incomplete or unexpected installation contents")
+    if files is not None:
+        # The installed macOS product is the bundle. The archive also includes
+        # documentation alongside it that does not move into Applications.
+        prefix = "CheKakObs.app/Contents/" if platform.startswith("macos-") else ""
+        members = {name[len(prefix):] for name in files if name.startswith(prefix)}
+        folders = {parent for name in members for parent in PurePosixPath(name).parents}
+        if contents["files"] != len(members) or contents["directories"] != len(folders):
+            raise ValueError(f"{platform}: installed tree differs from the native archive")
+        count = sum(name.startswith("licenses/") and name != "licenses/dependencies.json" for name in files)
+        if licenses["matched"] != count:
+            raise ValueError(f"{platform}: installed license count differs from the native archive")
 
 
 def filename(version, platform):
@@ -358,6 +409,17 @@ def check_uri_entry(platform, data, version):
                      "UTTypeConformsTo": ["public.plain-text"],
                      "UTTypeTagSpecification": {"public.filename-extension": ["md"],
                                                 "public.mime-type": ["text/markdown"]}}]
+        imported.extend([
+            {"UTTypeIdentifier": identifier, "UTTypeConformsTo": [parent],
+             "UTTypeTagSpecification": {"public.filename-extension": [ext], "public.mime-type": mime}}
+            for identifier, parent, ext, mime in [
+                ("org.webmproject.webm", "public.audiovisual-content", "webm", ["video/webm", "audio/webm"]),
+                ("org.matroska.mkv", "public.movie", "mkv", ["video/x-matroska"]),
+                ("org.xiph.ogg-video", "public.movie", "ogv", ["video/ogg"]),
+                ("org.xiph.ogg-audio", "public.audio", "ogg", ["audio/ogg"]),
+                ("org.xiph.opus", "public.audio", "opus", ["audio/opus"]),
+                ("org.xiph.flac", "public.audio", "flac", ["audio/flac"]),
+            ]])
         document.extend([
             {"CFBundleTypeName": label, "CFBundleTypeRole": role, "LSHandlerRank": "Alternate",
              "LSItemContentTypes": [identifier]}
@@ -371,10 +433,11 @@ def check_uri_entry(platform, data, version):
         document.extend([
             {"CFBundleTypeName": "Audio", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate",
              "LSItemContentTypes": ["public.mp3", "public.mpeg-4-audio", "com.microsoft.waveform-audio",
-                                    "org.xiph.flac", "org.xiph.ogg-audio"]},
+                                    "org.xiph.flac", "org.xiph.ogg-audio", "org.xiph.opus"]},
             {"CFBundleTypeName": "Video", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Alternate",
              "LSItemContentTypes": ["public.mpeg-4", "com.apple.quicktime-movie",
-                                    "org.matroska.mkv", "org.xiph.ogg-video"]}])
+                                    "org.matroska.mkv", "org.xiph.ogg-video",
+                                    "org.webmproject.webm", "public.3gpp"]}])
         types = [{"UTTypeIdentifier": f"pro.kosenkov.chekakobs.{ext}",
                   "UTTypeConformsTo": [parent], "UTTypeDescription": label,
                   "UTTypeTagSpecification": {"public.filename-extension": [ext]}}
@@ -397,8 +460,8 @@ def check_uri_entry(platform, data, version):
         ini.optionxform = str
         ini.read_string(data.decode("utf-8"))
         entry = ini["Desktop Entry"]
-        if (entry.get("Exec") != "CheKakObs --open-item %u"
-                or entry.get("MimeType") != "x-scheme-handler/chekakobs;text/markdown;application/pdf;application/x-chekakobs-canvas;application/x-chekakobs-base;image/png;image/jpeg;image/bmp;image/gif;image/webp;image/svg+xml;audio/x-wav;audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/webm;audio/3gpp;video/mp4;video/quicktime;video/x-matroska;video/ogg;"
+        if (entry.get("Exec") != "CheKakObs --open-item %U"
+                or entry.get("MimeType") != "x-scheme-handler/chekakobs;text/markdown;application/pdf;application/x-chekakobs-canvas;application/x-chekakobs-base;image/png;image/jpeg;image/bmp;image/gif;image/webp;image/svg+xml;audio/x-wav;audio/mpeg;audio/flac;audio/ogg;audio/opus;audio/x-opus+ogg;audio/mp4;audio/webm;audio/3gpp;video/webm;video/3gpp;video/mp4;video/quicktime;video/x-matroska;video/ogg;"
                 or entry.get("TryExec") != "CheKakObs"
                 or entry.get("Icon") != "pro.kosenkov.chekakobs"
                 or entry.get("StartupWMClass") != "pro.kosenkov.chekakobs"
@@ -574,8 +637,7 @@ def inspect(path, platform, version, *, verified_files=None, mac_signatures=None
             or notices["target"] != TARGETS[platform] or not notices["packages"]):
         raise ValueError(f"{path}: inconsistent candidate metadata")
     check_notices(notices["packages"], hashes)
-    if platform == "windows-x64":
-        check_windows_inventory(notices, hashes, required)
+    check_inventory(notices, hashes, required, platform)
     if notices["manual_review"]:
         print(f"{platform}: review license texts for {', '.join(notices['manual_review'])}")
     if metadata is not None:
@@ -583,6 +645,23 @@ def inspect(path, platform, version, *, verified_files=None, mac_signatures=None
     if verified_files is not None:
         verified_files.update(hashes, SHA256SUMS=sums_digest)
     return revision, hashes["Cargo.lock"], manifest["mcp_version"]
+
+
+def verify_shared_resources(root, platform, files):
+    paths = (root / "scripts/package-resources.txt").read_text("utf-8").splitlines()
+    for name in ["LICENSE", *paths]:
+        data = (root / name).read_bytes()
+        # Git on Windows can materialize CRLF for text resources.
+        lf = data.replace(b"\r\n", b"\n")
+        accepted = {hashlib.sha256(data).hexdigest()}
+        if b"\0" not in data:
+            accepted.update(hashlib.sha256(value).hexdigest()
+                            for value in (lf, lf.replace(b"\n", b"\r\n")))
+        if files.get(name) not in accepted:
+            raise ValueError(f"{platform}: missing or modified shared resource {name}")
+        if platform.startswith("macos-") and name.startswith(("apps/clipper/", "examples/extensions/")):
+            if files.get("CheKakObs.app/Contents/Resources/" + name) != files[name]:
+                raise ValueError(f"{platform}: app bundle differs from archive for {name}")
 
 
 def main():
@@ -633,17 +712,28 @@ def main():
         common = set()
         mac_signatures = set()
         sums = []
-        for platform in options.platforms:
+
+        def stage_archive(platform):
+            signatures = set()
             path = stage / filename(version, platform)
             shutil.copyfile(options.folder / path.name, path)
-            identity = inspect(path, platform, version, mac_signatures=mac_signatures,
-                               windows_signer=options.windows_signer)
+            files = {}
+            identity = inspect(path, platform, version, mac_signatures=signatures,
+                               windows_signer=options.windows_signer, verified_files=files)
+            if options.expected_commit is not None:
+                verify_shared_resources(root, platform, files)
             if options.expected_commit is not None and identity != expected:
                 raise ValueError(f"{platform}: unexpected source revision, Cargo.lock or MCP version")
-            common.add(identity)
             with path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            sums.append(f"{digest}  {path.name}\n")
+            return identity, signatures, f"{digest}  {path.name}\n"
+
+        # Keep archive readers independent. Join all workers before cleanup or rename.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for identity, signatures, checksum in pool.map(stage_archive, options.platforms):
+                common.add(identity)
+                mac_signatures.update(signatures)
+                sums.append(checksum)
         if len(common) != 1:
             raise ValueError("Different source revisions, Cargo.lock or MCP versions")
         if not options.windows_only and len(mac_signatures) != 1:

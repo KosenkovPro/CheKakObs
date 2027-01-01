@@ -126,13 +126,21 @@ impl Desk {
     }
 
     pub(crate) fn mcp_dialog_except_picker(&self) -> bool {
+        self.slides.is_some() || self.mcp_dialog_except_picker_and_slides()
+    }
+
+    pub(crate) fn mcp_dialog_except_slides(&self) -> bool {
+        self.picker.is_some() || self.mcp_dialog_except_picker_and_slides()
+    }
+
+    fn mcp_dialog_except_picker_and_slides(&self) -> bool {
         self.rename.is_some()
             || self.history_blocks_dialogs()
             || self.mcp_modal_busy()
             || self.mark_edit.is_some()
             || self.manager.is_some()
             || self.clip.is_some()
-            || self.mcp_background_except_picker()
+            || self.mcp_background_except_picker_and_slides()
     }
 
     pub(crate) fn mcp_background_busy(&self) -> bool {
@@ -152,14 +160,18 @@ impl Desk {
     }
 
     fn mcp_background_except_picker(&self) -> bool {
-        self.opening_vault.is_some()
+        self.slides.is_some() || self.mcp_background_except_picker_and_slides()
+    }
+
+    fn mcp_background_except_picker_and_slides(&self) -> bool {
+        self.tag_edit.as_ref().is_some_and(|e| e.writing)
+            || self.opening_vault.is_some()
             || self.new_vault.is_some()
             || self.move_progress.is_some()
             || self.recovery_in_progress()
             || self.proposal.is_some()
             || self.pairing.is_some()
             || self.publish.is_some()
-            || self.slides.is_some()
             || self.preferences_pending
             || self.preferences_window.is_some()
     }
@@ -852,7 +864,7 @@ impl Desk {
         hash.update([self.workspace.convert_html() as u8]);
         hash.update([self.workspace.vim_mode as u8]);
         if self.workspace.vim_mode && !linked && !split_token {
-            tab.vim.hash_state(&mut hash);
+            tab.vim.hash_state(&mut hash, state);
             hash.update(state.visible_start().to_le_bytes());
         }
         hash.update([
@@ -908,6 +920,25 @@ impl Desk {
             .collect::<String>();
         if matches!(name, "desktop_spelling" | "desktop_spelling_control") {
             return spelling_request(self, tab, editor, &token, name, args, view, w, cx);
+        }
+        // A buffer token alone cannot detect an external revision that the
+        // watcher has not delivered yet. Guard navigation before any pane
+        // state (including the table anchor) can be changed.
+        if matches!(
+            name,
+            "desktop_select"
+                | "desktop_select_many"
+                | "desktop_select_primary"
+                | "desktop_go_to_line"
+                | "desktop_fold_control"
+                | "desktop_table_control"
+        ) && (tab.opening
+            || tab.conflict.is_some()
+            || state.is_composing()
+            || self.pending_save.as_ref().is_some_and(|p| p.contains(tab.e.entity_id()))
+            || self.v.changed(&tab.n.path, &tab.n.rev))
+        {
+            return Err("Editor busy, conflicted or changed on disk. Refresh desktop_editor");
         }
         if matches!(name, "desktop_folds" | "desktop_fold_control") {
             let properties = if !live
@@ -1341,6 +1372,11 @@ impl Desk {
             response["vimState"] = json!(
                 (!linked && self.workspace.vim_mode && !split_token).then(|| tab.vim.label())
             );
+            response["vimDetails"] = if !linked && self.workspace.vim_mode && !split_token {
+                tab.vim.details(state, self.workspace.indent)
+            } else {
+                Value::Null
+            };
             let top = state
                 .viewport_block_anchor()
                 .filter(|(byte, _)| *byte <= rope.len() && rope.is_char_boundary(*byte));
@@ -1589,18 +1625,51 @@ impl Desk {
                             })
                             .transpose()
                     };
-                    let data = chekakobs_drop::Payload {
-                        html: field("html")?,
-                        plain: field("text")?,
-                    };
-                    if data.html.is_none() && data.plain.is_none() {
-                        return Err("Supply text or html");
-                    }
-                    let edit =
+                    let edit = if let Some(paths) = args.get("documents") {
+                        if !self.workspace.files_enabled
+                            || args.get("text").is_some()
+                            || args.get("html").is_some()
+                        {
+                            return Err("Enable Files and supply documents without text or html");
+                        }
+                        let paths = paths
+                            .as_array()
+                            .filter(|v| (1..=256).contains(&v.len()))
+                            .ok_or("Supply 1-256 document paths")?
+                            .iter()
+                            .map(|p| p.as_str().ok_or("Expected a vault-relative path"))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let embed = args
+                            .get("embed")
+                            .map(|v| v.as_bool().ok_or("Expected boolean embed"))
+                            .transpose()?
+                            .unwrap_or(false);
+                        self.v
+                            .drop_document_links(
+                                &tab.n.path,
+                                &src,
+                                at,
+                                &paths,
+                                self.workspace.links,
+                                embed,
+                            )
+                            .map_err(|_| "Check document paths, link format and insertion point")?
+                    } else {
+                        if args.get("embed").is_some() {
+                            return Err("embed requires documents");
+                        }
+                        let data = chekakobs_drop::Payload {
+                            html: field("html")?,
+                            plain: field("text")?,
+                        };
+                        if data.html.is_none() && data.plain.is_none() {
+                            return Err("Supply text, html or documents");
+                        }
                         crate::drop_text::prepare(&src, at, data, self.workspace.convert_html())
                             .map_err(
                                 |_| "Drop refused. Check text, YAML, code and table boundaries.",
-                            )?;
+                            )?
+                    };
                     if !edit.body_only(&src)
                         || !editor.update(cx, |e, cx| {
                             e.focus(w, cx);

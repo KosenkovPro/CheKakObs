@@ -1,11 +1,15 @@
-//! Only scripts/check-quota.ps1 creates and mounts the disposable NTFS image.
-#![cfg(windows)]
+//! Run only on a disposable volume prepared by scripts/check-quota.{ps1,sh}.
+#![cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::{env, fs, io::Write, path::Path};
 use vault::Vault;
 
 fn full(error: &str) {
+    #[cfg(windows)]
+    let codes = [39, 112, 1295, 1816];
+    #[cfg(unix)]
+    let codes = [rustix::io::Errno::NOSPC, rustix::io::Errno::DQUOT].map(|e| e.raw_os_error());
     assert!(
-        [39, 112, 1295, 1816]
+        codes
             .iter()
             .any(|code| error.contains(&format!("os error {code})"))),
         "{error}"
@@ -13,11 +17,12 @@ fn full(error: &str) {
 }
 
 #[test]
-#[ignore = "Requires the private volume and profile from scripts/check-quota.ps1"]
+#[ignore = "Requires the private volume and profile from scripts/check-quota.{ps1,sh}"]
 fn storage_pressure() {
     let id = env::var("CK_PRESSURE_ID").unwrap();
     assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
     let root = env::var("CK_PRESSURE_VOLUME").unwrap();
+    #[cfg(windows)]
     assert!(
         regex::Regex::new(r"^\\\\\?\\Volume\{[0-9a-fA-F-]{36}\}\\$")
             .unwrap()
@@ -27,6 +32,21 @@ fn storage_pressure() {
     assert_eq!(fs::read_to_string(volume.join("test-id")).unwrap(), id);
     let home = env::var_os("LOCALAPPDATA").unwrap();
     let profile = Path::new(&home).starts_with(volume);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let sandbox = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/checks").join(&id).canonicalize().unwrap();
+        assert_eq!(volume, sandbox.join("volume"));
+        assert_eq!(volume.canonicalize().unwrap(), volume);
+        assert_ne!(volume.metadata().unwrap().dev(), sandbox.metadata().unwrap().dev());
+        let stats = rustix::fs::statvfs(volume).unwrap();
+        let size = u128::from(stats.f_blocks) * u128::from(stats.f_frsize);
+        assert!((16 * 1024 * 1024..=96 * 1024 * 1024).contains(&size));
+        let base = if profile { volume } else { &sandbox };
+        assert_eq!(Path::new(&home), base.join("profile"));
+        assert_eq!(Path::new(&home).canonicalize().unwrap(), Path::new(&home));
+    }
     let dir = if profile {
         tempfile::tempdir_in(
             Path::new(env!("CARGO_MANIFEST_DIR"))

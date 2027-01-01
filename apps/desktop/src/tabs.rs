@@ -367,6 +367,27 @@ pub(super) fn explorer_outside(event: &MouseUpEvent, w: &mut Window, cx: &mut Ap
         && popout::files_dragging(w, cx)
         && let Some(hit) = hit::at(w, event.position, cx)
     {
+        let Some(session) = cx.try_global::<DragSession<popout::ExplorerDrag>>() else {
+            return;
+        };
+        let Some(preview) = session.preview.upgrade() else {
+            return;
+        };
+        let drag = preview.read(cx).clone();
+        let desk = session.desk.clone();
+        let main = session.owner;
+        if drop_text::links::across(
+            &desk,
+            main,
+            hit,
+            event.modifiers.alt,
+            |d, cx| drag.note_paths(d, w, cx),
+            cx,
+        ) {
+            cx.stop_active_drag(w);
+            cx.stop_propagation();
+            return;
+        }
         release(hit, w, cx, Desk::transfer_explorer);
     }
 }
@@ -1377,7 +1398,7 @@ impl Desk {
                             editor_id,
                         ));
                         if active && !other {
-                            #[cfg(all(test, windows))]
+                            #[cfg(test)]
                             let close = if vertical {
                                 close
                             } else {

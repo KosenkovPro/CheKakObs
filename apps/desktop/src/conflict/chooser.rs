@@ -23,6 +23,14 @@ impl ConflictTarget {
         }
     }
 
+    pub(crate) fn visible_in_window(&self, desk: &Desk, window: AnyWindowHandle) -> bool {
+        self.in_window(window)
+            || desk
+                .window_rows
+                .get(&window.window_id())
+                .is_some_and(|row| row.links.values().any(|link| link.source == self.id))
+    }
+
     pub(crate) fn in_window(&self, window: AnyWindowHandle) -> bool {
         self.window == Some(window)
     }

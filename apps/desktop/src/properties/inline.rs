@@ -109,7 +109,7 @@ impl Desk {
             })
     }
 
-    pub(crate) fn inline_type_button(&self, field: &yaml::Field) -> Stateful<Div> {
+    pub(crate) fn inline_type_button(&self, field: &yaml::Field, index: usize) -> Stateful<Div> {
         let lang = self.appearance.language;
         let label = format!(
             "{} · {}",
@@ -118,7 +118,7 @@ impl Desk {
         );
         let hover = self.selected();
         div()
-            .id(("property-format", field.row))
+            .id(("property-format", index))
             .role(Role::Button)
             .aria_label(label.clone())
             .flex_none()
@@ -391,35 +391,47 @@ impl Desk {
             } else {
                 link.label.clone()
             };
-            return button
-                .flex()
-                .items_center()
-                .text_color(self.accent())
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .when(link.kind == vault::FileKind::MissingNote, |d| {
-                            d.opacity(0.58)
-                        })
-                        .child(caption),
-                );
+            return crate::reading::colors::property_link(
+                button,
+                self.appearance.light,
+                false,
+                link.kind == vault::FileKind::MissingNote,
+                self.accent(),
+                f32::from(self.appearance.note_font()),
+            )
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .when(
+                        link.kind == vault::FileKind::MissingNote
+                            && !crate::reading::colors::custom_missing_opacity(
+                                self.appearance.light,
+                            ),
+                        |d| d.opacity(0.58),
+                    )
+                    .child(caption),
+            );
         }
-        if let Some((url, label)) = web {
+        if let Some((_, label)) = web {
             let caption = if label.len() > 512 {
                 format!("{}…", &label[..label.floor_char_boundary(512)])
             } else {
                 (*label).to_owned()
             };
-            return button
-                .flex()
-                .items_center()
-                .text_color(crate::reading::colors::link(
-                    self.appearance.light,
-                    url,
-                    self.accent(),
-                ))
-                .child(div().min_w_0().truncate().child(caption));
+            return crate::reading::colors::property_link(
+                button,
+                self.appearance.light,
+                true,
+                false,
+                self.accent(),
+                f32::from(self.appearance.note_font()),
+            )
+            .flex()
+            .items_center()
+            .child(div().min_w_0().truncate().child(caption));
         }
         let visible = if value.kind == Kind::DateTime {
             text.replacen('T', " ", 1)

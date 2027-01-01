@@ -1,6 +1,9 @@
 //! Match a captured mouse release to a live window of this process. No drag
 //! payload is sent to the window system, only the coordinates of the release.
 use super::*;
+#[cfg(target_os = "macos")]
+use crate::placement::appkit_window as native;
+#[cfg(not(target_os = "macos"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 pub(super) type Hit = (AnyWindowHandle, Point<Pixels>);
@@ -81,27 +84,24 @@ pub(super) fn at(source: &Window, pos: Point<Pixels>, cx: &mut App) -> Option<Hi
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn at(source: &Window, pos: Point<Pixels>, cx: &mut App) -> Option<Hit> {
-    use objc2::{MainThreadMarker, rc::Retained};
-    use objc2_app_kit::{NSView, NSWindow};
-    use objc2_foundation::NSPoint;
-    fn native(w: &Window, _: MainThreadMarker) -> Option<Retained<NSWindow>> {
-        let handle = HasWindowHandle::window_handle(w).ok()?;
-        let RawWindowHandle::AppKit(raw) = handle.as_raw() else {
-            return None;
-        };
-        // SAFETY: raw-window-handle lends the NSView for the handle lifetime.
-        // AppKit is accessed only on the main thread. window() retains its result.
-        let view = unsafe { raw.ns_view.cast::<NSView>().as_ref() };
-        view.window()
-    }
-    let main = MainThreadMarker::new()?;
-    // GPUI's AppKit mouse event uses window base coordinates with Y flipped.
-    let local = NSPoint::new(
-        f32::from(pos.x) as f64,
-        f32::from(source.viewport_size().height - pos.y) as f64,
+pub(super) fn screen_position(
+    source: &Window,
+    pos: Point<Pixels>,
+) -> Option<objc2_foundation::NSPoint> {
+    let zoom = gpui_platform_macos::interface_zoom_factor();
+    let local = objc2_foundation::NSPoint::new(
+        f64::from(f32::from(pos.x) * zoom),
+        f64::from(f32::from(source.viewport_size().height - pos.y) * zoom),
     );
-    let screen = native(source, main)?.convertPointToScreen(local);
+    Some(native(source, objc2::MainThreadMarker::new()?)?.convertPointToScreen(local))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn at(source: &Window, pos: Point<Pixels>, cx: &mut App) -> Option<Hit> {
+    use objc2_app_kit::NSWindow;
+    let main = objc2::MainThreadMarker::new()?;
+    let screen = screen_position(source, pos)?;
+    let zoom = gpui_platform_macos::interface_zoom_factor();
     let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(screen, 0, main);
     if number <= 0 {
         return None;
@@ -113,8 +113,8 @@ pub(super) fn at(source: &Window, pos: Point<Pixels>, cx: &mut App) -> Option<Hi
         }
         let p = target.convertPointFromScreen(screen);
         Some(point(
-            px(p.x as f32),
-            w.viewport_size().height - px(p.y as f32),
+            px(p.x as f32 / zoom),
+            w.viewport_size().height - px(p.y as f32 / zoom),
         ))
     })
 }

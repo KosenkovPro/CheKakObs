@@ -139,18 +139,24 @@ impl Desk {
                                             lang.text("Открыть", "Open")
                                         };
                                     actions.push((label, Open(open::OpenMode::Default)));
-                                    if matches!(target, open::Destination::Note(..)) {
+                                    if target.modes().contains(&"beside") {
                                         actions.push((
-                                            lang.text("Открыть в новой вкладке", "Open in new tab"),
+                                            lang.text("Открыть во вкладке", "Open in tab"),
                                             Open(open::OpenMode::Beside),
                                         ));
                                     }
                                     if matches!(target, open::Destination::Note(..) | open::Destination::Pdf(_)
-                                        | open::Destination::Base(..) | open::Destination::Canvas(_))
+                                        | open::Destination::Base(..) | open::Destination::Canvas(_)
+                                        | open::Destination::Video(..) | open::Destination::Picture(_)
+                                        | open::Destination::Audio(..) | open::Destination::Link(..))
                                     {
                                         actions.push((
                                             lang.text("Открыть справа", "Open to the right"),
                                             Open(open::OpenMode::Split),
+                                        ));
+                                        actions.push((
+                                            lang.text("Открыть снизу", "Open below"),
+                                            Open(open::OpenMode::Below),
                                         ));
                                     }
                                     if target.modes().contains(&"window") {
@@ -344,22 +350,18 @@ impl Desk {
                         })
                         .separator();
                 }
-                for (label, command) in actions {
-                    if matches!(
-                        command,
-                        Command::Copy | Command::Paste | Command::Object(Tool::Remove)
-                    ) {
-                        menu = menu.separator();
-                    }
-                    let desk = desk.clone();
-                    let generation = generation.clone();
+                let host = desk.clone();
+                let scope = generation.clone();
+                let make_item = move |label: &'static str, command: Command| {
+                    let desk = host.clone();
+                    let generation = scope.clone();
                     let selection = selection.clone();
                     let image_token = image_token.clone();
                     let label = match command {
                         Command::Related(_, count) => format!("{label} · {count}"),
                         _ => label.to_owned(),
                     };
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                    PopupMenuItem::new(label).on_click(move |_, w, cx| {
                         let _ = desk.update(cx, |s, cx| {
                             let Some(v) = s.board.as_mut() else { return };
                             if !generation.ptr_eq(&Arc::downgrade(&v.generation))
@@ -396,7 +398,7 @@ impl Desk {
                                         cx.notify();
                                         return;
                                     }
-                                    if let Err(message) = s.copy_diagram(action, cx) {
+                                    if let Err(message) = s.render_diagram(action, w, cx) {
                                         s.status = diagram::Diagram::error(lang, message).into();
                                         cx.notify();
                                     }
@@ -427,7 +429,34 @@ impl Desk {
                             }
                             cx.notify();
                         });
-                    }));
+                    })
+                };
+                let mut exports = Vec::new();
+                for (label, command) in actions {
+                    if matches!(
+                        command,
+                        Command::Copy | Command::Paste | Command::Object(Tool::Remove)
+                    ) {
+                        menu = menu.separator();
+                    }
+                    if matches!(command, Command::Diagram(action) if action.save) {
+                        exports.push((label, command));
+                    } else {
+                        menu = menu.item(make_item(label, command));
+                    }
+                }
+                if let Some((_, Command::Diagram(action))) = exports.first() {
+                    let title = if action.selection {
+                        lang.text("Экспорт выделения", "Export selection")
+                    } else {
+                        lang.text("Экспорт холста", "Export canvas")
+                    };
+                    menu = menu.submenu(title, w, cx, move |mut sub, _, _| {
+                        for &(label, command) in &exports {
+                            sub = sub.item(make_item(label, command));
+                        }
+                        sub
+                    });
                 }
                 menu
             })

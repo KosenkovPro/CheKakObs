@@ -457,16 +457,18 @@ impl Desk {
         }
         let key = &e.keystroke;
         let mods = key.modifiers;
-        if (mods.control || mods.platform)
+        if crate::hotkeys::primary(mods)
             && !mods.alt
             && !v.options_open
             && v.drag.is_none()
             && v.gesture.is_none()
             && v.wire.is_none()
             && v.external.is_none()
-            && let Some(mode) = match key.key.as_str() {
-                "]" | "}" => Some(if mods.shift { Front } else { Forward }),
-                "[" | "{" => Some(if mods.shift { Back } else { Backward }),
+            && let Some(mode) = match crate::hotkeys::chord(key).as_deref() {
+                Some("Ctrl+]") => Some(Forward),
+                Some("Ctrl+Shift+]") => Some(Front),
+                Some("Ctrl+[") => Some(Backward),
+                Some("Ctrl+Shift+[") => Some(Back),
                 _ => None,
             }
             && let Some(index) = items(v).iter().position(|item| item.mode == mode)

@@ -3,6 +3,83 @@ use gpui_component::input::Rope;
 use ropey::extra::esoterica::ropes_are_instances;
 
 impl Desk {
+    pub(crate) fn outgoing_filter_bar(&self, input: &Entity<InputState>) -> Div {
+        use gpui_component::{
+            button::{Button, ButtonVariants},
+            menu::DropdownMenu,
+        };
+        let lang = self.appearance.language;
+        let field = input.downgrade();
+        let title = lang.text("Фильтр исходящих ссылок", "Filter outgoing links");
+        let menu = Button::new(("outgoing-filter", input.entity_id()))
+            .ghost()
+            .compact()
+            .w(px(28.))
+            .child(self.glyph(Icon::Filter, 17.))
+            .tooltip(title)
+            .accessibility_label(title)
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, cx| {
+                let Some(input) = field.upgrade() else {
+                    return menu;
+                };
+                let current = input.read(cx).value();
+                for (value, label) in [
+                    ("", lang.text("Все ссылки", "All links")),
+                    ("is:wiki", lang.text("Вики-ссылки", "Wikilinks")),
+                    (
+                        "is:inline",
+                        lang.text("Markdown с адресом", "Inline Markdown links"),
+                    ),
+                    (
+                        "is:reference",
+                        lang.text("Ссылки по определению", "Reference links"),
+                    ),
+                    ("is:embed", lang.text("Встраивания", "Embeds")),
+                    ("is:link", lang.text("Обычные ссылки", "Regular links")),
+                    ("is:fragment", lang.text("С фрагментом", "With a fragment")),
+                    ("is:repeated", lang.text("Повторяющиеся", "Repeated links")),
+                    (
+                        "is:block",
+                        lang.text("С идентификатором блока", "With a block ID"),
+                    ),
+                    ("is:self", lang.text("Внутри заметки", "Within this note")),
+                    ("is:web", lang.text("Веб-ссылки", "Web links")),
+                    (
+                        "is:uri",
+                        lang.text("URI Obsidian и CheKakObs", "Obsidian and CheKakObs URIs"),
+                    ),
+                    (
+                        "context:",
+                        lang.text("Искать рядом со ссылкой…", "Search surrounding text…"),
+                    ),
+                    ("target:", lang.text("Искать по адресу…", "Search targets…")),
+                    ("label:", lang.text("Искать по подписи…", "Search labels…")),
+                ] {
+                    let field = field.clone();
+                    let before = current.clone();
+                    let (checked, next) = vault::OutgoingFilter::menu_item(&current, value);
+                    menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                        move |_, w, cx| {
+                            let _ = field.update(cx, |q, cx| {
+                                if q.is_composing() || q.value() != before {
+                                    return;
+                                }
+                                q.replace_all(next.clone(), w, cx);
+                                q.focus(w, cx);
+                            });
+                        },
+                    ));
+                }
+                menu
+            });
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().min_w_0().flex_1().child(Input::new(input)))
+            .child(menu)
+    }
+
     pub(crate) fn link_details(&mut self, i: usize, offset: Option<usize>, cx: &App) {
         if self.sidebar.links.folded
             || !self.valid_outgoing(cx)
@@ -25,9 +102,6 @@ impl Desk {
         self.sidebar.details = None;
         self.sidebar.links.cursor.select(None);
         let Some(offset) = offset else { return };
-        let Some(source) = self.link_tab() else {
-            return;
-        };
         let Some((_, rows)) = &self.sidebar.cache else {
             return;
         };
@@ -35,27 +109,7 @@ impl Desk {
         if offset >= row.count {
             return;
         }
-        let target = &row.target;
-        let status = if let Some(path) = self.v.missing_note_path(&source.n.path, target) {
-            format!(
-                "{} · {path}",
-                self.appearance
-                    .language
-                    .text("Создать при переходе", "Create on open")
-            )
-        } else {
-            let paths = self.v.navigation_paths(&source.n.path, target);
-            if paths.len() > 1 {
-                format!(
-                    "{} {} · {target}",
-                    self.appearance.language.text("Выбор из", "Choose from"),
-                    paths.len()
-                )
-            } else {
-                target.clone()
-            }
-        };
-        self.sidebar.details = Some((i, offset, status));
+        self.sidebar.details = Some((i, offset));
     }
 
     pub(super) fn outgoing_view(&self, cx: &Context<Self>) -> (Div, Div, ScrollHandle) {
@@ -64,7 +118,7 @@ impl Desk {
         let mut header = div().flex().flex_col().px_2().gap_1();
         let mut right = div().flex().flex_col().gap_1();
         if let Some(q) = &links.input {
-            header = header.child(Input::new(q));
+            header = header.child(self.outgoing_filter_bar(q));
         }
         if !self.valid_outgoing(cx) {
             return (
@@ -86,7 +140,7 @@ impl Desk {
         );
         if !folded
             && let Some((text, rows)) = &self.sidebar.cache
-            && let Some(source) = self.link_tab()
+            && let Some(source) = self.outgoing_tab()
         {
             if links.filtered.is_empty() {
                 right = right.child(if links.query.is_empty() {
@@ -96,6 +150,7 @@ impl Desk {
                 });
             }
             let start = self.sidebar.page;
+            let filter = vault::OutgoingFilter::new(&links.query);
             if start > 0 {
                 right = right.child(self.outgoing_btn(
                     9999,
@@ -124,7 +179,13 @@ impl Desk {
                             .child(self.outgoing_btn(
                                 161000 + i,
                                 if expanded.is_some() { "▾" } else { "▸" }.into(),
-                                Cmd::LinkDetails(group, expanded.is_none().then_some(0)),
+                                Cmd::LinkDetails(
+                                    group,
+                                    expanded.is_none().then(|| {
+                                        let hit = filter.context_hit(row, text).unwrap_or_default();
+                                        hit - hit % link_cursor::EXCERPTS
+                                    }),
+                                ),
                                 cx,
                             ))
                             .child(
@@ -143,26 +204,11 @@ impl Desk {
                         self,
                     ),
                 );
-                if let Some((_, offset, status)) = expanded {
+                if let Some((_, offset)) = expanded {
                     const LIMIT: usize = link_cursor::EXCERPTS;
                     let offset = *offset;
                     let end = (offset + LIMIT).min(row.count);
-                    right = right
-                        .child(
-                            div()
-                                .px_3()
-                                .text_xs()
-                                .text_color(self.accent())
-                                .child(status.clone()),
-                        )
-                        .child(div().px_3().text_xs().child(format!(
-                            "{} · {}–{} {} {}",
-                            lang.text("В тексте", "In text"),
-                            offset + 1,
-                            end,
-                            lang.text("из", "of"),
-                            row.count
-                        )));
+                    right = right.child(self.outgoing_details_header(&source.n.path, row, offset));
                     if offset > 0 {
                         right = right.child(self.outgoing_btn(
                             161110,
@@ -220,16 +266,7 @@ impl Desk {
             }
         }
 
-        if links.query.is_empty() {
-            if links.saved {
-                right = right.child(self.suggestions_view(&links.scroll, cx));
-            } else {
-                right = right.child(div().text_xs().child(lang.text(
-                    "Сохраните заметку для поиска упоминаний без ссылок",
-                    "Save the note to find unlinked mentions",
-                )));
-            }
-        }
+        right = right.child(self.suggestions_view(&links.scroll, cx));
         (header, right, links.scroll.clone())
     }
 }
@@ -288,30 +325,27 @@ impl State {
         self.reset_outgoing();
         self.links.query = query;
         self.links.filtered.clear();
-        let Some((_, rows)) = &self.cache else {
+        let Some((text, rows)) = &self.cache else {
             return;
         };
-        let q = &self.links.query;
-        self.links
-            .filtered
-            .extend(rows.iter().enumerate().filter_map(|(i, row)| {
-                (q.is_empty()
-                    || row.label.to_lowercase().contains(q)
-                    || row.target.to_lowercase().contains(q))
-                .then_some(i)
-            }));
+        let filter = vault::OutgoingFilter::new(&self.links.query);
+        self.links.filtered.extend(
+            rows.iter()
+                .enumerate()
+                .filter_map(|(i, row)| filter.matches_in(row, text).then_some(i)),
+        );
     }
 }
 
 impl Desk {
-    fn outgoing_source(&self) -> Option<(&Tab, Entity<EditorState>)> {
+    pub(crate) fn outgoing_source(&self) -> Option<(&Tab, Entity<EditorState>)> {
         if !self.workspace.outgoing
             || !self.sidebar_visible()
             || !self.inspector_shows(RightTab::Outgoing)
         {
             return None;
         }
-        let t = self.link_tab().filter(|t| !t.opening)?;
+        let t = self.outgoing_tab().filter(|t| !t.opening)?;
         let editor = if let Some(link) = self
             .selected_link(false)
             .filter(|l| l.source == t.e.entity_id())
@@ -334,8 +368,17 @@ impl Desk {
             })
     }
     pub(crate) fn outgoing_writable(&self, cx: &App) -> bool {
-        self.sidebar.links.saved
-            && self.valid_outgoing(cx)
+        self.sidebar.links.saved && self.outgoing_editable(cx)
+    }
+    pub(crate) fn outgoing_draft_editable(&self, cx: &App) -> bool {
+        !self.sidebar.links.saved
+            && self.outgoing_editable(cx)
+            && self
+                .outgoing_source()
+                .is_some_and(|(t, e)| t.e == e && !t.reading && !t.picture_paste.pending())
+    }
+    fn outgoing_editable(&self, cx: &App) -> bool {
+        self.valid_outgoing(cx)
             && !self.special_view()
             && self.outgoing_source().is_some_and(|(t, e)| {
                 t.popout.is_none()
@@ -365,7 +408,7 @@ impl Desk {
             &panel.query,
             self.sidebar.page,
             PAGE,
-            self.sidebar.details.as_ref().map(|(i, j, _)| (*i, *j)),
+            self.sidebar.details,
             &panel.cursor,
             &panel.scroll,
         )
@@ -421,7 +464,6 @@ impl Desk {
     pub(super) fn restore_main_suggestions(&mut self, cx: &mut Context<Self>) {
         if self.sidebar.saved.suggestion_position.is_none()
             || self.sidebar.suggestions.is_some()
-            || !self.sidebar.links.query.is_empty()
             || !self.sidebar.links.saved
             || !self.valid_outgoing(cx)
         {
@@ -433,10 +475,13 @@ impl Desk {
         if t.e.read(cx).is_composing() || editor.read(cx).is_composing() {
             return;
         }
-        let saved = self.sidebar.saved.suggestion_position.take().unwrap();
-        self.sidebar.suggestions = self
-            .link_tab()
-            .and_then(|t| self.restore_suggestions(t, None, saved, cx));
+        // Opening a diagnostic target temporarily changes the rail source.
+        // Consume the position only when its own note starts a fresh scan.
+        let saved = self.sidebar.saved.suggestion_position.as_ref().unwrap();
+        if let Some(panel) = self.restore_suggestions(t, None, saved, cx) {
+            self.sidebar.saved.suggestion_position = None;
+            self.sidebar.suggestions = Some(panel);
+        }
     }
 
     pub(super) fn sync_outgoing(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -523,6 +568,9 @@ impl Desk {
                     if matches!(ev, gpui_component::input::InputEvent::Change)
                         && d.sidebar.links.input.as_ref() == Some(&q)
                     {
+                        if let Some(panel) = d.sidebar.suggestions.as_mut() {
+                            panel.filter_edited();
+                        }
                         d.sidebar
                             .filter_outgoing(q.read(cx).value().trim().to_lowercase());
                         cx.notify();
@@ -589,7 +637,7 @@ impl Desk {
             });
         }));
     }
-    fn fold_outgoing(&mut self, folded: bool, cx: &mut Context<Self>) {
+    pub(crate) fn fold_outgoing(&mut self, folded: bool, cx: &mut Context<Self>) {
         let links = &mut self.sidebar.links;
         if links.folded != folded {
             links.folded = folded;
@@ -637,7 +685,7 @@ impl Desk {
             suggestions: self.sidebar.suggestions.as_ref().map(|p| p.stamp()),
         };
         let page = self.sidebar.page;
-        let Some(source) = self.link_tab() else {
+        let Some(source) = self.outgoing_tab() else {
             return button.into_any_element();
         };
         let origin = (desk.clone(), source.n.path.clone());
@@ -664,7 +712,7 @@ impl Desk {
                             .take(PAGE)
                             .any(|&i| i == group)
                         || at.is_some_and(|j| {
-                            !d.sidebar.details.as_ref().is_some_and(|(i, first, _)| {
+                            !d.sidebar.details.as_ref().is_some_and(|(i, first)| {
                                 *i == group && (*first..*first + link_cursor::EXCERPTS).contains(&j)
                             })
                         })
@@ -682,23 +730,23 @@ impl Desk {
                     };
                     let Some(link) = rows.get(group) else { return };
                     match action {
+                        Action::Web(opening) => {
+                            let url = link.target.clone();
+                            d.launch_viewer_link(&url, true, opening, w, cx);
+                        }
                         Action::Follow(mode) => {
                             d.action(mode.command(t.n.path.clone(), link.target.clone()), w, cx)
                         }
-                        Action::Source(duplicate) => {
+                        Action::Source(opening) => {
                             let Some(hit) = at.and_then(|j| link.location(text, j)) else {
                                 return;
                             };
-                            d.outgoing_click(
-                                &guard,
-                                Cmd::LinkSource(t.n.path.clone(), Arc::new(hit)),
-                                Modifiers {
-                                    control: duplicate,
-                                    ..Default::default()
-                                },
-                                w,
-                                cx,
-                            );
+                            if let Err(message) =
+                                d.show_outgoing_hit(t.n.path.clone(), Arc::new(hit), opening, w, cx)
+                            {
+                                d.status = message;
+                                cx.notify();
+                            }
                         }
                         Action::Copy(part) => {
                             if link_menu::copy(link, text, at, part, cx).is_some() {
@@ -730,6 +778,73 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let opening = crate::sidebar::link_menu::source_open(m);
+        let cmd = match cmd {
+            Cmd::Link(from, target) => Cmd::clicked_link(from, target, m, false),
+            other => other,
+        };
+        self.outgoing_invoke(guard, cmd, opening, w, cx);
+    }
+
+    pub(crate) fn main_suggestion_current(&self, stamp: &Arc<()>, cx: &App) -> bool {
+        self.outgoing_ready(cx)
+            && self
+                .sidebar
+                .suggestions
+                .as_ref()
+                .is_some_and(|p| !p.folded() && Arc::ptr_eq(stamp, &p.stamp()) && p.current(self))
+    }
+
+    pub(crate) fn suggestion_btn(
+        &self,
+        id: usize,
+        label: String,
+        cmd: Cmd,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let button = self.outgoing_btn(id, label, cmd.clone(), cx);
+        let button = self.suggestion_link_control(button, &cmd, self.sidebar.suggestions.as_ref());
+        if !matches!(&cmd, Cmd::Open(_) | Cmd::LinkSource(..)) {
+            return button.into_any_element();
+        }
+        let desk = cx.weak_entity();
+        let guard = Guard {
+            stamp: self.sidebar.links.stamp.clone(),
+            suggestions: self.sidebar.suggestions.as_ref().map(|p| p.stamp()),
+        };
+        let button = self.suggestion_preview_button(
+            button,
+            &cmd,
+            self.sidebar.suggestions.as_ref(),
+            None,
+            cx,
+        );
+        let group = Arc::downgrade(&self.main_links[0].group);
+        crate::sidebar::link_menu::suggestion_menu(
+            button,
+            self.appearance.language,
+            matches!(&cmd, Cmd::LinkSource(..)),
+            move |opening, w, cx| {
+                let _ = desk.update(cx, |d, cx| {
+                    if group.ptr_eq(&Arc::downgrade(&d.main_links[0].group))
+                        && !d.mcp_dialog_open()
+                        && !cx.has_active_drag()
+                    {
+                        d.outgoing_invoke(&guard, cmd.clone(), opening, w, cx);
+                    }
+                });
+            },
+        )
+    }
+
+    fn outgoing_invoke(
+        &mut self,
+        guard: &Guard,
+        cmd: Cmd,
+        opening: crate::search_panel::SearchOpen,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.outgoing_ready(cx) || !Arc::ptr_eq(&guard.stamp, &self.sidebar.links.stamp) {
             return;
         }
@@ -738,31 +853,78 @@ impl Desk {
             (Some(stamp), Some(p)) if Arc::ptr_eq(stamp, &p.stamp()) && p.current(self) => {}
             _ => return,
         }
-        match cmd {
-            Cmd::Link(from, target) => {
-                self.action(Cmd::clicked_link(from, target, m, false), w, cx)
+        let result = match cmd {
+            Cmd::LinkSource(path, hit) => self.show_outgoing_hit(path, hit, opening, w, cx),
+            Cmd::Open(path) if guard.suggestions.is_some() => {
+                self.open_suggested_note(path, opening, w, cx)
             }
-            Cmd::LinkSource(path, hit) if m.control || m.platform => {
-                let Some((t, editor)) = self.outgoing_source() else {
-                    return;
-                };
-                if path != t.n.path {
-                    return;
-                }
-                let Some(range) = hit.selection_in(&editor.read(cx).value()) else {
-                    return;
-                };
-                self.duplicate_range(
-                    t.e.entity_id(),
-                    editor.read(cx).committed_text().clone(),
-                    range,
-                    w,
-                    cx,
-                );
-            }
-            cmd => self.action(cmd, w, cx),
+            cmd => return self.action(cmd, w, cx),
+        };
+        if let Err(message) = result {
+            self.status = message;
+            cx.notify();
         }
     }
+
+    pub(crate) fn open_suggested_note(
+        &mut self,
+        path: String,
+        opening: crate::search_panel::SearchOpen,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        use crate::search_panel::SearchOpen;
+        if !self.v.contains_note(&path)
+            || self.jump_busy(cx)
+            || self.mcp_dialog_open()
+            || cx.has_active_drag()
+        {
+            return Err(self
+                .appearance
+                .language
+                .text(
+                    "Цель недоступна · обновите упоминания",
+                    "Target unavailable. Refresh mentions",
+                )
+                .into());
+        }
+        match opening {
+            SearchOpen::Current => {
+                self.action(Cmd::Open(path), w, cx);
+                Ok(())
+            }
+            SearchOpen::Duplicate => self.new_note_tab(path, w, cx),
+            SearchOpen::Place(place) => self.place_search_result(&path, place, None, w, cx),
+        }
+    }
+
+    pub(crate) fn show_outgoing_hit(
+        &mut self,
+        path: String,
+        hit: Arc<vault::SearchHit>,
+        opening: crate::search_panel::SearchOpen,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        use crate::search_panel::SearchOpen;
+        let stale = "Источник изменился. Выберите вхождение заново";
+        let (t, editor) = self.outgoing_source().ok_or(stale)?;
+        if path != t.n.path || editor.read(cx).is_composing() {
+            return Err(stale.into());
+        }
+        let owner = t.e.entity_id();
+        let range = hit.selection_in(&editor.read(cx).value()).ok_or(stale)?;
+        let text = editor.read(cx).committed_text().clone();
+        match opening {
+            SearchOpen::Current => self.action(Cmd::LinkSource(path, hit), w, cx),
+            SearchOpen::Duplicate => self.duplicate_range(owner, text, range, w, cx),
+            SearchOpen::Place(place) => {
+                return self.place_source_range(owner, text, range, place, w, cx);
+            }
+        }
+        Ok(())
+    }
+
     fn first_outgoing(
         &mut self,
         _: &Entity<InputState>,
@@ -782,7 +944,7 @@ impl Desk {
         if let Some((group, occurrence)) = choice
             && let Some((text, rows)) = &self.sidebar.cache
             && let Some(row) = rows.get(group)
-            && let Some(t) = self.link_tab()
+            && let Some(t) = self.outgoing_tab()
         {
             if let Some(j) = occurrence {
                 let Some(hit) = row.location(text, j) else {
@@ -808,7 +970,7 @@ impl Desk {
         if self.sidebar.page != step.start {
             self.outgoing_page(step.start, cx);
         }
-        if self.sidebar.details.as_ref().map(|(i, j, _)| (*i, *j)) != step.expanded {
+        if self.sidebar.details != step.expanded {
             if let Some((i, offset)) = step.expanded {
                 self.link_details(i, Some(offset), cx);
             } else if let Some((i, ..)) = self.sidebar.details {
@@ -841,9 +1003,7 @@ impl Desk {
             return true;
         }
         let empty = input.read(cx).value().is_empty();
-        if empty
-            && self.sidebar.links.saved
-            && let Some(p) = self.sidebar.suggestions.as_ref()
+        if let Some(p) = self.sidebar.suggestions.as_ref()
             && let Some(cmd) = p.key_command(e)
         {
             w.prevent_default();
@@ -858,12 +1018,11 @@ impl Desk {
             }
             return true;
         }
-        if empty
-            && self
-                .sidebar
-                .suggestions
-                .as_ref()
-                .is_some_and(|p| p.reserves_key(e))
+        if self
+            .sidebar
+            .suggestions
+            .as_ref()
+            .is_some_and(|p| p.reserves_key(e))
         {
             w.prevent_default();
             cx.stop_propagation();
@@ -883,13 +1042,15 @@ impl Desk {
             let links = &self.sidebar.links;
             if self.outgoing_ready(cx)
                 && !cx.has_active_drag()
-                && let Some((_, rows)) = &self.sidebar.cache
+                && let Some((text, rows)) = &self.sidebar.cache
                 && let Some(step) = links.cursor.step(
                     rows,
+                    text,
+                    &links.query,
                     &links.filtered,
                     self.sidebar.page,
                     PAGE,
-                    self.sidebar.details.as_ref().map(|(i, j, _)| (*i, *j)),
+                    self.sidebar.details,
                     &links.scroll,
                     direction,
                 )
@@ -953,10 +1114,10 @@ impl Desk {
         }
         let links = &self.sidebar.links;
         if matches!(name, "desktop_suggestions" | "desktop_suggestion_control") {
-            if !links.saved || !links.query.is_empty() {
-                return Err("Save the source note and clear the outgoing filter first");
-            }
             let state = crate::suggestions::mcp::State {
+                window: None,
+                draft: !links.saved,
+                draft_editable: self.outgoing_draft_editable(cx),
                 tab: t,
                 source: &links.stamp,
                 panel: self.sidebar.suggestions.as_ref(),
@@ -974,11 +1135,11 @@ impl Desk {
             source: &links.stamp,
             input: links.input.as_ref().ok_or(WAIT)?,
             scroll: &links.scroll,
-            pinned: self.pinned_path().is_some(),
+            pinned: self.panel_path(RightTab::Outgoing).is_some(),
             start: self.sidebar.page,
             limit: PAGE,
             paged: true,
-            expanded: self.sidebar.details.as_ref().map(|(i, j, _)| (*i, *j)),
+            expanded: self.sidebar.details,
             cursor: Some(&links.cursor),
             data: Data::Links(
                 text,
@@ -1004,18 +1165,11 @@ impl Desk {
             Effect::Pin(_) => self.toggle_panel_pin(RightTab::Outgoing),
             Effect::Page(start) => self.outgoing_page(start, cx),
             Effect::Details(i, start) => self.link_details(i, start, cx),
+            Effect::Web(target, opening) => return self.open_internal_web(&target, opening, w, cx),
             Effect::Link(target, opening) => self.action(opening.command(path, target), w, cx),
-            Effect::Hit(hit, true) => {
-                let range = hit.selection_in(text).ok_or(WAIT)?;
-                self.duplicate_range(
-                    t.e.entity_id(),
-                    editor.read(cx).committed_text().clone(),
-                    range,
-                    w,
-                    cx,
-                )
-            }
-            Effect::Hit(hit, false) => self.action(Cmd::LinkSource(path, Arc::new(hit)), w, cx),
+            Effect::Hit(hit, opening) => self
+                .show_outgoing_hit(path, Arc::new(hit), opening, w, cx)
+                .map_err(|_| WAIT)?,
             _ => return Err(WAIT),
         }
         cx.notify();

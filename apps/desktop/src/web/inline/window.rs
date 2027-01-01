@@ -134,8 +134,7 @@ impl Desk {
     ) {
         if anchor.window != w.window_handle()
             || !anchor.valid(self, cx)
-            || !(self.v.local_media(&path) == Some(vault::LocalMedia::Video)
-                || vault::mixed_container(&path))
+            || !self.v.indexed_video_source(&path)
         {
             return;
         }
@@ -200,7 +199,7 @@ impl Desk {
                 && line.source_row == *source_row
                 && line.origin.as_ref()?.path == *origin
                 && player.page.video.as_ref() == Some(&media.path)
-                && player.page.time == media.time)
+                && player.page.time.same_selection(media.time))
                 .then_some((media, generation))
         });
         let Some((media, generation)) = current else {

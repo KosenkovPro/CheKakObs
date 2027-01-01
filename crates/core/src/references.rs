@@ -1,5 +1,7 @@
 use super::*;
 use std::borrow::Cow;
+mod navigation;
+pub use navigation::{NavigationHeading, navigation_outline};
 
 #[derive(Clone, Debug)]
 pub struct Backlink {
@@ -34,12 +36,9 @@ pub(crate) fn qualified(raw: &str, resolved: &str) -> bool {
         return false;
     }
     let file = resolved.rsplit('/').next().unwrap_or(resolved);
-    if cfg!(windows) {
-        let file = crate::file_paths::key(file);
-        let raw = crate::file_paths::key(raw);
-        return file != raw && file.strip_suffix(".md") != Some(raw.as_ref());
-    }
-    file != raw && file.strip_suffix(".md") != Some(raw)
+    let file = crate::file_paths::key(file);
+    let raw = crate::file_paths::key(raw);
+    file != raw && file.strip_suffix(".md") != Some(raw.as_ref())
 }
 
 pub(crate) fn logical(link: &str) -> String {
@@ -47,9 +46,18 @@ pub(crate) fn logical(link: &str) -> String {
 }
 
 pub fn link_label(link: &str) -> String {
+    wiki_label(link, true)
+}
+
+pub(crate) fn wiki_label(link: &str, embedded: bool) -> String {
     let path = address(link);
     let alias = link.split_once('|').map_or("", |(_, s)| s);
-    let alias = if crate::pictures::is_image(path) {
+    let alias = if embedded && !alias.is_empty() && {
+        let name = path_part(link);
+        crate::pictures::is_image(name) || (name.contains('%')
+            && percent_encoding::percent_decode_str(name).decode_utf8()
+                .is_ok_and(|decoded| crate::pictures::is_image(&decoded)))
+    } {
         crate::pictures::sized_caption(alias).unwrap_or(alias)
     } else {
         alias
@@ -73,7 +81,7 @@ pub(super) fn heading(line: &str) -> Option<(usize, &str)> {
         .then(|| (level, tail.trim()))
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Heading {
     pub row: usize,
     pub end: usize,
@@ -489,9 +497,13 @@ fn scan_blocks<'a>(
         } else if separate || !LIST.is_match(lines[start]) {
             let outline = headings.get_or_insert_with(|| outline(text));
             let n = outline.partition_point(|h| h.row <= start);
-            let boundary = outline[..n]
-                .last()
-                .map_or(first, |h| h.underline.unwrap_or(h.row) + 1);
+            let heading = outline[..n].last();
+            // The underline is part of the preceding Setext heading. A
+            // standalone block ID targets the title, not a row of dashes.
+            if separate && let Some(h) = heading.filter(|h| h.underline == Some(start)) {
+                start = h.row;
+            }
+            let boundary = heading.map_or(first, |h| h.underline.unwrap_or(h.row) + 1);
             while start > boundary {
                 let prior = lines[start - 1];
                 if prior.trim().is_empty() || block_id(prior).is_some() {
@@ -613,23 +625,37 @@ pub fn resolve_fragment(text: &str, link: &str) -> FragmentResolution {
     if needle.trim().is_empty() {
         return Invalid;
     }
-    heading_range(&outline(text), fragment).map_or(Missing, |rows| Found { rows, marker: None })
+    let roots = outline(text);
+    // Keep existing root destinations even when an earlier quote has the same title.
+    heading_range(&roots, fragment)
+        .or_else(|| {
+            let count = roots.len();
+            let all = navigation::with_roots(text, roots);
+            if all.len() == count {
+                return None;
+            }
+            navigation_match(&all, fragment)
+        })
+        .map_or(Missing, |rows| Found { rows, marker: None })
 }
 
-// Split the encoded address first: %23 is part of a title, whereas a raw
+/// Comparison only. Preserve original titles in links, source offsets and edits.
+pub fn heading_key(title: &str) -> String {
+    crate::file_paths::key(title).into_owned()
+}
+
 /// Decode the title components of a local heading path. Split before
 /// decoding to distinguish a literal %23 from a level separator.
 pub fn heading_fragment_parts(fragment: &str) -> Option<Vec<String>> {
-    // Markdown has six heading levels. Bound the split even for a long
-    // literal title with many consecutive hashes.
+    // Heading levels restart inside containers. Keep an overflow part
+    // so a long address can never accidentally resolve to its prefix.
     fragment
-        .split('#')
-        .take(7)
+        .splitn(65, '#')
         .map(|part| {
             percent_encoding::percent_decode_str(part)
                 .decode_utf8()
                 .ok()
-                .map(|part| part.trim().to_lowercase())
+                .map(|part| heading_key(part.trim()))
         })
         .collect()
 }
@@ -639,39 +665,104 @@ pub(super) fn heading_range(
     headings: &[Heading],
     fragment: &str,
 ) -> Option<std::ops::Range<usize>> {
-    let parts = heading_fragment_parts(fragment)?;
-    match_trail(headings, &parts).or_else(|| {
-        // Hand-written links such as [[#C#]] can contain a literal hash.
-        // Prefer an actual nested path whenever it exists.
-        if parts.len() < 2 {
-            return None;
-        }
-        let title = percent_encoding::percent_decode_str(fragment)
-            .decode_utf8()
-            .ok()?;
-        match_trail(headings, &[title.trim().to_lowercase()])
-    })
+    range_in(headings.iter(), fragment)
 }
 
-fn match_trail(headings: &[Heading], parts: &[String]) -> Option<std::ops::Range<usize>> {
-    if parts.iter().any(String::is_empty) {
+fn navigation_match(
+    headings: &[NavigationHeading],
+    fragment: &str,
+) -> Option<std::ops::Range<usize>> {
+    range_in(headings.iter().map(|h| &**h), fragment)
+}
+
+pub(crate) fn navigation_range(
+    headings: &[NavigationHeading],
+    fragment: &str,
+) -> Option<std::ops::Range<usize>> {
+    range_in(
+        headings.iter().filter(|h| !h.nested).map(|h| &**h),
+        fragment,
+    )
+    .or_else(|| navigation_match(headings, fragment))
+}
+
+fn range_in<'a>(
+    headings: impl Iterator<Item = &'a Heading> + Clone,
+    fragment: &str,
+) -> Option<std::ops::Range<usize>> {
+    let parts = heading_fragment_parts(fragment)?;
+    if parts.len() <= 64
+        && let Some(rows) = matching_trails(headings.clone(), &parts).next()
+    {
+        return Some(rows);
+    }
+    if parts.len() < 2 {
         return None;
     }
+    // A handwritten link such as [[#C#]] can contain a literal hash.
+    let title = percent_encoding::percent_decode_str(fragment)
+        .decode_utf8()
+        .ok()?;
+    matching_trails(headings, &[heading_key(title.trim())]).next()
+}
+
+fn matching_trails<'a: 'p, 'p>(
+    headings: impl Iterator<Item = &'a Heading> + 'p,
+    parts: &'p [String],
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'p {
+    let valid = !parts.is_empty() && !parts.iter().any(String::is_empty);
     let mut ancestors = vec![];
-    for h in headings {
+    headings.filter_map(move |h| {
         ancestors.truncate(h.depth);
-        ancestors.push((h.title.to_lowercase(), h.source_title.to_lowercase()));
-        if ancestors.len() >= parts.len()
+        ancestors.push((heading_key(&h.title), heading_key(&h.source_title)));
+        (valid
+            && ancestors.len() >= parts.len()
             && ancestors
                 .iter()
                 .rev()
                 .zip(parts.iter().rev())
-                .all(|((title, source), part)| part == title || part == source)
-        {
-            return Some(h.row..h.end);
+                .all(|((title, source), part)| part == title || part == source))
+        .then_some(h.row..h.end)
+    })
+}
+
+/// Imported fragments may contain a literal hash or percent sequence. Avoid
+/// saving a permanent bookmark if those readings would point to different rows.
+pub(crate) fn unique_navigation_row(
+    headings: &[NavigationHeading],
+    fragment: &str,
+) -> Option<usize> {
+    let headings = headings.iter().map(|h| &**h);
+    let mut variants = vec![vec![heading_key(fragment.trim())]];
+    if let Some(parts) = heading_fragment_parts(fragment) {
+        variants.push(parts);
+    }
+    if fragment.contains('%') && fragment.contains('#') {
+        variants.push(
+            fragment
+                .splitn(65, '#')
+                .map(|p| heading_key(p.trim()))
+                .collect(),
+        );
+        if let Ok(title) = percent_encoding::percent_decode_str(fragment).decode_utf8() {
+            variants.push(vec![heading_key(title.trim())]);
         }
     }
-    None
+    variants.sort_unstable();
+    variants.dedup();
+    let mut found = None;
+    for parts in variants {
+        if parts.len() > 64 {
+            continue;
+        }
+        for rows in matching_trails(headings.clone(), &parts) {
+            if found.is_some_and(|row| row != rows.start) {
+                return None;
+            }
+            found = Some(rows.start);
+        }
+    }
+    found
 }
 
 pub(crate) fn mask_code(text: &str) -> Cow<'_, str> {
@@ -687,9 +778,21 @@ pub(super) struct Block {
     pub text: String,
 }
 
-pub(super) fn scan_code<'a>(text: &'a str, mut blocks: Option<&mut Vec<Block>>) -> Cow<'a, str> {
+pub(super) fn scan_code<'a>(text: &'a str, blocks: Option<&mut Vec<Block>>) -> Cow<'a, str> {
+    scan_code_and_lists(text, blocks, None)
+}
+
+pub(super) fn scan_code_and_lists<'a>(
+    text: &'a str,
+    mut blocks: Option<&mut Vec<Block>>,
+    mut lists: Option<&mut crate::reading_layout::Structure>,
+) -> Cow<'a, str> {
     use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
-    if !text.contains(['`', '\t', '$']) && !text.contains("~~~") && !text.contains("    ") {
+    if !text.contains(['`', '\t', '$'])
+        && !text.contains("~~~")
+        && !text.contains("    ")
+        && (lists.is_none() || !text.contains(['-', '+', '*', '.', ')']))
+    {
         return Cow::Borrowed(text);
     }
     let body = properties::body(text);
@@ -701,6 +804,14 @@ pub(super) fn scan_code<'a>(text: &'a str, mut blocks: Option<&mut Vec<Block>>) 
     for (event, span) in
         Parser::new_ext(body, pulldown_cmark::Options::ENABLE_MATH).into_offset_iter()
     {
+        if let Some(structure) = lists.as_deref_mut()
+            && matches!(
+                &event,
+                Event::Start(Tag::List(_) | Tag::Item) | Event::End(TagEnd::List(_))
+            )
+        {
+            structure.observe(&event, offset + span.start..offset + span.end);
+        }
         if let Some(list) = blocks.as_mut() {
             match &event {
                 Event::Start(Tag::CodeBlock(kind)) => {
@@ -758,43 +869,76 @@ impl Vault {
     }
 }
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub(crate) enum LinkSyntax {
+    Wiki,
+    Inline,
+    Reference,
+}
+
+#[derive(Debug, PartialEq)]
+struct Occurrence {
+    row: u32,
+    span: std::ops::Range<usize>,
+    embedded: bool,
+    syntax: LinkSyntax,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Outgoing {
     pub target: String,
     pub label: String,
     pub count: usize,
     revision: blake3::Hash,
-    locations: Vec<(u32, std::ops::Range<usize>)>,
+    locations: Vec<Occurrence>,
+    pub embed_count: usize,
 }
 
 impl Outgoing {
+    pub fn embedded(&self, index: usize) -> Option<bool> {
+        self.locations.get(index).map(|item| item.embedded)
+    }
+
+    pub(crate) fn has_syntax(&self, syntax: LinkSyntax) -> bool {
+        self.locations.iter().any(|item| item.syntax == syntax)
+    }
+
     /// Return the original markup, including any alias and fragment, only for
     /// the editor snapshot that supplied this occurrence.
     pub fn spelling<'a>(&self, text: &'a str, index: usize) -> Option<&'a str> {
-        let (_, span) = self.locations.get(index)?;
+        let span = &self.locations.get(index)?.span;
         if blake3::hash(text.as_bytes()) != self.revision {
             return None;
         }
         text.get(span.clone())
     }
 
+    pub(crate) fn context<'a>(&self, text: &'a str, index: usize) -> Option<(&'a str, &'a str)> {
+        let span = &self.locations.get(index)?.span;
+        let left = text.get(..span.start)?;
+        let right = text.get(span.end..)?;
+        let start = left
+            .char_indices()
+            .rev()
+            .take(28)
+            .take_while(|(_, c)| !matches!(c, '\r' | '\n'))
+            .last()
+            .map_or(left.len(), |(i, _)| i);
+        let end = right
+            .char_indices()
+            .take(38)
+            .take_while(|(_, c)| !matches!(c, '\r' | '\n'))
+            .last()
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        Some((&left[start..], &right[..end]))
+    }
+
     /// Build only the visible page of excerpts. Navigation still checks the
     /// full source revision and selects the entire original spelling.
     pub fn location(&self, text: &str, index: usize) -> Option<crate::SearchHit> {
-        let (row, span) = self.locations.get(index)?;
+        let Occurrence { row, span, .. } = self.locations.get(index)?;
         let raw = text.get(span.clone())?;
-        let mut before = text[..span.start]
-            .chars()
-            .rev()
-            .take_while(|&c| c != '\n')
-            .take(28)
-            .collect::<Vec<_>>();
-        before.reverse();
-        let after = text[span.end..]
-            .chars()
-            .take_while(|&c| c != '\n')
-            .take(38)
-            .collect();
+        let (before, after) = self.context(text, index)?;
         let mut matched: String = raw.chars().take(64).collect();
         if matched.len() < raw.len() {
             matched.push('…');
@@ -806,9 +950,9 @@ impl Outgoing {
             revision: self.revision,
             canvas_raw_span: None,
             canvas: None,
-            before: before.into_iter().collect(),
+            before: before.to_owned(),
             matched,
-            after,
+            after: after.to_owned(),
         })
     }
 }
@@ -820,7 +964,14 @@ pub fn outgoing(text: &str) -> Vec<Outgoing> {
     let revision = blake3::hash(text.as_bytes());
     let mut cursor = 0;
     let mut row = 0u32;
-    for (range, _, target) in crate::defined_links::occurrences(text) {
+    for (mut range, destination, target) in crate::defined_links::outgoing_markup(text) {
+        let syntax = if !range.contains(&destination) {
+            LinkSyntax::Reference
+        } else if text[range.clone()].starts_with("[[") {
+            LinkSyntax::Wiki
+        } else {
+            LinkSyntax::Inline
+        };
         if range.start < cursor {
             cursor = 0;
             row = 0;
@@ -830,7 +981,14 @@ pub fn outgoing(text: &str) -> Vec<Outgoing> {
             .filter(|&b| b == b'\n')
             .count() as u32;
         cursor = range.start;
-        let caption = crate::graph::inline_label(&text[range.clone()], target);
+        let embedded = range.start > 0
+            && text.as_bytes()[range.start - 1] == b'!'
+            && !crate::delimiters::escaped(text, range.start - 1);
+        let caption = if embedded && syntax == LinkSyntax::Wiki {
+            link_label(target)
+        } else {
+            crate::graph::inline_label(&text[range.clone()], target)
+        };
         let label = if caption.trim().is_empty() {
             link_label(target)
         } else {
@@ -845,10 +1003,20 @@ pub fn outgoing(text: &str) -> Vec<Outgoing> {
                 count: 0,
                 revision,
                 locations: Vec::new(),
+                embed_count: 0,
             });
             rows.len() - 1
         });
-        rows[index].locations.push((row, range));
+        if embedded {
+            range.start -= 1;
+            rows[index].embed_count += 1;
+        }
+        rows[index].locations.push(Occurrence {
+            row,
+            span: range,
+            embedded,
+            syntax,
+        });
         rows[index].count += 1;
     }
     rows
@@ -866,6 +1034,15 @@ fn outgoing_uses_visible_captions_and_preserves_destinations() {
     assert_eq!(rows[1].count, 2);
     assert_eq!(rows[2].label, "образец.svg");
     assert_eq!(rows[3].label, "ещё");
+}
+
+#[test]
+fn numeric_image_alias_is_only_a_dimension_for_embeds() {
+    let rows = outgoing("[[Рис.png|64]] ![[Рис.png|64]] ![[Рис%2Epng|План|40x20]]");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].label, "64");
+    assert_eq!(rows[1].label, "Рис.png");
+    assert_eq!(rows[2].label, "План");
 }
 
 #[test]

@@ -10,13 +10,14 @@ struct Entry {
 }
 
 enum Kind {
+    ColorTheme,
     Toggle(Setting),
     Options(Vec<(&'static str, Setting)>),
-    Font(u8),
+    Font,
     InterfaceZoom,
     LineHeight,
     Family(crate::fonts::Family),
-    Width,
+    Width(bool),
     CursorMargin,
     Folder(Destination),
 }
@@ -24,17 +25,43 @@ enum Kind {
 impl Entry {
     fn describe(&self, appearance: &vault::Appearance) -> Value {
         let mut data = json!({"key":self.key,"value":self.value});
+        if self.key == "header" {
+            let (size, weight, justify) = appearance
+                .theme_colors
+                .tasks(appearance.light)
+                .file_header();
+            let style = appearance.theme_colors.tasks(appearance.light);
+            data["style"] = json!({"sizePx":size,"weight":weight,"justify":justify,"border":style.css("--file-header-border"),"borderWidthPx":style.file_header_border().map(|b| b.0)});
+        }
         if self.key == "inlineTitle" {
             data["style"] = json!(
                 appearance
                     .theme_colors
                     .tasks(appearance.light)
-                    .inline_title(appearance.font)
+                    .inline_title(appearance.note_font())
             );
         }
         match &self.kind {
+            Kind::ColorTheme => {
+                let mut choices = vec!["default".to_owned()];
+                let themes = appearance
+                    .themes
+                    .entries()
+                    .map(|(name, version)| {
+                        choices.push(format!("name:{name}"));
+                        json!({"name":name, "version":version, "sourceBytes":appearance.themes.source_bytes(name)})
+                    })
+                    .collect::<Vec<_>>();
+                data["choices"] = json!(choices);
+                data["themes"] = json!(themes);
+                data["scope"] = json!("application");
+            }
             Kind::Toggle(_) => data["choices"] = json!(["true", "false"]),
             Kind::Options(values) => {
+                if self.key == "automaticHistoryCleanup" {
+                    data["permanentDeletion"] = json!(true);
+                    data["requiresConfirmationToEnable"] = json!(true);
+                }
                 if self.key == "accent" {
                     data["custom"] = json!("#RRGGBB");
                 }
@@ -42,6 +69,13 @@ impl Entry {
             }
             Kind::Family(f) => {
                 data["fontOrder"] = json!(f.order(appearance));
+                data["effectiveFamily"] = json!(f.effective());
+                data["themeVariable"] = json!(f.theme_key());
+                data["themeFamilies"] = json!(
+                    f.theme_faces(&appearance.theme_colors, appearance.light)
+                        .collect::<Vec<_>>()
+                );
+                data["fallbacks"] = json!(f.fallbacks().fallback_list());
                 data["reset"] = json!("default");
                 data["installed"] =
                     json!(self.value == "default" || crate::fonts::resolve(&self.value).is_some());
@@ -74,7 +108,17 @@ impl Entry {
                     "default"
                 });
             }
-            Kind::Font(_) => {
+            Kind::Font => {
+                let theme = appearance.theme_colors.tasks(appearance.light).text_size();
+                data["themePx"] = json!(theme);
+                data["source"] = json!(if appearance.manual_font().is_some() {
+                    "manual"
+                } else if theme.is_some() {
+                    "theme"
+                } else {
+                    "default"
+                });
+                data["reset"] = json!("auto");
                 data["minimum"] = json!(10);
                 data["maximum"] = json!(32);
             }
@@ -91,7 +135,28 @@ impl Entry {
                 data["maximum"] = json!(255);
                 data["reset"] = json!("auto");
             }
-            Kind::Width => {
+            Kind::Width(automatic) => {
+                data["marginsPx"] = json!(
+                    appearance
+                        .theme_colors
+                        .tasks(appearance.light)
+                        .file_margins(appearance.note_font())
+                );
+                data["foldingOffsetPx"] = json!(
+                    appearance
+                        .theme_colors
+                        .tasks(appearance.light)
+                        .folding_offset(f32::from(appearance.note_font()))
+                );
+                data["automatic"] = json!(automatic);
+                data["reset"] = json!("auto");
+                data["themeWidthCss"] = json!(appearance.theme_colors.tasks(appearance.light).css("--file-line-width"));
+                data["themeWidth"] = json!(
+                    appearance
+                        .theme_colors
+                        .tasks(appearance.light)
+                        .file_width(appearance.note_font())
+                );
                 data["minimum"] = json!(440);
                 data["maximum"] = json!(1440);
             }
@@ -102,6 +167,11 @@ impl Entry {
     fn change(self, value: &str) -> Option<Setting> {
         let number = || value.parse::<u16>().ok().filter(|n| n.to_string() == value);
         match self.kind {
+            Kind::ColorTheme if value == "default" => Some(Setting::SetColorTheme(String::new())),
+            Kind::ColorTheme => value
+                .strip_prefix("name:")
+                .filter(|s| !s.is_empty())
+                .map(|s| Setting::SetColorTheme(s.into())),
             Kind::Toggle(action) => matches!(value, "true" | "false").then_some(action),
             Kind::Options(_) if self.key == "accent" && accent::hex(value).is_some() => {
                 Some(Setting::CustomAccent(value.to_owned()))
@@ -125,9 +195,10 @@ impl Entry {
             Kind::LineHeight => number()
                 .filter(|n| vault::Appearance::LINE_HEIGHT.contains(n))
                 .map(|n| Setting::LineHeight(Some(n))),
-            Kind::Font(current) => number()
+            Kind::Font if value == "auto" => Some(Setting::SetFont(None)),
+            Kind::Font => number()
                 .filter(|n| (10..=32).contains(n))
-                .map(|n| Setting::Font(n as i8 - current as i8)),
+                .map(|n| Setting::SetFont(Some(n as u8))),
             Kind::Folder(kind) => {
                 let path = if matches!(kind, Destination::Canvas | Destination::Web) && value == "/"
                 {
@@ -141,9 +212,10 @@ impl Entry {
             Kind::CursorMargin => number()
                 .and_then(|n| u8::try_from(n).ok())
                 .map(|n| Setting::CursorMargin(Some(n))),
-            Kind::Width => number()
+            Kind::Width(_) if value == "auto" => Some(Setting::SetWidth(None)),
+            Kind::Width(_) => number()
                 .filter(|n| (440..=1440).contains(n))
-                .map(Setting::SetWidth),
+                .map(|n| Setting::SetWidth(Some(n))),
         }
     }
 }
@@ -158,6 +230,7 @@ fn entries(d: &Desk) -> Vec<Entry> {
         ("light", a.light, Theme),
         ("monospace", a.mono, Mono),
         ("fontWheel", a.font_wheel, FontWheel),
+        ("pdfAdaptTheme", a.pdf_adapt_theme, PdfAdaptTheme),
         ("ribbon", d.ribbon_shown(), Ribbon),
         ("statusBar", a.status, Status),
         (
@@ -252,6 +325,15 @@ fn entries(d: &Desk) -> Vec<Entry> {
             kind: Kind::Toggle(action),
         });
     }
+    if d.v.name().is_some()
+        && let Ok(enabled) = d.v.auto_links()
+    {
+        list.push(Entry {
+            key: "alwaysUpdateLinks",
+            value: enabled.to_string(),
+            kind: Kind::Toggle(Links(enabled)),
+        });
+    }
     list.push(Entry {
         key: "spellcheckLanguages",
         value: p.spelling_languages.key().into(),
@@ -261,6 +343,17 @@ fn entries(d: &Desk) -> Vec<Entry> {
                 .map(|language| (language.key(), SpellingLanguages(language)))
                 .collect(),
         ),
+    });
+    list.push(Entry {
+        key: "colorTheme",
+        value: if !a.themes.active().is_empty() {
+            format!("name:{}", a.themes.active())
+        } else if a.theme_base().is_empty() {
+            "default".into()
+        } else {
+            "custom".into()
+        },
+        kind: Kind::ColorTheme,
     });
     list.push(Entry {
         key: "theme",
@@ -339,10 +432,9 @@ fn entries(d: &Desk) -> Vec<Entry> {
     });
     list.push(Entry {
         key: "fontSize",
-        value: a.font.to_string(),
-        kind: Kind::Font(a.font),
+        value: a.note_font().to_string(),
+        kind: Kind::Font,
     });
-    #[cfg(windows)]
     list.push(Entry {
         key: "interfaceZoomPercent",
         value: a.interface_zoom().to_string(),
@@ -357,8 +449,8 @@ fn entries(d: &Desk) -> Vec<Entry> {
     });
     list.push(Entry {
         key: "lineWidth",
-        value: p.readable_width().to_string(),
-        kind: Kind::Width,
+        value: p.effective_line_width(a).to_string(),
+        kind: Kind::Width(p.line_width.is_none()),
     });
     list.push(Entry {
         key: "cursorMargin",
@@ -410,6 +502,34 @@ fn entries(d: &Desk) -> Vec<Entry> {
             ("Embed", SetReplacement(Replacement::Embed)),
             ("Empty", SetReplacement(Replacement::Empty)),
         ]),
+    });
+    list.push(Entry {
+        key: "snapshotIntervalMinutes",
+        value: p.snapshot_interval.minutes().to_string(),
+        kind: Kind::Options(
+            vault::SnapshotInterval::OPTIONS
+                .into_iter()
+                .map(|(key, value)| (key, SnapshotInterval(value)))
+                .collect(),
+        ),
+    });
+    let mut choices = vec![("Off", AutoRetention(None))];
+    if p.recovery_enabled && p.retention != vault::Retention::Unlimited {
+        let label = match p.retention {
+            vault::Retention::Week => "Week",
+            vault::Retention::Month => "Month",
+            vault::Retention::Quarter => "Quarter",
+            vault::Retention::Year => "Year",
+            vault::Retention::Unlimited => unreachable!(),
+        };
+        choices.push((label, AutoRetention(Some(p.retention))));
+    }
+    list.push(Entry {
+        key: "automaticHistoryCleanup",
+        value: p
+            .automatic_expiry()
+            .map_or_else(|| "Off".to_owned(), |period| format!("{period:?}")),
+        kind: Kind::Options(choices),
     });
     list.push(Entry {
         key: "retention",
@@ -479,13 +599,23 @@ pub(super) fn snapshot(d: &Desk, cx: &App) -> Value {
         .into_iter()
         .map(|entry| {
             let mut row = entry.describe(&d.appearance);
+            if entry.key == "automaticHistoryCleanup" {
+                row["running"] = json!(d.history_expiry.running());
+                row["lastRun"] = d.history_expiry.report.as_ref().map_or(Value::Null, |result| match result {
+                    Ok(r) => json!({"removed":r.removed,"bytes":r.bytes,"skipped":r.skipped}),
+                    Err(_) => json!({"interrupted":true}),
+                });
+            }
             if let Kind::Toggle(setting) = &entry.kind
                 && let Some(owner) = setting.owner()
             {
+                let stats=counts.get(owner.setting()).copied().unwrap_or_default();
                 row["coreModule"] = json!({
                     "title":owner.title(d.appearance.language),
+                    "setting":owner.setting(),"importId":owner.import_id(),
                     "enabled":owner.active(&d.workspace),
-                    "commandCount":counts.get(owner.setting()).copied().unwrap_or_default(),
+                    "commandCount":stats.total,"assignedCount":stats.assigned,"customCount":stats.custom,
+                    "conflictCount":stats.conflicts,"disabledCount":stats.disabled,
                     "shortcutFilter":format!("module:{}",owner.setting()),
                 });
                 use crate::settings::file_modules::Kind as FileModule;
@@ -647,6 +777,14 @@ pub(super) fn apply(d: &mut Desk, args: &Value, w: &mut Window, cx: &mut Context
         return Err("Preference changed. Read desktop_settings again.");
     }
     let value = args["value"].as_str().ok_or("Missing value")?;
+    if entry.key == "automaticHistoryCleanup"
+        && value != "Off"
+        && args["confirmAutomaticDeletion"] != true
+    {
+        return Err(
+            "Confirm permanent deletion of expired snapshots with confirmAutomaticDeletion=true",
+        );
+    }
     // Choosing the same note face also turns off the monospace override.
     let replacing_order = if let Kind::Family(f) = &entry.kind {
         let order = f.order(&d.appearance);
@@ -661,7 +799,14 @@ pub(super) fn apply(d: &mut Desk, args: &Value, w: &mut Window, cx: &mut Context
     } else {
         false
     };
-    if value == entry.value
+    let unchanged = if matches!(entry.kind, Kind::Width(true))
+        || (matches!(entry.kind, Kind::Font) && d.appearance.manual_font().is_none())
+    {
+        value == "auto"
+    } else {
+        value == entry.value
+    };
+    if unchanged
         && !replacing_order
         && !(matches!(entry.kind, Kind::Family(crate::fonts::Family::Text)) && d.appearance.mono)
     {
@@ -737,7 +882,21 @@ fn css_page(mut report: Value, args: &Value, token: &str) -> Reply {
 
 pub(super) fn css_colors(d: &Desk, args: &Value) -> Reply {
     use vault::theme_colors::{keys, supports_alpha};
-    let colors = &d.appearance.theme_colors;
+    let catalog = &d.appearance.themes;
+    let selected = args
+        .get("themeName")
+        .map(|v| v.as_str().ok_or("Expected themeName text"))
+        .transpose()?;
+    let colors = match selected {
+        Some(name) => catalog.colors(name).ok_or("Unknown installed theme")?,
+        None => &d.appearance.theme_colors,
+    };
+    let theme = json!({
+        "name": selected.unwrap_or(catalog.active()),
+        "version": catalog.version(selected.unwrap_or(catalog.active())),
+        "activeName": catalog.active(),
+        "layer": if selected.is_some() { "installed" } else { "effective" }
+    });
     let mut items=keys().chain(colors.callout_keys()).map(|name|{
         let hex=|light|colors.get(light,name).map(|c|format!("#{c:08x}"));
         let mut item=json!({"variable":name,"alpha":supports_alpha(name),"light":hex(true),"dark":hex(false)});
@@ -775,22 +934,33 @@ pub(super) fn css_colors(d: &Desk, args: &Value) -> Reply {
         }
         items.push(item);
     }
+    for key in vault::theme_colors::FONT_KEYS {
+        items.push(json!({"variable":key,"kind":"fontFamily",
+            "light":colors.font_css(true,key),"dark":colors.font_css(false,key)}));
+    }
     for key in vault::theme_colors::TASK_KEYS {
         let kind = match key {
             vault::theme_colors::LINE_HEIGHT | vault::theme_colors::TITLE_HEIGHT => "lineHeight",
-            vault::theme_colors::TITLE_STYLE => "fontStyle",
-            vault::theme_colors::TITLE_WEIGHT => "fontWeight",
+            key if vault::theme_colors::HEADING_HEIGHTS.contains(&key) => "lineHeight",
+            vault::theme_colors::TITLE_STYLE | "--blockquote-font-style" => "fontStyle",
+            vault::theme_colors::TITLE_WEIGHT | "--file-header-font-weight" => "fontWeight",
+            "--file-header-justify" => "alignment",
+            "--bold-modifier" => "fontWeightDelta",
+            key if vault::theme_colors::FONT_WEIGHTS.contains(&key) => "fontWeight",
             key if vault::theme_colors::HEADING_WEIGHTS.contains(&key) => "fontWeight",
             key if vault::theme_colors::HEADING_STYLES.contains(&key) => "fontStyle",
             vault::theme_colors::DECORATION => "decoration",
             vault::theme_colors::NUMBERED => "numbering",
-            "--nav-item-padding" | "--nav-item-parent-padding" => "padding",
+            "--file-margins" | "--nav-item-padding" | "--nav-item-parent-padding" => "padding",
+            "--status-bar-border-width" => "borderWidths",
+            "--status-bar-radius" => "radii",
+            "--status-bar-position" => "position",
             "--nav-item-weight"
             | "--nav-item-weight-hover"
             | "--nav-item-weight-active"
             | "--nav-heading-weight"
             | "--nav-heading-weight-hover" => "fontWeight",
-            vault::theme_colors::BULLET_BORDER => "border",
+            vault::theme_colors::BULLET_BORDER | "--file-header-border" => "border",
             vault::theme_colors::BULLET_TRANSFORM => "transform",
             _ => "length",
         };
@@ -798,19 +968,25 @@ pub(super) fn css_colors(d: &Desk, args: &Value) -> Reply {
             "light":colors.light_tasks.css(key),"dark":colors.dark_tasks.css(key)}));
     }
     let css = colors.to_css();
-    let snippets = crate::settings::css::snippet_report(d.appearance.css_snippets.as_ref());
+    let snippets = crate::settings::css::snippet_report(if selected.is_some() {
+        None
+    } else {
+        d.appearance.css_snippets.as_ref()
+    });
     let token = digest_hex(&format!(
-        "css-export/{:p}/{}/{}/{}",
+        "css-export/{:p}/{}/{}/{}/{}",
         Arc::as_ptr(&d.vault_session),
         d.appearance.light,
+        theme,
         css,
         snippets
     ));
     let support = json!({"maxSources":vault::theme_colors::MAX_SOURCES,"maxBytes":vault::theme_colors::MAX_BYTES,
         "orderedSources":true,"media":["screen","all","prefers-color-scheme"],"desktop":true,
-        "isWin":cfg!(windows),"outputColorSpace":"srgb","loadsExternalResources":false});
+        "isWin":cfg!(windows),"isMac":cfg!(target_os="macos"),"isLinux":cfg!(target_os="linux"),
+        "platformClass":vault::theme_colors::PLATFORM_CLASS,"outputColorSpace":"srgb","loadsExternalResources":false});
     css_page(
-        json!({"scope":"allVaults","import":support,"snippets":snippets,"css":css,"active":if d.appearance.light{"light"}else{"dark"},"items":items}),
+        json!({"scope":"allVaults","import":support,"theme":theme,"snippets":snippets,"css":css,"active":if d.appearance.light{"light"}else{"dark"},"items":items}),
         args,
         &token,
     )
@@ -852,6 +1028,13 @@ pub(super) fn prepare_css(
     } else {
         batch.as_slice()
     };
+    let theme_op = matches!(
+        args["operation"].as_str(),
+        Some("themeInstall" | "themeRemove" | "themeSelect")
+    );
+    if !theme_op && (args.get("themeName").is_some() || args.get("themeVersion").is_some()) {
+        return Err("Theme parameters require themeInstall, themeSelect or themeRemove");
+    }
     let plan = if args["operation"] == "snippets" {
         if let Some(names) = args.get("snippetNames") {
             if ["snippetAction", "snippetIndex", "snippetRevision"]
@@ -879,16 +1062,24 @@ pub(super) fn prepare_css(
             if !sources.is_empty() || args.get("source").is_some() {
                 return Err("Use snippetNames with CSS text");
             }
-            let action = serde_json::from_value(args["snippetAction"].clone())
-                .map_err(|_| "Expected snippetAction")?;
-            let index = args["snippetIndex"]
-                .as_u64()
-                .and_then(|i| usize::try_from(i).ok())
-                .ok_or("Expected snippetIndex")?;
+            let change = if args["snippetAction"] == "recalculate" {
+                if args.get("snippetIndex").is_some() || args.get("transferToken").is_some() {
+                    return Err("Recalculate uses the whole saved set without a source or index");
+                }
+                None
+            } else {
+                let action = serde_json::from_value(args["snippetAction"].clone())
+                    .map_err(|_| "Expected snippetAction")?;
+                let index = args["snippetIndex"]
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or("Expected snippetIndex")?;
+                Some((index, action))
+            };
             let revision = args["snippetRevision"]
                 .as_str()
                 .ok_or("Supply snippets.revision from desktop_css_colors")?;
-            Review::change_snippet(baseline, index, action, Some(revision))?
+            Review::change_snippet(baseline, change, Some(revision))?
         }
     } else {
         if [
@@ -902,13 +1093,42 @@ pub(super) fn prepare_css(
         {
             return Err("Snippet parameters require operation snippets");
         }
-        let operation = match (args["operation"].as_str(), sources.is_empty()) {
-            (Some("replace"), false) => Operation::Replace,
-            (Some("merge"), false) => Operation::Merge,
-            (Some("reset"), true) if args.get("source").is_none() => Operation::Reset,
-            _ => return Err("Use replace or merge with CSS, or reset without CSS"),
-        };
-        Review::build_sources(baseline, operation, sources)?
+        if theme_op {
+            let theme = args["themeName"].as_str().ok_or("Supply themeName")?;
+            if args["operation"] == "themeInstall" {
+                let version = args
+                    .get("themeVersion")
+                    .map(|v| v.as_str().ok_or("Expected themeVersion text"))
+                    .transpose()?;
+                if !batch.is_empty() || source.is_none() || theme.is_empty() {
+                    return Err("Supply themeName and one CSS source or transferToken");
+                }
+                Review::catalog_edit(baseline, theme, source, version, false)?
+            } else {
+                if !sources.is_empty()
+                    || ["source", "transferToken", "themeVersion"]
+                        .iter()
+                        .any(|key| args.get(key).is_some())
+                {
+                    return Err("Use only themeName for selection or removal");
+                }
+                Review::catalog_edit(
+                    baseline,
+                    theme,
+                    None,
+                    None,
+                    args["operation"] == "themeRemove",
+                )?
+            }
+        } else {
+            let operation = match (args["operation"].as_str(), sources.is_empty()) {
+                (Some("replace"), false) => Operation::Replace,
+                (Some("merge"), false) => Operation::Merge,
+                (Some("reset"), true) if args.get("source").is_none() => Operation::Reset,
+                _ => return Err("Use replace or merge with CSS, or reset without CSS"),
+            };
+            Review::build_sources(baseline, operation, sources)?
+        }
     };
     let mut token = plan.token();
     if let Some(transfer) = args["transferToken"].as_str() {
@@ -916,7 +1136,12 @@ pub(super) fn prepare_css(
     }
     if name == "desktop_preview_css_colors" {
         let mut report = plan.describe();
+        if let Some(catalog) = plan.catalog_preview() {
+            report["catalog"] = catalog;
+            report["operation"] = args["operation"].clone();
+        }
         report["treeStyle"] = plan.tree_preview();
+        report["statusBarStyle"] = plan.status_preview();
         if !report["token"].is_null() {
             report["token"] = json!(token)
         }
@@ -1094,14 +1319,15 @@ pub(super) fn import(
                 Some(_) if i.selected => "change",
                 _ => "excluded",
             };
-            json!({"source":i.source,"setting":i.setting,"before":i.before.value(),
+            let inferred = plan.preview.enabled_list && matches!(&i.after, Some(vault::editor_import::Change::Module(_, false)));
+            json!({"source":i.source,"setting":i.setting,"before":i.before.value(),"inferred":inferred,
             "after":i.after.as_ref().map(|v|v.value()),"status":status,"selected":i.selected,
             "selectable":matches!(status,"change"|"excluded")})
         })
         .collect::<Vec<_>>();
     Ok(
-        json!({"token":token,"ignored":plan.preview.ignored,"changes":count,"items":items,
-        "webPagesToClose":plan.web_impact(),"filesToClose":plan.file_impact()}),
+        json!({"token":token,"ignored":plan.preview.ignored,"changes":count,"items":items,"enabledList":plan.preview.enabled_list,
+        "webPagesToClose":plan.web_impact(),"filesToClose":plan.file_impact(),"fileVisibility":plan.file_visibility()}),
     )
 }
 

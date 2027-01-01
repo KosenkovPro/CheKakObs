@@ -1,7 +1,9 @@
 use super::*;
 mod creation_folder;
 mod daily;
+mod file_menu;
 mod quick;
+pub(crate) use file_menu::MenuAction;
 mod tab_controls;
 pub(crate) mod templates;
 pub(super) use quick::scope_bar;
@@ -34,11 +36,13 @@ pub(super) enum Mode {
     OpenTabs(bool),
     Slash(super::slash::Target),
     Quick,
+    FileMenu(Box<file_menu::FileMenu>),
     Compose(vault::ComposeRequest),
     Links {
         from: String,
         beside: bool,
-        split_link: bool,
+        // None opens without a split. Some stores whether to split down.
+        split_link: Option<bool>,
         detached: bool,
         paths: Vec<String>,
         link: String,
@@ -59,10 +63,19 @@ pub(super) struct QuickContext {
     attachments: bool,
     other_files: bool,
     existing_only: bool,
+    creation_folder: String,
     excluded: String,
 }
 
 impl QuickContext {
+    // Down + Enter toggles to the previous file. Keep deliberately cleared
+    // history empty and avoid rewriting the saved order across windows.
+    pub(super) fn prioritize_active(recent: &mut [String], active: &str) {
+        if let Some(index) = recent.iter().position(|path| path == active) {
+            recent[..=index].rotate_right(1);
+        }
+    }
+
     pub(super) fn capture(d: &Desk, query: &str) -> Self {
         Self {
             catalog: Arc::downgrade(&d.v),
@@ -76,6 +89,7 @@ impl QuickContext {
             attachments: d.workspace.quick_attachments,
             other_files: d.workspace.show_other_files,
             existing_only: d.workspace.quick_existing_only,
+            creation_folder: d.workspace.new_note_folder.clone(),
             excluded: d.workspace.search.excluded.clone(),
         }
     }
@@ -92,6 +106,7 @@ impl QuickContext {
             && self.attachments == d.workspace.quick_attachments
             && self.other_files == d.workspace.show_other_files
             && self.existing_only == d.workspace.quick_existing_only
+            && self.creation_folder == d.workspace.new_note_folder
             && self.excluded == d.workspace.search.excluded
             && self.recent == d.recent_documents
     }
@@ -99,6 +114,7 @@ impl QuickContext {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum QuickTarget {
+    FileMenu,
     Views,
     Current,
     Tab,
@@ -235,6 +251,25 @@ impl Desk {
             })
     }
 
+    pub(crate) fn quick_document_tab(
+        &mut self,
+        path: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if !self.can_new_document_tab(path)
+            && self.can_open_document_tab(path)
+            && self
+                .picker
+                .as_ref()
+                .is_some_and(|p| matches!(p.mode, Mode::Quick))
+        {
+            self.v.explorer_target(path)?;
+            self.dismiss_picker(w, cx);
+        }
+        self.open_document_tab(path, w, cx)
+    }
+
     pub(crate) fn quick_result_actions(
         &self,
         path: &str,
@@ -250,7 +285,22 @@ impl Desk {
             .text_color(self.accent());
         let note = self.v.contains_note(path);
         let mut actions = Vec::new();
-        if note || self.can_split_quick_file(path) {
+        if self.can_open_document_tab(path) {
+            let label = if detached && !note {
+                lang.text("Вкладка в главном окне", "Tab in main window")
+            } else if self.can_new_document_tab(path) {
+                lang.text("Новая вкладка", "New tab")
+            } else {
+                lang.text("Открыть во вкладке", "Open in tab")
+            };
+            actions.push((
+                QuickResultAction::Open(QuickTarget::Tab),
+                "quick-document-tab",
+                format!("{}  {label}", hotkeys::display_chord("Ctrl+Enter")),
+            ));
+        }
+        if !self.v.is_other_file(path) {
+            let split = note || self.can_split_quick_file(path);
             let destinations = [
                 (
                     QuickTarget::Window,
@@ -280,6 +330,9 @@ impl Desk {
                 ),
             ];
             for (target, id, key, title) in destinations {
+                if !split && target.split_direction().is_some() {
+                    continue;
+                }
                 let label = format!("{}  {title}", hotkeys::display_chord(key));
                 actions.push((QuickResultAction::Open(target), id, label));
             }
@@ -375,7 +428,7 @@ impl QuickFileAction {
             (
                 QuickFileAction::Reveal,
                 "quick-reveal",
-                lang.text("Показать в папке", "Show in folder"),
+                crate::hotkeys::reveal_title(lang),
             ),
         ]);
         choices.retain(|(action, _, _)| {
@@ -783,6 +836,7 @@ impl Desk {
                         "Заметка или путь для нового файла",
                         "Note or path for the new file",
                     ),
+                    Mode::FileMenu(_) => lang.text("Найти действие файла", "Search file actions"),
                     Mode::Quick => lang.text(
                         "Введите название, путь или псевдоним",
                         "Type a name, path or alias",
@@ -857,6 +911,17 @@ impl Desk {
             offset: 0,
         });
         input.update(cx, |q, cx| q.focus(w, cx));
+        if matches!(self.picker.as_ref().map(|p| &p.mode), Some(Mode::OpenTabs(_))) {
+            let id = input.entity_id();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
+                    if !this.update(cx, |s, cx| s.refresh_open_tabs(id, cx)).unwrap_or(false) {
+                        break;
+                    }
+                }
+            }).detach();
+        }
         if let Some(saved) = resume {
             // Detached tabs use 100 rows, the main switcher uses 200.
             let absolute = saved.offset + saved.selected;
@@ -896,6 +961,45 @@ impl Desk {
         {
             self.filter_picker_at(p.query.clone(), p.offset, None, p.restoring.clone(), cx);
         }
+    }
+
+    // Detached windows can change without notifying the main window.
+    // Keep the selected view by identity, never by title or list position.
+    fn refresh_open_tabs(&mut self, id: gpui::EntityId, cx: &mut Context<Self>) -> bool {
+        let Some(p) = self.picker.as_ref().filter(|p| p.input.entity_id() == id) else {
+            return false;
+        };
+        let Mode::OpenTabs(recent) = &p.mode else { return false };
+        if cx.has_active_drag() || p.input.read(cx).is_composing()
+            || p.input.read(cx).value().as_ref() != p.query
+        {
+            return true;
+        }
+        let mut types = Default::default();
+        let rows = self.open_tab_rows(&p.query, *recent, &mut types);
+        if p.tab_types == types && rows.len() == p.rows.len()
+            && rows.iter().zip(&p.rows).all(|((label, cmd), (old, prior))| {
+                label == old && matches!((cmd, prior), (Cmd::TabHit(a), Cmd::TabHit(b)) if !a.changed_since(b))
+            })
+        {
+            return true;
+        }
+        let index = p.rows.get(p.index).and_then(|(_, selected)| {
+            rows.iter().position(|(_, cmd)| matches!((cmd, selected),
+                (Cmd::TabHit(a), Cmd::TabHit(b)) if a.same(b)))
+        }).unwrap_or_else(|| p.index.min(rows.len().saturating_sub(1)));
+        let p = self.picker.as_mut().unwrap();
+        p.cancel_enter();
+        p.cancel = Arc::default();
+        p.tab_generation = p.tab_generation.wrapping_add(1);
+        p.tab_types = types;
+        p.rows = rows;
+        if index != p.index && !p.rows.is_empty() {
+            p.scroll.scroll_to_item(index);
+        }
+        p.index = index;
+        cx.notify();
+        true
     }
 
     pub(super) fn sync_quick_picker(&mut self, cx: &mut Context<Self>) {
@@ -951,6 +1055,7 @@ impl Desk {
             | Mode::Property(_) => {
                 vec![]
             }
+            Mode::FileMenu(menu) => menu.rows(self, &query),
             Mode::GraphSources(sources) => graph::missing::filtered(sources, &query)
                 .map(|source| {
                     let label = format!("{} → {}", graph::missing::label(source), source.target());
@@ -977,8 +1082,8 @@ impl Desk {
                 .map(|(_, p)| {
                     (
                         p.clone(),
-                        if *split_link {
-                            Cmd::FollowSplit(p.clone(), link.clone())
+                        if let Some(down) = split_link {
+                            Cmd::FollowSplit(p.clone(), link.clone(), *down)
                         } else if *detached {
                             Cmd::FollowWindow(p.clone(), link.clone())
                         } else if *beside {
@@ -992,11 +1097,9 @@ impl Desk {
             Mode::Templates { list } => list.rows(&query),
         };
         let context = matches!(mode, Mode::Quick).then(|| QuickContext::capture(self, &query));
-        let current_note = if query.trim().is_empty() {
-            self.visible_note().map(|t| t.n.path.clone())
-        } else {
-            None
-        };
+        let active_recent = (matches!(mode, Mode::Quick) && query.trim().is_empty())
+            .then(|| self.active_tree_path().map(str::to_owned))
+            .flatten();
         let p = self.picker.as_mut().unwrap();
         p.tab_types = tab_types;
         let mut restore = if p.context.is_some() && p.query == query && p.offset == offset {
@@ -1093,6 +1196,7 @@ impl Desk {
             p.mode,
             Mode::Daily(..)
                 | Mode::GraphSources(_)
+                | Mode::FileMenu(_)
                 | Mode::Links { .. }
                 | Mode::OpenTabs(_)
                 | Mode::GoTo(_)
@@ -1133,16 +1237,8 @@ impl Desk {
         } else {
             Vec::new()
         };
-        if query.trim().is_empty() {
-            let active = self
-                .pdf
-                .active
-                .as_ref()
-                .map(|t| &t.path)
-                .or_else(|| self.board.as_ref().map(|t| &t.path))
-                .or_else(|| self.base.as_ref().map(|t| &t.path))
-                .or(current_note.as_ref());
-            recent.retain(|p| Some(p) != active);
+        if let Some(active) = active_recent {
+            QuickContext::prioritize_active(&mut recent, &active);
         }
         let token = cancel.clone();
         let (tx, rx) = async_channel::bounded(2);
@@ -1199,7 +1295,7 @@ impl Desk {
                         return;
                     };
                     // A queued key must wait for aliases and final ranking.
-                    if !done && p.enter.is_some() {
+                    if !done && (p.enter.is_some() || (matches!(p.mode, Mode::Quick) && hits.is_empty())) {
                         return;
                     }
                     if done && matches!(p.mode, Mode::Quick | Mode::Compose(_)) && offset > 0 && hits.is_empty() {
@@ -1366,6 +1462,10 @@ impl Desk {
         if matches!(p.mode, Mode::Daily(..)) {
             return self.choose_daily_date(w, cx);
         }
+        if let Cmd::FileMenuItem(op) = cmd {
+            let _ = self.run_file_menu(op, w, cx);
+            return;
+        }
         if let Mode::GraphSources(sources) = &p.mode {
             let Cmd::Open(path) = cmd else { return };
             let Some(source) = graph::missing::filtered(sources, &p.query)
@@ -1459,7 +1559,8 @@ impl Desk {
             if !self.v.contains_note(path) {
                 let address = match self.v.selected_file_link(from, link, path) {
                     Ok((address, kind)) => {
-                        if (*split_link && !self.can_split_quick_file(path))
+                        if (split_link.is_some() && !self.can_split_quick_file(path))
+                            || (*beside && !self.can_open_document_tab(path))
                             || (*detached && !self.can_window_document(kind, path))
                         {
                             self.picker.as_mut().unwrap().error = self
@@ -1481,8 +1582,8 @@ impl Desk {
                         return;
                     }
                 };
-                let cmd = if *split_link {
-                    Cmd::SplitLink(from.clone(), address)
+                let cmd = if let Some(down) = split_link {
+                    Cmd::SplitLink(from.clone(), address, *down)
                 } else if *detached {
                     Cmd::WindowLink(from.clone(), address)
                 } else if *beside {
@@ -1505,6 +1606,12 @@ impl Desk {
                 .is_some_and(|snapshot| snapshot.current(self))
             {
                 self.sync_quick_picker(cx);
+                return;
+            }
+            if target == QuickTarget::FileMenu {
+                if let Cmd::Open(path) = cmd {
+                    self.show_file_menu(path, true, w, cx);
+                }
                 return;
             }
             if target == QuickTarget::Views {
@@ -1536,39 +1643,31 @@ impl Desk {
             }
             if target != QuickTarget::Current
                 && let Cmd::Open(path) = &cmd
-                && !self.v.contains_note(path)
-            {
-                if let Some(down) = target.split_direction() {
-                    if let Err(message) = self.quick_file_split(path, down, w, cx) {
-                        if let Some(p) = &mut self.picker {
-                            p.error = message;
-                        } else {
-                            self.status = message;
-                        }
-                        cx.notify();
-                    }
-                    return;
-                }
-                self.dismiss_picker(w, cx);
-                if let Err(message) = self.open_quick_file(path, true, w, cx) {
-                    self.status = message;
-                    cx.notify();
-                }
-                return;
-            }
-            if target != QuickTarget::Current
-                && let Cmd::Open(path) = &cmd
-                && self.v.contains_note(path)
             {
                 let result = match target {
-                    QuickTarget::Right => self.note_to_right(path, w, cx),
-                    QuickTarget::Down => self.note_in_split(path, true, w, cx),
-                    QuickTarget::Window => self.quick_note_window(path, w, cx),
-                    _ => self.new_note_tab(path.clone(), w, cx),
+                    QuickTarget::Tab => self.quick_document_tab(path, w, cx),
+                    QuickTarget::Right if self.v.contains_note(path) => {
+                        self.note_to_right(path, w, cx)
+                    }
+                    QuickTarget::Right | QuickTarget::Down => {
+                        self.split_document(path, target == QuickTarget::Down, w, cx)
+                    }
+                    QuickTarget::Window if self.v.contains_note(path) => {
+                        self.quick_note_window(path, w, cx)
+                    }
+                    QuickTarget::Window => {
+                        self.dismiss_picker(w, cx);
+                        self.open_quick_file(path, true, w, cx)
+                    }
+                    QuickTarget::FileMenu | QuickTarget::Views | QuickTarget::Current => {
+                        unreachable!()
+                    }
                 };
                 if let Err(message) = result {
                     if let Some(p) = &mut self.picker {
                         p.error = message;
+                    } else {
+                        self.status = message;
                     }
                     cx.notify();
                 }
@@ -1885,6 +1984,19 @@ impl Desk {
             p.cancel_enter();
         }
         match key {
+            "right"
+                if matches!(p.mode, Mode::Quick)
+                    && !e.keystroke.modifiers.modified()
+                    && p.input.read(cx).focus_handle(cx).is_focused(w)
+                    && p.input.read(cx).selected_range() == (p.query.len()..p.query.len())
+                    && matches!(p.rows.get(p.index), Some((_, Cmd::Open(_)))) =>
+            {
+                if !e.is_held
+                    && let Some((_, Cmd::Open(path))) = p.rows.get(p.index).cloned()
+                {
+                    self.show_file_menu(path, true, w, cx);
+                }
+            }
             "f4" if matches!(p.mode, Mode::OpenTabs(_)) && !e.keystroke.modifiers.modified() => {
                 if !e.is_held {
                     self.reveal_picker_file(w, cx);
@@ -2057,7 +2169,11 @@ impl Desk {
             "pageup" | "pagedown"
                 if matches!(
                     p.mode,
-                    Mode::Palette | Mode::Slash(_) | Mode::Links { .. } | Mode::Templates { .. }
+                    Mode::Palette
+                        | Mode::Slash(_)
+                        | Mode::FileMenu(_)
+                        | Mode::Links { .. }
+                        | Mode::Templates { .. }
                 ) && !p.rows.is_empty() =>
             {
                 let next = p.picker_viewport().page(key == "pagedown");
@@ -2414,6 +2530,21 @@ impl Desk {
             list = list.child(
                 div()
                     .id(("choice", i))
+                    .role(Role::Button)
+                    .aria_label({
+                        let mut name = label.clone();
+                        if let Some(path) = expected.as_ref().filter(|path| !name.contains(path.as_str())) {
+                            name.push_str(" · ");
+                            name.push_str(path);
+                        }
+                        if pinned == Some(true) {
+                            name.push_str(lang.text(" · закреплено", " · pinned"));
+                        }
+                        if i == p.index {
+                            name.push_str(lang.text(" · выбрано", " · selected"));
+                        }
+                        format!("{} · {} {} {}", name, i + 1, lang.text("из", "of"), p.rows.len())
+                    })
                     .when_some(result.map(|hit| QuickLabel::hint(hit, lang)).or_else(||match cmd{
                         Cmd::InsertTemplate(path,..)=>Some(path.clone()),
                         Cmd::TabHit(hit)=>Some(format!("{}\n{}",hit.title,hit.details)),
@@ -2500,7 +2631,7 @@ impl Desk {
                     })
                     .when_some(pinned,|d,pinned|{
                         let title=if pinned{lang.text("Открепить вкладку", "Unpin tab")}else{lang.text("Закрепить вкладку", "Pin tab")};
-                        d.child(div().id(("pin-open-tab",i)).role(Role::Button).aria_label(title)
+                        d.child(div().id(("pin-open-tab",i)).role(Role::Button).aria_label(format!("{title} · {label}"))
                             .size(px(22.)).flex_none().flex().items_center().justify_center().rounded_sm()
                             .opacity(if pinned{1.}else{0.52}).hover(|d|d.opacity(1.).bg(rgba(0x98989a44)))
                             .child(self.glyph(Icon::PinView,14.))
@@ -2538,6 +2669,8 @@ impl Desk {
                         d.child(
                             div()
                                 .id(("forget-document", i))
+                                .role(Role::Button)
+                                .aria_label(format!("{} · {}", lang.text("Убрать из недавних", "Remove from recent files"), label))
                                 .size(px(21.))
                                 .flex()
                                 .items_center()
@@ -2735,7 +2868,12 @@ impl Desk {
                     .shadow_lg()
                     .rounded_lg()
                     .p_3()
-                    .child(div().flex().items_center().justify_between().child(div().text_xs().text_color(accent).child(match &p.mode {
+                    .child(div().flex().items_center().justify_between().child(div().id("picker-heading").text_xs().text_color(accent)
+                        .when_some(match &p.mode {Mode::FileMenu(menu)=>Some(menu.path.clone()), _=>None}, |row,path| {
+                            row.min_w_0().truncate().aria_label(path.clone())
+                                .tooltip(move |w,cx|gpui_component::tooltip::Tooltip::new(path.clone()).build(w,cx))
+                        })
+                        .child(match &p.mode {
                         Mode::PropertyList(_) => "",
                         Mode::Property(edit)=>edit.heading.as_str(),
                             Mode::Daily(_, Some(_)) => lang.text("ЕЖЕДНЕВНАЯ ЗАМЕТКА · ИСХОДНОЕ ОКНО", "DAILY NOTE · ORIGINAL WINDOW"),
@@ -2755,6 +2893,7 @@ impl Desk {
                             Mode::OpenTabs(true) => lang.text("НЕДАВНИЕ ВКЛАДКИ", "RECENT TABS"),
                             Mode::OpenTabs(false) => lang.text("ОТКРЫТЫЕ ВКЛАДКИ", "OPEN TABS"),
                             Mode::Quick => lang.text("БЫСТРЫЙ ПЕРЕХОД", "QUICK SWITCHER"),
+                            Mode::FileMenu(menu) => menu.path.as_str(),
                             Mode::GraphSources(_) => lang.text("ВЫБЕРИТЕ ИСТОЧНИК ССЫЛКИ", "CHOOSE LINK SOURCE"),
                             Mode::Links { .. } => lang.text("НЕСКОЛЬКО ФАЙЛОВ С ЭТИМ ИМЕНЕМ", "MULTIPLE FILES WITH THIS NAME"),
                         Mode::Palette | Mode::Slash(_) => lang.text("ПАЛИТРА КОМАНД", "COMMAND PALETTE"),
@@ -2948,7 +3087,19 @@ impl Desk {
                             .border_color(selected)
                             .when(matches!(p.mode,Mode::Quick) && !p.pending, |footer| {
                                 let Some((_,Cmd::Open(path))) = p.rows.get(p.index) else {return footer};
-                                footer.child(self.quick_result_actions(path, false, |action,button| {
+                                let menu_path = path.clone();
+                                let request = p.cancel.clone();
+                                footer.child(div().id("quick-file-menu").role(Role::Button).tab_index(0)
+                                    .cursor_pointer().text_color(self.accent()).focus_visible(|el|el.underline())
+                                    .child(lang.text("→  Меню файла", "→  File menu"))
+                                    .on_mouse_down(MouseButton::Left, |_,w,_| w.prevent_default())
+                                    .on_click(cx.listener(move |s,_,w,cx| {
+                                        cx.stop_propagation();
+                                        if s.picker.as_ref().is_some_and(|p| Arc::ptr_eq(&request,&p.cancel)) {
+                                            s.show_file_menu(menu_path.clone(),true,w,cx);
+                                        }
+                                    })))
+                                .child(self.quick_result_actions(path, false, |action,button| {
                                     let path = path.clone();
                                     let request = p.cancel.clone();
                                     button.on_click(cx.listener(move|s,_,w,cx|{
@@ -2993,7 +3144,7 @@ impl Desk {
                                 Mode::OpenTabs(_)=>lang.text("PgUp/PgDn  Листать    Enter  Перейти    Ctrl+Enter  Закрепить / открепить", "PgUp/PgDn  Page    Enter  Go to    Ctrl+Enter  Pin or unpin"),
                                 Mode::Quick if p.rows.get(p.index).is_some_and(|(_,cmd)| matches!(cmd, Cmd::Open(path) if self.v.is_other_file(path))) =>
                                     lang.text("Enter  Показать в файловом менеджере    Esc  Закрыть", "Enter  Show in file manager    Esc  Close"),
-                                Mode::Quick if p.rows.get(p.index).is_some_and(|(_,cmd)| matches!(cmd, Cmd::Open(path) if self.v.contains_note(path))) => {
+                                Mode::Quick if p.rows.get(p.index).is_some_and(|(_,cmd)| matches!(cmd, Cmd::Open(path) if self.can_new_document_tab(path))) => {
                                     if !can_create {
                                         lang.text("Enter  Открыть    Ctrl+Enter  Вкладка    Esc  Закрыть", "Enter  Open    Ctrl+Enter  New tab    Esc  Close")
                                     } else {
@@ -3002,11 +3153,13 @@ impl Desk {
                                 }
                                 Mode::Quick if matches!(p.rows.get(p.index),Some((_,Cmd::Page(_))))=>lang.text("↑ ↓  Выбор    Enter  Сменить страницу    Esc  Закрыть", "↑ ↓  Select    Enter  Change page    Esc  Close"),
                                 Mode::Quick if p.rows.is_empty() && !can_create=>lang.text("Esc  Закрыть", "Esc  Close"),
+                                Mode::Quick if p.rows.is_empty() && !p.pending && p.error.is_empty()=>lang.text("Enter  Создать заметку    Esc  Закрыть", "Enter  Create note    Esc  Close"),
                                 Mode::Quick if p.rows.is_empty()=>lang.text("Shift+Enter  Создать заметку    Esc  Закрыть", "Shift+Enter  Create note    Esc  Close"),
-                                Mode::Quick if !can_create=>lang.text("Enter  Открыть файл    Ctrl+Enter  Отдельное окно    Esc  Закрыть", "Enter  Open file    Ctrl+Enter  New window    Esc  Close"),
-                                Mode::Quick=>lang.text("Enter  Открыть файл    Ctrl+Enter  Отдельное окно    Shift+Enter  Создать", "Enter  Open file    Ctrl+Enter  New window    Shift+Enter  Create"),
+                                Mode::Quick if !can_create=>lang.text("Enter  Открыть файл    Alt+Enter  Отдельное окно    Esc  Закрыть", "Enter  Open file    Alt+Enter  New window    Esc  Close"),
+                                Mode::Quick=>lang.text("Enter  Открыть файл    Alt+Enter  Отдельное окно    Shift+Enter  Создать", "Enter  Open file    Alt+Enter  New window    Shift+Enter  Create"),
                                 Mode::Templates{..} if p.template.is_some()=>lang.text("Enter  Вставить    Backspace  К списку    Esc  Отмена", "Enter  Insert    Backspace  Back to list    Esc  Cancel"),
                                 Mode::Templates{..}=>lang.text("↑ ↓  Выбор    Shift+Enter  Просмотр    Enter  Вставить    Esc  Отмена", "↑ ↓  Select    Shift+Enter  Preview    Enter  Insert    Esc  Cancel"),
+                                Mode::FileMenu(_)=>lang.text("↑ ↓  Выбор    Enter  Выполнить    Esc  Назад", "↑ ↓  Select    Enter  Run    Esc  Back"),
                                 Mode::GraphSources(_)=>lang.text("↑ ↓  Выбор      Enter  Проверить путь      Esc  Отмена", "↑ ↓  Select      Enter  Check path      Esc  Cancel"),
                                 Mode::Links{..}=>lang.text("↑ ↓  Выбор      Enter  Открыть      Esc  Отмена", "↑ ↓  Select      Enter  Open      Esc  Cancel"),
                                 Mode::Palette | Mode::Slash(_)=>lang.text("Enter  Выполнить    Ctrl+Enter  Закрепить / открепить    Esc  Закрыть", "Enter  Run    Ctrl+Enter  Pin or unpin    Esc  Close"),
@@ -3061,7 +3214,7 @@ impl Desk {
                 )
                 .child(
                     div()
-                        .font_family(crate::fonts::mono())
+                        .map(crate::fonts::code_style)
                         .text_sm()
                         .rounded_md()
                         .bg(selected)

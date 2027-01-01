@@ -64,6 +64,7 @@ def validate_record(options, key, archive, checksum, expected, files, manifest):
                             mcpVersion=expected[2], binaries={p: files[p] for p in binaries})
     if any(package[field] != value for field, value in expected_package.items()):
         raise ValueError(f"{key}: regression used a different package, binary or revision")
+    release_set.check_installation(package["installation"], key, options.version, files)
     if windows:
         publisher = manifest.get("windows_signer")
         probes = ["authenticode-timestamp" if publisher else "windows-unsigned", "windows-install-check"]
@@ -78,6 +79,8 @@ def validate_record(options, key, archive, checksum, expected, files, manifest):
         require_pin = options.notarized_team is not None
     else:
         publisher, probes, require_pin = None, ["linux-runtime"], False
+    if not windows:
+        probes.append(key.split("-", 1)[0] + "-install-check")
     probes.extend(["versions", "desktop-formula", "cli-config", "mcp-read-only"])
     if (package["probes"] != probes or package["publisher"] != publisher
             or type(package["publisherPinned"]) is not bool

@@ -109,7 +109,7 @@ fn item(
 
 impl Desk {
     pub(crate) fn search_closed(&self, path: &str) -> bool {
-        self.workspace.search.collapsed ^ self.search_panel.cursor.exceptions.contains(path)
+        self.search_presentation().collapsed ^ self.search_panel.cursor.exceptions.contains(path)
     }
     pub(crate) fn fold_all_results(&mut self, cx: &mut Context<Self>) {
         let c = &mut self.search_panel.cursor;
@@ -192,7 +192,7 @@ impl Desk {
             offset: c.offset,
             position,
             viewport,
-            collapsed: self.workspace.search.collapsed,
+            collapsed: self.search_presentation().collapsed,
             exceptions: c.exceptions.clone(),
         };
         state.valid().then_some(state)
@@ -201,6 +201,7 @@ impl Desk {
     pub(crate) fn restore_main_search(&mut self, query: &str, saved: Option<vault::MainSearch>) {
         self.search_panel = Default::default();
         let Some(saved) = saved else { return };
+        let collapsed = self.search_presentation().collapsed;
         let c = &mut self.search_panel.cursor;
         c.query = query.to_owned();
         c.case = self.case_sensitive;
@@ -208,7 +209,7 @@ impl Desk {
         c.parked = true;
         c.restore = saved.position;
         c.viewport = super::ViewportRestore::new(saved.viewport);
-        if saved.collapsed == self.workspace.search.collapsed {
+        if saved.collapsed == collapsed {
             c.exceptions = saved.exceptions;
         }
     }
@@ -306,7 +307,7 @@ impl Desk {
         let Some(rows) = self.results.as_ref().or(self.partial_results.as_ref()) else {
             return;
         };
-        let collapsed = self.workspace.search.collapsed;
+        let collapsed = self.search_presentation().collapsed;
         let c = &mut self.search_panel.cursor;
         let complete = self.results.is_some();
         if complete {
@@ -548,6 +549,7 @@ impl Desk {
                     .as_ref()
                     .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
             if let Some(key) = self.search_menu_key(
+                None,
                 e,
                 &term,
                 self.case_sensitive,
@@ -693,7 +695,7 @@ impl Desk {
         let old = g.clone();
         let term = self.term.clone();
         let case = self.case_sensitive;
-        let extended = self.workspace.search.extended;
+        let extended = self.search_presentation().extended;
         let vault = self.v.clone();
         let c = &mut self.search_panel.cursor;
         c.cancel();

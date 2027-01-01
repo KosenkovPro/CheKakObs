@@ -1,5 +1,6 @@
 //! Search open views without opening another copy of a document.
 use super::*;
+mod marks;
 mod mcp;
 mod menu;
 mod neighbors;
@@ -40,12 +41,14 @@ pub(super) struct Hit {
     marks: Option<Arc<highlight::Marks>>,
     linked_path: Option<String>,
     video_path: Option<String>,
+    media_kind: Option<vault::LocalMedia>,
     group_number: Option<usize>,
     // Includes return headers of detached pages, unlike picker scope.
     strip_group: Option<usize>,
     strip_position: Option<usize>,
     window_number: Option<usize>,
     conflict: bool,
+    return_header: bool,
     place: Place,
     pick: Pick,
     group: Option<std::sync::Weak<()>>,
@@ -80,11 +83,13 @@ impl Hit {
             marks: None,
             linked_path: None,
             video_path: None,
+            media_kind: None,
             group_number: None,
             strip_group: None,
             strip_position: None,
             window_number: None,
             conflict: false,
+            return_header: false,
             place,
             pick,
             group: None,
@@ -105,6 +110,7 @@ impl Hit {
             && self.document_type() == hit.document_type()
             && self.linked_path == hit.linked_path
             && self.video_path == hit.video_path
+            && self.media_kind == hit.media_kind
             && self.picker_location() == hit.picker_location()
             && self.pinned == hit.pinned
             && self.conflict == hit.conflict
@@ -112,6 +118,23 @@ impl Hit {
                 || self.linked_path.is_some()
                 || self.video_path.is_some()
                 || self.title == hit.title && self.details == hit.details)
+    }
+
+    pub(super) fn changed_since(&self, b: &Self) -> bool {
+        !self.same(b)
+            || self.title != b.title
+            || self.details != b.details
+            || self.pinned != b.pinned
+            || self.video_path != b.video_path
+            || self.media_kind != b.media_kind
+            || self.group_number != b.group_number
+            || self.strip_group != b.strip_group
+            || self.strip_position != b.strip_position
+            || self.window_number != b.window_number
+            || self.document_type() != b.document_type()
+            || self.linked_path != b.linked_path
+            || self.conflict != b.conflict
+            || self.return_header != b.return_header
     }
 
     pub(super) fn same(&self, other: &Self) -> bool {
@@ -183,6 +206,7 @@ impl Desk {
                 let mut h = Hit::new(place, pick.clone(), path, section);
                 if let Some(t) = editors.get(path.as_str()) {
                     h.editor = Some(t.e.entity_id());
+                    h.return_header = matches!(place, Place::Main(_)) && t.popout.is_some();
                     h.pinned = match place {
                         Place::Main(PaneTarget::Active) => Some(t.pinned),
                         Place::Window(_) => Some(t.window_pinned()),
@@ -210,6 +234,13 @@ impl Desk {
             Pick::File(path) => {
                 let mut h = Hit::new(place, pick.clone(), path, section);
                 h.pinned = row.map(|r| r.file_pins.contains(path));
+                h.return_header = matches!(place, Place::Main(_))
+                    && (self.files_out.for_group(path, None).is_some()
+                        || row.is_some_and(|r| {
+                            self.files_out
+                                .for_group(path, Some(&Arc::downgrade(&r.group)))
+                                .is_some()
+                        }));
                 h
             }
             _ => unreachable!(),
@@ -379,7 +410,12 @@ impl Desk {
                 lang.text("Веб-страница", "Web page"),
                 lang.text("Веб", "Web"),
             );
-            hit.icon = Icon::Globe;
+            hit.media_kind = p.media_kind();
+            hit.icon = if hit.media_kind.is_some() {
+                Icon::File
+            } else {
+                Icon::Globe
+            };
             hit.title = if p.title.is_empty() {
                 p.url.clone()
             } else {
@@ -392,9 +428,15 @@ impl Desk {
             };
             hit.details = format!(
                 "{} {} · {section} · {}",
-                lang.text("Веб", "Web"),
+                match hit.media_kind {
+                    Some(vault::LocalMedia::Picture) => lang.text("Изображение", "Image"),
+                    Some(vault::LocalMedia::Audio) => lang.text("Аудио", "Audio"),
+                    Some(vault::LocalMedia::Video) => lang.text("Видео", "Video"),
+                    _ if p.video.is_some() => lang.text("Медиафайл", "Media"),
+                    _ => lang.text("Веб", "Web"),
+                },
                 i + 1,
-                p.url
+                p.destination()
             );
             let owner = self.page_owner(i);
             hit.group = Some(Arc::downgrade(owner));
@@ -457,7 +499,7 @@ impl Desk {
                 hits.push(hit);
             }
         }
-        for (path, link) in &self.files_out {
+        for (path, link) in self.files_out.iter() {
             let mut hit = Hit::new(
                 Place::Detached(link.window),
                 Pick::File(path.clone()),
@@ -465,7 +507,7 @@ impl Desk {
                 lang.text("Окно файла", "File window"),
             );
             hit.editor = Some(link.view.entity_id());
-            let owner = self.detached_file_row(path);
+            let owner = self.link_row(path, link);
             hit.group = Some(Arc::downgrade(&owner.group));
             hit.pinned = Some(owner.file_pins.contains(path));
             if hit.pinned == Some(true) {
@@ -566,6 +608,38 @@ impl Desk {
         } else {
             menu
         };
+        let menu = if matches!(
+            hit.place,
+            Place::Main(PaneTarget::Active | PaneTarget::Secondary)
+        ) && desk.read(cx).supports_group_window(path)
+            && !desk.read(cx).file_openings.pending(path, Some(group))
+        {
+            let lang = desk.read(cx).appearance.language;
+            let label = if desk
+                .read(cx)
+                .files_out
+                .for_group(path, Some(group))
+                .is_some()
+            {
+                lang.text("Перейти в отдельное окно", "Focus separate window")
+            } else {
+                lang.text("Открыть в новом окне", "Open in new window")
+            };
+            let owner = owner.clone();
+            let origin = group.clone();
+            let key = path.to_owned();
+            menu.item(
+                gpui_component::menu::PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                    let _ = owner.update(cx, |d, cx| {
+                        if d.review.is_none() && d.move_progress.is_none() && d.sync(w, cx) {
+                            d.detach_from_strip(key.clone(), origin.clone(), None, w, cx);
+                        }
+                    });
+                }),
+            )
+        } else {
+            menu
+        };
         if desk.read(cx).files_out.contains_key(path) {
             return menu;
         }
@@ -604,14 +678,48 @@ impl Desk {
         };
         let (info, token) = self.page_session_info(i)?;
         let mut actions = vec![(label, if enable { "remember" } else { "forget" })];
-        if page.suspended {
+        if info["windowOnLoad"] == true {
+            actions.push((
+                lang.text("Загрузить в отдельном окне", "Load in separate window"),
+                "load",
+            ));
+            actions.push((
+                lang.text("Загрузить в этой вкладке", "Load in this tab"),
+                "loadHere",
+            ));
+        } else if page.suspended {
             actions.push((
                 if page.video.is_some() {
-                    lang.text("Загрузить видео", "Load video")
+                    lang.text("Загрузить вложение", "Load attachment")
                 } else {
                     lang.text("Загрузить страницу", "Load page")
                 },
                 "load",
+            ));
+        }
+        if info["canPreview"] == true {
+            actions.push((
+                lang.text("Предпросмотр вложения", "Preview attachment"),
+                "preview",
+            ));
+        }
+        match info["mediaAction"].as_str() {
+            Some("expandImage") => actions.push((
+                lang.text("Увеличить изображение", "Expand image"),
+                "expandImage",
+            )),
+            Some("playAudio") => {
+                actions.push((lang.text("Воспроизвести аудио", "Play audio"), "playAudio"))
+            }
+            Some("stopAudio") => {
+                actions.push((lang.text("Остановить аудио", "Stop audio"), "stopAudio"))
+            }
+            _ => {}
+        }
+        if info["canOpenMediaWindow"] == true {
+            actions.push((
+                lang.text("Открыть в отдельном окне", "Open in new window"),
+                "openMediaWindow",
             ));
         }
         if info["canDuplicate"] == true {

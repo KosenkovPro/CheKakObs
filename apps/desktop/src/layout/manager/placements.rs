@@ -6,8 +6,9 @@ enum Owner {
     Main,
     Editor(usize, String),
     Blank(usize),
-    File(String),
+    File(String, Option<usize>),
     Graph(usize),
+    Page(usize),
     Media(String),
 }
 
@@ -41,12 +42,20 @@ pub(super) fn rows(data: &Layout) -> Vec<Entry> {
             push(Owner::Blank(i + 1), window);
         }
     }
-    for (path, window) in &data.file_windows {
-        push(Owner::File(path.clone()), window);
+    for (path, slot, window) in data.file_window_slots() {
+        push(
+            Owner::File(path.clone(), slot.map(|i| data.visual_group(i))),
+            window,
+        );
     }
     for (i, graph) in data.graph_windows.iter().enumerate() {
         if let Some(window) = &graph.placement {
             push(Owner::Graph(i + 1), window);
+        }
+    }
+    for (index, page) in data.pages.iter().enumerate() {
+        if let Some(window) = &page.window {
+            push(Owner::Page(index + 1), window);
         }
     }
     for (path, media) in &data.media_windows {
@@ -82,7 +91,12 @@ pub(super) fn differences(before: &Layout, after: &Layout) -> Vec<preview::Chang
 use crate::placement::{self, Screen};
 
 pub(super) fn screens(w: &Window, cx: &App) -> Vec<Screen> {
-    placement::screens(crate::placement::parent_display(w, cx), cx)
+    let mut screens = placement::screens(placement::parent_display(w, cx), cx);
+    let managed = placement::compositor_placed(w);
+    for screen in &mut screens {
+        screen.compositor_placed = managed;
+    }
+    screens
 }
 
 pub(super) fn current(screens: &[Screen]) -> Option<&Screen> {
@@ -127,10 +141,17 @@ fn redirect(data: &mut Layout, display: Option<&str>) {
         )
         .chain(data.file_windows.values_mut())
         .chain(
+            data.extra_file_windows
+                .values_mut()
+                .flatten()
+                .map(|(_, pos)| pos),
+        )
+        .chain(
             data.graph_windows
                 .iter_mut()
                 .filter_map(|g| g.placement.as_mut()),
         )
+        .chain(data.pages.iter_mut().filter_map(|p| p.window.as_mut()))
         .chain(data.media_windows.values_mut().map(|m| &mut m.window))
     {
         window.display = display.map(str::to_owned);
@@ -141,13 +162,14 @@ struct Destination {
     number: usize,
     fitted: vault::Placement,
     adjusted: bool,
+    compositor_placed: bool,
     area: [f32; 2],
 }
 
 impl Destination {
     fn record(self) -> serde_json::Value {
         serde_json::json!({"displayNumber": self.number, "placement": self.fitted, "geometryAdjusted": self.adjusted,
-                       "workAreaSize":self.area, "rect":self.rect()})
+                       "workAreaSize":self.area, "rect":self.rect(),"compositorPlaced":self.compositor_placed})
     }
 
     fn rect(&self) -> [f32; 4] {
@@ -213,6 +235,7 @@ impl Entry {
         let adjusted = fitted.size != self.saved.size || fitted.offset != self.saved.offset;
         Destination {
             number: target.number,
+            compositor_placed: target.compositor_placed,
             fitted,
             adjusted,
             area: [target.work.size.width, target.work.size.height].map(|n| f32::from(n).max(1.)),
@@ -262,6 +285,7 @@ impl Entry {
             number,
             fitted,
             adjusted,
+            compositor_placed,
             ..
         }) = target
         else {
@@ -286,6 +310,12 @@ impl Entry {
             let [x, y] = fitted.offset;
             line.push_str(&format!(" · {w}×{h} ({x}, {y})"));
         }
+        if *compositor_placed {
+            line.push_str(lang.text(
+                " · Экран и положение выбирает система",
+                " · The system chooses the display and position",
+            ));
+        }
         (line, fallback || *adjusted)
     }
 
@@ -295,7 +325,10 @@ impl Entry {
             Owner::Main => json!({"windowKind":"main"}),
             Owner::Editor(i, path) => json!({"windowKind":"editor","leaderTab":i,"path":path}),
             Owner::Blank(i) => json!({"windowKind":"blank","blankWindow":i}),
-            Owner::File(path) => json!({"windowKind":"file","path":path}),
+            Owner::File(path, slot) => {
+                json!({"windowKind":"file","path":path,"group":slot})
+            }
+            Owner::Page(i) => json!({"windowKind":"page","pageSlot":i,"onExplicitLoad":true}),
             Owner::Graph(i) => json!({"windowKind":"graph","windowIndex":i}),
             Owner::Media(path) => json!({"windowKind":"media","path":path}),
         };
@@ -335,7 +368,19 @@ impl Entry {
                 lang.text("Окно заметки", "Editor window")
             ),
             Owner::Blank(i) => format!("{} {i}", lang.text("Окно без файла", "Blank window")),
-            Owner::File(path) => format!("{} · {path}", lang.text("Окно файла", "File window")),
+            Owner::File(path, slot) => format!(
+                "{} · {path}{}",
+                lang.text("Окно файла", "File window"),
+                slot.map_or_else(String::new, |s| format!(
+                    " · {} {}",
+                    lang.text("Группа", "Group"),
+                    s
+                ))
+            ),
+            Owner::Page(i) => format!(
+                "{} {i}",
+                lang.text("Окно после загрузки вкладки", "Window after loading tab")
+            ),
             Owner::Graph(i) => format!("{} {i}", lang.text("Окно графа", "Graph window")),
             Owner::Media(path) => {
                 format!("{} · {path}", lang.text("Окно вложения", "Media window"))
@@ -388,6 +433,7 @@ mod tests {
             legacy_uuid: None,
             allowed: true,
             primary: !current,
+            compositor_placed: false,
             preferred: current,
             current,
             work: bounds(point(px(0.), px(0.)), size(px(1280.), px(720.))),
@@ -443,6 +489,7 @@ mod tests {
             legacy_uuid: None,
             allowed: true,
             primary: false,
+            compositor_placed: false,
             preferred: true,
             current: true,
             work: bounds(point(px(-1280.), px(0.)), size(px(1280.), px(720.))),
@@ -456,6 +503,9 @@ mod tests {
             row["restoreTarget"]["placement"]["offset"],
             serde_json::json!([8, 24])
         );
+        screen.compositor_placed = true;
+        let hint = entry.record(std::slice::from_ref(&screen));
+        assert_eq!(hint["restoreTarget"]["compositorPlaced"], true);
         screen.allowed = false;
         assert!(entry.record(std::slice::from_ref(&screen))["currentDisplayTarget"].is_null());
         assert_eq!(entry.available(std::slice::from_ref(&screen)), Some(false));

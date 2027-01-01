@@ -92,3 +92,71 @@ pub(super) fn inspect(
         raw,
     )))
 }
+
+// Keep the other version open while the destination is staged. Windows
+// denies competing writers. Unix also rechecks the name and change stamp.
+pub(super) struct Counterpart<'a> {
+    vault: &'a Vault,
+    path: &'a str,
+    claim: &'a NoteLock,
+    file: fs::File,
+    digest: &'a str,
+    length: usize,
+}
+
+impl<'a> Counterpart<'a> {
+    pub(super) fn open(
+        vault: &'a Vault,
+        path: &'a str,
+        claim: &'a NoteLock,
+        digest: &'a str,
+        length: usize,
+        will_replace: bool,
+    ) -> Result<Self> {
+        let name = vault.checked(path)?;
+        let file = if will_replace {
+            access::final_input(&name)?
+        } else {
+            access::pinned_copy(&name)?
+        };
+        claim.verify_file(&file)?;
+        Ok(Self {
+            vault,
+            path,
+            claim,
+            file,
+            digest,
+            length,
+        })
+    }
+
+    pub(super) fn verify(&self, destination: &Vault) -> Result<()> {
+        use std::io::Seek;
+        let path = self.path;
+        let name = self.vault.checked(path)?;
+        self.claim.verify(&name)?;
+        let mut file = &self.file;
+        #[cfg(unix)]
+        let before = access::change_stamp(file)?;
+        file.rewind().map_err(err)?;
+        let mut input = file.take(self.length as u64 + 1);
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(&mut input).map_err(err)?;
+        if input.limit() != 1 || hash.finalize().to_hex().as_str() != self.digest {
+            return Err(format!("Другая версия изменилась · {path}"));
+        }
+        for v in [self.vault, destination] {
+            if v.root.canonicalize().map_err(err)? != v.root || has_draft(v, path)? {
+                return Err(format!("Проверьте папку и черновики · {path}"));
+            }
+        }
+        #[cfg(unix)]
+        {
+            access::unique_input(&name, file)?;
+            if access::change_stamp(file)? != before {
+                return Err(format!("Другая версия изменилась при чтении · {path}"));
+            }
+        }
+        self.claim.verify(&self.vault.checked(path)?)
+    }
+}

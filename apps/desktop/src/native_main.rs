@@ -23,11 +23,15 @@ fn main() -> std::process::ExitCode {
         return ExitCode::SUCCESS;
     }
     assert_eq!(env::var("CK_SECOND").as_deref(), Ok("1"));
-    if args == ["--run-native"] {
+    if args == ["--run-native"] || args == ["--p0-heading"] {
         let profile = tempfile::tempdir().expect("create isolated profile");
         let mut command = Command::new(env::current_exe().unwrap());
         command
-            .arg("--isolated-native")
+            .arg(if args == ["--p0-heading"] {
+                "--isolated-p0-heading"
+            } else {
+                "--isolated-native"
+            })
             .env("LOCALAPPDATA", profile.path());
         for name in [
             "CK_TEST_BOARD_STAGE",
@@ -55,7 +59,7 @@ fn main() -> std::process::ExitCode {
             "--nocapture",
         ];
     assert!(
-        args == ["--isolated-native"] || restart,
+        args == ["--isolated-native"] || args == ["--isolated-p0-heading"] || restart,
         "Unexpected native-ui arguments"
     );
     assert_eq!(restart, env::var_os("CK_TEST_BOARD_STAGE").is_some());
@@ -64,6 +68,11 @@ fn main() -> std::process::ExitCode {
     let root = env::temp_dir().canonicalize().unwrap();
     let isolated = profile.canonicalize().unwrap();
     assert!(isolated.starts_with(&root) && isolated != root);
+    if args == ["--isolated-p0-heading"] {
+        smoke::p0_heading::shorten_heading();
+        println!("CheKakObs P0 S01 passed on {}", env!("CK_BUILD_TARGET"));
+        return ExitCode::SUCCESS;
+    }
     smoke::native_editor();
     if !restart {
         println!("CheKakObs native-ui passed on {}", env!("CK_BUILD_TARGET"));

@@ -59,11 +59,13 @@ pub(super) fn mapping<T: serde::de::DeserializeOwned>(
 }
 
 pub(crate) const MAX_HEADER: usize = 64 * 1024;
+// Reading aliases must not increase the limits used by YAML mutations.
+pub(crate) const ALIAS_HEADER: usize = 1 << 20;
 
 /// On success leave the reader immediately after the closing delimiter.
 /// A lookahead byte distinguishes a real EOF from a cutoff inside a line.
 pub(crate) fn alias_header(reader: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
-    header(reader, MAX_HEADER)
+    header(reader, ALIAS_HEADER)
 }
 
 pub(super) fn header(reader: &mut impl BufRead, limit: usize) -> std::io::Result<Vec<u8>> {
@@ -75,6 +77,7 @@ pub(super) fn header(reader: &mut impl BufRead, limit: usize) -> std::io::Result
         }
     }
     let mut bytes = Vec::new();
+    let mut limit = limit;
     let mut limited = reader.take((limit + 1) as u64);
     loop {
         let start = bytes.len();
@@ -91,6 +94,13 @@ pub(super) fn header(reader: &mut impl BufRead, limit: usize) -> std::io::Result
         let line = &bytes[start..];
         if start == 0 {
             let open = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+            // Keep the BOM for revision hashing, but apply the same YAML
+            // budget as the editor, which has already removed it.
+            if open.len() != line.len() {
+                let bom = line.len() - open.len();
+                limit += bom;
+                limited.set_limit(limited.limit() + bom as u64);
+            }
             if !matches!(open, b"---\n" | b"---\r\n") {
                 return Ok(vec![]);
             }
@@ -105,44 +115,50 @@ pub(super) fn header(reader: &mut impl BufRead, limit: usize) -> std::io::Result
 }
 
 pub fn aliases(text: &str) -> Vec<String> {
-    aliases_at(text, MAX_HEADER).unwrap_or_default()
+    mention_aliases(text).unwrap_or_default()
 }
-
-const MENTION_HEADER: usize = 1 << 20;
 
 // A missing alias can change an ambiguous occurrence into a batch edit.
 // Distinguish an empty header from one that could not be inspected.
 pub(crate) fn read_mention_aliases(reader: &mut impl BufRead) -> Option<Vec<String>> {
-    let bytes = header(reader, MENTION_HEADER).ok()?;
+    let bytes = alias_header(reader).ok()?;
     let text = std::str::from_utf8(&bytes).ok()?;
     mention_aliases(text)
 }
 
-pub(crate) fn mention_aliases(text: &str) -> Option<Vec<String>> {
-    aliases_at(text, MENTION_HEADER)
-}
-
-fn aliases_at(text: &str, limit: usize) -> Option<Vec<String>> {
-    let text = text.trim_start_matches('\u{feff}');
+/// Borrow a complete header without copying the Markdown body. An incomplete
+/// or oversized header is different from a document with no frontmatter.
+pub(crate) fn alias_block(text: &str) -> Option<&str> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if !text.starts_with("---\n") && !text.starts_with("---\r\n") {
-        return Some(Vec::new());
+        return Some("");
     }
-    let prefix = &text[..text.floor_char_boundary((limit + 1).min(text.len()))];
+    let prefix = &text[..text.floor_char_boundary((ALIAS_HEADER + 1).min(text.len()))];
     let len = prefix.len() - super::body(prefix).len();
     if len == 0
-        || len > limit
+        || len > ALIAS_HEADER
         || (len == prefix.len() && prefix.len() < text.len() && !prefix.ends_with('\n'))
     {
         return None;
     }
-    let header = &prefix[..len];
+    Some(&prefix[..len])
+}
+
+pub(crate) fn mention_aliases(text: &str) -> Option<Vec<String>> {
+    let header = alias_block(text)?;
+    if header.is_empty() {
+        return Some(Vec::new());
+    }
     let wanted =
         |key: &str| key.eq_ignore_ascii_case("alias") || key.eq_ignore_ascii_case("aliases");
     let mut seen = BTreeSet::new();
     let mut names = vec![];
     let mut add = |s: &str| {
         let s = s.trim();
-        if !s.is_empty() && !s.chars().any(char::is_control) && seen.insert(s.to_lowercase()) {
+        if !s.is_empty()
+            && !s.chars().any(char::is_control)
+            && seen.insert(crate::file_paths::key(s).into_owned())
+        {
             names.push(s.to_string());
         }
     };
@@ -169,4 +185,27 @@ fn aliases_at(text: &str, limit: usize) -> Option<Vec<String>> {
         }
     }
     Some(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alias_header_budget_excludes_bom_and_never_accepts_a_cutoff_delimiter() {
+        let start = "---\naliases: [Harbor]\n# ";
+        let tail = "\n---";
+        let fill = "x".repeat(ALIAS_HEADER - start.len() - tail.len());
+        let exact = format!("\u{feff}{start}{fill}{tail}");
+        let mut reader = std::io::BufReader::with_capacity(2, exact.as_bytes());
+        assert_eq!(alias_header(&mut reader).unwrap(), exact.as_bytes());
+        assert_eq!(aliases(&exact), ["Harbor"]);
+        assert_eq!(crate::quick::alias_prefix(exact.chars()), &exact[3..]);
+        for suffix in ["x\n---\n", "Я\n---\n", "\nBody"] {
+            let oversized = format!("{exact}{suffix}");
+            assert!(alias_header(&mut oversized.as_bytes()).is_err());
+            assert!(mention_aliases(&oversized).is_none());
+            assert!(crate::quick::alias_prefix(oversized.chars()).is_empty());
+        }
+    }
 }

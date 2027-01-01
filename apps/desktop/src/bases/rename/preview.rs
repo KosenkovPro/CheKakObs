@@ -66,6 +66,25 @@ impl Report {
                 ));
             }
         }
+        if table.empty_group_count() > 0 {
+            let labels = (0..=table.rows.len())
+                .flat_map(|i| table.empty_groups_before(i))
+                .take(5)
+                .map(|name| {
+                    if name.is_empty() {
+                        "Без значения"
+                    } else {
+                        name
+                    }
+                })
+                .map(|name| name.chars().take(80).collect::<String>())
+                .collect::<Vec<_>>();
+            warnings.push_str(&format!(
+                "Пустых групп · {} · {}\n",
+                table.empty_group_count(),
+                labels.join(" · ")
+            ));
+        }
         let mut groups = Vec::new();
         if table.group_label.is_some() {
             for (i, row) in table.rows.iter().enumerate() {

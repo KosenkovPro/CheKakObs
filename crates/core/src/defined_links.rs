@@ -95,14 +95,41 @@ impl<'a> Defined<'a> {
             };
             if !label.starts_with('[')
                 || label.starts_with("[[")
-                || label.contains('\n')
                 || projected.get(span.clone()) != Some(label)
             {
                 continue;
             }
+            if label.contains('\n') {
+                // A reference can wrap in the visible caption. Its key and
+                // the literal address live outside the caption.
+                if image
+                    || label.contains("![")
+                    || label.contains("[[")
+                    || caption(label).is_none_or(|r| {
+                        !label[r.clone()].contains('\n') || label[r.end..].contains(['\r', '\n'])
+                    })
+                {
+                    continue;
+                }
+            }
             result.uses.push((span, *pos, *raw));
         }
         result
+    }
+
+    /// Reuse the definition's spelling when an implicit multi-line caption
+    /// becomes editable. Repeating the caption would also repeat its breaks.
+    pub(crate) fn explicit_key(&self, src: &'a str, address: usize) -> Option<&'a str> {
+        let i = self.definitions.partition_point(|r| r.end <= address);
+        let definition = self.definitions.get(i)?.clone();
+        if !definition.contains(&address) {
+            return None;
+        }
+        let (key, _) = src.get(definition)?.split_once("]:")?;
+        if !key.starts_with('[') || key.contains(['\r', '\n']) || key.ends_with('\\') {
+            return None;
+        }
+        src.get(self.definitions[i].start..self.definitions[i].start + key.len() + 1)
     }
 
     pub fn overlaps(&self, r: &Range<usize>) -> bool {
@@ -186,7 +213,7 @@ impl<'a> Defined<'a> {
             });
         }
         if rewrite {
-            addresses(src, links, &[])
+            addresses(src, links, &[], false)
         } else {
             links
         }
@@ -195,7 +222,12 @@ impl<'a> Defined<'a> {
 
 // Navigation sees one clickable object. Indexing and byte replacements need
 // disjoint ranges in source order, images first and outer destination last.
-fn addresses<'a>(src: &'a str, links: Vec<Link<'a>>, uses: &[Link<'a>]) -> Vec<Link<'a>> {
+fn addresses<'a>(
+    src: &'a str,
+    links: Vec<Link<'a>>,
+    uses: &[Link<'a>],
+    full_markup: bool,
+) -> Vec<Link<'a>> {
     if !src.contains("![") {
         return links;
     }
@@ -221,7 +253,9 @@ fn addresses<'a>(src: &'a str, links: Vec<Link<'a>>, uses: &[Link<'a>]) -> Vec<L
                         }
                     }
                 }
-                span.start += label.end;
+                if !full_markup {
+                    span.start += label.end;
+                }
             }
         }
         result.push((span, pos, target));
@@ -235,8 +269,19 @@ pub(crate) fn occurrences(text: &str) -> std::vec::IntoIter<Link<'_>> {
         text,
         defined.merge(text, &references::mask_code(text), false),
         &defined.uses,
+        false,
     )
     .into_iter()
+}
+
+// Unlike byte replacements, selections can overlap. Keep the entire
+// enclosing link and its nested images independently selectable.
+pub(crate) fn outgoing_markup(text: &str) -> Vec<Link<'_>> {
+    let defined = Defined::parse(text);
+    let links = defined.merge(text, &references::mask_code(text), false);
+    let mut result = addresses(text, links, &defined.uses, true);
+    result.sort_by_key(|(span, ..)| span.start);
+    result
 }
 
 pub(crate) fn caption(raw: &str) -> Option<Range<usize>> {

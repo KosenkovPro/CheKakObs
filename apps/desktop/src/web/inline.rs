@@ -123,7 +123,7 @@ impl Desk {
         if player.anchor.row != row
             || player.anchor.pane != pane
             || player.page.video.as_deref() != Some(path)
-            || player.page.time != time
+            || !player.page.time.same_selection(time)
             || !player.anchor.valid(self, cx)
         {
             return None;
@@ -196,7 +196,7 @@ impl Desk {
             .items_center()
             .text_color(rgb(0xeeeeee))
             .child(player.page.message.clone())
-            .when_some(player.page.portable.as_ref(), |d, p| d.child(p.view()))
+            .when_some(player.page.portable.as_ref(), |d, p| d.child(p.view(lang)))
             .child(
                 canvas(
                     |_, _, _| (),
@@ -227,6 +227,7 @@ impl Desk {
             .bg(self.panel())
             .child(bar)
             .child(body)
+            .children(player.page.video_bar(lang))
     }
 
     pub(crate) fn editor_audio_row(&self, pane: PaneTarget, cx: &App) -> Option<usize> {

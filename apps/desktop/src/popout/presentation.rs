@@ -1,12 +1,22 @@
 use super::*;
 
 impl Popout {
+    pub(super) fn presentation_ready(&self, cx: &App) -> bool {
+        self.field_sheet.is_none()
+            && self.palette.is_none()
+            && self.link_choice.is_none()
+            && self.picture.is_none()
+            && !self.blank.input.read(cx).is_composing()
+            && !self.search.input.read(cx).is_composing()
+            && !cx.has_active_drag()
+    }
+
     pub(super) fn start_show(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let h = w.window_handle();
         self.clear_preview(w, cx);
         let result = self.desk.update(cx, |d, cx| -> vault::Result<()> {
             let tab = d.window_tab(h).ok_or("Заметка уже закрыта")?;
-            let show = slides::Show::from_tab(tab, &d.v, cx)?;
+            let show = slides::Show::from_tab(tab, d, cx)?;
             d.close_window_video(h);
             d.pdf.windows.remove(&h.window_id());
             d.window_slides.insert(h.window_id(), show);

@@ -46,6 +46,22 @@ enum Op {
     Change(i32),
     Mute,
 }
+const SKIP_SECONDS: i32 = 10;
+const VOLUME_STEP: i32 = 10;
+
+fn skip_frame(at: u32, rate: u32, first: u32, end: u32, seconds: i32) -> Option<u32> {
+    if first >= end || rate == 0 {
+        return None;
+    }
+    let delta = seconds.unsigned_abs().saturating_mul(rate);
+    let next = if seconds < 0 {
+        at.saturating_sub(delta)
+    } else {
+        at.saturating_add(delta)
+    };
+    Some(next.clamp(first, end - 1))
+}
+
 #[derive(Clone)]
 pub(crate) struct Control {
     session: Weak<()>,
@@ -61,19 +77,23 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
+        let lang = self.appearance.language;
         if !self.audio.playing() || !control.session.ptr_eq(&Arc::downgrade(&self.audio.session)) {
-            return Err("Запись изменилась или воспроизведение завершилось".into());
+            return Err(lang
+                .text(
+                    "Запись изменилась или воспроизведение завершилось",
+                    "Audio changed or playback ended",
+                )
+                .into());
         }
         let cmd = match control.op {
             Op::Pause => Cmd::PausePlayback,
             Op::Stop => Cmd::StopPlayback,
             Op::Copy => Cmd::CopyAudioTime,
             Op::CopyUri => {
-                let p = self
-                    .audio
-                    .player
-                    .as_ref()
-                    .ok_or("Дождитесь загрузки записи")?;
+                let p = self.audio.player.as_ref().ok_or_else(|| {
+                    lang.text("Дождитесь загрузки записи", "Wait for the audio to load")
+                })?;
                 let frame = p.position().min(p.frames().saturating_sub(1));
                 let at = u64::from(frame) * 1000 / u64::from(p.source_rate().max(1));
                 let uri = self.v.media_time_uri(&p.path, at)?;
@@ -91,17 +111,24 @@ impl Desk {
             }
             Op::Seek(frame) => Cmd::SeekPlayback(frame),
             Op::Skip(seconds) => {
-                let Some(player) = self.audio.player.as_ref() else {
-                    return Ok(());
-                };
-                let delta = seconds.unsigned_abs().saturating_mul(player.source_rate());
+                let player = self.audio.player.as_ref().ok_or_else(|| {
+                    lang.text("Дождитесь загрузки записи", "Wait for the audio to load")
+                })?;
                 let at = player.position();
-                let next = if seconds < 0 {
-                    at.saturating_sub(delta)
-                } else {
-                    at.saturating_add(delta)
-                };
-                Cmd::SeekPlayback(next.max(self.audio.first))
+                let next = skip_frame(
+                    at,
+                    player.source_rate(),
+                    self.audio.first,
+                    player.frames(),
+                    seconds,
+                )
+                .ok_or_else(|| {
+                    lang.text("Недоступный отрезок записи", "Audio segment unavailable")
+                })?;
+                if next == at {
+                    return Ok(());
+                }
+                Cmd::SeekPlayback(next)
             }
             Op::Mute | Op::Change(_) => {
                 let level = &mut self.audio.level;
@@ -126,6 +153,7 @@ impl Desk {
         cx: &Context<V>,
         send: impl Fn(&mut V, Control, &mut Window, &mut Context<V>) + Clone + 'static,
     ) -> Div {
+        let lang = self.appearance.language;
         let session = Arc::downgrade(&self.audio.session);
         let button = |id: &'static str, label: String, hint: &'static str, op: Op| {
             let send = send.clone();
@@ -156,16 +184,19 @@ impl Desk {
         };
         let row = || div().flex().min_w_0().items_center().gap_1().text_sm();
         let mut bar = row().w_full().py_1();
-        let stop = button("audio-stop", "Стоп".into(), "Остановить", Op::Stop);
+        let stop = button(
+            "audio-stop",
+            lang.text("Стоп", "Stop").into(),
+            lang.text("Остановить", "Stop playback"),
+            Op::Stop,
+        );
         if let Some(l) = &self.audio.loading {
             return bar
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("Открытие · {}", l.path)),
-                )
+                .child(div().flex_1().min_w_0().truncate().child(format!(
+                    "{} · {}",
+                    lang.text("Открытие", "Opening"),
+                    l.path
+                )))
                 .child(stop);
         }
         let Some(p) = &self.audio.player else {
@@ -242,9 +273,9 @@ impl Desk {
             }));
         let full = mode == Bar::Full;
         let pause = if p.paused() {
-            "Продолжить"
+            lang.text("Продолжить", "Resume")
         } else {
-            "Пауза"
+            lang.text("Пауза", "Pause")
         };
         let label = if full {
             pause
@@ -256,17 +287,17 @@ impl Desk {
         let back = || {
             button(
                 "audio-back",
-                "−10 с".into(),
-                "Назад на 10 секунд",
-                Op::Skip(-10),
+                lang.text("−10 с", "−10 s").into(),
+                lang.text("Назад на 10 секунд", "Back 10 seconds"),
+                Op::Skip(-SKIP_SECONDS),
             )
         };
         let forward = || {
             button(
                 "audio-forward",
-                "+10 с".into(),
-                "Вперёд на 10 секунд",
-                Op::Skip(10),
+                lang.text("+10 с", "+10 s").into(),
+                lang.text("Вперёд на 10 секунд", "Forward 10 seconds"),
+                Op::Skip(SKIP_SECONDS),
             )
         };
         let volume = self.audio.level.get();
@@ -275,18 +306,28 @@ impl Desk {
                 "audio-mute",
                 format!("{volume}%"),
                 if volume == 0 {
-                    "Включить звук"
+                    lang.text("Включить звук", "Unmute")
                 } else {
-                    "Выключить звук"
+                    lang.text("Выключить звук", "Mute")
                 },
                 Op::Mute,
             )
         };
         let level = || {
             row()
-                .child(button("audio-less", "−".into(), "Тише", Op::Change(-10)))
+                .child(button(
+                    "audio-less",
+                    "−".into(),
+                    lang.text("Тише", "Volume down"),
+                    Op::Change(-VOLUME_STEP),
+                ))
                 .child(mute())
-                .child(button("audio-more", "+".into(), "Громче", Op::Change(10)))
+                .child(button(
+                    "audio-more",
+                    "+".into(),
+                    lang.text("Громче", "Volume up"),
+                    Op::Change(VOLUME_STEP),
+                ))
         };
         if full {
             bar = bar.child(div().flex_1().min_w_0().truncate().child(p.path.clone()));
@@ -297,7 +338,10 @@ impl Desk {
             .child(button(
                 "audio-link",
                 time(at),
-                "Копировать ссылку на текущий момент · Shift + Click — CheKakObs URI",
+                lang.text(
+                    "Копировать ссылку на текущий момент · Shift + Click — CheKakObs URI",
+                    "Copy timestamp link · Shift + Click for CheKakObs URI",
+                ),
                 Op::Copy,
             ))
             .child(track)
@@ -338,14 +382,21 @@ impl PlaybackSession {
         }
         let mut state = if let Some(p) = &audio.player {
             json!({"state":if p.paused() {"paused"} else {"playing"},"path":p.path,"paused":p.paused(),
-                "firstFrame":audio.first,"endFrame":p.frames(),"frame":p.position(),"framesPerSecond":p.source_rate()})
+                "firstFrame":audio.first,"endFrame":p.frames(),"frame":p.position(),"framesPerSecond":p.source_rate(),"outputRate":p.output_rate()})
         } else if let Some(l) = &audio.loading {
             json!({"state":"loading","path":l.path,"paused":l.paused})
         } else {
             return json!({"state":"idle"});
         };
         state["session"] = json!(self.serial.to_string());
+        let (start, end) = audio.segment.milliseconds();
+        state["explicitTime"] = json!(audio.segment.is_explicit());
+        state["startMs"] = json!(start);
+        state["endMs"] = json!(end);
         state["volumePercent"] = json!(audio.level.get());
+        state["volumeStepPercent"] = json!(VOLUME_STEP);
+        state["canSkip"] = json!(audio.player.is_some());
+        state["skipSeconds"] = json!(SKIP_SECONDS);
         state
     }
 
@@ -361,7 +412,7 @@ impl PlaybackSession {
         if name == "desktop_playback" {
             return Ok(state);
         }
-        if let Some(op @ ("playWindow" | "copySegmentUri" | "clearSegment")) =
+        if let Some(op @ ("playWindow" | "resumeWindow" | "copySegmentUri" | "clearSegment")) =
             a["operation"].as_str()
         {
             if a.get("frame").is_some()
@@ -373,14 +424,14 @@ impl PlaybackSession {
             }
             let path = a["path"].as_str().ok_or("Missing path")?;
             let token = a["session"].as_str().ok_or("Missing audio window token")?;
-            if op != "playWindow" {
+            if !matches!(op, "playWindow" | "resumeWindow") {
                 d.audio_segment_action(path, token, op == "copySegmentUri", cx)
                     .map_err(|_| "Audio segment unavailable. Refresh desktop_views.")?;
                 return Ok(
                     serde_json::json!({"copied":op == "copySegmentUri", "audioWindow":d.audio_window_info(path)}),
                 );
             }
-            d.play_audio_window(path, token, w, cx)
+            d.play_audio_window(path, token, op == "resumeWindow", w, cx)
                 .map_err(|_| "Cannot play this segment. Refresh desktop_views.")?;
             return Ok(self.snapshot(&d.audio));
         }
@@ -402,7 +453,7 @@ impl PlaybackSession {
             {
                 return Err("Audio window unavailable");
             }
-            d.launch_audio_at(path.to_owned(), None, w, cx)
+            d.launch_audio_at(path.to_owned(), d.audio.segment.selection(), w, cx)
                 .map_err(|_| "Could not open audio window")?;
             if !d.media_out.contains_key(path) {
                 return Err("Could not open audio window");
@@ -418,14 +469,33 @@ impl PlaybackSession {
             }
             "stop" => Op::Stop,
             "mute" => Op::Mute,
+            "volumeDown" => Op::Change(-VOLUME_STEP),
+            "volumeUp" => Op::Change(VOLUME_STEP),
+            "skipBackward" | "skipForward" => {
+                if d.audio.player.is_none() {
+                    return Err("Wait for playback to load");
+                }
+                Op::Skip(if operation == "skipBackward" {
+                    -SKIP_SECONDS
+                } else {
+                    SKIP_SECONDS
+                })
+            }
             "volume" => Op::Change(
-                a["percent"].as_u64().ok_or("Missing percent")? as i32 - d.audio.level.get() as i32,
+                a["percent"]
+                    .as_u64()
+                    .filter(|n| *n <= 100)
+                    .ok_or("Invalid percent")? as i32
+                    - d.audio.level.get() as i32,
             ),
             "copyTime" if d.audio.can_copy_time() => Op::Copy,
             "copyTimeUri" if d.audio.can_copy_time() => Op::CopyUri,
             "seek" => {
                 let player = d.audio.player.as_ref().ok_or("Wait for playback to load")?;
-                let frame = a["frame"].as_u64().ok_or("Missing frame")? as u32;
+                let frame = a["frame"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or("Invalid frame")?;
                 if !(d.audio.first..player.frames()).contains(&frame) {
                     return Err("Outside playback segment");
                 }
@@ -443,5 +513,41 @@ impl PlaybackSession {
         )
         .map_err(|_| "Playback control failed")?;
         Ok(self.snapshot(&d.audio))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_skip_preserves_the_source_segment() {
+        let rate = 44_100;
+        let first = 5 * rate;
+        let end = 30 * rate;
+        let at = 16 * rate;
+        assert_eq!(
+            skip_frame(at, rate, first, end, -SKIP_SECONDS),
+            Some(6 * rate)
+        );
+        assert_eq!(
+            skip_frame(at, rate, first, end, SKIP_SECONDS),
+            Some(26 * rate)
+        );
+        assert_eq!(
+            skip_frame(first + 1, rate, first, end, -SKIP_SECONDS),
+            Some(first)
+        );
+        assert_eq!(
+            skip_frame(end - 2, rate, first, end, SKIP_SECONDS),
+            Some(end - 1)
+        );
+        assert_eq!(skip_frame(1, rate, 1, 2, SKIP_SECONDS), Some(1));
+        assert_eq!(
+            skip_frame(u32::MAX - 2, rate, 0, u32::MAX, SKIP_SECONDS),
+            Some(u32::MAX - 1)
+        );
+        assert_eq!(skip_frame(0, rate, 0, 0, 1), None);
+        assert_eq!(skip_frame(0, 0, 0, 1, 1), None);
     }
 }

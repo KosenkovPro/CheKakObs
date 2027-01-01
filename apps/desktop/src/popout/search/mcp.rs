@@ -38,8 +38,9 @@ impl Popout {
                     || text.trim() != s.last_query
                     || (!s.last_query.is_empty()
                         && (s.scope.as_ref().is_none_or(|scope| !scope.current(d))
-                            || s.groups.collapsed != d.workspace.search.collapsed));
+                            || s.groups.collapsed != d.search_view_for(Some(s.display)).collapsed));
                 Surface {
+                    window_display: Some(s.display),
                     identity: s.input.entity_id(),
                     editor: match target {
                         Target::Editor(id) if !self.readers.contains_key(&id) => {
@@ -131,24 +132,18 @@ impl Popout {
             Step::Setting(action) => {
                 self.search.menu = None;
                 cx.notify();
-                let fold = if let search_panel::Action::FoldAll(v) = &action {
-                    Some(*v)
-                } else {
-                    None
-                };
-                let reply = self
-                    .desk
-                    .update(cx, |d, cx| d.apply_search_setting(action, cx))
-                    .map_err(|_| "Workspace closed")??;
-                if reply["state"] == "saved"
-                    && let Some(v) = fold
-                {
-                    self.search.groups.collapsed = v;
-                    self.search.groups.exceptions.clear();
-                    self.search.regroup();
-                    cx.notify()
+                use search_panel::Action;
+                if matches!(
+                    action,
+                    Action::History | Action::Forget | Action::ForgetOne(_)
+                ) {
+                    return self
+                        .desk
+                        .update(cx, |d, cx| d.apply_search_setting(action, cx))
+                        .map_err(|_| "Workspace closed")?;
                 }
-                return Ok(reply);
+                self.window_search_display(action, cx)?;
+                return Ok(json!({"state":"saved","windowDisplay":self.search.display}));
             }
             Step::Bookmark => {
                 self.search.menu = None;

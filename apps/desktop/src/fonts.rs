@@ -8,8 +8,13 @@ const UI: &str = if cfg!(windows) {
 };
 static MONO: OnceLock<String> = OnceLock::new();
 
+pub(crate) type HeadingFont = (&'static str, gpui::FontFallbacks);
 static INSTALLED: OnceLock<Vec<String>> = OnceLock::new();
 thread_local! {
+    static HEADINGS: std::cell::RefCell<[Option<HeadingFont>; 6]> = Default::default();
+    static FALLBACKS: std::cell::RefCell<[gpui::FontFallbacks; 3]> = Default::default();
+    static WEIGHTS: std::cell::Cell<[u32; 4]> = const { std::cell::Cell::new([0; 4]) };
+    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     // All GPUI windows share the application appearance on the UI thread.
     static FAMILIES: std::cell::Cell<[Option<&'static str>; 3]> = const {std::cell::Cell::new([None;3])};
 }
@@ -147,8 +152,182 @@ pub(crate) fn from_list(value: &str) -> Option<(Option<&'static str>, usize, Vec
     }
     Some((selected, skipped, order))
 }
+fn fallback_names<'a>(
+    primary: Option<&str>,
+    resolved: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    for family in resolved {
+        if !family.is_empty() && Some(family) != primary && !names.iter().any(|name| name == family)
+        {
+            names.push(family.to_owned());
+        }
+    }
+    names
+}
+
+fn theme_face(face: &vault::theme_colors::Face) -> Option<&'static str> {
+    use vault::theme_colors::Face;
+    let Face::Generic(name) = face else {
+        return resolve(face.name());
+    };
+    let candidates: &[&str] = match name.as_str() {
+        "monospace" | "ui-monospace" => return Some(default_mono()),
+        "system-ui" | "sans-serif" | "ui-sans-serif" | "ui-rounded" => return Some(UI),
+        "serif" | "ui-serif" => &[
+            "Times New Roman",
+            "Times",
+            "Liberation Serif",
+            "DejaVu Serif",
+            "Noto Serif",
+        ],
+        "emoji" => &["Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"],
+        "math" => &["Cambria Math", "STIX Two Math", "DejaVu Math TeX Gyre"],
+        "cursive" => &["Apple Chancery", "Comic Sans MS", "URW Chancery L"],
+        "fantasy" => &["Impact", "Papyrus", "Copperplate"],
+        "fangsong" => &["FangSong", "STFangsong"],
+        _ => return None,
+    };
+    candidates.iter().find_map(|name| resolve(name))
+}
+
+impl Family {
+    pub(crate) fn theme_key(self) -> &'static str {
+        vault::theme_colors::FONT_KEYS[self.index()]
+    }
+
+    pub(crate) fn theme_faces(
+        self,
+        colors: &vault::theme_colors::Colors,
+        light: bool,
+    ) -> impl Iterator<Item = &'static str> {
+        colors
+            .font_stack(light, self.theme_key())
+            .iter()
+            .filter_map(theme_face)
+    }
+
+    pub(crate) fn effective(self) -> &'static str {
+        match self {
+            Self::Interface => ui(),
+            Self::Text => note(false),
+            Self::Code => mono(),
+        }
+    }
+}
+
+pub(crate) fn theme_names(
+    colors: &vault::theme_colors::Colors,
+    light: bool,
+    key: &str,
+) -> Vec<&'static str> {
+    colors
+        .font_stack(light, key)
+        .iter()
+        .filter_map(theme_face)
+        .collect()
+}
+
+pub(crate) fn resolve_heading(
+    colors: &vault::theme_colors::Colors,
+    light: bool,
+    level: usize,
+) -> Option<HeadingFont> {
+    let mut faces = colors
+        .heading_font_stack(light, level)
+        .iter()
+        .filter_map(theme_face);
+    let primary = faces.next()?;
+    Some((
+        primary,
+        gpui::FontFallbacks::from_fonts(fallback_names(Some(primary), faces)),
+    ))
+}
+
+pub(crate) fn heading(level: usize) -> Option<HeadingFont> {
+    HEADINGS.with_borrow(|fonts| fonts.get(level.checked_sub(1)?).cloned().flatten())
+}
+
 pub(crate) fn configure(a: &vault::Appearance) {
-    FAMILIES.set(Family::ALL.map(|f| resolve(f.current(a)).filter(|n| !n.is_empty())));
+    let headings = std::array::from_fn(|i| resolve_heading(&a.theme_colors, a.light, i + 1));
+    let headings_changed = HEADINGS.with_borrow_mut(|current| {
+        if *current == headings {
+            return false;
+        }
+        *current = headings;
+        true
+    });
+    let families = Family::ALL.map(|f| {
+        resolve(f.current(a))
+            .filter(|n| !n.is_empty())
+            .or_else(|| f.theme_faces(&a.theme_colors, a.light).next())
+    });
+    let fallbacks = Family::ALL.map(|f| {
+        let names = fallback_names(
+            families[f.index()],
+            f.order(a)
+                .iter()
+                .filter_map(|s| resolve(s))
+                .chain(f.theme_faces(&a.theme_colors, a.light)),
+        );
+        gpui::FontFallbacks::from_fonts(names)
+    });
+    let changed = FALLBACKS.with_borrow_mut(|current| {
+        if *current == fallbacks {
+            return false;
+        }
+        *current = fallbacks;
+        true
+    });
+    let style = a.theme_colors.tasks(a.light);
+    let weights = [
+        style.body_weight(),
+        style.semibold_weight(),
+        style.strong_weight(style.body_weight()),
+        style.strong_weight(style.semibold_weight()),
+    ]
+    .map(f32::to_bits);
+    let weight_changed = WEIGHTS.replace(weights) != weights;
+    if FAMILIES.replace(families) != families || changed || weight_changed || headings_changed {
+        GENERATION.set(GENERATION.get().wrapping_add(1));
+    }
+}
+
+pub(crate) fn generation() -> u64 {
+    GENERATION.get()
+}
+
+impl Family {
+    pub(crate) fn body(fixed: bool) -> Self {
+        if fixed { Self::Code } else { Self::Text }
+    }
+
+    pub(crate) fn fallbacks(self) -> gpui::FontFallbacks {
+        FALLBACKS.with_borrow(|families| families[self.index()].clone())
+    }
+
+    fn style<T: gpui::Styled>(self, mut element: T, primary: &'static str) -> T {
+        // Explicitly clear any inherited interface list when entering a note
+        // or a code block. Leave weight, italic and font features untouched.
+        element.text_style().font_fallbacks = Some(self.fallbacks());
+        element.font_family(primary)
+    }
+}
+
+pub(crate) fn ui_style<T: gpui::Styled>(element: T) -> T {
+    Family::Interface.style(element, ui())
+}
+
+pub(crate) fn code_style<T: gpui::Styled>(element: T) -> T {
+    Family::Code.style(element, mono())
+}
+
+pub(crate) fn note_style<T: gpui::Styled>(fixed: bool) -> impl FnOnce(T) -> T {
+    move |element| {
+        Family::body(fixed)
+            .style(element, note(fixed))
+            .font_weight(crate::reading::colors::note_weight())
+    }
 }
 pub(crate) fn ui() -> &'static str {
     FAMILIES.get()[0].unwrap_or(UI)
@@ -193,9 +372,10 @@ pub(crate) fn init(cx: &gpui::App) {
 }
 
 pub(crate) fn mono() -> &'static str {
-    if let Some(name) = FAMILIES.get()[2] {
-        return name;
-    }
+    FAMILIES.get()[2].unwrap_or_else(default_mono)
+}
+
+fn default_mono() -> &'static str {
     if cfg!(windows) {
         "Consolas"
     } else if cfg!(target_os = "macos") {
@@ -250,4 +430,101 @@ pub(crate) fn svg_fonts() -> &'static std::sync::Arc<resvg::usvg::fontdb::Databa
         db.set_sans_serif_family(crate::fonts::svg_face(&db));
         Arc::new(db)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_fallbacks_preserve_priority_without_repeating_primary() {
+        let fonts = ["Primary", "CJK", "Primary", "", "Symbols", "CJK"];
+        assert_eq!(
+            fallback_names(Some("Primary"), fonts.into_iter()),
+            ["CJK", "Symbols"]
+        );
+        assert!(fallback_names(Some("Primary"), ["Primary"].into_iter()).is_empty());
+        assert_eq!(Family::body(true), Family::Code);
+        assert_eq!(Family::body(false), Family::Text);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WidthMetrics {
+    viewport: [f32; 2],
+    zero: Option<f32>,
+}
+
+#[derive(Default)]
+pub(crate) struct PaneWidth(std::rc::Rc<std::cell::Cell<f32>>);
+
+impl PaneWidth {
+    pub(crate) fn measure(&self, parent: gpui::Div, desk: &crate::Desk) -> gpui::Div {
+        use gpui::{ParentElement, Styled};
+        let a = &desk.appearance;
+        let style = a.theme_colors.tasks(a.light);
+        if !desk.workspace.readable
+            || desk.workspace.line_width.is_some()
+            || !style.file_width_needs_pane()
+        {
+            return parent;
+        }
+        let margins = style.file_margins(a.note_font());
+        let width = self.0.clone();
+        let probe = gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, w, _| {
+                // The absolute box spans the padding box. Mirror file_padding's horizontal insets.
+                let padding =
+                    margins.map_or_else(|| f32::from(w.rem_size()) * 1.5, |m| m[1] + m[3]);
+                let current = (f32::from(bounds.size.width) - padding).round();
+                if current.is_finite() && current > 0. && width.replace(current) != current {
+                    w.on_next_frame(|w, _| w.refresh());
+                }
+            },
+        )
+        .absolute()
+        .inset_0();
+        parent.relative().child(probe)
+    }
+}
+
+impl crate::Desk {
+    pub(crate) fn note_metrics(&self, w: &gpui::Window) -> WidthMetrics {
+        use gpui::px;
+        let a = &self.appearance;
+        let style = a.theme_colors.tasks(a.light);
+        let size = a.note_font();
+        let zero = style.file_width_uses_zero().then(|| {
+            let mut run = w.text_style().to_run(1);
+            run.font.family = note(a.mono).into();
+            run.font.fallbacks = Some(Family::body(a.mono).fallbacks());
+            run.font.weight = crate::reading::colors::note_weight();
+            let line = w
+                .text_system()
+                .shape_line("0".into(), px(f32::from(size)), &[run], None);
+            f32::from(line.width)
+        });
+        let viewport = w.viewport_size();
+        WidthMetrics {
+            viewport: [f32::from(viewport.width), f32::from(viewport.height)],
+            zero,
+        }
+    }
+
+    pub(crate) fn note_width(&self, metrics: WidthMetrics, pane: &PaneWidth) -> gpui::Length {
+        use gpui::{px, relative};
+        if let Some(width) = self.workspace.line_width {
+            return px(f32::from(width.clamp(440, 1440))).into();
+        }
+        let a = &self.appearance;
+        let style = a.theme_colors.tasks(a.light);
+        if let Some(fraction) = style.file_width_fraction() {
+            return relative(fraction).into();
+        }
+        let [width, height] = metrics.viewport;
+        let width =
+            style.file_width_in_pane(a.note_font(), width, height, metrics.zero, pane.0.get());
+        px(f32::from(width.unwrap_or(760))).into()
+    }
 }

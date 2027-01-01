@@ -4,6 +4,7 @@ use crate::properties;
 use std::{collections::HashMap, ops::Range};
 
 pub(super) struct Property {
+    pub path_alias: bool,
     pub key: String,
     pub anchor: Range<usize>,
     pub values: Vec<(Option<String>, Range<usize>)>,
@@ -31,6 +32,7 @@ fn parse(text: &str) -> Option<Vec<Property>> {
                     .collect()
             };
             result.push(Property {
+                path_alias: false,
                 key: field.key,
                 anchor,
                 values,
@@ -41,25 +43,45 @@ fn parse(text: &str) -> Option<Vec<Property>> {
 
     // Only the value of the named property can be null. A null element
     // inside a sequence or nested mapping does not empty its container.
-    Some(
-        properties::located_fields(text)?
-            .into_iter()
-            .map(|field| {
-                let empty = field.value.is_null();
-                let values = field
-                    .scalars
+    let mut result: Vec<_> = properties::located_fields(text)?
+        .into_iter()
+        .map(|field| {
+            let empty = field.value.is_null();
+            let values = field
+                .scalars
+                .into_iter()
+                .filter(|s| empty || s.text.is_some())
+                .map(|s| (s.text, s.span))
+                .collect();
+            Property {
+                path_alias: false,
+                key: field.name,
+                anchor: field.anchor,
+                values,
+            }
+        })
+        .collect();
+    if let Some((leaves, mut anchors)) = properties::located_leaves(text) {
+        for leaf in leaves.into_iter().filter(|f| f.key.contains('.')) {
+            let anchor = anchors.remove(&leaf.key.to_lowercase())?;
+            let values = if !leaf.list && leaf.values.is_empty() {
+                vec![(None, anchor.clone())]
+            } else {
+                leaf.values
                     .into_iter()
-                    .filter(|s| empty || s.text.is_some())
-                    .map(|s| (s.text, s.span))
-                    .collect();
-                Property {
-                    key: field.name,
-                    anchor: field.anchor,
-                    values,
-                }
-            })
-            .collect(),
-    )
+                    .map(|v| (Some(v.text), v.span))
+                    .collect()
+            };
+            result.push(Property {
+                path_alias: true,
+                anchor,
+                key: leaf.key,
+                values,
+            });
+        }
+        result.sort_by_key(|field| field.anchor.start);
+    }
+    Some(result)
 }
 
 #[derive(Default)]

@@ -13,19 +13,58 @@ pub(crate) struct UriReview {
 }
 
 pub(super) fn details(p: &CapturePlan) -> Value {
-    let pane = match p.pane {
-        Pane::Default => "default",
-        Pane::Tab => "tab",
-        Pane::Split => "split",
-        Pane::Window => "window",
-    };
+    let pane = p.pane.name();
     json!({"action":p.action,"templateRevision":p.template_revision,"operation":p.operation,"path":p.path,"revision":p.revision,
         "spacing":p.spacing,"yamlBefore":p.header_change().map(|h|h.0),"yamlAfter":p.header_change().map(|h|h.1),
         "insert":p.insert,"line":p.line,"byteOffset":p.offset,"heading":p.heading,
-        "contextBefore":p.before,"contextAfter":p.after,"silent":p.silent,"paneType":pane})
+        "callback":p.callback_endpoint,"foldersToCreate":p.folders,"replacedBody":p.replaced_body(),"contextBefore":p.before,"contextAfter":p.after,"silent":p.silent,"paneType":pane})
 }
 
 impl Desk {
+    pub(super) fn clipboard_target(&self, req: &Capture) -> vault::Result<String> {
+        self.v.capture_path(
+            req,
+            &self.workspace.journal,
+            &self.workspace.new_note_folder,
+            self.note_origin().as_deref(),
+        )
+    }
+
+    pub(super) fn clipboard_capture(
+        &self,
+        req: &mut Capture,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<Option<CapturePlan>> {
+        if self.mcp_dialog_open() || self.jump_busy(cx) || self.recovery_in_progress() {
+            return Err("Завершите текущее действие перед чтением буфера обмена".into());
+        }
+        let path = self.clipboard_target(req)?;
+        let lang = self.appearance.language;
+        let vault = self.v.name().ok_or("Хранилище не открыто")?;
+        let prompt=lang.text("Прочитать текст буфера обмена для предпросмотра? Открытая проверка будет доступна подключённому MCP-клиенту. Запись потребует отдельного подтверждения.","Read clipboard text for preview? A connected MCP client can inspect the open review. Saving requires separate confirmation.");
+        if rfd::MessageDialog::new()
+            .set_title("CheKakObs")
+            .set_description(format!("{prompt}\n\n{vault} / {path}"))
+            .set_buttons(rfd::MessageButtons::OkCancel)
+            .show()
+            != rfd::MessageDialogResult::Ok
+        {
+            return Ok(None);
+        }
+        w.activate_window();
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .ok_or_else(|| lang.text("Нет текста в буфере обмена", "No clipboard text"))?;
+        req.supply_clipboard(&text)?;
+        let plan = self.capture_plan(req, cx)?;
+        if plan.path != path || plan.operation == "open" {
+            return Err("Цель изменилась. Откройте ссылку повторно".into());
+        }
+        Ok(Some(plan))
+    }
+
     pub(super) fn capture_plan(&self, req: &Capture, cx: &App) -> vault::Result<CapturePlan> {
         let plan = self.v.prepare_capture(
             req,
@@ -188,6 +227,7 @@ impl Desk {
                 .text("Заметка сохранена", "Note saved"),
             plan.path
         );
+        self.offer_callback(review.req.success.as_ref(), &plan.path, cx);
         if let Some(origin) = review.origin {
             // Saving succeeded even if the destination window cannot display it.
             if let Err(message) = origin.open(self, plan.path, w, cx) {
@@ -261,6 +301,7 @@ impl Desk {
         let lang = self.appearance.language;
         let p = &review.plan;
         let title = match p.operation {
+            "overwrite" => lang.text("Заменить текст заметки", "Replace note body"),
             "append" => lang.text("Добавить в конец", "Append"),
             "prepend" => lang.text("Вставить в начало", "Prepend"),
             _ => lang.text("Создать заметку", "Create note"),
@@ -340,6 +381,11 @@ impl Desk {
                             .min_h_0()
                             .overflow_y_scroll()
                             .child(div().text_color(self.accent()).child(p.path.clone()))
+                            .when_some(p.callback_endpoint.clone(),|d,address|d.child(div().text_sm().child(lang.text("После записи появится отдельный запрос на передачу ссылки и пути","After saving, a separate prompt will ask to share the link and path"))).child(div().text_sm().child(address)))
+                            .when(!p.folders.is_empty(),|d|{
+                                d.child(div().text_sm().child(lang.text("Будут созданы папки","Folders to create")))
+                                    .children(p.folders.iter().map(|name|div().text_sm().child(name.clone())))
+                            })
                             .when_some(p.heading.clone(), |d, h| d.child(format!("# {h}")))
                             .child(div().text_sm().py_2().child(format!(
                                 "{title} · {} {} · {} {}",
@@ -348,6 +394,11 @@ impl Desk {
                                 p.insert.chars().count(),
                                 lang.text("симв.", "characters")
                             )))
+                            .when_some(p.replaced_body(),|d,old|{
+                                d.child(div().text_sm().child(lang.text("Будет удалён весь прежний текст. Свойства YAML сохранятся.","All previous body text will be removed. YAML properties will be preserved.")))
+                                .child(div().py_2().text_color(self.muted_text()).child(old.to_owned()))
+                                .child(div().text_sm().text_color(self.accent()).child(lang.text("Новый текст","Replacement text")))
+                            })
                             .when_some(p.header_change(), |d, (old, new)| {
                                 d.child(div().text_sm().child(
                                     lang.text("Свойства до изменения", "Previous properties"),
@@ -406,6 +457,7 @@ impl Desk {
                             }
                             Pane::Tab => lang.text("Открыть в новой вкладке", "Open in new tab"),
                             Pane::Split => lang.text("Открыть справа", "Open to the right"),
+                            Pane::Down => lang.text("Открыть снизу", "Open below"),
                             Pane::Window => {
                                 lang.text("Открыть в отдельном окне", "Open in new window")
                             }

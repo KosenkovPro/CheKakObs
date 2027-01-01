@@ -540,7 +540,7 @@ fn measured_row(
     row: &vault::MarkdownRow,
 ) -> Option<(Bounds<Pixels>, Rc<[Pixels]>)> {
     let metrics = layout.borrow().rows.get(&row.source.start)?.clone();
-    if width != metrics.width {
+    if width - live_table::container_inset(row, metrics.gutter) != metrics.width {
         return None;
     }
     let end = row.source.end;

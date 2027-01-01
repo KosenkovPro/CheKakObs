@@ -43,7 +43,7 @@ pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use window::*;
 
-pub use platform::MacPlatform;
+pub use platform::{MacPlatform, clear_termination_guard, set_termination_guard};
 
 trait BoolExt {
     fn to_objc(self) -> Bool;
@@ -125,3 +125,8 @@ unsafe impl RefEncode for NSRange {
 fn ns_string(string: &str) -> *mut AnyObject {
     Retained::autorelease_ptr(NSString::from_str(string)).cast()
 }
+
+#[path = "../../chekakobs_zoom.rs"]
+mod zoom;
+pub use display::appkit_display_point;
+pub use zoom::{factor as interface_zoom_factor, set_interface_zoom};

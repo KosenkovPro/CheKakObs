@@ -33,19 +33,53 @@ impl Check<'_> {
         )
     }
 
+    fn selects(&mut self, key: &Expr) -> bool {
+        let mut hit = false;
+        let complete = key.property_keys(&mut |name| {
+            hit |= self.keys.contains(&name.to_lowercase().as_str());
+        });
+        self.incomplete |= !complete;
+        hit
+    }
+
     fn reads(&mut self, expr: &Expr) -> bool {
         match expr {
             Expr::Const(_) | Expr::Pattern(_) => false,
             Expr::Key(key) => self.property(key),
             Expr::Call(op, args) => {
+                // Reading a single key does not consume every property. Still
+                // visit the expression selecting a linked file or a dynamic name.
+                if matches!(op.as_str(), "field" | "index" | "contains")
+                    && let [owner, key] = args.as_slice()
+                {
+                    let direct = matches!(owner, Expr::Key(k) if matches!(k.as_str(), "file.properties" | "this.file.properties"));
+                    let linked = if let Expr::Call(method, parts) = owner
+                        && matches!(method.as_str(), "field" | "index")
+                        && let [
+                            file @ Expr::Call(name, _),
+                            Expr::Const(Value::String(field)),
+                        ] = parts.as_slice()
+                        && matches!(name.as_str(), "file" | "asFile")
+                        && field == "properties"
+                    {
+                        Some(file)
+                    } else {
+                        None
+                    };
+                    if direct || linked.is_some() {
+                        let referenced = linked.is_some_and(|expr| self.reads(expr));
+                        let selected = self.selects(key);
+                        let selector = self.reads(key);
+                        return referenced || selected || selector;
+                    }
+                }
                 let mut hit = false;
                 match op.as_str() {
                     "file.hasProperty" | "this.file.hasProperty" | "hasProperty" => {
-                        match args.last() {
-                            Some(Expr::Const(Value::String(s))) => {
-                                hit = self.keys.contains(&s.to_lowercase().as_str())
-                            }
-                            _ => self.incomplete = true,
+                        if let Some(key) = args.last() {
+                            hit = self.selects(key);
+                        } else {
+                            self.incomplete = true;
                         }
                     }
                     "file.hasTag" | "this.file.hasTag" | "hasTag" => hit = self.touches_tags(),

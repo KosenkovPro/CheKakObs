@@ -27,7 +27,7 @@ pub use history::{
     CanvasStep, CanvasTextFormat,
 };
 
-const LIMIT: usize = 8 * 1024 * 1024;
+const LIMIT: usize = super::CANVAS_LIMIT;
 
 impl Vault {
     pub(crate) fn check_canvas_move(&self, path: &str, raw: &str) -> Result<()> {
@@ -312,11 +312,20 @@ impl Board {
         Some(draft)
     }
     pub fn geometry_draft(&self, path: &str, id: &str) -> Option<CardDraft> {
+        self.frame_draft(path, id, true)
+    }
+
+    /// Moving the top or left border changes the group origin, not its contents.
+    pub fn resize_draft(&self, path: &str, id: &str) -> Option<CardDraft> {
+        self.frame_draft(path, id, false)
+    }
+
+    fn frame_draft(&self, path: &str, id: &str, include_members: bool) -> Option<CardDraft> {
         let index = *self.index.get(id)?;
         let n = self.nodes.get(index)?;
         let geometry = Geometry::from(n);
         let mut members = Vec::new();
-        if matches!(n.kind, Kind::Group { .. }) {
+        if include_members && matches!(n.kind, Kind::Group { .. }) {
             for (i, node) in self.nodes.iter().enumerate() {
                 let original = Geometry::from(node);
                 if i != index && geometry.contains(original) {
@@ -811,12 +820,9 @@ impl Vault {
         if !self.is_board(path) {
             return Err("Нет холста".into());
         }
-        let mut raw = String::new();
-        self.open_indexed_input(path)?
-            .take(LIMIT as u64 + 1)
-            .read_to_string(&mut raw)
-            .map_err(err)?;
-        if raw.len() > LIMIT || self.revision(path, raw.as_bytes()) != rev {
+        let bytes = self.structured_bytes(path, LIMIT as u64, "Конфликт · перечитайте холст")?;
+        let raw = String::from_utf8(bytes).map_err(err)?;
+        if self.revision(path, raw.as_bytes()) != rev {
             return Err("Конфликт · перечитайте холст".into());
         }
         Ok(raw)

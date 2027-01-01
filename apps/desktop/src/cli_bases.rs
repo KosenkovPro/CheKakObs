@@ -29,7 +29,7 @@ pub(super) fn run(a: &Args, reader: &VaultReader, out: &mut Output<'_>) -> Resul
         for (i, info) in views.iter().enumerate() {
             let (name, kind) = (&info.name, &info.kind);
             let index = i + 1;
-            let supported = matches!(kind.as_deref(), Some("table" | "cards" | "list"));
+            let supported = matches!(kind.as_deref(), Some("table" | "cards" | "list" | "kanban"));
             let label = |s: &Option<String>| {
                 s.as_deref()
                     .unwrap_or("—")
@@ -118,12 +118,64 @@ pub(super) fn run(a: &Args, reader: &VaultReader, out: &mut Output<'_>) -> Resul
                 if i != 0 {
                     out.write(",")?;
                 }
-                out.write(
-                    &json!({"path":row.path,"group":row.group,"cells":row.cells}).to_string(),
-                )?;
+                out.write(&row.query_record(i).to_string())?;
             }
             out.write("]}\n")
         }
         _ => Err("Неизвестный формат выгрузки базы".into()),
     }
+}
+
+pub(super) fn create(root: &std::path::Path, a: &Args, reader: &VaultReader) -> Result<()> {
+    let catalog = reader.base_catalog()?;
+    let base = catalog.resolve(a.get("file"), a.get("path"))?;
+    let index = number(a, "index")?;
+    if index.is_some() && a.has("view") {
+        return Err("Выберите view или index".into());
+    }
+    let item = catalog.plan_item(
+        &base,
+        index.unwrap_or(1) - 1,
+        a.get("view"),
+        a.get("name"),
+        a.get("content").unwrap_or_default(),
+    )?;
+    let (path, text, selected, partial, token) = item.preview();
+    let path = path.to_owned();
+    let new_tab = a.has("newtab");
+    let open = new_tab || a.has("open");
+    let mut args = vec!["open".to_owned(), format!("path={path}")];
+    if new_tab {
+        args.push("paneType=tab".into());
+    }
+    if open {
+        vault::launch::Request::cli(&args)?;
+    }
+    let mut result = json!({"base":base, "index":selected+1, "path":path, "partialFilters":partial, "open":open, "newtab":new_tab, "created":false});
+    let Some(confirm) = a.get("confirm") else {
+        result["confirm"] = json!(token);
+        result["content"] = json!(text);
+        let warning = if partial {
+            "Часть условий не перенесена. Заметка может не попасть в представление.\n"
+        } else {
+            ""
+        };
+        return super::cli_open::print(
+            a,
+            &format!("{path}\n{warning}{text}\nconfirm={token}"),
+            result,
+        );
+    };
+    item.commit(confirm)?;
+    result["created"] = json!(true);
+    if open {
+        match super::cli_open::launch(Some(root), &args) {
+            Ok(pid) => result["launcherPid"] = json!(pid),
+            Err(error) => {
+                eprintln!("Заметка создана, но открыть её не удалось · {error}");
+                result["openError"] = json!(error);
+            }
+        }
+    }
+    super::cli_open::print(a, &path, result)
 }

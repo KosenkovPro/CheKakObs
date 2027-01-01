@@ -1,5 +1,9 @@
 use super::*;
 use serde::{Deserialize, de::DeserializeOwned};
+mod snippet_watch;
+mod themes;
+pub use snippet_watch::SnippetWatch;
+pub use themes::ThemeCatalog;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
@@ -8,14 +12,22 @@ pub struct Appearance {
     pub language: UiLanguage,
     pub light: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pdf_adapt_theme: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub system_theme: bool,
     #[serde(skip_serializing_if = "crate::theme_colors::Colors::is_empty")]
     pub theme_colors: crate::theme_colors::Colors,
+    #[serde(skip_serializing_if = "ThemeCatalog::is_empty")]
+    pub themes: ThemeCatalog,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub css_snippets: Option<crate::theme_colors::snippets::Snippets>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub accent: String,
     pub font: u8,
+    /// Legacy profiles always saved 16. Distinguish an explicit 16 px from
+    /// the default so a manual choice survives switching themes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub font_fixed: bool,
     /// Optional note line height as a percentage of the current font size.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_height_percent: Option<u16>,
@@ -60,10 +72,35 @@ impl Appearance {
 
     pub const LINE_HEIGHT: std::ops::RangeInclusive<u16> = 120..=220;
 
+    pub fn manual_font(&self) -> Option<u8> {
+        (self.font_fixed || self.font != 16).then_some(self.font)
+    }
+
+    pub fn note_font(&self) -> u8 {
+        self.manual_font()
+            .or_else(|| {
+                if self.light {
+                    self.theme_colors.light_tasks.text_size()
+                } else {
+                    self.theme_colors.dark_tasks.text_size()
+                }
+            })
+            .unwrap_or(16)
+    }
+
+    pub fn set_note_font(&mut self, size: Option<u8>) {
+        self.font = size.unwrap_or(16).clamp(10, 32);
+        self.font_fixed = size == Some(16);
+    }
+
     pub fn note_line_height(&self) -> Option<f32> {
         self.line_height_percent
             .map(|percent| f32::from(percent) / 100.)
-            .or_else(|| self.theme_colors.tasks(self.light).line_height(self.font))
+            .or_else(|| {
+                self.theme_colors
+                    .tasks(self.light)
+                    .line_height(self.note_font())
+            })
     }
 
     pub fn valid_font_order(order: &[String]) -> bool {
@@ -80,6 +117,7 @@ impl Appearance {
     }
 
     fn validate_fonts(&self) -> Result<()> {
+        self.validate_themes()?;
         if !Self::INTERFACE_ZOOM.contains(&self.interface_zoom()) {
             return Err("Масштаб интерфейса вне диапазона".into());
         }
@@ -149,11 +187,14 @@ impl Default for Appearance {
         Self {
             language: UiLanguage::default(),
             light: false,
+            pdf_adapt_theme: false,
             system_theme: false,
             theme_colors: Default::default(),
+            themes: Default::default(),
             css_snippets: None,
             accent: String::new(),
             font: 16,
+            font_fixed: false,
             line_height_percent: None,
             font_wheel: false,
             mono: false,
@@ -224,10 +265,18 @@ impl DefaultView {
 #[serde(default, deny_unknown_fields)]
 pub struct Workspace {
     pub canvas_options: CanvasOptions,
+    /// Optional local binding for migrated vault= links. Never inferred from a URI.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub uri_vault_id: String,
     pub canvas_folder: String,
     pub attachment_folder: String,
     pub new_note_folder: String,
     pub retention: crate::Retention,
+    /// Separate consent bound to the exact period. Old profiles stay manual.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_retention: Option<crate::Retention>,
+    #[serde(skip_serializing_if = "crate::SnapshotInterval::every_save")]
+    pub snapshot_interval: crate::SnapshotInterval,
     pub search: SearchPreferences,
     pub links: LinkFormat,
     pub journal: Journal,
@@ -254,6 +303,8 @@ pub struct Workspace {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<crate::extensions::Installed>,
     pub recorder: bool,
+    #[serde(default, skip_serializing_if = "crate::RecordingFormat::is_wav")]
+    pub recording_format: crate::RecordingFormat,
     pub publish: bool,
     pub pairing: bool,
     #[serde(skip_serializing_if = "crate::pair::Selection::is_empty")]
@@ -349,6 +400,8 @@ impl Default for Workspace {
     fn default() -> Self {
         Self {
             retention: Default::default(),
+            auto_retention: None,
+            snapshot_interval: Default::default(),
             journal: Journal::default(),
             search: SearchPreferences::default(),
             links: Default::default(),
@@ -371,6 +424,7 @@ impl Default for Workspace {
             web_domains: String::new(),
             extensions: Vec::new(),
             recorder: true,
+            recording_format: Default::default(),
             publish: true,
             pairing: true,
             pair_selection: Default::default(),
@@ -418,6 +472,7 @@ impl Default for Workspace {
             bases: true,
             canvas: true,
             canvas_options: Default::default(),
+            uri_vault_id: String::new(),
             canvas_folder: String::new(),
             attachment_folder: "/".into(),
             new_note_folder: "/".into(),
@@ -626,6 +681,17 @@ impl Workspace {
     pub fn show_indent_guides(&self) -> bool {
         self.indent_guides.unwrap_or(true)
     }
+    pub fn effective_line_width(&self, appearance: &Appearance) -> u16 {
+        self.line_width
+            .or_else(|| {
+                appearance
+                    .theme_colors
+                    .tasks(appearance.light)
+                    .file_width(appearance.note_font())
+            })
+            .unwrap_or(760)
+            .clamp(440, 1440)
+    }
     pub fn readable_width(&self) -> u16 {
         self.line_width.unwrap_or(760).clamp(440, 1440)
     }
@@ -649,6 +715,17 @@ pub(super) fn store<T: Default + DeserializeOwned + Serialize + PartialEq>(
     old: &T,
     next: &T,
 ) -> Result<()> {
+    store_limited(dir, old, next, usize::MAX)
+}
+
+const APPEARANCE_LIMIT: usize = 8 * 1024 * 1024;
+
+fn store_limited<T: Default + DeserializeOwned + Serialize + PartialEq>(
+    dir: &Path,
+    old: &T,
+    next: &T,
+    limit: usize,
+) -> Result<()> {
     let _guard = Vault::writer(dir)?;
     let check = || {
         if read::<T>(dir)? == *old {
@@ -659,16 +736,41 @@ pub(super) fn store<T: Default + DeserializeOwned + Serialize + PartialEq>(
     };
     check()?;
     let data = serde_json::to_vec_pretty(next).map_err(err)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
-    write_bytes(&mut tmp, &data)?;
-    sync_file(tmp.as_file())?;
+    if data.len() > limit {
+        return Err("Профиль оформления превышает 8 МиБ".into());
+    }
+    let profile_error = |e| storage_error("настройки или журнал в профиле", e);
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(profile_error)?;
+    write_data(&mut tmp, &data).map_err(profile_error)?;
+    sync_data(tmp.as_file()).map_err(profile_error)?;
     if fs::read(tmp.path()).map_err(err)? != data {
         return Err("Ошибка записи настроек".into());
     }
     check()?;
-    tmp.persist(dir.join("settings.json")).map_err(err)?;
+    tmp.persist(dir.join("settings.json")).map_err(|e| profile_error(e.error))?;
     Ok(())
 }
+fn select_recent(entries: Vec<(PathBuf, String)>, target: &str) -> Result<PathBuf> {
+    use unicode_normalization::UnicodeNormalization;
+    if target.trim().is_empty() || target.chars().any(char::is_control) {
+        return Err("Укажите имя хранилища или ID".into());
+    }
+    let mut found = None;
+    for (path, id) in entries {
+        let name = path.file_name().and_then(|s| s.to_str());
+        if (id == target || name.is_some_and(|s| s.nfc().eq(target.nfc())))
+            && found.replace(path).is_some()
+        {
+            return Err(
+                "Несколько хранилищ совпадают. Используйте vaults verbose и --vault с полным путём"
+                    .into(),
+            );
+        }
+    }
+    found
+        .ok_or_else(|| "Хранилище не найдено в недавних. Используйте --vault с полным путём".into())
+}
+
 impl Vault {
     // Desktop-only state outside the vault. Listing does not probe any saved location.
     fn recent_dir(&self) -> Result<PathBuf> {
@@ -681,6 +783,42 @@ impl Vault {
         }
         Ok(paths)
     }
+    /// Read only the optional identifier in each local profile. No directory
+    /// traversal or existence check of the remembered vaults is necessary.
+    pub fn recent_vault_bindings(&self) -> Result<Vec<(PathBuf, String)>> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Binding {
+            uri_vault_id: String,
+        }
+        self.recent_vaults()?
+            .into_iter()
+            .map(|path| {
+                let metadata = Vault {
+                    root: path.clone(),
+                    ..Vault::default()
+                };
+                let binding: Binding = read(&metadata.state_dir("workspace", &path)?)?;
+                crate::launch::check_vault_id(&binding.uri_vault_id)?;
+                Ok((path, binding.uri_vault_id))
+            })
+            .collect()
+    }
+
+    /// Only for an explicit local selection. URI routing must never choose
+    /// a root based on an identifier supplied by a link.
+    pub fn recent_vault_path(&self, target: &str) -> Result<PathBuf> {
+        let entries = if !target.is_empty() && crate::launch::check_vault_id(target).is_ok() {
+            self.recent_vault_bindings()?
+        } else {
+            self.recent_vaults()?
+                .into_iter()
+                .map(|p| (p, String::new()))
+                .collect()
+        };
+        select_recent(entries, target)
+    }
+
     pub fn is_current_vault(&self, path: &Path) -> bool {
         self.root == path
     }
@@ -720,26 +858,41 @@ impl Vault {
     }
     pub fn appearance(&self) -> Result<Appearance> {
         let a: Appearance = read(&self.appearance_dir()?)?;
-        a.validate_fonts()?;
-        Ok(a)
+        a.for_current_platform()
     }
     pub fn save_appearance(&self, old: &Appearance, next: &Appearance) -> Result<()> {
         next.validate_fonts()?;
-        store(&self.appearance_dir()?, &old.persisted(), &next.persisted())
+        let dir = self.appearance_dir()?;
+        let previous = old.persisted();
+        let disk: Appearance = read(&dir)?;
+        // Compare the in-memory interpretation first. The atomic writer
+        // still checks the exact stored snapshot twice under the writer lock.
+        if disk != previous && disk.clone().for_current_platform()? != previous {
+            return Err("Настройки изменились в другом окне".into());
+        }
+        store_limited(&dir, &disk, &next.persisted(), APPEARANCE_LIMIT)
     }
     // Read the current policy even for a writer opened before a settings change
     // (MCP, a detached client or a second Vault). Ignore unrelated fields and
     // keep the default backup when no explicit opt-out can be read.
     pub(super) fn snapshots_enabled(&self) -> bool {
+        self.snapshot_policy().is_some()
+    }
+
+    pub(super) fn snapshot_policy(&self) -> Option<crate::SnapshotInterval> {
         #[derive(Default, Deserialize)]
         struct Policy {
             recovery_enabled: Option<bool>,
+            snapshot_interval: Option<crate::SnapshotInterval>,
         }
-        self.state_dir("workspace", &self.root)
+        let policy = self
+            .state_dir("workspace", &self.root)
             .and_then(|dir| read::<Policy>(&dir))
-            .ok()
-            .and_then(|p| p.recovery_enabled)
+            .unwrap_or_default();
+        policy
+            .recovery_enabled
             .unwrap_or(true)
+            .then(|| policy.snapshot_interval.unwrap_or_default())
     }
     pub fn new_base_path(&self, input: &str) -> Result<String> {
         let path = Self::document_destination(input, None)?;
@@ -820,6 +973,7 @@ impl Vault {
         if !(1..=8).contains(&w.indent) {
             return Err("Неверная ширина табуляции".into());
         }
+        crate::launch::check_vault_id(&w.uri_vault_id)?;
         crate::extensions::validate(&w.extensions)?;
         web::Filter::parse(&w.web_domains)?;
         web::validate_rules(&w)?;
@@ -832,6 +986,7 @@ impl Vault {
         if !(1..=8).contains(&next.indent) {
             return Err("Неверная ширина табуляции".into());
         }
+        crate::launch::check_vault_id(&next.uri_vault_id)?;
         if next.extensions != old.extensions {
             crate::extensions::validate(&next.extensions)?;
         }
@@ -883,6 +1038,48 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_selection_matches_only_unambiguous_names_or_bindings() {
+        let id = "0011223344556677";
+        let one = PathBuf::from("a/Café");
+        let two = PathBuf::from("b/Cafe\u{301}");
+        let mut entries = vec![(one.clone(), id.to_owned())];
+        assert_eq!(select_recent(entries.clone(), "Cafe\u{301}").unwrap(), one);
+        entries.push((two, String::new()));
+        assert!(select_recent(entries.clone(), "Café").is_err());
+        assert_eq!(select_recent(entries.clone(), id).unwrap(), one);
+        entries.push((PathBuf::from(id), String::new()));
+        for invalid in [id, "", "a/Café", "Café\n", "other"] {
+            assert!(select_recent(entries.clone(), invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn note_font_uses_theme_until_explicitly_set_and_reset() {
+        let css = "body { --font-text-size: 112.5%; --line-height-normal: 27px; }
+                   .theme-dark { --font-text-size: 1.25rem; }";
+        let mut a: Appearance = serde_json::from_str(r#"{"font":16,"light":true}"#).unwrap();
+        a.theme_colors = crate::theme_colors::parse(css).unwrap().colors;
+        assert_eq!(a.note_font(), 18);
+        assert_eq!(a.note_line_height(), Some(1.5));
+        assert_eq!(
+            crate::theme_colors::parse(&a.theme_colors.to_css())
+                .unwrap()
+                .colors,
+            a.theme_colors
+        );
+        a.light = false;
+        assert_eq!(a.note_font(), 20);
+        a.set_note_font(Some(16));
+        let mut saved: Appearance =
+            serde_json::from_slice(&serde_json::to_vec(&a).unwrap()).unwrap();
+        assert_eq!(saved.note_font(), 16);
+        saved.set_note_font(None);
+        assert_eq!(saved.note_font(), 20);
+        let legacy: Appearance = serde_json::from_str(r#"{"font":21}"#).unwrap();
+        assert_eq!(legacy.manual_font(), Some(21));
+    }
+
     #[test]
     fn missing_module_settings_preserve_legacy_commands() {
         let w: Workspace = serde_json::from_str(r#"{"live":false,"palette":false}"#).unwrap();

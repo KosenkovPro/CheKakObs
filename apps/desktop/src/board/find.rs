@@ -476,6 +476,11 @@ impl View {
         let id = id.clone();
         let mut open = BTreeSet::new();
         let first = card.blocks.partition_point(|b| b.text.end <= hit.start);
+        for (i, owner) in card.blocks.iter().take(first).enumerate() {
+            if owner.hides_later_block(first) {
+                open.insert(i);
+            }
+        }
         for (i, b) in card
             .blocks
             .iter()
@@ -567,9 +572,11 @@ impl View {
     }
 
     pub(super) fn find_composing(&self, cx: &App) -> bool {
-        self.find
-            .as_ref()
-            .is_some_and(|f| f.input.read(cx).is_composing())
+        self.group_composing(cx)
+            || self
+                .find
+                .as_ref()
+                .is_some_and(|f| f.input.read(cx).is_composing())
     }
 
     pub(super) fn suspend_find(&mut self) -> Option<Find> {
@@ -1165,7 +1172,7 @@ impl Desk {
         }
         if focused
             && k.key == "enter"
-            && (k.modifiers.control || k.modifiers.platform)
+            && crate::hotkeys::primary(k.modifiers)
             && !k.modifiers.shift
             && !k.modifiers.alt
         {
@@ -1195,12 +1202,11 @@ impl Desk {
             }
             return true;
         }
-        let open =
-            hotkeys::chord(k).is_some_and(|key| match self.resolve_shortcut(&key) {
-                Some(Cmd::FindInNote(false)) => true,
-                None => key == "Ctrl+F",
-                _ => false,
-            }) || (k.modifiers.platform && !k.modifiers.alt && !k.modifiers.shift && k.key == "f");
+        let open = hotkeys::chord(k).is_some_and(|key| match self.resolve_shortcut(&key) {
+            Some(Cmd::FindInNote(false)) => true,
+            None => key == "Ctrl+F",
+            _ => false,
+        });
         let op = if open {
             None
         } else if f.is_some() && k.key == "escape" {

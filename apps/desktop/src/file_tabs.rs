@@ -187,15 +187,18 @@ impl Row<'_> {
                 d.child(s.glyph(Icon::PinView, 14.))
             })
             .child(file_label(s, path))
-            .when(!s.files_out.contains_key(path), |d| {
-                d.child(s.group_close_button(
-                    div().id(("close-file-tab", k)),
-                    &s.main_links[other as usize],
-                    grid::Pick::File(path.into()),
-                    active,
-                    cx,
-                ))
-            })
+            .when(
+                !s.file_parked_in(path, &s.main_links[other as usize]),
+                |d| {
+                    d.child(s.group_close_button(
+                        div().id(("close-file-tab", k)),
+                        &s.main_links[other as usize],
+                        grid::Pick::File(path.into()),
+                        active,
+                        cx,
+                    ))
+                },
+            )
             .on_click(cx.listener(move |s, _, w, cx| s.activate_file(title.clone(), other, w, cx)));
         if !enabled {
             return d;
@@ -246,9 +249,11 @@ impl Desk {
         tab.context_menu(move |menu, w, cx| Self::file_pin_menu(menu, &owner, &group, &path, w, cx))
     }
 
-    // A detached file has exactly one parked tab. A shared file cannot
-    // detach until it has a single owner.
+    // Repeated document tabs own separate pin sets even when the file is shared.
     pub(super) fn detached_file_row(&self, path: &str) -> &tabs::WindowRow {
+        if let Some(row) = self.parked_file_row(path) {
+            return row;
+        }
         if let Some((_, pane)) = self
             .grid
             .branches
@@ -288,7 +293,7 @@ impl Desk {
         } else {
             row.file_pins.remove(path);
         }
-        if let Some(link) = self.files_out.get(path) {
+        if let Some(link) = self.files_out.for_group(path, Some(&Arc::downgrade(group))) {
             link.view.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
@@ -568,7 +573,14 @@ impl Desk {
         }))
         .when(p.pinned, |d| d.child(self.glyph(Icon::PinView, 14.)))
         .when(p.video.is_none(), |d| d.child(self.glyph(Icon::Globe, 15.)))
-        .when(p.video.is_some(), |d| d.child("▶"))
+        .when(p.video.is_some(), |d| {
+            d.child(match p.media_kind() {
+                Some(vault::LocalMedia::Picture) => "▧",
+                Some(vault::LocalMedia::Audio) => "♫",
+                None => "◇",
+                _ => "▶",
+            })
+        })
         .map(|d| {
             if let Some(pos) = spine {
                 d.child(close_button).child(self.labels.caption(
@@ -708,6 +720,9 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> bool {
         let crossing = site.other != from_other;
+        if crossing && self.files_out.contains_key(path) {
+            return false;
+        }
         if let Some(ok) = self.move_graph_document(
             (from_other, site.other),
             grid::Pick::File(path.into()),

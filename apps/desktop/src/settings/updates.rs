@@ -4,11 +4,11 @@ use serde_json::{Value, json};
 mod agent;
 
 impl updates::Asset {
-    pub(super) fn platform_label(&self) -> &str {
+    pub(super) fn platform_label(&self, lang: vault::UiLanguage) -> &'static str {
         match self.compatible() {
-            Some(true) => "Для этой сборки",
-            Some(false) => "Другая платформа",
-            None => "Платформа не определена",
+            Some(true) => lang.text("Для этой сборки", "For this build"),
+            Some(false) => lang.text("Другая платформа", "Other platform"),
+            None => lang.text("Платформа не определена", "Unknown platform"),
         }
     }
 }
@@ -20,8 +20,8 @@ pub(crate) enum Task {
     VisitPlatform,
     CopyName,
     CopyDigest,
+    CopyDownloadUrl,
     Verify,
-    #[cfg(all(windows, target_arch = "x86_64"))]
     InspectInstall,
 }
 #[derive(Default)]
@@ -30,7 +30,6 @@ pub(crate) struct Panel {
     preview: Option<bool>,
     phase: Phase,
     verification: Option<Value>,
-    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(super) installation: Option<updates::installation::Installation>,
     pub report: Option<Report>,
     pub busy: bool,
@@ -40,9 +39,7 @@ pub(crate) struct Panel {
 enum Phase {
     #[default]
     Idle,
-    #[cfg(all(windows, target_arch = "x86_64"))]
     InspectingInstall,
-    #[cfg(all(windows, target_arch = "x86_64"))]
     InstallReport,
     Checking,
     Ready,
@@ -55,18 +52,21 @@ enum Phase {
 }
 
 impl Panel {
-    #[cfg(all(windows, target_arch = "x86_64"))]
     pub(super) fn inspecting_install(&self) -> bool {
         matches!(self.phase, Phase::InspectingInstall)
     }
 
-    pub(super) fn update_task(&mut self, task: Task, cx: &mut Context<Self>) {
+    pub(super) fn update_task(
+        &mut self,
+        task: Task,
+        lang: vault::UiLanguage,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             return;
         }
         self.revision = self.revision.wrapping_add(1);
         match task {
-            #[cfg(all(windows, target_arch = "x86_64"))]
             Task::InspectInstall => {
                 self.busy = true;
                 self.installation = None;
@@ -97,11 +97,23 @@ impl Panel {
                     let value = if digest { &asset.digest } else { &asset.name };
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.clone()));
                     let label = if digest {
-                        "Скопирован SHA-256"
+                        lang.text("Скопирован SHA-256", "SHA-256 copied")
                     } else {
-                        "Имя файла скопировано"
+                        lang.text("Имя файла скопировано", "File name copied")
                     };
                     self.message = format!("{label} · {}", asset.name);
+                    cx.notify();
+                }
+            }
+            Task::CopyDownloadUrl => {
+                if let Some(url) = self
+                    .report
+                    .as_ref()
+                    .and_then(Report::platform_update)
+                    .and_then(updates::Release::recommended_url)
+                {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                    self.message = format!("✓ {url}");
                     cx.notify();
                 }
             }
@@ -124,7 +136,9 @@ impl Panel {
                 self.verification = None;
                 self.phase = Phase::Checking;
                 self.busy = true;
-                self.message = "Проверяем выпуски на GitHub…".into();
+                self.message = lang
+                    .text("Проверяем выпуски на GitHub…", "Checking GitHub releases…")
+                    .into();
                 let job = cx
                     .background_executor()
                     .spawn(async move { updates::check(preview) });
@@ -135,12 +149,12 @@ impl Panel {
                         match result {
                             Ok(report) => {
                                 s.phase = Phase::Ready;
-                                s.message = report.status();
+                                s.message = report.status_in(lang);
                                 s.report = Some(report);
                             }
                             Err(e) => {
                                 s.phase = Phase::Failed;
-                                s.message = e;
+                                s.message = updates::localized_error(e, lang);
                             }
                         }
                         cx.notify()
@@ -153,16 +167,21 @@ impl Panel {
                     return;
                 }
                 let dialog = rfd::AsyncFileDialog::new()
-                    .set_title("Сверить файл выпуска с SHA-256 GitHub")
+                    .set_title(lang.text(
+                        "Сверить файл выпуска с SHA-256 GitHub",
+                        "Verify package against GitHub SHA-256",
+                    ))
                     .pick_file();
                 self.phase = Phase::Picking;
                 self.busy = true;
                 self.verification = None;
-                self.message = "Выберите файл выпуска…".into();
+                self.message = lang
+                    .text("Выберите файл выпуска…", "Choose a release file…")
+                    .into();
                 cx.spawn(async move |this, cx| {
                     let file = dialog.await;
                     let _ = this.update(cx, |panel, cx| {
-                        panel.verify_selected(file.as_ref().map(|f| f.path()), cx);
+                        panel.verify_selected(file.as_ref().map(|f| f.path()), lang, cx);
                     });
                 })
                 .detach();
@@ -171,12 +190,19 @@ impl Panel {
         cx.notify();
     }
 
-    fn verify_selected(&mut self, file: Option<&std::path::Path>, cx: &mut Context<Self>) {
+    fn verify_selected(
+        &mut self,
+        file: Option<&std::path::Path>,
+        lang: vault::UiLanguage,
+        cx: &mut Context<Self>,
+    ) {
         self.busy = false;
         cx.notify();
         let Some(file) = file else {
             self.phase = Phase::Cancelled;
-            self.message = "Сверка отменена".into();
+            self.message = lang
+                .text("Сверка отменена", "Verification cancelled")
+                .into();
             return;
         };
         let Some(report) = &self.report else { return };
@@ -184,20 +210,28 @@ impl Panel {
             Ok((release, asset)) => (release.tag.clone(), asset.clone()),
             Err(message) => {
                 self.phase = Phase::Rejected;
-                self.message = message;
+                self.message = updates::localized_error(message, lang);
                 return;
             }
         };
         let file = file.to_owned();
         self.busy = true;
         self.phase = Phase::Verifying;
-        self.message = format!("Вычисляем SHA-256 · {}", asset.name);
+        self.message = format!(
+            "{} · {}",
+            lang.text("Вычисляем SHA-256", "Computing SHA-256"),
+            asset.name
+        );
         let mut verification = json!({"tag":tag,"name":asset.name,"compatible":asset.compatible()});
         let job = cx.background_executor().spawn(async move {
             asset.verify(&file).map(|_| {
                 format!(
-                    "Размер и SHA-256 совпадают с данными GitHub · {tag} · {} · {}",
-                    asset.platform_label(),
+                    "{} · {tag} · {} · {}",
+                    lang.text(
+                        "Размер и SHA-256 совпадают с данными GitHub",
+                        "Size and SHA-256 match GitHub"
+                    ),
+                    asset.platform_label(lang),
                     asset.name
                 )
             })
@@ -213,7 +247,7 @@ impl Panel {
                 };
                 verification["matches"] = json!(result.is_ok());
                 s.verification = Some(verification);
-                s.message = result.unwrap_or_else(|e| e);
+                s.message = result.unwrap_or_else(|e| updates::localized_error(e, lang));
                 cx.notify()
             });
         })

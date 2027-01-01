@@ -1,10 +1,15 @@
 use crate::{Result, Vault, properties};
+mod media;
+pub use media::MediaPreview;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreviewTarget {
     File(String, Option<u32>),
     /// Literal paths from closed views. Never reinterpret filenames as wiki links.
     PdfPage(String, u32),
+    Media(String, crate::MediaTime),
+    /// An already resolved local file and its separate, raw #fragment.
+    Fragment(String, String),
     BaseView(String, usize, Option<String>),
     /// A navigation position in the normalized editor buffer. Resolve only
     /// after choosing the current draft or reading the file from disk.
@@ -24,11 +29,7 @@ pub struct Excerpt {
 
 impl Vault {
     pub fn can_preview(&self, path: &str) -> bool {
-        self.contains_note(path)
-            || matches!(
-                self.local_media(path),
-                Some(crate::LocalMedia::Picture | crate::LocalMedia::Pdf)
-            )
+        self.contains_note(path) || self.local_media(path).is_some()
     }
 
     /// Indexed filenames are literal. Only links use relative paths, labels and escapes.
@@ -38,7 +39,9 @@ impl Vault {
                 == Some(crate::LocalMedia::Picture))
             .then(|| Ok(path.clone())),
             PreviewTarget::Visit { .. }
+            | PreviewTarget::Media(..)
             | PreviewTarget::PdfPage(..)
+            | PreviewTarget::Fragment(..)
             | PreviewTarget::BaseView(..) => None,
             PreviewTarget::Link(from, link) => self.picture_target(from, link),
         }
@@ -49,6 +52,9 @@ impl Vault {
             PreviewTarget::File(path, _) => (self.local_media(path)
                 == Some(crate::LocalMedia::Pdf))
             .then(|| Ok(crate::PdfTarget::new(path.clone()))),
+            PreviewTarget::Fragment(path, part) => (self.local_media(path)
+                == Some(crate::LocalMedia::Pdf))
+            .then(|| crate::PdfTarget::new(path.clone()).fragment(part)),
             PreviewTarget::PdfPage(path, page) => Some(
                 if *page == 0 || self.local_media(path) != Some(crate::LocalMedia::Pdf) {
                     Err("Страница PDF недоступна".into())
@@ -58,7 +64,9 @@ impl Vault {
                     Ok(target)
                 },
             ),
-            PreviewTarget::Visit { .. } | PreviewTarget::BaseView(..) => None,
+            PreviewTarget::Visit { .. }
+            | PreviewTarget::Media(..)
+            | PreviewTarget::BaseView(..) => None,
             PreviewTarget::Link(from, link) => self.pdf_target(from, link),
         }
     }
@@ -130,10 +138,16 @@ impl Vault {
         buffers: &crate::ReadingBuffers,
     ) -> Result<(crate::Note, std::ops::Range<usize>)> {
         let (path, row, link) = match target {
-            PreviewTarget::BaseView(..) | PreviewTarget::PdfPage(..) => {
+            PreviewTarget::Media(..) | PreviewTarget::BaseView(..) | PreviewTarget::PdfPage(..) => {
                 return Err("Для этого файла требуется предпросмотр документа".into());
             }
             PreviewTarget::File(p, row) => (p.clone(), *row, None),
+            PreviewTarget::Fragment(path, part) => {
+                if !self.contains_note(path) || !part.starts_with('#') {
+                    return Err("Недоступный фрагмент заметки".into());
+                }
+                (path.clone(), None, Some(part.as_str()))
+            }
             PreviewTarget::Visit { path, .. } => (path.clone(), None, None),
             PreviewTarget::Link(from, link) => {
                 let paths = self.link_targets(from, link);

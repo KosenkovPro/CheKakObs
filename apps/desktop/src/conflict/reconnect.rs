@@ -551,6 +551,10 @@ impl Desk {
         // Recheck after recovery I/O, then deny writers and renames while
         // committing the layouts and adopting the reviewed note on Windows.
         let (next, pin) = self.v.hold_reconnect(&tab.n, path, revision, dirty)?;
+        if let Some((original, relocated)) = &draft_pins {
+            original.verify()?;
+            relocated.verify()?;
+        }
         if let Some(layouts) = layouts {
             self.commit_layouts(layouts)?;
         }

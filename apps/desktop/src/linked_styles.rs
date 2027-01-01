@@ -3,6 +3,7 @@ use gpui_component::input::TextDecorationCollection;
 
 #[derive(Clone)]
 pub(crate) struct LinkedSource {
+    links: Option<LinkContext>,
     writer: WeakEntity<EditorState>,
     model: std::rc::Weak<RefCell<Option<Snapshot>>>,
     light: bool,
@@ -19,10 +20,13 @@ impl Index {
     pub(crate) fn linked_source(
         &self,
         writer: &Entity<EditorState>,
+        index: &Arc<Vault>,
+        path: &str,
         light: bool,
         em: u8,
     ) -> LinkedSource {
         LinkedSource {
+            links: LinkContext::new(index, path, light),
             writer: writer.downgrade(),
             model: Rc::downgrade(&self.0),
             em,
@@ -84,13 +88,14 @@ struct Cache {
 }
 
 struct Rendered {
+    links: Option<LinkContext>,
     hovered_list: Option<usize>,
     model: std::sync::Weak<Vec<vault::EditorCode>>,
     mirror: Rope,
     window: Range<usize>,
     light: bool,
     version: u64,
-    font: &'static str,
+    font_generation: u64,
     em: u8,
     ready: bool,
     active: Option<Vec<Range<usize>>>,
@@ -229,6 +234,7 @@ impl LinkedStyles {
         if hit.spacer {
             return None;
         }
+        let row = hit.row?;
         let start = view.parts.partition_point(|(r, _)| r.end < offset);
         view.parts[start..]
             .iter()
@@ -237,9 +243,7 @@ impl LinkedStyles {
                 *glyph == Some('▶')
                     && r.len() == 1
                     && !active.iter().any(|a| a.contains(&r.start))
-                    && field
-                        .range_to_bounds(r)
-                        .is_some_and(|b| b.contains(&position))
+                    && inline_contains(field, row, r, position)
             })
             .map(|(r, _)| r.start)
     }
@@ -293,22 +297,19 @@ impl LinkedStyles {
         if view.active.is_some() && !s.projected || !view.model.ptr_eq(&Arc::downgrade(&s.code)) {
             return None;
         }
-        let line = view.mirror.line_to_byte_idx(hit.row?, LineType::LF);
+        let line = s
+            .inline_index
+            .hit_scan_start(view.mirror.line_to_byte_idx(hit.row?, LineType::LF));
         let end = s.spans.partition_point(|(range, _)| range.start <= offset);
         for (r, style) in s.spans[..end]
             .iter()
             .rev()
             .take_while(|(r, _)| r.start >= line)
         {
-            if offset > r.end
-                || ((offset == r.start || offset == r.end)
-                    && !state
-                        .range_to_bounds(r)
-                        .is_some_and(|b| b.contains(&position)))
+            if offset <= r.end
+                && let Some(action) = resolve(style, r.start, view)
+                && inline_contains(state, hit.row?, r, position)
             {
-                continue;
-            }
-            if let Some(action) = resolve(style, r.start, view) {
                 return Some(action);
             }
         }
@@ -328,10 +329,7 @@ impl LinkedStyles {
         let tasks = cache.media.tasks.borrow();
         let task = &tasks[tasks.binary_search_by_key(&row, |t| t.row).ok()?];
         let range = task.marker..task.marker + 3;
-        state
-            .range_to_bounds(&range)?
-            .contains(&position)
-            .then_some(task.marker + 1)
+        inline_contains(state, row, &range, position).then_some(task.marker + 1)
     }
 
     pub(crate) fn media(&self) -> Rc<live_media::Media> {
@@ -730,6 +728,14 @@ impl LinkedStyles {
     ) {
         let mut cache = self.cache.borrow_mut();
         cache.visual_owner = Some(cx.weak_entity());
+        let index = Arc::downgrade(&d.v);
+        let links_changed = cache.source.links.as_mut().is_some_and(|links| {
+            if links.index.ptr_eq(&index) {
+                return false;
+            }
+            links.index = index;
+            true
+        });
         let mut blocks = vec![];
         let mut inline = vec![];
         let mut tiles = vec![];
@@ -756,7 +762,7 @@ impl LinkedStyles {
             | cache.media.replace_inline(inline)
             | cache.media.replace(tiles);
         cache.media.bases.replace(panels);
-        if changed {
+        if changed || links_changed {
             cache.media.cancel_picture_press();
             cache.media.pictures.clear();
             cache.visuals_changed = true;
@@ -1050,12 +1056,13 @@ impl Cache {
         }
         let light = self.source.light;
         let version = colors::version();
-        let font = crate::fonts::mono();
+        let font_generation = crate::fonts::generation();
         if previous.is_some_and(|r| {
             r.window == window
+                && r.links == self.source.links
                 && r.light == light
                 && r.version == version
-                && r.font == font
+                && r.font_generation == font_generation
                 && r.em == self.source.em
                 && r.ready == s.code_ready
                 && r.active == active
@@ -1077,6 +1084,7 @@ impl Cache {
             active.as_deref(),
             light,
             f32::from(self.source.em),
+            self.source.links.as_ref(),
         );
         let mut parts = vec![];
         let mut titles = vec![];
@@ -1151,6 +1159,7 @@ impl Cache {
         self.media.panels.set(&s.panels, text, light);
         s.style_task_labels(&self.media, &mut styles, light);
         self.last = Some(Rendered {
+            links: self.source.links.clone(),
             hovered_list: self.hovered_list,
             tables: s.tables.clone(),
             label: s.properties_label.clone(),
@@ -1161,7 +1170,7 @@ impl Cache {
             window,
             light,
             version,
-            font,
+            font_generation,
             em: self.source.em,
             ready: s.code_ready,
             active,

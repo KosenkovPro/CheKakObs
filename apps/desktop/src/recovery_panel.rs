@@ -210,6 +210,8 @@ pub(super) struct Receipt {
     pub(super) result: std::rc::Rc<std::cell::OnceCell<vault::Result<String>>>,
     trash_removed: Arc<std::sync::OnceLock<bool>>,
     archived: bool,
+    batch_trash: bool,
+    batch_media: bool,
 }
 
 fn cleanup_warning(lang: vault::UiLanguage) -> &'static str {
@@ -219,6 +221,7 @@ fn cleanup_warning(lang: vault::UiLanguage) -> &'static str {
     )
 }
 pub(crate) enum ArchiveTarget {
+    ReviewedDocument(Option<String>),
     Numbered,
     OriginalAttachment,
     Exact(String),
@@ -231,6 +234,7 @@ impl ArchiveTarget {
         preview: &vault::RecoveryPreview,
     ) -> vault::Result<(String, Option<Note>)> {
         let saved = match self {
+            Self::ReviewedDocument(path) => v.recover_structured_copy(preview, path.as_deref(), true),
             Self::Numbered => v.recover_preview_copy(preview),
             Self::OriginalAttachment => v.restore_attachment(preview),
             Self::Exact(path) => v.recover_preview_copy_as(preview, &path),
@@ -244,7 +248,15 @@ enum WriteKind {
     Recovery,
     Duplicate,
     Archive,
+    ArchiveFiles,
+    TrashNotes,
+    TrashFolder,
 }
+pub(super) struct PendingRecovery {
+    pub(super) base: Arc<Vault>,
+    pub(super) trash: Option<Arc<vault::TreeTrashPlan>>,
+}
+
 type RecoveryJob = Task<Option<vault::Result<(String, Option<Note>)>>>;
 
 impl Desk {
@@ -278,7 +290,28 @@ impl Desk {
         + 'static,
         cx: &mut Context<Self>,
     ) -> vault::Result<RecoveryTask<T>> {
-        self.start_file_write(WriteKind::Recovery, operation, cx)
+        self.start_file_write(WriteKind::Recovery, None, operation, cx)
+    }
+
+    pub(super) fn start_batch_trash(
+        &mut self,
+        plan: Arc<vault::TreeTrashPlan>,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        self.start_file_write(
+            if plan.is_folder() {
+                WriteKind::TrashFolder
+            } else if plan.entries().any(|(_, _, _, media)| media) {
+                WriteKind::ArchiveFiles
+            } else {
+                WriteKind::TrashNotes
+            },
+            Some(plan.clone()),
+            move |v| (plan.commit(v).map(|count| (count.to_string(), None)), ()),
+            cx,
+        )?
+        .detach();
+        Ok(())
     }
 
     pub(super) fn start_attachment_write(
@@ -292,14 +325,19 @@ impl Desk {
         } else {
             WriteKind::Archive
         };
-        let job =
-            self.start_file_write(kind, move |v| (operation(v).map(|p| (p, None)), ()), cx)?;
+        let job = self.start_file_write(
+            kind,
+            None,
+            move |v| (operation(v).map(|p| (p, None)), ()),
+            cx,
+        )?;
         Ok(cx.spawn(async move |_, _| job.await.map(|(result, ())| result)))
     }
 
     fn start_file_write<T: Send + 'static>(
         &mut self,
         kind: WriteKind,
+        trash: Option<Arc<vault::TreeTrashPlan>>,
         operation: impl FnOnce(&mut Vault) -> (vault::Result<(String, Option<Note>)>, T)
         + Send
         + 'static,
@@ -309,12 +347,25 @@ impl Desk {
         let base = self.v.clone();
         let session = self.vault_session.clone();
         let receipt = self.recovery_receipt.take();
-        self.pending_recoveries.push(base.clone());
+        self.pending_recoveries.push(PendingRecovery {
+            base: base.clone(),
+            trash,
+        });
         let lang = self.appearance.language;
         self.status = match kind {
             WriteKind::Recovery => lang.text(
                 "Проверяем и восстанавливаем файл…",
                 "Checking and restoring file…",
+            ),
+            WriteKind::TrashNotes => {
+                lang.text("Переносим заметки в корзину…", "Moving notes to trash…")
+            }
+            WriteKind::TrashFolder => {
+                lang.text("Переносим папку в корзину…", "Moving folder to trash…")
+            }
+            WriteKind::ArchiveFiles => lang.text(
+                "Сохраняем резервные копии файлов…",
+                "Archiving selected files…",
             ),
             WriteKind::Duplicate => lang.text("Создаём копию…", "Creating a copy…"),
             WriteKind::Archive => lang.text("Сохраняем вложение в архив…", "Archiving attachment…"),
@@ -329,7 +380,8 @@ impl Desk {
         Ok(cx.spawn(async move |this, cx| {
             let (base, next, mut result, payload) = job.await;
             let current = this.update(cx, |d, cx| {
-                d.pending_recoveries.retain(|v| !Arc::ptr_eq(v, &base));
+                d.pending_recoveries
+                    .retain(|job| !Arc::ptr_eq(&job.base, &base));
                 if !Arc::ptr_eq(&session, &d.vault_session) {
                     return false;
                 }
@@ -362,6 +414,15 @@ impl Desk {
                         // Let the watcher merge the copy into the newer index.
                         *note = None;
                     }
+                } else if matches!(
+                    kind,
+                    WriteKind::ArchiveFiles | WriteKind::TrashNotes | WriteKind::TrashFolder
+                ) && Arc::ptr_eq(&base, &d.v)
+                {
+                    // A late conflict may leave a prefix already in the trash.
+                    d.v = Arc::new(next);
+                    d.refresh_visible_graphs(cx);
+                    d.refresh(cx);
                 }
                 let cleanup_pending = receipt
                     .as_ref()
@@ -380,6 +441,16 @@ impl Desk {
                         let label = match kind {
                             WriteKind::Recovery if cleanup_pending => cleanup_warning(lang),
                             WriteKind::Recovery => lang.text("Восстановлено", "Recovered"),
+                            WriteKind::TrashNotes => {
+                                lang.text("Заметок в корзине", "Notes moved to trash")
+                            }
+                            WriteKind::TrashFolder => {
+                                lang.text("Объектов перенесено в корзину", "Items moved to trash")
+                            }
+                            WriteKind::ArchiveFiles => lang.text(
+                                "Удалено файлов с резервной копией",
+                                "Files archived and removed",
+                            ),
                             WriteKind::Duplicate => lang.text("Создана копия", "Duplicate created"),
                             WriteKind::Archive => lang.text(
                                 "Вложение в архиве восстановления",
@@ -727,11 +798,7 @@ impl<T: Entry> List<T> {
             return false;
         };
         let m = e.keystroke.modifiers;
-        let copy_modifier = if cfg!(target_os = "macos") {
-            m.platform && !m.control
-        } else {
-            m.control && !m.platform
-        };
+        let shortcut = crate::hotkeys::chord(&e.keystroke);
         let finding = list
             .find
             .as_ref()
@@ -745,7 +812,7 @@ impl<T: Entry> List<T> {
             && !list.destination.read(cx).is_composing()
         {
             let action = match e.keystroke.key.as_str() {
-                "f" if copy_modifier && !m.alt && !m.shift => Some(Action::Find),
+                _ if shortcut.as_deref() == Some("Ctrl+F") => Some(Action::Find),
                 "escape"
                     if list.find.is_some()
                         && (finding || list.preview_focus.is_focused(w))
@@ -779,9 +846,7 @@ impl<T: Entry> List<T> {
         }
         if list.preview_focus.is_focused(w)
             && list.selected.is_some()
-            && e.keystroke.key == "c"
-            && !m.alt
-            && copy_modifier
+            && matches!(shortcut.as_deref(), Some("Ctrl+C" | "Ctrl+Shift+C"))
             && !list.input.read(cx).focus_handle(cx).is_focused(w)
             && !list.destination.read(cx).focus_handle(cx).is_focused(w)
         {
@@ -1278,6 +1343,9 @@ impl<T: Entry> List<T> {
                     Some(vault::StagingKind::Replace) => lang.text(
                         "Возможная замена файла. У старой версии исходное имя, у новой .prepared.",
                         "Possible file replacement. The old version keeps its name, the new one uses .prepared."),
+                    Some(vault::StagingKind::Exchange) => lang.text(
+                        "Обмен файлами мог прерваться. Сравните одноимённые файлы в этой папке и в родительской. В любой из них может быть последняя правка.",
+                        "A file exchange may have stopped. Compare the same file name here and in the parent folder. Either copy may contain the latest edit."),
                     Some(vault::StagingKind::Trash) => lang.text(
                         "Возможно, удаление прервалось. Сверьте файл с корзиной и архивом вложений.",
                         "Removal may have stopped. Compare the file with Trash and the attachment archive."),
@@ -1523,7 +1591,7 @@ impl<T: Entry> List<T> {
                 .rounded_sm()
                 .p_2()
                 .bg(d.panel_active())
-                .font_family(crate::fonts::mono())
+                .map(crate::fonts::code_style)
                 .child(text),
         );
         if pages > 1 {
@@ -1578,21 +1646,28 @@ impl<T: Entry> List<T> {
             panel = panel.child(tools);
         }
         panel = panel
-            .child(div().text_xs().child(lang.text(
-                "Новый путь .md в хранилище (необязательно)",
-                "New .md path in vault (optional)",
-            )))
+            .child(div().text_xs().child(if preview.directory() {
+                lang.text(
+                    "Новый путь папки (необязательно)",
+                    "New folder path (optional)",
+                )
+            } else {
+                lang.text(
+                    "Новый путь .md в хранилище (необязательно)",
+                    "New .md path in vault (optional)",
+                )
+            }))
             .child(Input::new(&self.destination));
         if !destination.is_empty() {
             if let Some(error) = &self.copy_error {
                 panel = panel.child(div().text_xs().child(error.clone()));
             }
-            if let Err(message) = d.v.validate_recovery_copy(&destination) {
+            if let Err(message) = d.v.validate_preview_copy(preview, &destination) {
                 return panel.child(div().text_xs().child(message));
             }
             panel = panel.child(div().text_xs().child(lang.text(
-                "Укажите существующую папку и свободное имя файла.",
-                "Use an existing folder and an unused file name.",
+                "Выберите свободное имя в существующей папке.",
+                "Choose an unused name in an existing folder.",
             )));
             if T::TRASH {
                 return panel

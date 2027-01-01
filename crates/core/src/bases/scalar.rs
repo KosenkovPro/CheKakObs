@@ -9,17 +9,20 @@ pub(super) enum Scalar {
     Instant(i64),
     Span { months: i32, elapsed: i64 },
     Text,
+    Empty,
     Other,
 }
 
 impl Scalar {
     pub(super) fn read(value: &Value) -> Self {
         if let Some(n) = value.as_f64() {
-            Self::Number(n)
+            Self::Number(if n == 0. { 0. } else { n })
         } else if let Some(ms) = temporal::millis(value) {
             Self::Instant(ms)
         } else if let Some((months, elapsed)) = temporal::span_key(value) {
             Self::Span { months, elapsed }
+        } else if super::expr::is_empty(value) {
+            Self::Empty
         } else if value.is_string() {
             Self::Text
         } else {
@@ -27,12 +30,16 @@ impl Scalar {
         }
     }
 
+    pub(super) fn is_empty(self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
     fn class(self) -> u8 {
         match self {
             Self::Number(_) => 0,
             Self::Instant(_) => 1,
             Self::Span { .. } => 2,
-            Self::Text | Self::Other => 3,
+            Self::Text | Self::Empty | Self::Other => 3,
         }
     }
 
@@ -131,7 +138,7 @@ pub(super) fn temporal_extreme(values: &[Value], maximum: bool) -> Result<Option
     let items = values
         .iter()
         .enumerate()
-        .filter(|(_, v)| !v.is_null() && v.as_str() != Some(""))
+        .filter(|(_, v)| !super::expr::is_empty(v))
         .map(|(i, v)| (i, Scalar::read(v)));
     Ok(bounds(items)?.map(|b| values[if maximum { b.high.1 } else { b.low.1 }].clone()))
 }
@@ -140,7 +147,7 @@ pub(super) fn temporal_extreme(values: &[Value], maximum: bool) -> Result<Option
 pub(super) fn temporal_range(rows: &[Row], col: usize) -> Result<Option<String>> {
     let items = rows.iter().enumerate().filter_map(|(i, row)| {
         let cell = &row.cells[col];
-        if cell.is_empty() {
+        if row.scalars[col].is_empty() {
             return None;
         }
         let key = row.scalars[col];

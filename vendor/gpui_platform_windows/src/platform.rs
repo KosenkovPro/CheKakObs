@@ -865,6 +865,13 @@ impl Platform for WindowsPlatform {
         let path = path.to_path_buf();
         self.background_executor()
             .spawn(async move {
+                use std::os::windows::fs::MetadataExt;
+                // Check the final component again after the background handoff.
+                if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|m| {
+                    m.is_file() && m.file_attributes() & 0x400 == 0
+                }) {
+                    return;
+                }
                 open_target(&path)
                     .with_context(|| format!("Opening {} with system", path.display()))
                     .log_err();

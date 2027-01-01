@@ -12,6 +12,7 @@ use vault::{Draft, Note, Snapshot, Vault};
 const APP_ID: &str = "pro.kosenkov.chekakobs";
 const STORE_URL: &str = "https://chekak.store/";
 mod autosave;
+mod history_expiry;
 mod backlinks;
 mod bases;
 mod board;
@@ -56,6 +57,8 @@ mod main_links;
 mod note_header;
 mod note_path;
 mod recovery_panel;
+mod sync_archive;
+mod sync_history;
 mod spelling;
 mod vim;
 use grid::PaneTarget;
@@ -72,7 +75,6 @@ mod command_modules;
 mod drop_text;
 mod external;
 mod folding;
-#[cfg(windows)]
 mod index_events;
 mod journal;
 mod launch;
@@ -100,6 +102,8 @@ mod query_blocks;
 mod reading;
 mod recorder;
 mod reload;
+mod saved_tabs;
+mod workspace_snapshot;
 mod table_size;
 use icons::Icon;
 mod accent;
@@ -185,6 +189,7 @@ struct Desk {
     media_out: media_window::Windows,
     file_openings: file_window::Openings,
     autosave: autosave::Schedule,
+    history_expiry: history_expiry::Schedule,
     pending_save: Option<autosave::Pending>,
     sweep: external::Sweep,
     review: Option<conflict::Review>,
@@ -200,6 +205,7 @@ struct Desk {
     grid: grid::Grid,
     outline_panel: Option<Entity<InputState>>,
     tags: Option<tags::Panel>,
+    tag_edit: Option<tags::TagEdit>,
     layouts: vault::Layouts,
     manager: Option<layout::Manager>,
     layout_error: Option<String>,
@@ -222,9 +228,13 @@ struct Desk {
     inspector_focus: FocusHandle,
     companion_focus: FocusHandle,
     tree_cursor: Option<String>,
+    tree_prefix: tree_selection::TypeAhead,
     pending_tree: Option<vault::TreePosition>,
     followed_file: Option<String>,
     appearance: vault::Appearance,
+    note_metrics: fonts::WidthMetrics,
+    pane_width: fonts::PaneWidth,
+    appearance_revision: u64,
     workspace: vault::Workspace,
     settings_owner: AnyWindowHandle,
     preferences_window: Option<AnyWindowHandle>,
@@ -273,14 +283,17 @@ struct Desk {
     // Layout changes replace window_epoch but keep the same vault open.
     spelling_generation: std::cell::Cell<u64>,
     vault_session: Arc<()>,
+    sync_archives: Vec<WeakEntity<sync_history::Browser>>,
+    cli_focus: launch::relay::Focus,
     explorer: launch::ExplorerQueue,
     main_caption: Option<window_caption::Caption>,
     opening_vault: Option<vault_menu::Opening>,
     new_vault: Option<vault_menu::NewVault>,
     start_vaults: Vec<std::path::PathBuf>,
-    #[cfg(windows)]
     route_vaults: bool,
-    pending_recoveries: Vec<Arc<Vault>>,
+    launch_relay: launch::relay::State,
+    vault_lease: Option<launch::relay::Lease>,
+    pending_recoveries: Vec<recovery_panel::PendingRecovery>,
     recovery_receipt: Option<recovery_panel::Receipt>,
     window_rows: std::collections::HashMap<WindowId, tabs::WindowRow>,
     main_links: [tabs::WindowRow; 2],
@@ -319,6 +332,8 @@ struct Desk {
     proposal: Option<proposal::Review>,
     clip: Option<clipper::Panel>,
     pairing: Option<pairing::Panel>,
+    pair_state: Option<vault::pair::SyncState>,
+    pair_state_task: Option<Task<()>>,
     pair_background: Option<Box<pairing::Background>>,
     web: web::Tabs,
     slides: Option<slides::Show>,
@@ -330,7 +345,6 @@ struct Desk {
     results: Option<vault::Results>,
     partial_results: Option<vault::Results>,
     search_index: vault::SearchIndex,
-    #[cfg(windows)]
     index_events: Option<index_events::Monitor>,
     window_search_epoch: Arc<()>,
     search_history_epoch: Arc<()>,
@@ -340,6 +354,7 @@ struct Desk {
     sidebar: sidebar::State,
     backlinks: Option<backlinks::Panel>,
     linked_backlinks: Vec<linked_backlinks::Linked>,
+    draft_checks: suggestions::draft::Checks,
     window_mentions: std::collections::HashMap<WindowId, popout::mentions::Rail>,
     left: bool,
     right: bool,
@@ -360,6 +375,13 @@ enum PreparedOpen {
     Note(Note),
     NewTab(Note),
     Canvas(Box<board::View>),
+}
+#[derive(Clone, Copy)]
+enum FragmentUri {
+    LocalSection,
+    LocalBlock,
+    ObsidianSection,
+    ObsidianBlock,
 }
 #[derive(Clone)]
 enum Cmd {
@@ -414,6 +436,8 @@ enum Cmd {
     CheckProperty(String, usize, bool, String, String),
     NewFolder,
     NewCanvas,
+    CanvasExport,
+    CanvasGroup,
     NewBase,
     InsertBase,
     RandomNote,
@@ -449,7 +473,7 @@ enum Cmd {
     PasteLines,
     LocalLinkHistory(bool),
     CopyBlockLink(bool),
-    CopyFragmentUri(bool),
+    CopyFragmentUri(FragmentUri),
     PasteClipboard,
     PastePicture,
     AttachFile,
@@ -467,11 +491,11 @@ enum Cmd {
     SearchProperty(String),
     SearchTag(String, bool),
     LinkBeside(String, String),
-    SplitLink(String, String),
+    SplitLink(String, String, bool),
     WindowLink(String, String),
     FollowWindow(String, String),
     FollowBeside(String, String),
-    FollowSplit(String, String),
+    FollowSplit(String, String, bool),
     RemoveLink,
     CodeLanguage,
     CopySection,
@@ -538,6 +562,7 @@ enum Cmd {
     RevealTree,
     Pin,
     CloseOthers,
+    CloseSide(bool),
     Reopen,
     CloseWindow,
     Graph(bool),
@@ -631,6 +656,8 @@ enum Cmd {
     CycleRight(bool),
     Palette,
     Quick,
+    QuickMenu,
+    FileMenuItem(picker::MenuAction),
     ClearRecent,
     Search,
     GoBack,
@@ -648,6 +675,8 @@ enum Cmd {
     OpenFragment(String, String),
     Read,
     RefreshReading,
+    RefreshIndex,
+    SearchRebuild(bool),
     FoldAll(bool),
     ToggleFold,
     FoldCursor(bool),
@@ -660,8 +689,39 @@ impl Desk {
     fn recovery_in_progress(&self) -> bool {
         self.pending_recoveries
             .iter()
-            .any(|base| base.same_root(&self.v))
+            .any(|job| job.base.same_root(&self.v))
     }
+    fn check_open_file(&self, path: &str) -> vault::Result<()> {
+        if self.pending_recoveries.iter().any(|job| {
+            job.base.same_root(&self.v)
+                && job.trash.as_ref().is_some_and(|plan| plan.contains(path))
+        }) {
+            return Err(self
+                .appearance
+                .language
+                .text(
+                    "Файл удаляется с резервной копией",
+                    "Archiving and removing this file",
+                )
+                .into());
+        }
+        Ok(())
+    }
+
+    fn block_removing_file(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+        if let Err(message) = self.check_open_file(path) {
+            self.status = message;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn read_note_for_tab(&self, path: &str) -> vault::Result<Note> {
+        self.check_open_file(path)?;
+        self.v.read(path)
+    }
+
     fn wait_for_recovery(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.recovery_in_progress() {
             return false;
@@ -700,6 +760,10 @@ impl Desk {
             return;
         }
         self.pending_hit = None;
+        if let Err(message) = self.check_open_file(&path) {
+            self.status = message;
+            return;
+        }
         // Resolve an unopened note before tearing down the current view.
         let existing = self.tabs.iter().position(|t| t.n.path == path);
         let incoming = if existing.is_none() {
@@ -847,6 +911,13 @@ impl Desk {
         ok
     }
     fn guard_main_close(&mut self, w: &Window, cx: &mut Context<Self>) -> bool {
+        if self.picker.as_ref().is_some_and(|p| p.input.read(cx).is_composing()) {
+            self.status = self.appearance.language
+                .text("Завершите ввод в окне выбора", "Finish composing text in the picker")
+                .into();
+            cx.notify();
+            return false;
+        }
         if self.new_vault.as_ref().is_some_and(|form| form.creating) {
             self.status = self
                 .appearance
@@ -929,7 +1000,7 @@ impl Desk {
             let ime = t.e.read(cx).is_composing();
             if draft_only == Some(t.e.entity_id()) || ime {
                 if interactive && ime && composing.is_none() {
-                    composing = Some(t.n.path.clone());
+                    composing = Some((t.n.path.clone(), t.popout));
                 }
                 deferred = true;
                 continue;
@@ -956,7 +1027,13 @@ impl Desk {
                     deferred = true;
                     continue;
                 }
-                match self.v.save(&n.path, &n.rev, &text) {
+                let result = if interactive {
+                    t.local_saves.clock = Default::default();
+                    self.v.save(&n.path, &n.rev, &text)
+                } else {
+                    self.v.save_periodic(&n.path, &n.rev, &text, &mut t.local_saves.clock)
+                };
+                match result {
                     Ok(rev) => {
                         changed.insert(n.path.clone());
                         t.conflict = None;
@@ -1037,11 +1114,8 @@ impl Desk {
                     Err(e) => {
                         // An externally removed or unreadable file can leave even a
                         // clean editor as the only surviving copy of its last text.
-                        if t.draft.is_none() {
-                            t.protect_external_conflict(&self.v, e, cx);
-                        } else {
-                            t.conflict = Some(e);
-                        }
+                        // A cached draft may itself have been moved or replaced.
+                        t.protect_external_conflict(&self.v, e, cx);
                         error = t.conflict.clone();
                     }
                 }
@@ -1056,8 +1130,16 @@ impl Desk {
             return false;
         }
         if self.review.is_none()
-            && let Some(path) = composing
+            && let Some((path, owner)) = composing
         {
+            // A system Quit can arrive while a different window is active.
+            // Keep the live marked range intact and reveal its owner.
+            let owner = owner.unwrap_or_else(|| w.window_handle());
+            if owner != w.window_handle() || !w.is_window_active() {
+                cx.defer(move |cx| {
+                    let _ = owner.update(cx, |_, window, _| window.activate_window());
+                });
+            }
             let message = self.appearance.language.text(
                 "Завершите или отмените ввод IME и повторите действие",
                 "Finish or cancel IME input and try again",
@@ -1091,7 +1173,7 @@ impl Desk {
         self.refresh_visible_graphs(cx);
         self.refresh_detached_graphs_after_save(cx);
         let dated = !matches!(
-            self.workspace.tree_order.unwrap_or_default(),
+            self.explorer_order(),
             vault::TreeOrder::Name | vault::TreeOrder::Reverse
         );
         if dated {
@@ -1151,7 +1233,10 @@ impl Desk {
             return;
         }
         if self.deleting.as_ref().is_some_and(|r| {
-            r.window.is_some() || r.attachment().is_some() || r.tree_copy().is_some()
+            r.window.is_some()
+                || r.attachment().is_some()
+                || r.tree_copy().is_some()
+                || r.batch().is_some()
         }) && matches!(c, Cmd::ConfirmDelete | Cmd::Cancel)
         {
             if matches!(c, Cmd::ConfirmDelete) {
@@ -1228,6 +1313,7 @@ impl Desk {
                 | Cmd::NewCanvas
                 | Cmd::NewBase
                 | Cmd::Quick
+                | Cmd::QuickMenu
                 | Cmd::Palette
                 | Cmd::FindTabs
                 | Cmd::RecentTabs
@@ -1373,7 +1459,10 @@ impl Desk {
             self.rename = None
         }
         let beside = matches!(c, Cmd::LinkBeside(..));
-        let split_link = matches!(c, Cmd::SplitLink(..));
+        let split_link = match &c {
+            Cmd::SplitLink(_, _, down) => Some(*down),
+            _ => None,
+        };
         let detached = matches!(c, Cmd::WindowLink(..));
         if !self.supports_view_command(&c) {
             self.status = "Команда доступна во вкладке заметки".into();
@@ -1483,7 +1572,7 @@ impl Desk {
             | Cmd::InsertQuery
             | Cmd::InsertBaseBlock
             | Cmd::CopyBlockLink(_)
-            | Cmd::CopyFragmentUri(_)
+            | Cmd::CopyFragmentUri(..)
             | Cmd::PasteClipboard
             | Cmd::PastePicture
             | Cmd::AttachFile
@@ -1541,6 +1630,15 @@ impl Desk {
             }
             Cmd::NewBase | Cmd::InsertBase => {
                 self.start_base_picker(matches!(c, Cmd::InsertBase), w, cx)
+            }
+            Cmd::CanvasGroup => self.open_group_jump(w, cx),
+            Cmd::CanvasExport => {
+                if let Err(message) = self.canvas_export_action("pngOpen", w, cx) {
+                    self.status = self.appearance.language.text(
+                        "Откройте непустой холст и завершите редактирование",
+                        message,
+                    ).to_owned();
+                }
             }
             Cmd::NewCanvas => self.start_picker(picker::Mode::NewCanvas, w, cx),
             Cmd::NewFolder => self.start_picker(picker::Mode::NewFolder, w, cx),
@@ -1693,7 +1791,7 @@ impl Desk {
                 }
             }
             Cmd::Bookmark => self.mark_tab(w, cx),
-            Cmd::MarkTabs => self.mark_tabs(w, cx),
+            Cmd::MarkTabs => self.mark_window_tabs(None, w, cx),
             Cmd::MarkSelection => self.mark_selection(w, cx),
             Cmd::SelectTreeFiles | Cmd::CopyTreePaths | Cmd::CopyTreeLinks | Cmd::MoveTreeFiles => {
                 self.tree_command(c, w, cx)
@@ -1770,9 +1868,7 @@ impl Desk {
                     }
                     Cmd::FontLarger => settings::Setting::Font(1),
                     Cmd::FontSmaller => settings::Setting::Font(-1),
-                    Cmd::FontReset => settings::Setting::Font(
-                        vault::Appearance::default().font as i8 - self.appearance.font as i8,
-                    ),
+                    Cmd::FontReset => settings::Setting::SetFont(None),
                     Cmd::ToggleSpellcheck => settings::Setting::Spellcheck,
                     Cmd::ToggleDefaultView => {
                         let next = if self.workspace.default_view.reading(self.preview()) {
@@ -1831,7 +1927,7 @@ impl Desk {
                 self.run_pdf_command("find", w, cx)
             }
             Cmd::FindInNote(false) if self.board.is_some() => self.start_canvas_find(w, cx),
-            Cmd::FindInNote(false) if self.active_web_reader().is_some() => {
+            Cmd::FindInNote(false) if self.active_web_find_page().is_some() => {
                 self.start_web_find(w, cx)
             }
             Cmd::FindInNote(false) if self.selected_link(false).is_some() => {
@@ -1873,6 +1969,7 @@ impl Desk {
                 }
             }
             Cmd::Reopen => self.reopen_tab(w, cx),
+            Cmd::CloseSide(right) => self.close_tab_side(right, w, cx),
             Cmd::CloseOthers if !self.guard_group_bases(cx) => {}
             Cmd::CloseOthers
                 if self.graph.is_none()
@@ -1990,7 +2087,11 @@ impl Desk {
             | Cmd::PausePlayback
             | Cmd::SeekPlayback(_)
             | Cmd::StopPlayback => {
+                let stopping = matches!(c, Cmd::StopRecording);
                 if let Err(e) = self.record_action(c, w, cx) {
+                    if stopping && self.audio.busy() {
+                        self.audio.notice.clone_from(&e);
+                    }
                     self.status = e
                 }
             }
@@ -2117,7 +2218,7 @@ impl Desk {
                 }
             }
             Cmd::Link(_, l)
-            | Cmd::SplitLink(_, l)
+            | Cmd::SplitLink(_, l, _)
             | Cmd::LinkBeside(_, l)
             | Cmd::WindowLink(_, l)
                 if vault::launch::is_uri(&l) =>
@@ -2125,7 +2226,7 @@ impl Desk {
                 self.launch(vault::launch::Request::uri(&l), w, cx)
             }
             Cmd::Link(_, l)
-            | Cmd::SplitLink(_, l)
+            | Cmd::SplitLink(_, l, _)
             | Cmd::LinkBeside(_, l)
             | Cmd::WindowLink(_, l)
                 if vault::web::address(&l).is_ok() =>
@@ -2134,7 +2235,7 @@ impl Desk {
             }
             Cmd::Link(from, l)
             | Cmd::LinkBeside(from, l)
-            | Cmd::SplitLink(from, l)
+            | Cmd::SplitLink(from, l, _)
             | Cmd::WindowLink(from, l) => {
                 if let Some(target) = self.v.file_target(&from, &l) {
                     if target.is_err() {
@@ -2157,8 +2258,39 @@ impl Desk {
                     }
                     use vault::FileTarget;
                     match target {
-                        Ok(file) if split_link => {
-                            if let Err(message) = self.split_file_link(file, &l, false, w, cx) {
+                        Ok(file) if split_link.is_some() => {
+                            if let Err(message) =
+                                self.split_file_link(file, &l, split_link.unwrap_or(false), w, cx)
+                            {
+                                self.status = message;
+                            }
+                        }
+                        Ok(FileTarget::Image(path)) if beside => {
+                            if let Err(message) =
+                                self.new_media_tab(path, Default::default(), w, cx)
+                            {
+                                self.status = message;
+                            }
+                        }
+                        Ok(FileTarget::Audio(path, time) | FileTarget::Video(path, time))
+                            if beside =>
+                        {
+                            if let Err(message) = self.new_media_tab(path, time, w, cx) {
+                                self.status = message;
+                            }
+                        }
+                        Ok(FileTarget::Pdf(t)) if beside => {
+                            let result = if l.split('|').next().is_some_and(|s| s.contains('#')) {
+                                self.pdf_tab_at(t, w, cx)
+                            } else {
+                                self.open_document_tab(&t.path, w, cx)
+                            };
+                            if let Err(message) = result {
+                                self.status = message;
+                            }
+                        }
+                        Ok(FileTarget::Base(path) | FileTarget::Canvas(path)) if beside => {
+                            if let Err(message) = self.document_tab_at(path, &l, w, cx) {
                                 self.status = message;
                             }
                         }
@@ -2213,7 +2345,11 @@ impl Desk {
                             self.status = "Ссылка не найдена".into()
                         }
                     }
-                    [path] if split_link => self.action(Cmd::FollowSplit(path.clone(), l), w, cx),
+                    [path] if split_link.is_some() => self.action(
+                        Cmd::FollowSplit(path.clone(), l, split_link.unwrap_or(false)),
+                        w,
+                        cx,
+                    ),
                     [path] if detached => self.action(Cmd::FollowWindow(path.clone(), l), w, cx),
                     [path] if beside => self.action(Cmd::FollowBeside(path.clone(), l), w, cx),
                     [path] => self.action(Cmd::Follow(path.clone(), l), w, cx),
@@ -2245,8 +2381,8 @@ impl Desk {
                 }
                 Ok(()) => {}
             },
-            Cmd::FollowSplit(path, link) => {
-                if let Err(message) = self.note_to_right(&path, w, cx) {
+            Cmd::FollowSplit(path, link, down) => {
+                if let Err(message) = self.note_in_split(&path, down, w, cx) {
                     self.status = message;
                 } else if link.split('|').next().is_some_and(|s| s.contains('#'))
                     && !self.follow_linked_fragment(&path, &link, false, w, cx)
@@ -2272,6 +2408,8 @@ impl Desk {
                 self.edit_main_link(PaneTarget::Active, w, cx)
             }
             Cmd::RefreshReading => self.refresh_reading(PaneTarget::Active, cx),
+            Cmd::RefreshIndex => self.request_index_update(cx),
+            Cmd::SearchRebuild(stop) => self.search_rebuild(stop, cx),
             Cmd::Read => {
                 use reading::find::Transfer;
                 if !self.guard_pane_base(PaneTarget::Active, cx) {
@@ -2402,7 +2540,7 @@ impl Desk {
             Cmd::Suggest(op) => self.suggest(op, w, cx),
             Cmd::LinkDetails(i, offset) => self.link_details(i, offset, cx),
             Cmd::LinkSource(path, hit) => {
-                if let Some(t) = self.link_tab().filter(|t| t.n.path == path)
+                if let Some(t) = self.outgoing_tab().filter(|t| t.n.path == path)
                     && let Some(editor) = self.linked_editor(t.e.entity_id())
                 {
                     if let Some(range) = hit.selection_in(&editor.read(cx).value()) {
@@ -2577,6 +2715,12 @@ impl Desk {
                 }
             }
             Cmd::ClearRecent => self.forget_documents(None, cx),
+            Cmd::QuickMenu => {
+                if let Some(path) = self.active_tree_path() {
+                    self.show_file_menu(path.to_owned(), false, w, cx);
+                }
+            }
+            Cmd::FileMenuItem(_) => return,
             Cmd::Palette | Cmd::Quick | Cmd::Search => self.mode(c, w, cx),
             Cmd::GoBack | Cmd::GoForward if self.web.active.is_some() => self.web_op(
                 if matches!(c, Cmd::GoBack) {
@@ -2587,6 +2731,12 @@ impl Desk {
                 w,
                 cx,
             ),
+            Cmd::GoBack if self.pdf_command_enabled("history-back") => {
+                self.run_pdf_command("history-back", w, cx)
+            }
+            Cmd::GoForward if self.pdf_command_enabled("history-forward") => {
+                self.run_pdf_command("history-forward", w, cx)
+            }
             Cmd::GoBack | Cmd::GoForward => self.travel(matches!(c, Cmd::GoBack), w, cx),
             Cmd::Jump(row) => {
                 if let Some(t) = self.tabs.get_mut(self.active) {
@@ -2619,6 +2769,7 @@ impl Desk {
         }
         cx.notify()
     }
+    #[cfg(test)]
     fn enter_vault(&mut self, v: Vault, w: &mut Window, cx: &mut Context<Self>) {
         let workspace = v.workspace();
         let layouts = v.layouts();
@@ -2668,12 +2819,17 @@ impl Desk {
         self.start_vaults.clear();
         self.explorer.clear();
         self.vault_session = Arc::new(());
+        self.history_expiry = Default::default();
+        self.sync_archives.clear();
+        self.cli_focus = launch::relay::Focus::new(w);
         self.csv_downloads = Default::default();
         self.composition_write = None;
         self.rename_write = None;
         self.undo_write = None;
+        v.set_base_language(self.appearance.language);
         self.v = v.into();
         self.tags = None;
+        self.tag_edit = None;
         self.outline_panel = None;
         self.graph = None;
         self.graph_tab = None;
@@ -2689,6 +2845,7 @@ impl Desk {
         self.tabs.clear();
         self.sweep = Default::default();
         self.linked_backlinks.clear();
+        self.draft_checks.clear();
         self.window_mentions.clear();
         self.window_rows.clear();
         self.main_links = Default::default();
@@ -2860,6 +3017,7 @@ impl Desk {
             Cmd::Open(path) | Cmd::Collapse(path) if tree => Some(path.as_str()),
             _ => None,
         };
+        let recording = self.recording_intent(&c, None);
         let menu_note = if self.tab_menu
             && matches!(c, Cmd::OpenExternal | Cmd::FindInNote(_) | Cmd::AddProperty)
         {
@@ -2891,7 +3049,7 @@ impl Desk {
         };
         let target = if self.workspace.page_preview {
             match &c {
-                Cmd::Open(p) | Cmd::GroupTab(p) if self.previewable_file(p) => {
+                Cmd::Open(p) | Cmd::GroupTab(p) if guard.is_none() && self.previewable_file(p) => {
                     Some(vault::PreviewTarget::File(p.clone(), None))
                 }
                 Cmd::Link(from, l) => Some(vault::PreviewTarget::Link(from.clone(), l.clone())),
@@ -3051,8 +3209,17 @@ impl Desk {
                     d.when(!tree, |d| d.hover(move |s| s.bg(hover)))
                 }
             })
-            .when_some(tip.filter(|_| target.is_none()), |d, text| {
+            .when_some(tip.filter(|_| target.is_none() || (tree && self.workspace.preview_ctrl)), |d, text| {
+                let lang=self.appearance.language;
+                let source=Arc::downgrade(&self.v);
+                let preview=target.is_some();
                 d.tooltip(move |w, cx| {
+                    if tree {
+                        if preview && crate::hotkeys::primary(w.modifiers()){
+                            return cx.new(|_|tree_style::EmptyTip).into();
+                        }
+                        return tree_style::entry_tip(&source,&text,lang,w,cx);
+                    }
                     gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
                 })
             })
@@ -3104,6 +3271,14 @@ impl Desk {
                 ))
             })
             .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                if recording.as_ref().is_some_and(|intent| !intent.current(s)) {
+                    s.status = s.appearance.language.text(
+                        "Изменилась вкладка или состояние диктофона. Повторите команду.",
+                        "The tab or recorder changed. Retry the command.",
+                    ).into();
+                    cx.notify();
+                    return;
+                }
                 if let Some((editor, path)) = &menu_note
                     && (!s.tab_menu
                         || !s
@@ -3177,6 +3352,7 @@ impl Desk {
             }
             if w.is_window_active() {
                 s.graph_editor.set(None);
+                s.cli_focus.activated();
                 if s.v.name().is_none() {
                     s.start_vaults = s.v.recent_vaults().unwrap_or_default();
                 }
@@ -3200,9 +3376,11 @@ impl Desk {
             media_out: Default::default(),
             file_openings: Default::default(),
             autosave: Default::default(),
+            history_expiry: Default::default(),
             pending_save: None,
             sweep: Default::default(),
             tags: None,
+            tag_edit: None,
             hover: None,
             footnote_panel: false,
             footnote_list: Default::default(),
@@ -3230,9 +3408,13 @@ impl Desk {
             inspector_focus: cx.focus_handle(),
             companion_focus: cx.focus_handle(),
             tree_cursor: None,
+            tree_prefix: Default::default(),
             pending_tree: None,
             followed_file: None,
             appearance,
+            note_metrics: Default::default(),
+            pane_width: Default::default(),
+            appearance_revision: 0,
             font_wheel: Default::default(),
             workspace,
             settings_owner: w.window_handle(),
@@ -3294,12 +3476,15 @@ impl Desk {
             window_openings: Default::default(),
             spelling_generation: Default::default(),
             vault_session: Arc::new(()),
+            sync_archives: Vec::new(),
+            cli_focus: launch::relay::Focus::new(w),
             explorer: Default::default(),
             main_caption: None,
             opening_vault: None,
             new_vault: None,
-            #[cfg(windows)]
             route_vaults: false,
+            launch_relay: launch::relay::State::Inactive,
+            vault_lease: None,
             pending_recoveries: Vec::new(),
             recovery_receipt: None,
             window_rows: Default::default(),
@@ -3333,6 +3518,8 @@ impl Desk {
             proposal: None,
             clip: None,
             pairing: None,
+            pair_state: None,
+            pair_state_task: None,
             pair_background: None,
             web: Default::default(),
             slides: None,
@@ -3344,7 +3531,6 @@ impl Desk {
             results: None,
             partial_results: None,
             search_index: Default::default(),
-            #[cfg(windows)]
             index_events: None,
             window_search_epoch: Arc::new(()),
             search_history_epoch: Arc::new(()),
@@ -3355,6 +3541,7 @@ impl Desk {
             package_view: None,
             backlinks: None,
             linked_backlinks: Vec::new(),
+            draft_checks: Default::default(),
             window_mentions: Default::default(),
             left: true,
             right: true,
@@ -3377,13 +3564,23 @@ impl Desk {
         }
     }
 }
+fn apply_interface_zoom(percent: u16, _cx: &gpui::App) {
+    web::set_zoom(percent);
+    #[cfg(windows)]
+    gpui_platform_windows::set_interface_zoom(percent);
+    #[cfg(target_os = "linux")]
+    gpui_platform_linux::set_interface_zoom(percent, _cx.foreground_executor());
+    #[cfg(target_os = "macos")]
+    gpui_platform_macos::set_interface_zoom(percent, _cx.foreground_executor());
+}
+
 impl Render for Desk {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(windows)]
         if self.main_caption.is_some() {
-            gpui_platform_windows::set_interface_zoom(self.appearance.interface_zoom());
+            apply_interface_zoom(self.appearance.interface_zoom(), cx);
         }
         self.refresh_main_caption(w);
+        self.note_metrics = self.note_metrics(w);
         if let Some(opening) = self
             .opening_vault
             .as_ref()
@@ -3667,7 +3864,7 @@ impl Render for Desk {
                         }),
                 )
             });
-        let (editor_width, linked_width) = self.editor_widths(w, widths.map(f32::from));
+        let (editor_width, linked_width) = self.editor_widths(w, widths);
         self.prepare_stack(editor_width, w.is_window_active(), cx);
         let mut nav = self.tab_strip(false, None, cx);
         nav = self.empty_strip(nav, false, cx);
@@ -3723,9 +3920,10 @@ impl Render for Desk {
             .map(|d| self.stack_edge(d, 0, true, cx))
             .when(
                 self.web.active.is_some()
-                    || self
-                        .active_file_path()
-                        .is_some_and(|p| !self.shared_file(&p) && self.grid.file(&p).is_none()),
+                    || self.active_file_path().is_some_and(|p| {
+                        self.supports_group_window(&p)
+                            || (!self.shared_file(&p) && self.grid.file(&p).is_none())
+                    }),
                 |d| d.child(self.tool(187000, Icon::Detach, Cmd::Popout, cx)),
             )
             .when(
@@ -3733,7 +3931,7 @@ impl Render for Desk {
                     && self.graph.is_none()
                     && self
                         .active_file_path()
-                        .is_some_and(|path| self.files_out.contains_key(&path)),
+                        .is_some_and(|path| self.active_file_parked(&path)),
                 |d| d.child(self.tool(14, Icon::Close, Cmd::Close, cx)),
             )
             .when(!show_header, actions)
@@ -3769,28 +3967,28 @@ impl Render for Desk {
             .flex_1()
             .min_w_0()
             .h_full()
-            .px_3()
-            .pb_4()
-            .pt_1()
+            .when(show_header, |d| d.pt_1())
             .flex()
             .flex_col()
             .items_center();
         if let Some(t) = self.tabs.get(self.active) {
-            let font = crate::fonts::note(self.appearance.mono);
-            let size = px(self.appearance.font as f32);
+            let fixed = self.appearance.mono;
+            let size = px(self.appearance.note_font() as f32);
             if show_header {
                 area =
                     area.child(self.note_header(PaneTarget::Active, &t.n.path, self.preview(), cx));
             }
+            let note_width = self.note_width(self.note_metrics, &self.pane_width);
+            let mut content = self.pane_width.measure(note_path::file_body(&self.appearance, show_header), self);
             if note_view && self.workspace.show_title() {
                 let path = note_path::NotePath::group(self, PaneTarget::Active, &t.n.path, cx);
-                area = area.child(path.title(self, Some(cx)));
+                content = content.child(path.title(self, Some(cx), note_width));
             }
             let body = div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .font_family(font)
+                .map(crate::fonts::note_style(fixed))
                 .text_size(size)
                 .when_some(self.appearance.note_line_height(), |d, h| {
                     d.line_height(relative(h))
@@ -3800,9 +3998,9 @@ impl Render for Desk {
                         .child(font_wheel::capture(cx.weak_entity(), None))
                 })
                 .when(self.workspace.readable, |s| {
-                    s.max_w(px(self.workspace.readable_width() as f32))
+                    s.max_w(note_width)
                 });
-            area = area.child(if self.preview() {
+            content = content.child(if self.preview() {
                 body.id("reader-body")
                     .child(self.reading_view(PaneTarget::Active, cx))
             } else {
@@ -3848,7 +4046,7 @@ impl Render for Desk {
                             .size_full()
                             .appearance(false)
                             .bordered(false)
-                            .font_family(font)
+                            .map(crate::fonts::note_style(fixed))
                             .text_size(size)
                             .when_some(self.appearance.note_line_height(), |d, h| {
                                 d.line_height(relative(h))
@@ -3875,6 +4073,7 @@ impl Render for Desk {
                         )
                     })
             });
+            area = area.child(content);
         }
         if let Some(view) = &self.base {
             area = div()
@@ -3904,13 +4103,15 @@ impl Render for Desk {
             area = self.web_view(i, cx)
         }
         if let Some(t) = &self.pdf.active {
+            let content_width =
+                self.active_content_width(editor_width, self.main_links[0].stack_view.get());
             area = div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .relative()
                 .overflow_hidden()
-                .child(self.pdf_overlay(t, self.center_width(w, widths) < px(600.), cx));
+                .child(self.pdf_overlay(t, content_width < 600., cx));
         }
         if self.empty_index().is_some()
             || (self.tabs.is_empty() && !self.special_view() && self.graph.is_none())
@@ -3918,7 +4119,7 @@ impl Render for Desk {
             area = self.empty_view(PaneTarget::Active, cx);
         }
         if let Some(path) = self.active_file_path()
-            && self.files_out.contains_key(&path)
+            && self.active_file_parked(&path)
         {
             area = div()
                 .flex_1()
@@ -3928,7 +4129,28 @@ impl Render for Desk {
                 .items_center()
                 .justify_center()
                 .gap_3()
-                .child(path)
+                .child(path.clone())
+                .when(self.can_split_quick_file(&path), |area| {
+                    area.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .justify_center()
+                            .child(self.btn(
+                                187003,
+                                lang.text("Открыть справа", "Open to the right").into(),
+                                Cmd::Split(false),
+                                cx,
+                            ))
+                            .child(self.btn(
+                                187004,
+                                lang.text("Открыть снизу", "Open below").into(),
+                                Cmd::Split(true),
+                                cx,
+                            )),
+                    )
+                })
                 .child(
                     self.btn(
                         187002,
@@ -4010,11 +4232,12 @@ impl Render for Desk {
             .size_full()
             .flex()
             .flex_col()
-            .font_family(crate::fonts::ui())
+            .map(crate::fonts::ui_style)
             .text_sm()
             .text_color(self.normal_text())
             .bg(self.tab_surface())
             .track_focus(&self.view_focus)
+            .on_key_up(cx.listener(Self::canvas_space_up))
             .on_modifiers_changed(cx.listener(Self::hover_modifiers))
             .on_scroll(cx.listener(|s, _, w, cx| {
                 if !s
@@ -4224,6 +4447,8 @@ impl Render for Desk {
                 let valid = request.current(self, cx);
                 let (message, confirm) = if let Some(media) = request.attachment() {
                     media.prompt(valid, lang)
+                } else if let Some(batch) = request.batch() {
+                    batch.prompt(valid, lang)
                 } else if let Some(tree) = request.tree_copy() {
                     tree.prompt(lang)
                 } else {
@@ -4244,10 +4469,10 @@ impl Render for Desk {
                         .gap_3()
                         .items_center()
                         .flex_wrap()
-                        .child(div().flex_1().min_w_0().child(message).child(
+                        .child(div().flex_1().min_w_0().child(message).when_some(request.batch(), |v,b| v.child(b.list(lang))).when(request.batch().is_none(), |v| v.child(
                             div().id("trash-request-path").text_sm().truncate().child(p.clone())
                                 .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(p.clone()).build(w, cx))
-                        ).when_some(usage, |v, media| v.child(self.attachment_usage_panel(media, cx))))
+                        )).when_some(usage, |v, media| v.child(self.attachment_usage_panel(media, cx))))
                         .when_some(usage, |row, media| row.child(self.btn(155100,
                             if media.usage.is_some() { lang.text("Обновить ссылки", "Refresh usages") }
                             else { lang.text("Где используется", "Find usages") }.into(),
@@ -4258,20 +4483,26 @@ impl Render for Desk {
             })
             .children(self.conflict_bar(cx))
             .children(self.draft_notice_bar(cx))
+            .when(self.launch_relay == launch::relay::State::Retrying, |area| {
+                area.child(div().px_4().py_1().text_sm().bg(self.panel()).child(
+                    self.appearance.language.text(
+                        "Другие запуски не видят это окно. Восстанавливаем связь. Пока открывайте файлы из этого окна.",
+                        "Other launches cannot reach this window. Reconnecting. Open files from this window for now.",
+                    )))
+            })
+            .children(self.vim_prompt(self.visible_note().filter(|t|t.popout.is_none())))
             .child(
-                div()
-                    .bg(panel)
+                self.status_style().layout(div()
                     .px_4()
                     .py_1()
-                    .text_color(self.muted_text())
                     .flex()
-                    .justify_between()
-                    .gap_3()
+                    .items_center()
+                    .gap_2()
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .truncate()
                             .id("status-message")
                             .tooltip({
                                 let message = self.main_status_message(cx);
@@ -4282,6 +4513,7 @@ impl Render for Desk {
                             })
                             .child(self.main_status_message(cx)),
                     )
+                    .children(self.index_indicator(cx.weak_entity(),w))
                     .when_some(self.background_pair(), |bar, pair| {
                         let label = pair.background_label(self.appearance.language);
                         bar.child(div().id("pair-background").flex_shrink_0()
@@ -4340,7 +4572,7 @@ impl Render for Desk {
                                 d.child(self.note_status(t, w, cx))
                             })
                         },
-                    ),
+                    )),
             )
             .when(self.split.is_some() && !self.group_zoomed(), |d| d.child(self.divider_events(cx)))
             .children(self.hover_card(None, w, cx))
@@ -4430,12 +4662,31 @@ fn sample_tabs(desk: Entity<Desk>, mut samples: Vec<u128>, w: &mut Window, cx: &
 }
 fn desktop_main() -> std::process::ExitCode {
     let first = std::env::args_os().nth(1);
+    #[cfg(windows)]
+    if first.as_deref() == Some(std::ffi::OsStr::new("--mf-thumbnail")) {
+        return web::mf_thumbnail();
+    }
+    #[cfg(target_os = "macos")]
+    if first.as_deref() == Some(std::ffi::OsStr::new("--av-reader")) {
+        return web::av_reader();
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
         return mcp_session::start();
     }
     #[cfg(not(windows))]
     if first.as_deref() == Some(std::ffi::OsStr::new("--edition-stdio")) {
-        return web::site_worker::run();
+        return web::site_worker::run(web::site_worker::Mode::Edition);
+    }
+    #[cfg(unix)]
+    if first.as_deref() == Some(std::ffi::OsStr::new("--page-stdio")) {
+        return web::site_worker::run(web::site_worker::Mode::Page);
+    }
+    #[cfg(unix)]
+    if first.as_deref() == Some(std::ffi::OsStr::new("--edition-pdf-stdio")) {
+        return web::site_worker::run(web::site_worker::Mode::Pdf);
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--active-document-stdio")) {
+        return launch::relay::active_worker();
     }
     if first.as_deref() == Some(std::ffi::OsStr::new("--figure-stdio")) {
         return figures::worker();
@@ -4451,6 +4702,8 @@ fn desktop_main() -> std::process::ExitCode {
     match launch::start() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
+            let language = Vault::default().appearance().unwrap_or_default().language;
+            let e = launch::relay::message(e, language);
             rfd::MessageDialog::new()
                 .set_title("CheKakObs")
                 .set_description(e)
@@ -4464,19 +4717,32 @@ fn run(folder: Option<std::path::PathBuf>) {
     run_with(folder, None)
 }
 fn run_with(folder: Option<std::path::PathBuf>, request: Option<vault::launch::Request>) {
-    run_session(
-        folder,
-        request,
-        None,
-        #[cfg(windows)]
-        None,
-    )
+    run_session(folder, request, None, None)
 }
+// Only the explicitly isolated, single-use fixture in scripts/p1-startup.py
+// opts into exiting after the frame. Never close an ordinary benchmark window.
+fn p1_startup_sample(folder: &std::path::Path) -> bool {
+    use std::{env, path::PathBuf};
+    let Ok(id) = env::var("CK_P1_FRAME") else { return false };
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || env::var("CK_SECOND").as_deref() != Ok("1")
+        || env::var("CK_BENCH").as_deref() != Ok("1")
+    {
+        return false;
+    }
+    let Ok(temp) = env::temp_dir().canonicalize() else { return false };
+    let root = temp.join(format!("ck-p1-{id}"));
+    let Some(profile) = env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return false };
+    folder.canonicalize().is_ok_and(|f| f == root.join("notes"))
+        && profile.canonicalize().is_ok_and(|p| p.starts_with(root.join("profiles")))
+        && env::current_dir().and_then(|p| p.canonicalize()).is_ok_and(|p| p.starts_with(root.join("runs")))
+}
+
 fn run_session(
     folder: Option<std::path::PathBuf>,
     request: Option<vault::launch::Request>,
     session: Option<mcp_session::Session>,
-    #[cfg(windows)] startup: Option<(vault::VaultFolder, launch::relay::Startup)>,
+    startup: Option<(vault::VaultFolder, launch::relay::Startup)>,
 ) {
     let application = gpui_platform::application();
     let incoming = if !cfg!(test) && session.is_none() && cfg!(target_os = "macos") {
@@ -4490,10 +4756,9 @@ fn run_session(
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         let mut status = "Выберите папку с Markdown".to_string();
-        #[cfg(windows)]
         let background = startup.is_some();
-        #[cfg(not(windows))]
-        let background = false;
+        let startup_sample = !background && session.is_none() && request.is_none()
+            && folder.as_deref().is_some_and(p1_startup_sample);
         let v = folder
             .as_ref()
             .filter(|_| !background)
@@ -4517,12 +4782,13 @@ fn run_session(
             .filter(|_| {
                 std::env::var_os("CK_BENCH").is_none() && std::env::var_os("CK_TABS").is_none()
             });
-        #[cfg(windows)]
         let early_window = startup
             .as_ref()
             .and_then(|(folder, _)| folder.saved_window().ok().flatten());
-        #[cfg(windows)]
         let saved = early_window.as_ref().or(saved);
+        // Layout previews and display shortcuts also depend on changes to
+        // monitors other than the one containing the manager.
+        cx.observe_displays(|_, cx| cx.refresh_windows()).detach();
         let Some((display_id, bounds)) = placement::restore(saved, None, [1100., 740.], cx) else {
             cx.quit();
             return;
@@ -4541,14 +4807,16 @@ fn run_session(
             let main_id = w.window_handle().window_id();
             cx.on_window_closed(move |cx, id| {
                 if main_id == id {
+                    #[cfg(target_os = "macos")]
+                    gpui_platform_macos::clear_termination_guard();
                     cx.quit()
                 }
             })
             .detach();
-            #[cfg(windows)]
             let mut request = request;
             let desk = cx.new(|cx| {
                 let mut appearance = v.appearance().unwrap_or_default();
+                v.set_base_language(appearance.language);
                 settings::resolve_theme(&mut appearance, w.appearance());
                 cx.observe_window_appearance(w, |s: &mut Desk, w, cx| {
                     s.observe_theme(w.appearance(), cx)
@@ -4577,10 +4845,9 @@ fn run_session(
                 {
                     s.daily_pending = false;
                 }
-                #[cfg(windows)]
                 if session.is_none() && !cfg!(test) {
                     s.route_vaults = true;
-                    launch::relay::attach(w, cx);
+                    s.launch_relay = launch::relay::attach(w, cx);
                     if let Some((folder, guard)) = startup {
                         s.begin_startup(folder, guard, request.take(), w, cx);
                     }
@@ -4590,6 +4857,7 @@ fn run_session(
                 } else if let Some(incoming) = incoming {
                     launch::receive_links(incoming, w, cx);
                 }
+                Desk::watch_snippet_switches(cx);
                 let scan_wake = s.explorer.subscribe();
                 cx.spawn_in(w, async move |this, cx| {
                     loop {
@@ -4599,7 +4867,7 @@ fn run_session(
                         launch::wait_for_scan(timer, &scan_wake).await;
                         let Ok((before, paths, watch, dates, probes, graph, aliases, through)) =
                             this.update(cx, |s, cx| {
-                                #[cfg(windows)]
+                                s.begin_index_scan(cx);
                                 s.flush_index_events(cx);
                                 (
                                     s.v.clone(),
@@ -4670,10 +4938,11 @@ fn run_session(
                             .await;
                         if this
                             .update(cx, |s, cx| {
-                                if s.move_progress.is_some()
-                                    || !Arc::ptr_eq(&before, &s.v)
-                                    || !s.save_owners().map(|(t, _)| &t.n.path).eq(paths.iter())
-                                {
+                                let current = s.move_progress.is_none()
+                                    && Arc::ptr_eq(&before, &s.v)
+                                    && s.save_owners().map(|(t, _)| &t.n.path).eq(paths.iter());
+                                s.finish_index_scan(current, scan.is_ok(), cx);
+                                if !current {
                                     return;
                                 }
                                 s.explorer.scanned(through, scan.is_ok());
@@ -4703,6 +4972,7 @@ fn run_session(
                                 }
                                 match scan {
                                     Ok(Some(next)) => {
+                                        next.set_base_language(s.appearance.language);
                                         s.v = Arc::new(next);
                                         s.search_reconnect(cx);
                                         s.quick_alias_epoch = Arc::default();
@@ -4712,7 +4982,7 @@ fn run_session(
                                                 s.sweep.pending.insert(t.e.entity_id());
                                             }
                                         }
-                                        s.refresh_visible_graphs(cx);
+                                        s.graph_catalog_changed(cx);
                                         s.refresh(cx)
                                     }
                                     Err(e) => {
@@ -4780,6 +5050,7 @@ fn run_session(
                                     #[cfg(all(test, windows))]
                                     let io_start = std::time::Instant::now();
                                     let ready = s.periodic(full, w, cx);
+                                    if full { s.poll_history_expiry(ready, cx); }
                                     s.pump_external(w.window_handle(), cx);
                                     if full {
                                         // Reading snapshots use the editor even during a conflict.
@@ -4809,6 +5080,18 @@ fn run_session(
             smoke::exercise(desk.clone(), folder.unwrap(), w);
             let test = desk.clone();
             w.on_next_frame(move |w, cx| {
+                if startup_sample {
+                    let secondary = w.display(cx).zip(cx.primary_display())
+                        .is_some_and(|(display, primary)| display.id() != primary.id());
+                    if secondary && test.read(cx).v.search("", 0).len() == 100 {
+                        vault::ready();
+                    }
+                    if test.update(cx, |s, cx| s.guard_main_close(w, cx) && s.save_session(w, cx)) {
+                        w.remove_window();
+                        cx.quit();
+                    }
+                    return;
+                }
                 if vault::ready() && test.read(cx).v.search("", 0).len() >= 32 {
                     test.update(cx, |s, cx| {
                         for p in s.v.search("", 0).into_iter().take(32) {
@@ -4826,6 +5109,28 @@ fn run_session(
                             s.launch(Ok(request), w, cx);
                         }
                     })
+                });
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let owner = desk.downgrade();
+                let window = w.to_async(cx);
+                gpui_platform_macos::set_termination_guard(move || {
+                    window
+                        .clone()
+                        .update(|w, cx| {
+                            owner
+                                .update(cx, |desk, cx| {
+                                    if !desk.guard_main_close(w, cx) {
+                                        return None;
+                                    }
+                                    desk.save_session_pinned(w, cx)
+                                })
+                                .ok()
+                                .flatten()
+                        })
+                        .ok()
+                        .flatten()
                 });
             }
             let handle = desk.clone();

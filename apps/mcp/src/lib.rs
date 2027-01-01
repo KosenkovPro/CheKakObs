@@ -176,19 +176,30 @@ fn receive(tx: mpsc::SyncSender<Job>, pending: &Pending) -> io::Result<()> {
         } else {
             let mut waiting = pending.lock().unwrap();
             if waiting.contains_key(&id.to_string()) {
+                drop(waiting);
                 send(&error(id, -32600, "Duplicate request ID"))?;
                 continue;
             }
             waiting.insert(id.to_string(), flag.clone());
         }
-        if tx
-            .send(Job {
-                request: q,
-                cancelled: flag,
-            })
-            .is_err()
-        {
-            return Ok(());
+        let job = Job {
+            request: q,
+            cancelled: flag,
+        };
+        // Keep reading cancellation notices even when a long-running tool
+        // has filled the request queue. Never execute a rejected request.
+        match tx.try_send(job) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Disconnected(_)) => return Ok(()),
+            Err(mpsc::TrySendError::Full(job)) => {
+                if let Some(id) = job.request.get("id") {
+                    pending.lock().unwrap().remove(&id.to_string());
+                    send(&error(id, -32000, "Request queue full; request not started"))?;
+                } else if tx.send(job).is_err() {
+                    // Preserve the ordering of the initialization handshake.
+                    return Ok(());
+                }
+            }
         }
     }
 }
@@ -224,8 +235,7 @@ pub fn run(
                         &stop,
                     )
                 });
-                let mut waiting = pending.lock().unwrap();
-                waiting.remove(&q["id"].to_string());
+                pending.lock().unwrap().remove(&q["id"].to_string());
                 if !stop()
                     && let Some(r) = result
                 {

@@ -53,6 +53,8 @@ impl Desk {
             "pending"
         } else if p.network.is_some() {
             "network"
+        } else if p.proof.is_some() {
+            "pdfPreview"
         } else if edition.is_some() {
             "review"
         } else if plan.is_none() {
@@ -71,6 +73,7 @@ impl Desk {
         let mut rows = Vec::new();
         let mut sources = Sources::new();
         let mut pending = 0;
+        let mut selected_count = 0;
         let mut actions = if p.busy && p.network.is_some() {
             Vec::new()
         } else {
@@ -103,12 +106,28 @@ impl Desk {
                 if form.done.is_none() {
                     actions.push("back");
                 }
+            } else if let (Some(proof), Some(e)) = (&p.proof, edition) {
+                let current = e.strict_line_breaks() == self.workspace.strict_line_breaks;
+                summary = json!({"pdf":p.pdf.describe(), "pdfPage":proof.page,
+                    "actualSheetMm":proof.actual_sheet_mm, "sheetMatches":proof.sheet_matches(),
+                    "pdfPages":proof.count, "bytes":proof.data.len(), "htmlBlake3":e.html_digest(),
+                    "matchesSetting":current, "fileTitle":p.file_title,"printFonts":p.print_css.is_some()});
+                if proof.page > 1 {
+                    actions.push("previousPage");
+                }
+                if proof.page < proof.count {
+                    actions.push("nextPage");
+                }
+                if current {
+                    actions.push("savePdfDialog");
+                }
+                actions.push("pdfSettings");
             } else if let Some(e) = edition {
                 let current = e.strict_line_breaks() == self.workspace.strict_line_breaks;
-                summary = json!({"files":e.files(),"bytes":e.bytes(),"hidden":e.hidden,"tagCount":e.tag_count,"added":e.added,
+                summary = json!({"files":e.files(),"bytes":e.bytes(),"hidden":e.hidden,"noteEmbeds":e.note_embeds,"linkedEmbeds":e.linked_embeds,"tagCount":e.tag_count,"added":e.added,
                     "htmlBlake3":e.html_digest(),"htmlChanged":e.html_changed,"previousOutput":e.previous_output,
                     "changed":e.changed,"removed":e.removed.len(),"strictLineBreaks":e.strict_line_breaks(),
-                    "matchesSetting":current,"visual":visual,"separatePreview":visual && !cfg!(windows),"printable":printable && current,"showChanges":p.changes});
+                    "matchesSetting":current,"visual":visual,"separatePreview":p.visual.as_ref().is_some_and(|v| v.separate()),"printable":printable && current,"showChanges":p.changes});
                 if !visual {
                     let body = if p.changes { &e.changes } else { &e.preview };
                     let pages = body.len().div_ceil(TEXT_PAGE).max(1);
@@ -130,6 +149,13 @@ impl Desk {
                     _ => return Err("Unavailable edition part"),
                 };
                 actions.extend(["review", "text"]);
+                if p.note.is_some() {
+                    summary["fileTitle"] = json!(p.file_title);
+                    summary["printFonts"] = json!(p.print_css.is_some());
+                    if !visual || printable {
+                        actions.extend(["fileTitle", "printFonts"]);
+                    }
+                }
                 if current {
                     actions.push("saveDialog");
                 }
@@ -143,18 +169,20 @@ impl Desk {
                     actions.push("visual");
                 }
                 #[cfg(not(windows))]
-                if visual {
+                if p.visual.as_ref().is_some_and(|v| v.separate()) {
                     actions.push("focusPreview");
                 }
                 if printable && current {
                     actions.push("printDialog");
-                    if cfg!(windows) && p.note.is_some() {
+                    if p.note.is_some() {
                         summary["pdf"] = p.pdf.describe();
                         actions.extend([
                             "savePdfDialog",
+                            "pdfPreview",
                             "pdfPaper",
                             "pdfLandscape",
                             "pdfMarginMm",
+                            "pdfMarginPreset",
                             "pdfScalePercent",
                             "pdfBackgrounds",
                             "pdfReset",
@@ -193,7 +221,8 @@ impl Desk {
                         "cancelSite",
                     ]);
                 } else {
-                    (rows, _, sources) = p.visible_rows(plan, &q, self.appearance.language);
+                    (rows, selected_count, sources) =
+                        p.visible_rows(plan, &q, self.appearance.language);
                     actions.push("review");
                     if p.exceptions {
                         actions.extend(["files", "select", "deselect", "dismissExceptions"]);
@@ -229,6 +258,9 @@ impl Desk {
         if start + shown.len() < rows.len() {
             actions.push("nextPage");
         }
+        let selected = (mode == "files").then_some(selected_count);
+        let hidden = selected
+            .map(|n| n.saturating_sub(shown.iter().filter(|row| row.2 == Some(true)).count()));
         let token = digest_hex(
             &json!([
                 format!("{:?}", p.input.entity_id()),
@@ -281,8 +313,8 @@ impl Desk {
                 item
             }))?;
             return Ok(
-                json!({"mode":mode,"output":if p.network.is_some() {"httpsHtml"} else {"localHtml"},"networkPublish":p.network.is_some(),"token":token,"busy":p.busy || composing,"error":p.error,"note":p.note,
-                "site":options,"filter":filter,"query":query,"pendingApprovals":pending,"edition":summary,
+                json!({"mode":mode,"comparisonSource":if p.plan.as_ref().is_some_and(|plan| plan.reviewing_upload()) {"lastVerifiedUpload"} else {"lastOutput"},"output":if p.network.is_some() {"httpsHtml"} else if p.proof.is_some() {"localPdf"} else {"localHtml"},"networkPublish":p.network.is_some(),"token":token,"busy":p.busy || composing,"error":p.error,"note":p.note,
+                "site":options,"filter":filter,"query":query,"pendingApprovals":pending,"selectedFiles":selected,"selectedOutsidePage":hidden,"edition":summary,
                 "actions":actions,"page":start/100+1,"total":rows.len(),"pageSize":shown.len(),"pages":rows.len().div_ceil(100),"items":items,"nextOffset":next}),
             );
         }
@@ -294,11 +326,22 @@ impl Desk {
             != a.get("path").is_some()
             || matches!(
                 op,
-                "filter" | "title" | "pdfPaper" | "pdfMarginMm" | "pdfScalePercent"
+                "filter"
+                    | "title"
+                    | "pdfPaper"
+                    | "pdfMarginMm"
+                    | "pdfMarginPreset"
+                    | "pdfScalePercent"
             ) != a.get("value").is_some()
             || matches!(
                 op,
-                "outline" | "backlinks" | "tags" | "pdfLandscape" | "pdfBackgrounds"
+                "outline"
+                    | "backlinks"
+                    | "tags"
+                    | "fileTitle"
+                    | "printFonts"
+                    | "pdfLandscape"
+                    | "pdfBackgrounds"
             ) != a.get("enabled").is_some()
             || (a.get("category").is_some() && !(op == "filter" && mode == "files"))
         {
@@ -340,13 +383,29 @@ impl Desk {
                 p.network.as_mut().unwrap().offset = start.saturating_sub(100)
             }
             "review" => self.review_publish(cx),
+            "printFonts" => self.set_print_fonts(
+                a["enabled"].as_bool().ok_or("Expected boolean enabled")?,
+                w,
+                cx,
+            ),
+            "fileTitle" => self.set_export_title(
+                a["enabled"].as_bool().ok_or("Expected boolean enabled")?,
+                w,
+                cx,
+            ),
             "saveDialog" => self.prompt_publish_file(false, w, cx),
             "savePdfDialog" => self.prompt_publish_file(true, w, cx),
+            "pdfPreview" => self.generate_note_pdf(None, w, cx),
+            "pdfSettings" => self.leave_pdf_proof(w, cx),
+            "nextPage" | "previousPage" if mode == "pdfPreview" => {
+                self.turn_pdf_proof(op == "nextPage", cx)
+            }
             "pdfReset" => {
                 p.pdf = PdfSettings::default();
                 p.error.clear();
             }
-            "pdfPaper" | "pdfLandscape" | "pdfMarginMm" | "pdfScalePercent" | "pdfBackgrounds" => {
+            "pdfPaper" | "pdfLandscape" | "pdfMarginMm" | "pdfMarginPreset" | "pdfScalePercent"
+            | "pdfBackgrounds" => {
                 p.pdf.set(op, value, a["enabled"].as_bool())?;
                 p.error.clear();
             }

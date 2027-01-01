@@ -248,7 +248,7 @@ impl Popout {
         // Reject stale clicks before fallback routing, including URLs and files.
         if let Some(origin) = &origin {
             let (Cmd::Link(from, _)
-            | Cmd::SplitLink(from, _)
+            | Cmd::SplitLink(from, _, _)
             | Cmd::LinkBeside(from, _)
             | Cmd::WindowLink(from, _)) = &cmd
             else {

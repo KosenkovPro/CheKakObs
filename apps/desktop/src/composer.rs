@@ -349,9 +349,10 @@ impl Desk {
         cx.notify();
         let v = self.v.clone();
         let format = self.workspace.links;
+        let profile = req.heading.is_some().then(|| self.workspace.clone());
         let cancel = token.clone();
         let task = cx.background_executor().spawn(async move {
-            v.plan_composition_until(req, format, || {
+            v.plan_composition_with_marks_until(req, format, profile.as_ref(), || {
                 cancel.load(std::sync::atomic::Ordering::Relaxed)
             })
         });
@@ -574,6 +575,7 @@ impl Desk {
             return;
         }
         let dialog = self.picker.take();
+        let profile = req.heading.is_some().then(|| self.workspace.clone());
         let previous = self.v.clone();
         self.write_vault(
             self.appearance
@@ -586,8 +588,8 @@ impl Desk {
             move |v| {
                 // Journal probes can read the entire previous transaction.
                 // Keep those reads off the window thread as well.
-                match v.apply_composition(plan) {
-                    Ok(()) => Ok(req),
+                match v.apply_composition_with_marks(plan, profile.as_ref()) {
+                    Ok(update) => Ok((req, profile, update)),
                     Err(e) => Err((
                         e,
                         v.pending_composition() == Ok(false) && v.pending_rename() == Ok(false),
@@ -595,7 +597,10 @@ impl Desk {
                 }
             },
             move |s, result, w, cx| {
-                let result = result.map(|req| s.composed(req, false, &previous, w, cx));
+                let result = result.map(|(req, profile, update)| {
+                    let warning = s.save_heading_marks(profile.as_ref(), update);
+                    s.composed(req, false, &previous, warning, w, cx)
+                });
                 if let Some(receipt) = &mut s.composition_write {
                     receipt.finish(result.clone().map_err(|(e, _)| e.clone()));
                 }
@@ -637,6 +642,7 @@ impl Desk {
             return;
         }
         let previous = self.v.clone();
+        let profile = self.workspace.clone();
         self.write_vault(
             self.appearance
                 .language
@@ -645,9 +651,15 @@ impl Desk {
                     "Restoring notes and links…",
                 )
                 .into(),
-            move |v| v.undo_composition_checked(expected.as_deref()),
+            move |v| {
+                v.undo_composition_with_marks(expected.as_deref(), Some(&profile))
+                    .map(|(req, update)| (req, profile, update))
+            },
             move |s, result, w, cx| {
-                let result = result.map(|req| s.composed(req, true, &previous, w, cx));
+                let result = result.map(|(req, profile, update)| {
+                    let warning = s.save_heading_marks(Some(&profile), update);
+                    s.composed(req, true, &previous, warning, w, cx)
+                });
                 if let Some(receipt) = &mut s.undo_write {
                     receipt.finish(result.clone());
                 }
@@ -664,11 +676,32 @@ impl Desk {
             cx,
         )
     }
+    fn save_heading_marks(
+        &mut self,
+        original: Option<&vault::Workspace>,
+        update: vault::Result<Option<vault::Workspace>>,
+    ) -> String {
+        let saved = update.and_then(|next| {
+            let Some(next) = next else { return Ok(()) };
+            if original != Some(&self.workspace) {
+                return Err("Профиль изменился во время записи".into());
+            }
+            self.v.save_workspace(&self.workspace, &next)?;
+            self.workspace = next;
+            Ok(())
+        });
+        saved
+            .err()
+            .map(|e| format!(" · Закладки разделов не обновлены · {e}"))
+            .unwrap_or_default()
+    }
+
     fn composed(
         &mut self,
         req: ComposeRequest,
         undo: bool,
         previous: &Vault,
+        mut warning: String,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
@@ -677,7 +710,7 @@ impl Desk {
         } else {
             (&req.from, &req.to)
         };
-        let warning = if !self.v.contains_note(old) {
+        let editor_warning = if !self.v.contains_note(old) {
             if self.merge_editor_views(old, new, cx) {
                 self.moved(old, new, w, cx)
             } else {
@@ -710,6 +743,7 @@ impl Desk {
                     .text("Отмена через палитру команд", "Undo via command palette")
             )
         };
+        warning.push_str(&editor_warning);
         self.status.push_str(&warning);
         (!warning.is_empty()).then(|| warning.trim_start_matches(" · ").to_owned())
     }
@@ -897,6 +931,12 @@ impl Desk {
             lang.text("Правок ссылок", "Link edits"),
             plan.details().len()
         ));
+        if let Some(count) = plan.heading_bookmark_count() {
+            pager = pager.child(format!(
+                "{} · {count}",
+                lang.text("Изменится закладок", "Bookmarks to update")
+            ));
+        }
         if pages > 1 {
             pager = pager.child(format!("{} / {pages}", page + 1));
             for (id, label, next) in [

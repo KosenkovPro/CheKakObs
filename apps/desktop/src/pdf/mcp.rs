@@ -27,6 +27,9 @@ impl Desk {
                 | "quote"
                 | "copy"
                 | "page-uri"
+                | "selection-uri"
+                | "region-uri"
+                | "annotation-uri"
                 | "area"
                 | "annotation-link"
                 | "selection-link"
@@ -50,7 +53,7 @@ impl Pdf {
             && let Some(t) = self.active.as_ref().filter(|t| t.path == path)
         {
             return Some(
-                json!({"page":t.page,"fitWidth":self.zoom==vault::PdfState::FIT_WIDTH,"zoomLevel":(self.zoom<=5).then_some(self.zoom),"zoomPercent":vault::PdfState::zoom_percent(self.zoom),"scroll":self.position(),
+                json!({"page":t.page,"spread":self.spread(),"facingPage":self.partner(t),"continuous":self.continuous(),"fitWidth":self.zoom==vault::PdfState::FIT_WIDTH,"fitHeight":self.zoom==vault::PdfState::FIT_HEIGHT,"zoomLevel":(self.zoom<=5).then_some(self.zoom),"zoomPercent":vault::PdfState::zoom_percent(self.zoom),"scroll":self.position(),
                 "hasRegion":self.region.as_ref().and_then(|r|r.selected()).is_some(),
                 "textSelectionPage":self.find.as_ref().and_then(|f| f.manual.as_ref()).map(|s|s.page()),
                 "linkSelectionPage":t.selection.map(|s|s.0),"activeViewer":true}),
@@ -79,7 +82,7 @@ impl Pdf {
             None
         };
         Some(
-            json!({"page":tab.page,"fitWidth":tab.zoom==vault::PdfState::FIT_WIDTH,"zoomLevel":(tab.zoom<=5).then_some(tab.zoom),"zoomPercent":vault::PdfState::zoom_percent(tab.zoom),"scroll":tab.scroll,
+            json!({"page":tab.page,"spread":tab.spread,"continuous":tab.continuous,"fitWidth":tab.zoom==vault::PdfState::FIT_WIDTH,"fitHeight":tab.zoom==vault::PdfState::FIT_HEIGHT,"zoomLevel":(tab.zoom<=5).then_some(tab.zoom),"zoomPercent":vault::PdfState::zoom_percent(tab.zoom),"scroll":tab.scroll,
             "hasRegion":tab.region.as_ref().is_some_and(|r|cache.is_none()||r.restore(stamp).is_some()),
             "textSelectionPage":saved.map(|s|s.page()),"selectionPreviewAvailable":preview,
             "linkSelectionPage":tab.target(stamp).selection.map(|s|s.0),"activeViewer":false}),
@@ -94,35 +97,29 @@ impl Desk {
         let p = cached.result.as_ref().ok()?;
         let (view, sheet) = pdf.measured_page(t)?;
         let width_mode = pdf.zoom == vault::PdfState::FIT_WIDTH;
-        let max = pdf.scroll.max_offset();
+        let max = pdf.page_limits(t);
         let delta = pdf.scroll.offset();
-        // Fit mode contains the full page, including when letterboxed.
-        let visible = if pdf.zoom == 0 {
-            [0., 0., 1., 1.]
-        } else {
-            if sheet.width <= px(0.) || sheet.height <= px(0.) {
-                return None;
-            }
-            [
-                -delta.x / sheet.width,
-                -delta.y / sheet.height,
-                (view.width - delta.x) / sheet.width,
-                (view.height - delta.y) / sheet.height,
-            ]
-            .map(|v| v.clamp(0., 1.))
-        };
+        let (sheets, visible) = pdf.visible_sheets(t);
         let mut data = json!({
-            "visiblePageRect":visible,
+            "canGoBack":pdf.history_available(false), "canGoForward":pdf.history_available(true),
+            "spread":pdf.spread(),"facingPage":pdf.partner(t),"continuous":pdf.continuous(), "visiblePages":sheets, "visiblePageRect":visible, "contentBounds":p.content_bounds,
             "size":[f32::from(view.width),f32::from(view.height)],
             "offset":[-f32::from(delta.x),-f32::from(delta.y)],
             "max":[f32::from(max.x),f32::from(max.y)],
-            "fit":pdf.zoom==0, "fitWidth":width_mode,
-            "rasterPercent":if width_mode { Some(f32::from(sheet.width)*100./p.width.max(1) as f32) }
+            "fit":pdf.zoom==0, "fitWidth":width_mode, "fitHeight":pdf.zoom==vault::PdfState::FIT_HEIGHT,
+            "rasterPercent":if width_mode || pdf.zoom==vault::PdfState::FIT_HEIGHT { Some(f32::from(sheet.width)*100./p.width.max(1) as f32) }
                 else { vault::PdfState::zoom_percent(pdf.zoom).map(|p|p as f32) }
         });
         data["token"] = json!(crate::mcp_session::digest_hex(&format!(
             "{:?}",
-            (&t.path, t.page, cached.stamp, pdf.zoom, &data)
+            (
+                &t.path,
+                t.page,
+                cached.stamp,
+                pdf.zoom,
+                pdf.history_epoch,
+                &data
+            )
         )));
         Some(data)
     }
@@ -143,11 +140,12 @@ impl Desk {
             })
             .collect::<Vec<_>>();
         Ok(
-            json!({"commands":commands,"path":t.path,"page":t.page,"pages":page.map(|p|p.count),
+            json!({"renderer":pdf_renderer(),"commands":commands,"path":t.path,"page":t.page,"pages":page.map(|p|p.count),
+            "adaptToTheme":self.appearance.pdf_adapt_theme,"darkened":page.map(|p|p.darkened),
             "loading":cache.is_none(),"error":cache.and_then(|c|c.result.as_ref().err()),
             "viewport":self.pdf_viewport(t),"revealingAnnotation":pdf.reveal_mark.get(),"editingPage":pdf.entry.as_ref().is_some_and(|e| !e.zoom),
             "editingZoom":pdf.entry.as_ref().is_some_and(|e| e.zoom),
-            "message":pdf.message,"fitWidth":pdf.zoom==vault::PdfState::FIT_WIDTH,"zoomLevel":(pdf.zoom<=5).then_some(pdf.zoom),"zoomPercent":vault::PdfState::zoom_percent(pdf.zoom),"scroll":pdf.position(),
+            "message":pdf.message,"spread":pdf.spread(),"facingPage":pdf.partner(t),"continuous":pdf.continuous(),"fitWidth":pdf.zoom==vault::PdfState::FIT_WIDTH,"fitHeight":pdf.zoom==vault::PdfState::FIT_HEIGHT,"zoomLevel":(pdf.zoom<=5).then_some(pdf.zoom),"zoomPercent":vault::PdfState::zoom_percent(pdf.zoom),"scroll":pdf.position(),
             "sidebarState":self.pdf_sidebar_state(t),
             "sidebar":pdf.sidebar.is_some(),"annotations":pdf.browse_annotations,
             "annotationState":self.pdf_marks_state(t),
@@ -155,6 +153,8 @@ impl Desk {
             "linkTarget":{"area":t.area,"selection":t.selection,"annotation":t.annotation,
                 "color":t.color,"width":t.width,"height":t.height},
             "region":pdf.region.is_some(),"rectangle":pdf.region.as_ref().and_then(|r|r.selected()),
+            "linkedRectangle":pdf.linked_region(t),
+            "quoteTarget":pdf.quote_target(t).map(|(kind,_)|kind),
             "search":pdf.find.as_ref().map(|f|f.mcp_state(t,cx))}),
         )
     }
@@ -189,7 +189,7 @@ impl Desk {
             }
             return match a["part"].as_str() {
                 Some("sidebar") => self.pdf_sidebar_items(t, a, stamp),
-                Some("annotations") => self.pdf_marks_items(t, a),
+                Some("annotations" | "links") => self.pdf_marks_items(t, a),
                 Some("results") => self
                     .pdf
                     .find
@@ -223,14 +223,15 @@ impl Desk {
                 "copyClipboard" => &["page", "token", "format", "overwriteClipboard"],
                 "selectHit" | "showHits" => &["index", "token"],
                 "hideHits" => &["token"],
-                "selectMark" | "revealMark" => &["page", "index", "token"],
+                "selectMark" | "revealMark" | "followLink" => &["page", "index", "token"],
                 "scrollMarks" => &["page", "token", "y"],
                 "scrollSidebar" => &["token", "y"],
                 "setSidebar" => &["token", "mode"],
                 "foldAllSections" => &["token", "collapsed"],
                 "foldSection" => &["token", "collapsed", "index"],
                 "revealSidebarItem" | "openSidebarItem" | "sidebarLink" => &["token", "index"],
-                "lineUp" | "lineDown" | "screenUp" | "screenDown" => &["page", "token"],
+                "lineUp" | "lineDown" | "screenUp" | "screenDown" | "historyBack"
+                | "historyForward" => &["page", "token"],
                 "scroll" => &["page", "token", "x", "y"],
                 "setZoom" => &[
                     "page",
@@ -302,7 +303,10 @@ impl Desk {
             cx.write_to_clipboard(ClipboardItem::new_string(text.into_owned()));
             return Ok(json!({"copied":true,"bytes":bytes,"page":page,"format":format}));
         }
-        if matches!(op, "selectMark" | "revealMark" | "scrollMarks") {
+        if matches!(
+            op,
+            "selectMark" | "revealMark" | "followLink" | "scrollMarks"
+        ) {
             return self.pdf_mark_op(op, a, w, cx);
         }
         if matches!(
@@ -320,11 +324,26 @@ impl Desk {
         let count = self.pdf.page_count(t);
         if matches!(
             op,
-            "scroll" | "setZoom" | "lineUp" | "lineDown" | "screenUp" | "screenDown"
+            "scroll"
+                | "setZoom"
+                | "lineUp"
+                | "lineDown"
+                | "screenUp"
+                | "screenDown"
+                | "historyBack"
+                | "historyForward"
         ) {
             let view = self.pdf_viewport(t).ok_or("Wait for PDF layout")?;
             if a["page"] != page || a["token"] != view["token"] {
                 return Err("PDF viewport changed. Read desktop_pdf again.");
+            }
+            if matches!(op, "historyBack" | "historyForward") {
+                let forward = op == "historyForward";
+                if !self.pdf.history_available(forward) {
+                    return Err("PDF history unavailable");
+                }
+                self.pdf_history_step(forward, w, cx);
+                return self.mcp_pdf_state(cx);
             }
             let reading = match op {
                 "lineUp" => Some("up"),
@@ -367,7 +386,7 @@ impl Desk {
                     _ => return Err("Supply both anchorX and anchorY"),
                 }
             } else {
-                let max = self.pdf.scroll.max_offset();
+                let max = self.pdf.page_limits(t);
                 let axis = |key: &str, limit: Pixels| {
                     a[key]
                         .as_f64()
@@ -402,6 +421,16 @@ impl Desk {
             "zoomOut" => "-",
             "fit" => "0",
             "fitWidth" => "fit-width",
+            "fitHeight" => "fit-height",
+            "twoPageOdd" => "spread-odd",
+            "twoPageEven" => "spread-even",
+            "singlePage" => "spread-single",
+            "continuous" => {
+                if self.pdf.continuous() {
+                    return self.mcp_pdf_state(cx);
+                }
+                "continuous"
+            }
             "sidebar" => "sidebar",
             "annotations" => "annotations",
             "previousMark" | "nextMark" => {

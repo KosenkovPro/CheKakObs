@@ -1,7 +1,7 @@
 //! Declarative command packs and metadata-only inspection of foreign manifests.
 use crate::Result;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, io::Read, path::Path};
+use std::{collections::BTreeSet, path::Path};
 
 const SIZE: u64 = 64 * 1024;
 fn read(path: &Path) -> Result<Vec<u8>> {
@@ -15,17 +15,27 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     if !meta.is_file() || meta.len() > SIZE {
         return Err("Нужен обычный файл JSON до 64 КиБ".into());
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(crate::err)?
-        .take(SIZE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(crate::err)?;
+    // Resolve only the directory. Keep the final component for the
+    // no-follow open even if the directory entry changes after inspection.
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let selected = parent.canonicalize().map_err(crate::err)?
+        .join(path.file_name().ok_or("Выберите .json")?);
+    crate::access::read_stable_bytes(
+        &selected,
+        crate::access::external_input(&selected)?,
+        SIZE,
+        "JSON больше 64 КиБ",
+    )
+}
+
+fn json_input(bytes: &[u8]) -> Result<&[u8]> {
     if bytes.len() as u64 > SIZE {
         return Err("JSON больше 64 КиБ".into());
     }
-    Ok(bytes)
+    Ok(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
 }
+
 fn label(s: &str, n: usize) -> bool {
     !s.is_empty()
         && s.trim() == s
@@ -66,9 +76,7 @@ impl Manifest {
         Self::inspect_bytes(&read(path)?)
     }
     pub fn inspect_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() as u64 > SIZE {
-            return Err("JSON больше 64 КиБ".into());
-        }
+        let bytes = json_input(bytes)?;
         let m: Self = serde_json::from_slice(bytes)
             .map_err(|e| format!("Проверьте поля manifest.json · {e}"))?;
         if !label(&m.name, 240)
@@ -122,6 +130,12 @@ pub struct Command {
     pub name: String,
     pub action: Action,
 }
+impl Command {
+    pub fn binding_id(&self, pack: &str) -> String {
+        // Both API 1 identifiers exclude colons.
+        format!("package:{pack}:{}", self.id)
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Action {
@@ -140,12 +154,65 @@ pub enum Action {
     GlobalGraph {},
     AllProperties {},
     Tags {},
+    RandomNote {},
+    Workspaces {},
+    Templates {},
+    History {},
+    Slides {},
+    FileExplorer {},
+    FindTabs {},
+    RecentTabs {},
+    FindInView {},
+    ToggleReading {},
+    GoBack {},
+    GoForward {},
+    NextTab {},
+    PreviousTab {},
+    ReopenTab {},
+    NewTab {},
+    UnlinkedMentions {},
 }
 mod view;
 pub mod watch;
 pub use view::{Event, Widget};
 
 impl Action {
+    /// Static dependency only. Window focus and editor state are checked at dispatch.
+    pub fn required_module(&self) -> Option<crate::editor_import::Module> {
+        use crate::editor_import::Module;
+        Some(match self {
+            Action::Search { .. } => Module::Search,
+            Action::QuickSwitcher {} => Module::Quick,
+            Action::Bookmarks {} => Module::Bookmarks,
+            Action::Calendar {} => Module::Daily,
+            Action::Footnotes {} => Module::Footnotes,
+            Action::GlobalGraph {} | Action::LocalGraph {} => Module::Graph,
+            Action::AllProperties {} | Action::Properties {} => Module::Properties,
+            Action::Tags {} => Module::Tags,
+            Action::Templates {} => Module::Templates,
+            Action::RandomNote {} => Module::Random,
+            Action::Slides {} => Module::Slides,
+            Action::History {} => Module::Recovery,
+            Action::Workspaces {} => Module::Workspaces,
+            Action::Outline {} => Module::Outline,
+            Action::Backlinks {} | Action::UnlinkedMentions {} => Module::Backlinks,
+            Action::Outgoing {} => Module::Outgoing,
+            Action::FileExplorer {} => Module::Files,
+            Action::FindTabs {}
+            | Action::RecentTabs {}
+            | Action::FindInView {}
+            | Action::ToggleReading {}
+            | Action::GoBack {}
+            | Action::GoForward {}
+            | Action::NextTab {}
+            | Action::PreviousTab {}
+            | Action::ReopenTab {}
+            | Action::NewTab {}
+            | Action::Open { .. }
+            | Action::View { .. } => return None,
+        })
+    }
+
     pub fn describe(&self) -> String {
         self.describe_for(crate::UiLanguage::Ru)
     }
@@ -170,6 +237,31 @@ impl Action {
             Self::GlobalGraph {} => lang.text("Общий граф", "Global graph").into(),
             Self::AllProperties {} => lang.text("Все свойства", "All properties").into(),
             Self::Tags {} => lang.text("Теги", "Tags").into(),
+            Self::RandomNote {} => lang.text("Случайная заметка", "Random note").into(),
+            Self::Workspaces {} => lang.text("Рабочие пространства", "Workspaces").into(),
+            Self::Templates {} => lang.text("Выбор шаблона", "Choose a template").into(),
+            Self::History {} => lang.text("История заметки", "Note history").into(),
+            Self::Slides {} => lang.text("Показ слайдов", "Start slideshow").into(),
+            Self::FileExplorer {} => lang.text("Файловый менеджер", "File explorer").into(),
+            Self::FindTabs {} => lang.text("Поиск по вкладкам", "Find tabs").into(),
+            Self::RecentTabs {} => lang.text("Недавние вкладки", "Recent tabs").into(),
+            Self::FindInView {} => lang
+                .text("Найти в текущей вкладке", "Find in current view")
+                .into(),
+            Self::GoBack {} => lang.text("Назад", "Go back").into(),
+            Self::GoForward {} => lang.text("Вперёд", "Go forward").into(),
+            Self::NextTab {} => lang.text("Следующая вкладка", "Next tab").into(),
+            Self::PreviousTab {} => lang.text("Предыдущая вкладка", "Previous tab").into(),
+            Self::ReopenTab {} => lang
+                .text("Вернуть закрытую вкладку", "Reopen closed tab")
+                .into(),
+            Self::NewTab {} => lang.text("Новая вкладка", "New tab").into(),
+            Self::UnlinkedMentions {} => lang
+                .text("Несвязанные упоминания", "Unlinked mentions")
+                .into(),
+            Self::ToggleReading {} => lang
+                .text("Переключить режим чтения", "Toggle reading view")
+                .into(),
         }
     }
 }
@@ -241,9 +333,7 @@ impl Package {
         Self::from_bytes(&read(path)?)
     }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() as u64 > SIZE {
-            return Err("JSON больше 64 КиБ".into());
-        }
+        let bytes = json_input(bytes)?;
         let p: Self =
             serde_json::from_slice(bytes).map_err(|e| format!("Неверный пакет CheKakObs · {e}"))?;
         p.validate()?;
@@ -311,4 +401,17 @@ pub fn validate(packs: &[Installed]) -> Result<()> {
         entry.package.validate()?;
     }
     Ok(())
+}
+
+#[test]
+fn p3_bom_is_counted_before_decoding_manifest_and_package() {
+    let source = r#"{"id":"sample","name":"Demo","description":"Example","author":"Test","version":"1.0.0","minAppVersion":"1.0.0","isDesktopOnly":true}"#;
+    let mut bytes = format!("\u{feff}{source}").into_bytes();
+    bytes.resize(SIZE as usize, b' ');
+    assert_eq!(Manifest::inspect_bytes(&bytes).unwrap().id, "sample");
+    bytes.push(b' ');
+    assert!(Manifest::inspect_bytes(&bytes).is_err());
+    let json = r#"{"api":1,"id":"demo","name":"Demo","author":"Test","version":"1.0.0","commands":[{"id":"show","name":"Show","action":{"type":"outline"}}]}"#;
+    assert_eq!(Package::from_bytes(format!("\u{feff}{json}").as_bytes()).unwrap().id, "demo");
+    assert!(Package::from_bytes(format!("\u{feff}\u{feff}{json}").as_bytes()).is_err());
 }

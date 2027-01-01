@@ -55,6 +55,8 @@ impl CopyAs {
 
 #[derive(Clone)]
 enum Action {
+    Rename,
+    Move,
     Bookmark(bool, String),
     Search(bool, bool),
     Copy(CopyAs, bool),
@@ -109,6 +111,16 @@ impl Target {
                     };
                     let name = row.name.clone();
                     match action {
+                        Action::Rename | Action::Move => {
+                            desk.begin_tag_edit(
+                                window,
+                                name,
+                                matches!(action, Action::Move),
+                                None,
+                                w,
+                                cx,
+                            );
+                        }
                         Action::Bookmark(exact, stamp) => {
                             if desk.bookmark_tag(&name, exact, &stamp, w, cx).is_err() {
                                 desk.status = desk
@@ -211,7 +223,11 @@ enum Entry {
 fn entries(desk: &Desk, row: &Row, marks: Option<&bookmarks::Rows>) -> Vec<Entry> {
     use Entry::*;
     let l = desk.appearance.language;
-    let mut items = Vec::new();
+    let mut items = vec![
+        Item(l.text("Переименовать…", "Rename…"), Action::Rename),
+        Item(l.text("Переместить в…", "Move to…"), Action::Move),
+        Separator,
+    ];
     if desk.workspace.search_enabled {
         for (toggle, exact, label) in [
             (
@@ -310,6 +326,8 @@ pub(super) fn describe(
     use serde_json::json;
     let item = |label: &'static str, action: Action| {
         let control = match action {
+            Action::Rename => json!({"operation":"rename","index":index}),
+            Action::Move => json!({"operation":"move","index":index}),
             Action::Search(toggle, exact) => json!({
                 "operation":if toggle { "toggle" } else { "search" }, "index":index, "exact":exact
             }),

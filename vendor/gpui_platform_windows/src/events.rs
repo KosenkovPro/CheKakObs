@@ -786,27 +786,32 @@ impl WindowsWindowInner {
             // Japanese IME may send this message with lparam = 0, which indicates that
             // there is no composition string.
             self.with_input_handler(|input_handler| {
-                input_handler.replace_text_in_range(None, "");
+                if input_handler.marked_text_range().is_some() {
+                    input_handler.replace_and_mark_text_in_range(None, "", None);
+                }
             })?;
             Some(0)
         } else {
             if lparam & GCS_RESULTSTR.0 > 0 {
                 let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
                 self.with_input_handler(|input_handler| {
-                    input_handler
-                        .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
+                    if comp_result.is_empty() {
+                        if input_handler.marked_text_range().is_some() {
+                            input_handler.replace_and_mark_text_in_range(None, "", None);
+                        }
+                    } else {
+                        input_handler.replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
+                    }
                 })?;
             }
             if lparam & GCS_COMPSTR.0 > 0 {
                 let comp_string = parse_ime_composition_string(ctx, GCS_COMPSTR)?;
                 let caret_pos =
                     (!comp_string.is_empty() && lparam & GCS_CURSORPOS.0 > 0).then(|| {
-                        let cursor_pos = retrieve_composition_cursor_position(ctx);
-                        let pos = if should_use_ime_cursor_position(ctx, cursor_pos) {
-                            cursor_pos
-                        } else {
-                            comp_string.len()
-                        };
+                        let pos = retrieve_composition_cursor_position(ctx)
+                            .filter(|&p| p <= comp_string.len())
+                            .filter(|&p| should_use_ime_cursor_position(ctx, p, comp_string.len()))
+                            .unwrap_or(comp_string.len());
                         pos..pos
                     });
                 self.with_input_handler(|input_handler| {
@@ -1807,37 +1812,40 @@ fn process_key(vkey: VIRTUAL_KEY, scan_code: u16) -> (Option<String>, bool) {
 fn parse_ime_composition_string(ctx: HIMC, comp_type: IME_COMPOSITION_STRING) -> Option<Vec<u16>> {
     unsafe {
         let string_len = ImmGetCompositionStringW(ctx, comp_type, None, 0);
-        if string_len >= 0 {
-            let mut buffer = vec![0u8; string_len as usize + 2];
-            ImmGetCompositionStringW(
+        if string_len < 0 || string_len % 2 != 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; string_len as usize / 2];
+        if !buffer.is_empty() {
+            let read = ImmGetCompositionStringW(
                 ctx,
                 comp_type,
-                Some(buffer.as_mut_ptr() as _),
+                Some(buffer.as_mut_ptr().cast()),
                 string_len as _,
             );
-            let wstring = std::slice::from_raw_parts::<u16>(
-                buffer.as_mut_ptr().cast::<u16>(),
-                string_len as usize / 2,
-            );
-            Some(wstring.to_vec())
-        } else {
-            None
+            if read != string_len {
+                return None;
+            }
         }
+        Some(buffer)
     }
 }
 
 #[inline]
-fn retrieve_composition_cursor_position(ctx: HIMC) -> usize {
-    unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) as usize }
+fn retrieve_composition_cursor_position(ctx: HIMC) -> Option<usize> {
+    let pos = unsafe { ImmGetCompositionStringW(ctx, GCS_CURSORPOS, None, 0) };
+    usize::try_from(pos).ok()
 }
 
-fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
-    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) } as usize;
-    if attrs_size == 0 {
+fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize, units: usize) -> bool {
+    // IMM can report a negative error or a different composition between calls.
+    // Attribute data is optional and contains one byte per UTF-16 unit.
+    let attrs_size = unsafe { ImmGetCompositionStringW(ctx, GCS_COMPATTR, None, 0) };
+    if attrs_size <= 0 || attrs_size as usize != units {
         return false;
     }
 
-    let mut attrs = vec![0u8; attrs_size];
+    let mut attrs = vec![0u8; units];
     let result = unsafe {
         ImmGetCompositionStringW(
             ctx,
@@ -1846,7 +1854,7 @@ fn should_use_ime_cursor_position(ctx: HIMC, cursor_pos: usize) -> bool {
             attrs_size as u32,
         )
     };
-    if result <= 0 {
+    if result != attrs_size {
         return false;
     }
 

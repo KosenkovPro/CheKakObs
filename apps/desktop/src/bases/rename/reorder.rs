@@ -87,6 +87,34 @@ impl Desk {
                         else {
                             return;
                         };
+                        if t.kanban {
+                            if v.selection.is_some() || v.row_writes.pending() {
+                                return;
+                            }
+                            if at.is_some() {
+                                s.open_embedded_lanes(at, &id, Some((from, to)), w, cx);
+                                return;
+                            }
+                            s.rename_step(Step::Grouping, w, cx);
+                            let Some(edit) = s
+                                .panel_mut(None, &id)
+                                .and_then(|v| v.edit.as_mut())
+                                .filter(|e| e.plan.is_none())
+                            else {
+                                return;
+                            };
+                            let Some(group) = edit.grouping.as_mut() else {
+                                return;
+                            };
+                            match group.reorder_lanes(from, to, w, cx) {
+                                Ok(()) => s.rename_step(Step::Preview, w, cx),
+                                Err(message) => {
+                                    edit.error = Some(message);
+                                    cx.notify();
+                                }
+                            }
+                            return;
+                        }
                         if t.presentation != Presentation::Table
                             || from >= t.headers.len()
                             || to >= t.headers.len()

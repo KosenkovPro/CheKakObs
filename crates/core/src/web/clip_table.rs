@@ -1,6 +1,6 @@
 //! The extension sends plain tab-separated cells. Generate all Markdown
 //! syntax here, after checking the complete shape and every UTF-8 link range.
-use super::{ClipLink, Result, inline_clip};
+use super::{ClipLink, ClipMark, Result, inline_clip};
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,6 +32,7 @@ pub(super) fn csv(text: &str) -> std::sync::Arc<[u8]> {
 pub(super) fn render(
     text: &str,
     links: Vec<ClipLink>,
+    marks: Vec<ClipMark>,
     align: &[Option<Align>],
     header: bool,
     md: &mut String,
@@ -65,6 +66,7 @@ pub(super) fn render(
         separator(md);
     }
     let mut links = links.into_iter().peekable();
+    let mut marks = marks.into_iter().peekable();
     let mut offset = 0;
     for (row, line) in text.split('\n').enumerate() {
         if row >= 10_000 || (row + 1) * width > 262_144 || line.split('\t').count() != width {
@@ -87,7 +89,17 @@ pub(super) fn render(
                 selected.push(link);
             }
             md.push(' ');
-            inline_clip(cell, selected, md)?;
+            let mut styles = Vec::new();
+            while marks.peek().is_some_and(|mark| mark.start <= end) {
+                let mut mark = marks.next().ok_or(BAD)?;
+                if mark.start < offset || mark.end > end || mark.start >= mark.end {
+                    return Err(BAD.into());
+                }
+                mark.start -= offset;
+                mark.end -= offset;
+                styles.push(mark);
+            }
+            inline_clip(cell, selected, styles, md)?;
             md.push_str(" |");
             offset = end + 1;
         }
@@ -98,7 +110,7 @@ pub(super) fn render(
             return Err("Таблица превышает 2 МБ".into());
         }
     }
-    if links.next().is_some() {
+    if links.next().is_some() || marks.next().is_some() {
         return Err(BAD.into());
     }
     Ok(())

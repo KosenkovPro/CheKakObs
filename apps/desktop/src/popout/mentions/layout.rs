@@ -20,6 +20,7 @@ impl Desk {
             suggestion_position: r
                 .suggestions
                 .as_ref()
+                .filter(|p| !p.draft)
                 .map(|p| p.snapshot())
                 .or_else(|| r.index[RightTab::Outgoing].parked_suggestions.clone()),
             catalog_active: r.catalog.active,
@@ -41,10 +42,12 @@ impl Desk {
             show_mention_filter: r.plain.show_filter,
             kind: r.kind,
             visible: r.visible,
-            pin: r
-                .pin
-                .and_then(|id| self.link_source(id))
-                .map(|t| t.n.path.clone()),
+            pin: None,
+            pins: r
+                .pins
+                .iter()
+                .filter_map(|(&kind, &id)| Some((kind, self.link_source(id)?.n.path.clone())))
+                .collect(),
             filters: r.index.filters(cx).map(safe),
             backlinks: safe(r.panel.filter.read(cx).value().to_string()),
             show_filter: r.panel.show_filter,
@@ -72,13 +75,24 @@ impl Desk {
         };
         // Only bind to sources already restored by the workspace. A saved pin
         // never opens a file or creates a new editor.
-        let pin = state.pin.as_ref().and_then(|path| {
+        let pins = [
+            RightTab::Outline,
+            RightTab::Properties,
+            RightTab::Footnotes,
+            RightTab::History,
+            RightTab::Backlinks,
+            RightTab::Outgoing,
+        ]
+        .into_iter()
+        .filter_map(|kind| {
+            let path = state.target(kind)?;
             self.tabs
                 .iter()
                 .chain(self.linked_sources.values())
                 .find(|t| t.n.path == *path)
-                .map(|t| t.e.entity_id())
-        });
+                .map(|t| (kind, t.e.entity_id()))
+        })
+        .collect();
         let mut plain = backlinks::Panel::new(w, cx, self.appearance.language);
         let (options, query, show) = match state.mention_options {
             Some(options) => (options, state.mention_filter, state.show_mention_filter),
@@ -121,7 +135,7 @@ impl Desk {
                 window,
                 width: state.width.unwrap_or(DEFAULT_WIDTH).clamp(160, 600),
                 tags: state.tags,
-                pin,
+                pins,
                 visible: state.visible,
                 kind,
                 index,

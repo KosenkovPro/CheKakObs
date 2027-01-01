@@ -91,13 +91,49 @@ impl Desk {
             _ => {}
         }
         if matches!(node.kind, Kind::Note | Kind::Canvas | Kind::Attachment) {
-            if self.workspace.files_enabled {
+            if files.explorer {
                 add(
                     "revealFile",
                     None,
                     lang.text("Показать в проводнике", "Reveal in file explorer"),
                 );
             }
+            if self.v.document_kind_at(&node.path).is_some() {
+                if files.bookmarks {
+                    add(
+                        "bookmarkFile",
+                        None,
+                        lang.text("Добавить или изменить закладку…", "Add or edit bookmark…"),
+                    );
+                }
+                if files.file_menu {
+                    add(
+                        "fileMenu",
+                        None,
+                        lang.text("Действия с файлом…", "File actions…"),
+                    );
+                }
+                add(
+                    "copyUri",
+                    None,
+                    lang.text("Копировать URI CheKakObs", "Copy CheKakObs URI"),
+                );
+                add(
+                    "copyObsidianUri",
+                    None,
+                    lang.text("Копировать URI Obsidian", "Copy Obsidian URI"),
+                );
+            }
+            add(
+                "copyWiki",
+                None,
+                lang.text("Копировать вики-ссылку", "Copy wikilink"),
+            );
+            add(
+                "copyMarkdown",
+                None,
+                lang.text("Копировать ссылку Markdown", "Copy Markdown link"),
+            );
             add(
                 "copyLink",
                 None,
@@ -165,15 +201,24 @@ impl Desk {
                 g.link_offset = Some(0);
                 g.hover = None;
             }
-            "copyLink" | "copyPath"
+            "copyLink" | "copyWiki" | "copyMarkdown" | "copyUri" | "copyObsidianUri"
+            | "copyPath"
                 if matches!(node.kind, Kind::Note | Kind::Canvas | Kind::Attachment) =>
             {
-                let text = if op == "copyLink" {
-                    self.v
-                        .clipboard_file_links(&[&node.path], self.workspace.links.markdown)
-                        .map_err(|_| "Cannot create an unambiguous link. Copy the path instead.")?
-                } else {
-                    node.path.clone()
+                let text = match op {
+                    "copyPath" => node.path.clone(),
+                    "copyUri" | "copyObsidianUri" => self
+                        .v
+                        .document_uri(&node.path, op == "copyObsidianUri")
+                        .ok_or("Document URI unavailable")?,
+                    _ => self
+                        .v
+                        .clipboard_file_links(
+                            &[&node.path],
+                            op == "copyMarkdown"
+                                || (op == "copyLink" && self.workspace.links.markdown),
+                        )
+                        .map_err(|_| "Cannot create an unambiguous link. Copy the path instead.")?,
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
@@ -183,22 +228,71 @@ impl Desk {
         Ok(())
     }
 
-    pub(super) fn reveal_graph_file(
+    pub(super) fn graph_file_action(
         &mut self,
+        op: &str,
         path: String,
+        job: std::sync::Weak<AtomicBool>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        if !self.workspace.files_enabled
-            || self.jump_busy(cx)
+        if self.jump_busy(cx)
             || self.mcp_dialog_open()
-            || !self.try_reveal_tree_path(path, w, cx)
+            || job
+                .upgrade()
+                .is_none_or(|flag| flag.load(Ordering::Relaxed))
         {
-            return Err("File explorer or graph source unavailable");
+            return Err("Graph source unavailable");
+        }
+        match op {
+            "revealFile" if self.workspace.files_enabled => {
+                if !self.try_reveal_tree_path(path, w, cx) {
+                    return Err("File explorer unavailable");
+                }
+            }
+            "fileMenu" if self.v.document_kind_at(&path).is_some() => {
+                if !self.source_file_menu(&path, None, Some(job), w, cx) {
+                    return Err("File menu unavailable");
+                }
+            }
+            "bookmarkFile"
+                if self.workspace.bookmarks_enabled && self.v.document_kind_at(&path).is_some() =>
+            {
+                let item = vault::MarkItem::File(path);
+                self.v
+                    .check_mark_files(std::slice::from_ref(&item))
+                    .map_err(|_| "Bookmark source unavailable")?;
+                self.place_marks(vec![item], w, cx);
+                if self.mark_edit.is_none() {
+                    return Err("Bookmark form unavailable");
+                }
+            }
+            _ => return Err("Unavailable graph file action"),
         }
         w.activate_window();
         cx.notify();
         Ok(())
+    }
+
+    fn request_graph_file(
+        &mut self,
+        op: &str,
+        path: String,
+        job: std::sync::Weak<AtomicBool>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.graph_file_action(op, path, job, w, cx).is_err() {
+            self.status = self
+                .appearance
+                .language
+                .text(
+                    "Файл или граф изменился. Откройте меню узла заново",
+                    "File or graph unavailable. Reopen the node menu",
+                )
+                .into();
+            cx.notify();
+        }
     }
 
     pub(super) fn graph_context_menu(
@@ -260,7 +354,7 @@ impl Desk {
                         return;
                     }
                     match action.operation {
-                        "revealFile" => {
+                        "revealFile" | "bookmarkFile" | "fileMenu" => {
                             if let Some(host) = &d.graph_host {
                                 let key = host.key.clone();
                                 let job = job.clone();
@@ -276,13 +370,25 @@ impl Desk {
                                                     && g.accepts_node_action(cx)
                                             });
                                         if valid {
-                                            let _ = parent.reveal_graph_file(path, w, cx);
+                                            parent.request_graph_file(
+                                                action.operation,
+                                                path,
+                                                job,
+                                                w,
+                                                cx,
+                                            );
                                         }
                                     },
                                     cx,
                                 );
                             } else {
-                                let _ = d.reveal_graph_file(path.clone(), w, cx);
+                                d.request_graph_file(
+                                    action.operation,
+                                    path.clone(),
+                                    job.clone(),
+                                    w,
+                                    cx,
+                                );
                             }
                         }
                         "open" if action.editor.is_some() => {

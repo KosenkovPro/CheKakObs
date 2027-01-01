@@ -116,7 +116,7 @@ impl CatalogPanel {
         self.watch.as_ref()?;
         self.token.as_ref().map(Arc::downgrade)
     }
-    fn writing(&self) -> bool {
+    pub(crate) fn writing(&self) -> bool {
         self.outcome
             .as_ref()
             .is_some_and(|(_, result)| result.is_none())
@@ -413,14 +413,7 @@ impl Desk {
         let modifiers = e.keystroke.modifiers;
         let mismatch =
             e.keystroke.key == "f3" && !modifiers.alt && !modifiers.platform && !modifiers.control;
-        let copy_name = e.keystroke.key == "c"
-            && if cfg!(target_os = "macos") {
-                modifiers.platform && !modifiers.control
-            } else {
-                modifiers.control && !modifiers.platform
-            }
-            && !modifiers.alt
-            && !modifiers.shift
+        let copy_name = crate::hotkeys::chord(&e.keystroke).as_deref() == Some("Ctrl+C")
             && input.read(cx).selected_range().is_empty()
             && matches!(p.cursor.selected, Some((_, None)));
         if !copy_name
@@ -506,7 +499,7 @@ impl Desk {
             return true;
         };
         if e.keystroke.key == "f2" {
-            if data.recovery.is_none() && e.keystroke.modifiers == gpui::Modifiers::default() {
+            if !key.is_group() && data.recovery.is_none() && e.keystroke.modifiers == gpui::Modifiers::default() {
                 self.begin_batch(Some(i), None, w, cx)
             }
         } else if e.keystroke.modifiers.control || e.keystroke.modifiers.platform {
@@ -1118,7 +1111,7 @@ impl Desk {
                 Some(i),
                 item.name.clone(),
                 id,
-                !other_batch && data.recovery.is_none(),
+                !item.is_group() && !other_batch && data.recovery.is_none(),
                 cx,
             );
             rows = rows.child(p.cursor.row(div().child(row), (i, None), &scroll, self));
@@ -1132,7 +1125,7 @@ impl Desk {
             let Some((_, start)) = open else {
                 continue;
             };
-            if !other_batch && data.recovery.is_none() {
+            if !item.is_group() && !other_batch && data.recovery.is_none() {
                 let id = Arc::downgrade(token);
                 rows = rows.child(
                     div()

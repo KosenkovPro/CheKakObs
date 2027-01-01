@@ -197,6 +197,7 @@ impl Desk {
         self.boards.retain(|v| outside(&v.path));
         self.bases.retain(|v| outside(&v.path));
         self.pdf.tabs.retain(|v| outside(&v.path));
+        self.pdf.prune_history();
         self.file_slots = files;
     }
     pub(super) fn close_shared(
@@ -208,7 +209,8 @@ impl Desk {
         let Some(path) = self.active_file_path() else {
             return false;
         };
-        self.file_openings.remove(&path);
+        self.file_openings
+            .cancel_group(&path, &Arc::downgrade(&self.main_links[0].group));
         let Some(p) = &mut self.split else {
             return false;
         };
@@ -263,6 +265,9 @@ impl Desk {
         }
     }
     pub(super) fn inactive_file(&self, path: &str, file: &Preview, cx: &Context<Self>) -> Div {
+        if let Some(parked) = self.parked_file_content(path, &self.main_links[1]) {
+            return parked;
+        }
         let content = self.file_content(file, cx);
         // The first click activates the pane. Its controls must never act on
         // a different document that happens to be open in the focused pane.

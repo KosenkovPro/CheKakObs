@@ -40,14 +40,17 @@ pub(super) enum Setting {
     Language(vault::UiLanguage),
     Theme,
     SetScheme(Scheme),
+    SetColorTheme(String),
     Accent(&'static str),
     CustomAccent(String),
     ImportAppearance(Box<appearance_import::Plan>),
     ImportColors(Box<css::Review>),
     Font(i8),
+    SetFont(Option<u8>),
     InterfaceZoom(u16),
     LineHeight(Option<u16>),
     FontWheel,
+    PdfAdaptTheme,
     Mono,
     Family(crate::fonts::Family, String),
     FontOrder(Box<font_picker::Order>),
@@ -81,8 +84,10 @@ pub(super) enum Setting {
     ScrollTogether,
     Retention,
     SetIndent(u8),
-    SetWidth(u16),
+    SetWidth(Option<u16>),
     SetRetention(vault::Retention),
+    AutoRetention(Option<vault::Retention>),
+    SnapshotInterval(vault::SnapshotInterval),
     SetLinkPath(vault::LinkPath),
     SetDestination(vault::Destination, String),
     SetReplacement(vault::Replacement),
@@ -116,8 +121,13 @@ pub(super) enum Setting {
     Pair,
     Publish,
     Recorder,
+    RecorderInput(u64, crate::recorder::Microphone),
+    RecorderFormat(vault::RecordingFormat),
     Web,
     ExtractReplacement,
+    PreviewPins,
+    CancelPins,
+    ImportPins(Arc<palette::PinImport>),
     PinCommand(hotkeys::Command),
     PackagePin(String, bool),
     RaiseCommand(hotkeys::Command),
@@ -137,10 +147,11 @@ pub(super) enum Setting {
     Exclusions,
     PreviewExclusions,
     SaveWeb,
+    SaveVaultId,
     SaveCanvasFolder,
     SavePairFolders,
     PairMedia(vault::pair::MediaKind),
-    Links,
+    Links(bool),
     LinkPath,
     Wikilinks,
     Store,
@@ -157,9 +168,84 @@ impl Desk {
         self.open_preferences(None, None, w, cx);
     }
 
+    pub(crate) fn launch_history(
+        &mut self,
+        path: Option<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if self.mcp_dialog_open()
+            || self.jump_busy(cx)
+            || self.recovery_in_progress()
+            || cx.has_active_drag()
+        {
+            return Err(self
+                .appearance
+                .language
+                .text(
+                    "Завершите текущее действие",
+                    "Finish the current operation first",
+                )
+                .into());
+        }
+        let request = match path {
+            Some(path) => recovery::ArchiveOpen::Versions(path),
+            None => recovery::ArchiveOpen::Search(String::new()),
+        };
+        self.open_file_archive(request, w, cx).map_err(|_| {
+            self.appearance
+                .language
+                .text(
+                    "Архив недоступен. Проверьте настройки восстановления",
+                    "Archive unavailable. Check file recovery settings",
+                )
+                .to_owned()
+        })
+    }
+
     pub(crate) fn history_archive(
         &mut self,
         path: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        self.open_file_archive(recovery::ArchiveOpen::Search(path), w, cx)
+    }
+
+    pub(crate) fn tree_history_available(&self, path: &str) -> bool {
+        !self.mcp_dialog_open() && self.supports_file_history(path)
+    }
+
+    pub(crate) fn supports_file_history(&self, path: &str) -> bool {
+        self.workspace.recovery_enabled
+            && self.workspace.files_enabled
+            && (self.v.contains_note(path)
+                || self.v.is_board(path)
+                || self.v.is_base(path)
+                || (vault::pair::attachment_path(path) && self.v.document_kind_at(path).is_some()))
+    }
+
+    pub(crate) fn tree_history(
+        &mut self,
+        path: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        if !self.tree_history_available(path)
+            || self.opening_vault.is_some()
+            || self.recovery_in_progress()
+            || self.move_progress.is_some()
+            || self.jump_busy(cx)
+        {
+            return Err("File history unavailable. Check recovery settings and pending operations");
+        }
+        self.open_file_archive(recovery::ArchiveOpen::Versions(path.to_owned()), w, cx)?;
+        Ok(serde_json::json!({"state":"dispatched","path":path,"view":"archiveVersions"}))
+    }
+
+    fn open_file_archive(
+        &mut self,
+        request: recovery::ArchiveOpen,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
@@ -167,9 +253,9 @@ impl Desk {
             return Err("Settings unavailable");
         }
         if let Some(handle) = self.preferences_window {
-            return recovery::show_archive(handle, &self.vault_session, path, cx);
+            return recovery::show_archive(handle, &self.vault_session, request, cx);
         }
-        self.open_preferences(Some(path), None, w, cx);
+        self.open_preferences(Some(request), None, w, cx);
         self.preferences_pending
             .then_some(())
             .ok_or("Settings unavailable")
@@ -206,7 +292,7 @@ impl Desk {
 
     fn open_preferences(
         &mut self,
-        archive: Option<String>,
+        archive: Option<recovery::ArchiveOpen>,
         binding: Option<hotkeys::Binding>,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -242,6 +328,7 @@ impl Desk {
         let language = self.appearance.language;
         let journal = self.workspace.journal.clone();
         let excluded = self.workspace.search.excluded.clone();
+        let uri_vault_id = self.workspace.uri_vault_id.clone();
         let canvas_folder = self.workspace.canvas_folder.clone();
         let new_note_folder = self.workspace.new_note_folder.clone();
         let attachment_folder = self.workspace.attachment_folder.clone();
@@ -267,8 +354,10 @@ impl Desk {
         };
         self.preferences_pending = true;
         let opening_session = self.vault_session.clone();
+        let cli_focus = self.cli_focus.clone();
         let pending = cx.open_window(options, move |win, app| {
             let view = app.new(|cx| {
+                cli_focus.track(win, cx);
                 // Tab can be consumed by Root's binding before raw key listeners run.
                 // Reveal the resulting focus after action dispatch in this window only.
                 let settings_id = win.window_handle().window_id();
@@ -330,6 +419,7 @@ impl Desk {
                     String::new(), // Sample path, never persisted
                     String::new(), // Local sync scope before and after a move
                     String::new(),
+                    uri_vault_id,
                 ]
                 .map(|value| {
                     let input = cx.new(|cx| InputState::new(win, cx).default_value(value));
@@ -442,6 +532,7 @@ impl Desk {
                     chord_filter: None,
                     shortcut_import: None,
                     editor_import: None,
+                    pin_import: None,
                     type_import: None,
                     appearance_import: None,
                     bookmark_import: None,
@@ -527,6 +618,8 @@ impl Desk {
         Ok(())
     }
     fn refresh_exclusions(&mut self, cx: &mut Context<Self>) {
+        self.cancel_search_rebuild();
+        self.scan_tags(cx);
         self.reset_search_scope();
         if !self.term.is_empty() {
             self.offset = 0;
@@ -567,6 +660,7 @@ impl Desk {
         let palette_only = matches!(
             &change,
             PinCommand(_)
+                | ImportPins(_)
                 | RaiseCommand(_)
                 | PackagePin(..)
                 | LayoutPin(..)
@@ -583,6 +677,7 @@ impl Desk {
             }
             SetScheme(scheme) if scheme == Scheme::current(&a) => return Ok(()),
             SetScheme(scheme) => scheme.set(&mut a),
+            SetColorTheme(name) => a = a.with_theme(&name)?,
             Accent(id) => a.accent = id.into(),
             CustomAccent(value) => {
                 let color = accent::hex(&value).ok_or("Expected #RRGGBB")?;
@@ -592,8 +687,9 @@ impl Desk {
                 if !plan.changed()
                     || !Arc::ptr_eq(&plan.session, &self.vault_session)
                     || plan.before != a.theme_colors
+                    || plan.previous_themes != a.themes
                     || plan.previous_snippets != a.css_snippets
-                    || plan.metrics != (a.font, a.line_height_percent)
+                    || plan.metrics != (a.manual_font(), a.line_height_percent)
                     || plan.accent != a.accent
                     || self.picker.is_some()
                     || self.review.is_some()
@@ -610,6 +706,14 @@ impl Desk {
                 }
                 a.theme_colors = plan.after;
                 a.css_snippets = plan.snippets;
+                if let Some((before, after)) = plan.catalog {
+                    if a.themes != before {
+                        return Err(a.language.text("Каталог тем изменился. Повторите просмотр.", "Theme list changed. Preview again.").into());
+                    }
+                    a.themes = after;
+                } else if a.theme_base() != self.appearance.theme_base() {
+                    a.themes.clear_selection();
+                }
             }
             ImportAppearance(plan) => {
                 if !Arc::ptr_eq(&plan.session, &self.vault_session)
@@ -640,8 +744,16 @@ impl Desk {
             }
             InterfaceZoom(n) => a.interface_zoom_percent = (n != 100).then_some(n),
             LineHeight(percent) => a.line_height_percent = percent,
-            Font(d) => a.font = a.font.saturating_add_signed(d).clamp(10, 32),
+            Font(d) => {
+                let current = a.note_font();
+                let next = current.saturating_add_signed(d).clamp(10, 32);
+                if current != next {
+                    a.set_note_font(Some(next));
+                }
+            }
+            SetFont(size) => a.set_note_font(size),
             FontWheel => a.font_wheel = !a.font_wheel,
+            PdfAdaptTheme => a.pdf_adapt_theme = !a.pdf_adapt_theme,
             Mono => a.mono = !a.mono,
             FontOrder(order) => {
                 if !self.can_change_font(cx) {
@@ -720,6 +832,12 @@ impl Desk {
                         )
                         .into());
                 }
+                if !plan.visibility_current(self) {
+                    return Err(a.language.text(
+                        "Настройки дерева или быстрого перехода изменились. Откройте импорт заново.",
+                        "Explorer or quick switcher settings changed. Preview the import again.",
+                    ).into());
+                }
                 if !plan.files_unchanged(self) {
                     return Err(a
                         .language
@@ -790,8 +908,15 @@ impl Desk {
             ScrollTogether => return self.change_sync_scroll(cx),
             Retention => p.retention = p.retention.next_period(),
             SetIndent(size) => p.indent = size,
-            SetWidth(width) => p.line_width = (width != 760).then_some(width),
+            SetWidth(width) => p.line_width = width,
             SetRetention(period) => p.retention = period,
+            AutoRetention(period) => {
+                if let Some(period) = period && (!p.recovery_enabled || p.retention != period || period == vault::Retention::Unlimited) {
+                    return Err(a.language.text("Проверьте срок хранения и включите восстановление", "Check the retention period and enable file recovery").into());
+                }
+                p.auto_retention = period;
+            }
+            SnapshotInterval(interval) => p.snapshot_interval = interval,
             SetLinkPath(path) => p.links.path = path,
             SetDestination(kind, path) => kind.set(&mut p, path),
             SetReplacement(value) => p.extract_replacement = value,
@@ -799,14 +924,9 @@ impl Desk {
             Readable => p.readable = !p.readable,
             InlineTitle => p.inline_title = p.show_title().then_some(false),
             TextWidth(delta) => {
-                let width = if delta == 0 {
-                    760
-                } else {
-                    p.readable_width()
-                        .saturating_add_signed(delta)
-                        .clamp(440, 1440)
-                };
-                p.line_width = (width != 760).then_some(width);
+                p.line_width = (delta != 0).then(|| {
+                    p.effective_line_width(&a).saturating_add_signed(delta).clamp(440, 1440)
+                });
                 p.readable = true;
             }
             Header => p.header = !p.header,
@@ -836,6 +956,13 @@ impl Desk {
             Words => p.words = !p.words,
             Tags => p.tags = !p.tags,
             Palette => p.palette = !p.palette,
+            RecorderFormat(format) => {
+                if !p.recorder || self.audio.saving || self.audio.capturing() {
+                    return Err("Завершите запись перед сменой формата".into());
+                }
+                p.recording_format = format;
+            }
+            RecorderInput(version, action) => return self.change_microphone(version, action, cx),
             Recorder if self.audio.busy() => return Err("Сначала завершите запись".into()),
             PairMedia(kind) => {
                 if self.pairing.is_some() || self.background_pair().is_some() {
@@ -849,6 +976,12 @@ impl Desk {
                 return Err("Сначала закройте синхронизацию".into());
             }
             Pair => p.pairing = !p.pairing,
+            Publish if p.publish && self.publish.as_ref().is_some_and(|panel| panel.note.is_none()) => {
+                return Err(self.appearance.language.text(
+                    "Закройте окно публикации перед отключением модуля",
+                    "Close the publishing window before disabling the module",
+                ).into());
+            }
             Publish => p.publish = !p.publish,
             Recorder => p.recorder = !p.recorder,
             Web => p.web = !p.web,
@@ -866,6 +999,8 @@ impl Desk {
                 crate::extensions::command(&p, &id).ok_or("Пакет недоступен")?;
                 self.edit_pin(&mut p, &id, raise);
             }
+            PreviewPins | CancelPins => return Err("Откройте настройки палитры".into()),
+            ImportPins(plan) => plan.append(self, &mut p)?,
             PinCommand(c) => self.edit_pin(&mut p, c.id, false),
             RaiseCommand(c) => self.edit_pin(&mut p, c.id, true),
             LayoutPin(name, raise) => {
@@ -890,13 +1025,27 @@ impl Desk {
             UniqueNote => p.journal.unique = !p.journal.unique,
             Daily => p.journal.daily = !p.journal.daily,
             Templates => p.journal.templates = !p.journal.templates,
-            SaveCanvasFolder | SavePairFolders | SaveWeb | Exclusions | PreviewExclusions
-            | SaveJournal(_) => {
+            SaveVaultId | SaveCanvasFolder | SavePairFolders | SaveWeb | Exclusions
+            | PreviewExclusions | SaveJournal(_) => {
                 return Err("Проверьте поля настроек".into());
             }
             LinkPath => p.links.path = p.links.path.next(),
             Wikilinks => p.links.markdown = !p.links.markdown,
-            Links => self.v.set_auto_links(!self.v.auto_links()?)?,
+            Links(expected) => {
+                if self.move_progress.is_some()
+                    || self.rename.is_some()
+                    || self.recovery_in_progress()
+                {
+                    return Err(a
+                        .language
+                        .text(
+                            "Сначала завершите перенос или восстановление",
+                            "Finish the move or recovery first",
+                        )
+                        .into());
+                }
+                self.v.change_auto_links(expected, !expected)?;
+            }
             Mcp | McpWindow => {
                 let desktop = matches!(change, McpWindow);
                 let lang = a.language;
@@ -951,7 +1100,7 @@ impl Desk {
         }
         // Font metrics are resolved during layout, independently of Markdown parsing.
         // Keep the current reading page, its query workers and its selection alive.
-        let refresh_live = a.font != self.appearance.font
+        let style_changed = a.note_font() != self.appearance.note_font()
             || a.mono != self.appearance.mono
             || a.line_height_percent != self.appearance.line_height_percent
             || a.font_orders != self.appearance.font_orders
@@ -959,7 +1108,8 @@ impl Desk {
             || a.code_font != self.appearance.code_font
             || a.interface_font != self.appearance.interface_font
             || a.light != self.appearance.light
-            || a.theme_colors != self.appearance.theme_colors
+            || a.theme_colors != self.appearance.theme_colors;
+        let refresh_live = style_changed
             || p.live != self.workspace.live
             || p.folding() != self.workspace.folding()
             || p.properties != self.workspace.properties
@@ -969,6 +1119,13 @@ impl Desk {
         let hiding_ribbon = update_ribbon && self.ribbon_shown() && !a.ribbon;
         if a != self.appearance {
             self.v.save_appearance(&self.appearance, &a)?;
+            if style_changed
+                || a.accent != self.appearance.accent
+                || a.interface_zoom() != self.appearance.interface_zoom()
+                || a.system_theme != self.appearance.system_theme
+            {
+                self.appearance_revision = self.appearance_revision.wrapping_add(1);
+            }
             if a.light != self.appearance.light {
                 theme(a.light, cx)
             }
@@ -999,11 +1156,11 @@ impl Desk {
             }
             crate::fonts::configure(&a);
             crate::reading::colors::configure(&a.theme_colors, a.light);
+            self.v.set_base_language(a.language);
             self.appearance = a;
             // A detached editor can open settings while the main window is minimized.
-            #[cfg(windows)]
             if self.main_caption.is_some() {
-                gpui_platform_windows::set_interface_zoom(self.appearance.interface_zoom());
+                crate::apply_interface_zoom(self.appearance.interface_zoom(), cx);
             }
             self.sync_child_appearance(cx);
             cx.refresh_windows();
@@ -1025,6 +1182,9 @@ impl Desk {
                 cx.notify();
             }
             return Ok(());
+        }
+        if p.retention != self.workspace.retention || !p.recovery_enabled {
+            p.auto_retention = None;
         }
         if p != self.workspace {
             let disable_canvas = self.workspace.canvas && !p.canvas;
@@ -1080,6 +1240,9 @@ impl Desk {
                     .into());
             }
             self.v.save_workspace(&self.workspace, &p)?;
+            if p.automatic_expiry() != self.workspace.automatic_expiry() {
+                self.history_expiry = Default::default();
+            }
             if disable_canvas || disable_bases {
                 self.remove_module_previews(disabled, cx);
                 self.file_openings.retain(|path, _| !disabled(path));
@@ -1172,8 +1335,11 @@ impl Desk {
                 self.park_companion_links(cx);
                 self.sidebar.plain = false;
             }
-            if !p.backlinks && !p.outgoing {
+            if !p.backlinks {
                 self.sidebar.pin = None;
+            }
+            if !p.outgoing {
+                self.sidebar.outgoing_pin = None;
             }
             if !p.workspaces && self.manager.is_some() {
                 self.manage(Cmd::DismissLayouts, w, cx);
@@ -1217,7 +1383,7 @@ impl Desk {
                     picker::Mode::Templates { .. } => !p.journal.templates,
                     picker::Mode::Daily(..) => !p.journal.daily,
                     picker::Mode::GraphSources(_) => !p.graph,
-                    picker::Mode::Quick => !p.quick_switcher,
+                    picker::Mode::Quick | picker::Mode::FileMenu(_) => !p.quick_switcher,
                     picker::Mode::Web => !p.web,
                     picker::Mode::Slash(_) => !p.slash,
                     picker::Mode::Palette => !p.palette,
@@ -1244,6 +1410,7 @@ impl Desk {
                     self.load_history(true, cx);
                 }
             }
+            let other_files_changed = p.show_other_files != self.workspace.show_other_files;
             let exclusions_changed = p.search.excluded != self.workspace.search.excluded;
             let panels_changed = p.files_enabled != self.workspace.files_enabled
                 || p.search_enabled != self.workspace.search_enabled;
@@ -1262,6 +1429,9 @@ impl Desk {
                 for tab in &mut self.tabs {
                     tab.vim = Default::default();
                 }
+            }
+            if exclusions_changed || !p.search_enabled {
+                self.cancel_search_rebuild();
             }
             let packages_changed = self.workspace.extensions != p.extensions;
             self.workspace = p;
@@ -1292,6 +1462,9 @@ impl Desk {
                 }
                 self.refresh(cx);
             }
+            if other_files_changed {
+                self.other_files_changed(cx);
+            }
             if exclusions_changed {
                 self.refresh_exclusions(cx);
             }
@@ -1314,7 +1487,7 @@ struct Preferences {
     dictionary: dictionary::Panel,
     language: vault::UiLanguage,
     suggestions: Option<usize>,
-    fields: [Entity<InputState>; 23],
+    fields: [Entity<InputState>; 24],
     exclusion_preview: Option<(String, String, String)>,
     recovery: recovery::Browser,
     updates: Entity<updates::Panel>,
@@ -1350,6 +1523,7 @@ struct Preferences {
     chord_filter: Option<String>,
     shortcut_import: Option<(String, hotkeys::import::Plan)>,
     editor_import: Option<editor_import::Plan>,
+    pin_import: Option<Arc<palette::PinImport>>,
     type_import: Option<type_import::Plan>,
     appearance_import: Option<appearance_import::Plan>,
     bookmark_import: Option<bookmark_import::Plan>,
@@ -1560,6 +1734,7 @@ impl Preferences {
                 "editable":editable,"resetReview":reset_review.as_ref().map(ResetReview::snapshot),"reviewingReset":reviewing,
                 "defaults":if let Binding::Command(c) = &cmd {c.defaults} else {&[][..]},
                 "module":module.map(|m|m.setting()),"moduleDisabled":disabled,
+                "modules":cmd.modules(p).into_iter().flatten().map(|m|m.setting()).collect::<Vec<_>>(),
                 "conflictKeys":keys.iter().copied().filter(|key| conflicts.contains(key)).collect::<Vec<_>>()
             }), q.is_empty(), selected, cx);
             let mut row = container
@@ -1828,6 +2003,7 @@ impl Preferences {
             self.recovery = Default::default();
         }
         self.page = page;
+        self.pin_import = None;
         self.editor_import = None;
         self.type_import = None;
         self.sidebar_import = None;
@@ -1880,6 +2056,25 @@ impl Preferences {
         w.refresh();
     }
     fn apply(&mut self, change: Setting, cx: &mut Context<Self>) {
+        if matches!(change, Setting::PreviewPins | Setting::CancelPins) {
+            self.pin_import = None;
+            self.error.clear();
+            if matches!(change, Setting::PreviewPins) {
+                self.paste_palette_pins(cx);
+            }
+            cx.notify();
+            return;
+        }
+        if let Setting::ImportPins(plan) = &change {
+            if !self
+                .pin_import
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, plan))
+            {
+                return;
+            }
+            self.pin_import = None;
+        }
         if matches!(change, Setting::Dictionary) {
             self.dictionary.open = !self.dictionary.open;
             self.dictionary.generation = None;
@@ -1888,7 +2083,7 @@ impl Preferences {
         }
         if let Setting::UpdateTask(task) = change {
             self.updates
-                .update(cx, |panel, cx| panel.update_task(task, cx));
+                .update(cx, |panel, cx| panel.update_task(task, self.language, cx));
             return;
         }
         if let Some(desk) = self.desk.upgrade() {
@@ -1918,6 +2113,48 @@ impl Preferences {
                     return;
                 }
                 self.suggestions = None;
+            }
+            if let Setting::SaveVaultId = change {
+                let field = self.fields[23].read(cx);
+                if field.is_composing() {
+                    return;
+                }
+                let id = field.value().trim().to_owned();
+                self.error = desk
+                    .update(cx, |s, cx| -> vault::Result<()> {
+                        if !Arc::ptr_eq(&self.vault_session, &s.vault_session)
+                            || s.opening_vault.is_some()
+                            || s.v.name().is_none()
+                        {
+                            return Err(self
+                                .language
+                                .text(
+                                    "Хранилище изменилось. Откройте настройки заново.",
+                                    "The vault changed. Reopen settings.",
+                                )
+                                .into());
+                        }
+                        vault::launch::check_vault_id(&id).map_err(|_| {
+                            self.language
+                                .text(
+                                    "ID должен содержать 16 символов 0–9, a–f",
+                                    "Enter a 16-character ID using 0–9 and a–f",
+                                )
+                                .to_owned()
+                        })?;
+                        if id != s.workspace.uri_vault_id {
+                            let mut next = s.workspace.clone();
+                            next.uri_vault_id = id;
+                            s.v.save_workspace(&s.workspace, &next)?;
+                            s.workspace = next;
+                            cx.notify();
+                        }
+                        Ok(())
+                    })
+                    .err()
+                    .unwrap_or_default();
+                cx.notify();
+                return;
             }
             if let Setting::SaveCanvasFolder = change {
                 if self.fields[16].read(cx).is_composing() {
@@ -2374,6 +2611,7 @@ impl Render for Preferences {
             );
         let q = self.query.read(cx).value().trim().to_lowercase();
         if q != self.last_query {
+            self.pin_import = None;
             self.editor_import = None;
             self.type_import = None;
             self.sidebar_import = None;
@@ -2417,6 +2655,7 @@ impl Render for Preferences {
             )
         }
         let vault = desk.v.name();
+        let link_policy = vault.as_ref().and_then(|_| desk.v.auto_links().ok());
         let mut body =
             div()
                 .id(("prefs", self.page))
@@ -2479,8 +2718,12 @@ impl Render for Preferences {
             (
                 1,
                 lang.text("Размер текста", "Font size"),
-                lang.text("Заметки в режимах правки и чтения", "Text in editing and reading views").into(),
-                format!("{} px", a.font),
+                lang.text("Правка и чтение. Нажмите на значение для сброса.", "Editing and reading. Click the value to reset.").into(),
+                if a.manual_font().is_none() && a.theme_colors.tasks(a.light).text_size().is_some() {
+                    format!("{} {} px", lang.text("Тема", "Theme"), a.note_font())
+                } else {
+                    format!("{} px", a.note_font())
+                },
                 Some(Font(1)),
             ),
             (
@@ -2510,6 +2753,13 @@ impl Render for Preferences {
             ),
             (
                 1,
+                lang.text("Адаптировать PDF к теме", "Adapt PDFs to theme"),
+                lang.text("Затемнять страницы и миниатюры в тёмной теме", "Darken pages and thumbnails in dark mode").into(),
+                on(a.pdf_adapt_theme).into(),
+                Some(PdfAdaptTheme),
+            ),
+            (
+                1,
                 lang.text("Моноширинная заметка", "Monospace note"),
                 lang.text("Для всех хранилищ", "All vaults").into(),
                 on(a.mono).into(),
@@ -2525,7 +2775,7 @@ impl Render for Preferences {
             (
                 2,
                 lang.text("Строка состояния", "Status bar"),
-                lang.text("Режим и статистика заметки", "Note mode and statistics").into(),
+                lang.text("Режим, статистика заметки и состояние индекса", "Note mode, statistics and index status").into(),
                 on(a.status).into(),
                 Some(Status),
             ),
@@ -2536,7 +2786,6 @@ impl Render for Preferences {
                 on(!a.hide_main_window_title).into(),
                 Some(MainWindowTitle),
             ),
-            #[cfg(windows)]
             (
                 2,
                 lang.text("Масштаб интерфейса", "Interface zoom"),
@@ -2572,8 +2821,8 @@ impl Render for Preferences {
                 (
                     3,
                     lang.text("Ширина текста", "Text width"),
-                    lang.text("От 440 до 1440 пикселей. Нажмите на значение, чтобы вернуть 760. Изменение включает читаемую ширину.", "Choose 440 to 1440 pixels. Click the value to restore 760. Changing this enables readable line length.").into(),
-                    format!("{} px",p.readable_width()),
+                    lang.text("От 440 до 1440 пикселей. Нажмите на значение, чтобы вернуть ширину темы или 760 пикселей. Изменение включает читаемую ширину.", "Choose 440 to 1440 pixels. Click the value to restore the theme width or 760 pixels. Changing this enables readable line length.").into(),
+                    p.line_width.map(|v| format!("{v} px")).or_else(|| a.theme_colors.tasks(a.light).css("--file-line-width")).unwrap_or_else(|| "760 px".into()),
                     Some(TextWidth(0)),
                 ),
                 (
@@ -2762,8 +3011,19 @@ impl Render for Preferences {
                 ),
                 (
                     13,
+                    lang.text("Интервал снимков заметок", "Note snapshot interval"),
+                    lang.text("Только для автосохранения Markdown. Запись заметки и черновика не откладывается. Между снимками отдельные правки в истории не сохраняются.", "For Markdown autosaves only. Notes and drafts are still saved immediately. Edits between snapshots have no separate history entries.").into(),
+                    if p.snapshot_interval.every_save() {
+                        lang.text("При каждом сохранении", "Every save").into()
+                    } else {
+                        format!("{} {}",p.snapshot_interval.minutes(),lang.text("мин", "min"))
+                    },
+                    Some(SnapshotInterval(p.snapshot_interval.next_period())),
+                ),
+                (
+                    13,
                     lang.text("Срок хранения версий", "Version retention"),
-                    lang.text("Для этого хранилища. Очистка запускается вручную из истории заметки. Последний снимок и черновики сохраняются.", "Applies to this vault. Clean up versions manually from note history. The latest snapshot and drafts are preserved.").into(),
+                    lang.text("Изменение срока отключает автоочистку. Последний снимок и черновики сохраняются.", "Changing retention disables automatic cleanup. The latest snapshot and drafts are preserved.").into(),
                     p.retention.label_in(lang).into(),
                     Some(Retention),
                 ),
@@ -2799,13 +3059,13 @@ impl Render for Preferences {
                     4,
                     lang.text("Обновлять внутренние ссылки", "Automatically update internal links"),
                     lang.text("При переименовании и переносе Markdown", "When renaming or moving Markdown files").into(),
-                    if desk.v.auto_links().unwrap_or(false) {
-                        lang.text("Всегда", "Always")
-                    } else {
-                        lang.text("Спрашивать", "Ask")
+                    match link_policy {
+                        Some(true) => lang.text("Всегда", "Always"),
+                        Some(false) => lang.text("Спрашивать", "Ask"),
+                        None => lang.text("Недоступно", "Unavailable"),
                     }
                     .into(),
-                    Some(Links),
+                    link_policy.map(Links),
                 ),
                 (
                     4,
@@ -2866,7 +3126,7 @@ impl Render for Preferences {
                 (
                     6,
                     lang.text("Диктофон", "Audio recorder"),
-                    lang.text("Записывать звук и добавлять WAV в активную заметку", "Record audio and add a WAV file to the active note").into(),
+                    lang.text("Записывать звук и добавлять WAV или FLAC в активную заметку", "Record and attach WAV or FLAC audio to the active note").into(),
                     on(p.recorder).into(),
                     Some(Recorder),
                 ),
@@ -3217,7 +3477,7 @@ impl Render for Preferences {
                 (
                     Audio,
                     lang.text("Аудио", "Audio"),
-                    "MP3, OGG, WAV, M4A, FLAC",
+                    "MP3, OGG, Opus, WAV, M4A, FLAC",
                 ),
                 (
                     Video,
@@ -3256,15 +3516,19 @@ impl Render for Preferences {
             16,
             lang.text("Предварительные выпуски", "Pre-releases"),
             lang.text(
-                "Включить альфа- и бета-версии в эту проверку.",
-                "Include alpha and beta releases in this check.",
+                "Включить пререлизы только в эту ручную проверку. Автообновление на них отключено.",
+                "Include pre-releases in this manual check only. Automatic updates to them are disabled.",
             )
             .into(),
             lang.text("Проверить все", "Check all").into(),
             check(updates::Task::Check(true)),
         ));
-        #[cfg(all(windows, target_arch = "x86_64"))]
         {
+            #[cfg(target_os="linux")]
+            let mut description=lang.text("Сверить файлы комплекта и архитектуру программ с локальным списком SHA256SUMS. Издатель не проверяется.","Compare installed files against the local SHA256SUMS and check executable architectures. Publisher identity is not verified.").to_owned();
+            #[cfg(target_os="macos")]
+            let mut description=lang.text("Проверить целостность пакета .app системной утилитой codesign, архитектуру программ и наличие ресурсов. Издатель не проверяется.","Check the app bundle with codesign, inspect executable architectures and check for required resources. Publisher identity is not verified.").to_owned();
+            #[cfg(windows)]
             let mut description = lang.text(
                 "Сверить основные файлы, сведения о кандидате и лицензии с SHA256SUMS без сети. Сверка не подтверждает издателя. Список DLL и привязки текущего пользователя приведены для справки.",
                 "Check core files, candidate metadata and license notices against SHA256SUMS offline. This does not verify the publisher. DLL availability and per-user registrations are advisory.",
@@ -3275,7 +3539,7 @@ impl Render for Preferences {
             }
             rows.push((
                 16,
-                lang.text("Файлы установки Windows", "Windows installation files"),
+                lang.text("Файлы установки", "Installation files"),
                 description,
                 if updates.inspecting_install() {
                     lang.text("Сверяем…", "Checking…")
@@ -3339,15 +3603,25 @@ impl Render for Preferences {
                     lang.text("Копировать SHA-256", "Copy SHA-256").into(),
                     check(updates::Task::CopyDigest),
                 ));
+                rows.push((
+                    16,
+                    lang.text("Прямая ссылка на пакет", "Direct package link"),
+                    lang.text(
+                        "Откройте ссылку в браузере для скачивания. Затем сверьте файл здесь.",
+                        "Open the link in your browser to download the package, then verify the file here.",
+                    ).into(),
+                    lang.text("Копировать ссылку", "Copy link").into(),
+                    check(updates::Task::CopyDownloadUrl),
+                ));
             }
             let files = report
                 .fallback
                 .iter()
                 .chain(&report.latest)
                 .flat_map(|r| {
-                    r.assets
-                        .iter()
-                        .map(move |a| format!("{} · {} · {}", r.tag, a.platform_label(), a.name))
+                    r.assets.iter().map(move |a| {
+                        format!("{} · {} · {}", r.tag, a.platform_label(lang), a.name)
+                    })
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -3378,6 +3652,78 @@ impl Render for Preferences {
                     check(updates::Task::Verify)
                 },
             ));
+        }
+        if vault.is_some() && p.recorder {
+            use crate::recorder::Microphone;
+            let (current, next) = match p.recording_format {
+                vault::RecordingFormat::Wav => ("WAV → FLAC", vault::RecordingFormat::Flac),
+                vault::RecordingFormat::Flac => ("FLAC → WAV", vault::RecordingFormat::Wav),
+            };
+            rows.push((
+                6,
+                lang.text("Формат записи", "Recording format"),
+                lang.text(
+                    "FLAC сжимает звук без потерь. Черновики сохраняются в WAV.",
+                    "FLAC compresses audio losslessly. Drafts are stored as WAV.",
+                )
+                .into(),
+                current.into(),
+                (!desk.audio.saving && !desk.audio.capturing()).then_some(RecorderFormat(next)),
+            ));
+            let state = &desk.audio.inputs;
+            let system = lang.text("Системный микрофон", "System microphone");
+            let enabled = !desk.audio.busy() && !state.pending;
+            let action = |op| enabled.then_some(RecorderInput(state.version, op));
+            let selected = state.selected.as_deref().unwrap_or(system);
+            let mut description = format!(
+                "{} · {selected}",
+                lang.text("Вход на время сеанса", "Input for this session")
+            );
+            if let Some(message) = &state.message {
+                description.push_str(&format!(" · {message}"));
+            }
+            rows.push((
+                6,
+                lang.text("Микрофон диктофона", "Recorder microphone"),
+                description,
+                if state.pending {
+                    lang.text("Поиск…", "Scanning…")
+                } else {
+                    lang.text("Найти устройства", "Scan inputs")
+                }
+                .to_owned(),
+                action(Microphone::Scan),
+            ));
+            if state.selected.is_some() {
+                rows.push((
+                    6,
+                    system,
+                    lang.text(
+                        "Использовать устройство ввода по умолчанию",
+                        "Use the default input device",
+                    )
+                    .into(),
+                    lang.text("Выбрать", "Select").into(),
+                    action(Microphone::Select(None)),
+                ));
+            }
+            for (index, (name, unique)) in state.items.iter().enumerate() {
+                let chosen = state.selected.as_ref() == Some(name);
+                let label = if !unique {
+                    lang.text("Совпадают имена", "Duplicate names")
+                } else if chosen {
+                    lang.text("Выбран", "Selected")
+                } else {
+                    lang.text("Выбрать", "Select")
+                };
+                rows.push((
+                    6,
+                    lang.text("Микрофон", "Microphone"),
+                    name.clone(),
+                    label.to_owned(),
+                    action(Microphone::Select(Some(index))).filter(|_| *unique && !chosen),
+                ));
+            }
         }
         let show_appearance = self.page == 1 && q.is_empty();
         let show_fonts=!q.is_empty() && ("шрифт гарнитура интерфейс текст заметки код моноширинный font family typeface interface note text monospace code".contains(&q)
@@ -3478,6 +3824,18 @@ impl Render for Preferences {
                 !(matches!(action, Some(Language(_)))
                     && "язык интерфейса русский английский language russian english"
                         .contains(&normalized))
+                    && !action
+                        .as_ref()
+                        .and_then(Setting::owner)
+                        .is_some_and(|owner| {
+                            owner.matches_key(
+                                normalized.strip_prefix("module:").unwrap_or(&normalized),
+                            ) || owner
+                                .title(lang.other())
+                                .to_lowercase()
+                                .replace('ё', "е")
+                                .contains(&normalized)
+                        })
                     && !format!("{} {title} {desc} {value}", pages[page])
                         .to_lowercase()
                         .replace('ё', "е")
@@ -3544,38 +3902,75 @@ impl Render for Preferences {
                         })
                         .child(title)
                         .child(div().text_xs().text_color(muted).child(desc))
-                        .when_some(module.filter(|_| command_count > 0), |d, key| {
-                            let link = format!(
-                                "{} · {command_count} ›",
-                                lang.text("Горячие клавиши", "Hotkeys")
-                            );
-                            d.child(
-                                div()
-                                    .id(("module-commands", i))
-                                    .tab_index(0)
-                                    .role(Role::Button)
-                                    .aria_label(format!("{title} · {link}"))
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(focus_color)
-                                    .focus_visible(|d| d.underline())
-                                    .hover(|d| d.underline())
-                                    .child(link)
-                                    .on_click(cx.listener(move |s, _, w, cx| {
-                                        cx.stop_propagation();
-                                        if s.query.read(cx).is_composing() {
-                                            return;
-                                        }
-                                        s.select_page(5, w, cx);
-                                        let query = format!("module:{key} ");
-                                        s.shortcut_text = query.clone();
-                                        s.shortcut_query.update(cx, |q, cx| {
-                                            q.set_value(query, w, cx);
-                                            q.focus(w, cx);
-                                        });
-                                        cx.notify();
-                                    })),
-                            )
+                        .when_some(module.filter(|_| command_count.total > 0), |d, key| {
+                            let mut links = div().flex().flex_wrap().gap_x_3();
+                            for (category, count, label) in [
+                                (
+                                    "all",
+                                    command_count.total,
+                                    lang.text("Горячие клавиши", "Hotkeys"),
+                                ),
+                                (
+                                    "assigned",
+                                    command_count.assigned,
+                                    lang.text("Назначено", "Assigned"),
+                                ),
+                                (
+                                    "conflicts",
+                                    command_count.conflicts,
+                                    lang.text("Конфликты", "Conflicts"),
+                                ),
+                                (
+                                    "disabled",
+                                    command_count.disabled,
+                                    lang.text("Отключено", "Disabled"),
+                                ),
+                            ] {
+                                if count == 0 {
+                                    continue;
+                                }
+                                let link = format!("{label} · {count} ›");
+                                let button = if category == "all" {
+                                    "module-commands"
+                                } else {
+                                    category
+                                };
+                                links = links.child(
+                                    div()
+                                        .id((button, i))
+                                        .tab_index(0)
+                                        .role(Role::Button)
+                                        .aria_label(format!("{title} · {link}"))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(focus_color)
+                                        .focus_visible(|d| d.underline())
+                                        .hover(|d| d.underline())
+                                        .child(link)
+                                        .on_click(cx.listener(move |s, _, w, cx| {
+                                            cx.stop_propagation();
+                                            if s.query.read(cx).is_composing()
+                                                || s.recovery.composing(cx)
+                                            {
+                                                return;
+                                            }
+                                            s.select_page(5, w, cx);
+                                            let filter = hotkeys::SHORTCUT_CATEGORIES
+                                                .iter()
+                                                .position(|k| *k == category)
+                                                .unwrap_or_default();
+                                            s.filter_shortcuts(filter, None, cx);
+                                            let query = format!("module:{key} ");
+                                            s.shortcut_text = query.clone();
+                                            s.shortcut_query.update(cx, |q, cx| {
+                                                q.set_value(query, w, cx);
+                                                q.focus(w, cx);
+                                            });
+                                            cx.notify();
+                                        })),
+                                );
+                            }
+                            d.child(links)
                         }),
                 );
             if let Some(action) = action {
@@ -3939,7 +4334,7 @@ impl Render for Preferences {
                 } else if matches!(action, Font(_)) {
                     controls
                         .child(self.button(99, "−".into(), Font(-1), cx))
-                        .child(value)
+                        .child(self.button(4151, value, SetFont(None), cx))
                         .child(self.button(100 + i, "+".into(), action, cx))
                 } else {
                     controls.child(self.button(100 + i, value, action, cx))
@@ -4001,6 +4396,10 @@ impl Render for Preferences {
             catalog.retain(|row| row.matches(&q));
         }
         if !catalog.is_empty() {
+            if self.page == 11 && q.is_empty() {
+                body = body.child(self.pin_import_panel(cx));
+                self.navigation.command_start += 1;
+            }
             total += 1;
             body = body.child(
                 div()
@@ -4168,7 +4567,7 @@ impl Render for Preferences {
             && (if q.is_empty() {
                 self.page == 14
             } else {
-                "веб-просмотр веб-страницы фильтры блокировка домены папка копии markdown web viewer правила сайтов вырезки шаблоны clipper".contains(&q)
+                "веб-просмотр веб-страницы фильтры блокировка домены папка копии markdown web viewer правила сайтов вырезки шаблоны clipper web clip rules folder for saved web pages additional blocked domains".contains(&q)
             })
         {
             total += 1;
@@ -4310,9 +4709,38 @@ impl Render for Preferences {
         }
         if vault.is_some()
             && (if q.is_empty() {
+                self.page == 4
+            } else {
+                "id идентификатор хранилища ссылки obsidian uri vault id links".contains(&q)
+            })
+        {
+            total += 1;
+            let title = lang.text(
+                "ID хранилища для ссылок Obsidian",
+                "Vault ID for Obsidian links",
+            );
+            let input = self.fields[23].read(cx).value();
+            let changed = input.trim() != p.uri_vault_id;
+            let label = if !changed {
+                lang.text("Сохранено", "Saved")
+            } else if input.trim().is_empty() {
+                lang.text("Удалить привязку", "Remove binding")
+            } else {
+                lang.text("Привязать ID", "Bind ID")
+            };
+            body = body.child(div().flex().flex_col().gap_2().pb_4()
+                .child(title)
+                .child(div().text_sm().text_color(muted).child(lang.text(
+                    "Введите 16 символов после vault= из старой ссылки. Привязка действует только для этой папки на этом устройстве. Чтобы удалить её, очистите поле и сохраните.",
+                    "Enter the 16 characters after vault= in an old link. This applies only to this folder on this device. Clear and save to remove the binding.")))
+                .child(Input::new(&self.fields[23]).aria_label(title).cleanable(true))
+                .child(self.button(10923, label.into(), Setting::SaveVaultId, cx)));
+        }
+        if vault.is_some()
+            && (if q.is_empty() {
                 self.page == 6
             } else {
-                "холст холсты canvas папка новых холстов".contains(&q)
+                "холст холсты canvas папка новых холстов folder for new canvases".contains(&q)
             })
         {
             total += 1;
@@ -4324,12 +4752,15 @@ impl Render for Preferences {
                 .trim_end_matches('/')
                 != p.canvas_folder;
             let form = div().flex().flex_col().gap_2().pb_4()
-                .child("Папка новых холстов")
-                .child(div().text_sm().text_color(muted).child("Очистите поле для создания в корне. Путь из палитры и выбор папки в проводнике имеют приоритет."))
+                .child(lang.text("Папка новых холстов", "Folder for new canvases"))
+                .child(div().text_sm().text_color(muted).child(lang.text("Очистите поле для создания в корне. Путь из палитры и выбор папки в проводнике имеют приоритет.", "Leave blank to create canvases at the vault root. The command palette path and the folder selected in the file explorer take priority.")))
                 .child(div().flex().gap_2().items_center()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.fields[16])))
-                    .child(div().id("canvas-folder").px_2().py_1().rounded_md().cursor_pointer().bg(desk.selected())
-                        .child(if self.suggestions == Some(16) {"Скрыть"} else {"Выбрать"})
+                    .child(div().id("canvas-folder").role(Role::Button)
+                        .aria_label(if self.suggestions == Some(16) {
+                            lang.text("Скрыть папки холстов", "Hide canvas folders")
+                        } else { lang.text("Выбрать папку холстов", "Choose canvas folder") }).px_2().py_1().rounded_md().cursor_pointer().bg(desk.selected())
+                        .child(if self.suggestions == Some(16) {lang.text("Скрыть", "Hide")} else {lang.text("Выбрать", "Choose")})
                         .on_click(cx.listener(|s,_,_,cx| {
                             s.suggestions=if s.suggestions==Some(16){None}else{Some(16)};
                             cx.notify();
@@ -4339,9 +4770,9 @@ impl Render for Preferences {
                     self.button(
                         988,
                         if changed {
-                            "Сохранить папку"
+                            lang.text("Сохранить папку", "Save folder")
                         } else {
-                            "Сохранено"
+                            lang.text("Сохранено", "Saved")
                         }
                         .into(),
                         Setting::SaveCanvasFolder,
@@ -4353,12 +4784,12 @@ impl Render for Preferences {
         for (page, keywords) in [
             (
                 7,
-                "формат даты папка шаблон ежедневной заметки автооткрытие при запуске autorun startup daily-notes.json",
+                "формат даты папка шаблон ежедневной заметки автооткрытие при запуске autorun startup daily-notes.json date format new file location template file location open daily note on startup",
             ),
-            (8, "папка шаблонов формат даты времени"),
-            (9, "уникальная папка формат имени шаблон zettelkasten"),
-            (10, "исключения пути папки случайная"),
-            (12, "шаблон извлечение компоновщик"),
+            (8, "папка шаблонов формат даты времени template folder location date format time format"),
+            (9, "уникальная папка формат имени шаблон zettelkasten unique note folder name format template"),
+            (10, "исключения пути папки случайная random note excluded folders paths"),
+            (12, "шаблон извлечение компоновщик note composer extract template"),
         ] {
             if vault.is_some()
                 && if q.is_empty() {
@@ -4418,7 +4849,7 @@ impl Render for Preferences {
             .size_full()
             .bg(bg)
             .text_color(fg)
-            .font_family(crate::fonts::ui())
+            .map(crate::fonts::ui_style)
             .text_sm()
             .child(nav)
             .child(body)
@@ -4618,12 +5049,12 @@ impl Preferences {
                     query.as_ref()
                 };
                 let mut options = vec![
-                    ("Корень хранилища".to_owned(), "/".to_owned()),
-                    ("Рядом с заметкой".to_owned(), "./".to_owned()),
+                    (self.language.text("Корень хранилища", "Vault root").to_owned(), "/".to_owned()),
+                    (self.language.text("Рядом с заметкой", "Next to the note").to_owned(), "./".to_owned()),
                 ];
                 if i == 17 {
                     options.push((
-                        "Подпапка «Вложения» рядом с заметкой".to_owned(),
+                        self.language.text("Подпапка «Вложения» рядом с заметкой", "Subfolder “Вложения” next to the note").to_owned(),
                         "./Вложения".to_owned(),
                     ));
                 }
@@ -4653,7 +5084,7 @@ impl Preferences {
                 choices = choices.child(
                     div()
                         .p_2()
-                        .child("Нет совпадений. Измените путь в поле выше."),
+                        .child(self.language.text("Нет совпадений. Измените путь в поле выше.", "No matches. Change the path above.")),
                 )
             }
             let selected = desk.selected();
@@ -4662,6 +5093,8 @@ impl Preferences {
                 choices = choices.child(
                     div()
                         .id(("suggestion", n))
+                        .role(Role::Button)
+                        .aria_label(path.clone())
                         .cursor_pointer()
                         .p_2()
                         .hover(move |d| d.bg(selected))
@@ -4690,24 +5123,27 @@ impl Preferences {
         let changed = folder.trim().trim_end_matches('/') != desk.workspace.web_folder
             || domains.trim() != desk.workspace.web_domains;
         let form=div().pb_4().flex().flex_col().gap_2()
-            .child("Папка для копий веб-страниц")
-            .child(div().text_xs().text_color(muted).child("Выберите папку хранилища или очистите поле для сохранения в корне. При совпадении имён добавится номер."))
+            .child(self.language.text("Папка для копий веб-страниц", "Folder for saved web pages"))
+            .child(div().text_xs().text_color(muted).child(self.language.text("Выберите папку хранилища или очистите поле для сохранения в корне. При совпадении имён добавится номер.", "Choose a vault folder or leave blank for the vault root. Duplicate names get a number.")))
             .child(div().flex().gap_2().items_center()
                 .child(div().flex_1().min_w_0().child(Input::new(&self.fields[12])))
-                .child(div().id("web-folder").px_2().py_1().rounded_md().cursor_pointer().bg(desk.selected())
-                    .child(if self.suggestions==Some(12){"Скрыть"}else{"Выбрать"})
+                .child(div().id("web-folder").role(Role::Button)
+                    .aria_label(if self.suggestions == Some(12) {
+                        self.language.text("Скрыть папки для копий", "Hide web clip folders")
+                    } else { self.language.text("Выбрать папку для копий", "Choose web clip folder") }).px_2().py_1().rounded_md().cursor_pointer().bg(desk.selected())
+                    .child(if self.suggestions==Some(12){self.language.text("Скрыть", "Hide")}else{self.language.text("Выбрать", "Choose")})
                     .on_click(cx.listener(|s,_,_,cx|{
                         s.suggestions=if s.suggestions==Some(12){None}else{Some(12)};
                         cx.notify();
                     }))));
         let mut form=self.path_choices(form,12,desk,cx)
-            .child(div().mt_3().child("Дополнительные домены для блокировки"))
-            .child(div().text_xs().text_color(muted).child("Через запятую, например ads.example.org, tracker.example.org. Блокируются ресурсы доменов и их поддоменов. Переход на сам сайт остаётся доступен."))
+            .child(div().mt_3().child(self.language.text("Дополнительные домены для блокировки", "Additional blocked domains")))
+            .child(div().text_xs().text_color(muted).child(self.language.text("Через запятую, например ads.example.org, tracker.example.org. Фильтр блокирует переходы, перенаправления и загрузку ресурсов с указанных доменов и их поддоменов.", "Separate domains with commas, for example ads.example.org, tracker.example.org. Blocks navigation, redirects and resources from these domains and their subdomains.")))
             .child(Input::new(&self.fields[13]))
-            .child(div().text_xs().text_color(muted).child("Встроенный список остаётся включён. Новые правила действуют для следующих запросов. Чтобы применить их к загруженным ресурсам, обновите страницу."))
-            .child(self.button(986,if changed{"Сохранить настройки"}else{"Сохранено"}.into(),Setting::SaveWeb,cx));
-        form = form.child(div().mt_3().child(format!("Правила веб-вырезок · {}",desk.workspace.clip_rules.len())))
-            .child(div().text_xs().text_color(muted).child("В предпросмотре вырезки можно запомнить папку и шаблон для точного адреса сайта. Протокол, поддомен и нестандартный порт учитываются отдельно."));
+            .child(div().text_xs().text_color(muted).child(self.language.text("Встроенный список остаётся включён. Новые правила действуют для следующих запросов. Чтобы применить их к загруженным ресурсам, обновите страницу.", "The built-in list stays enabled. New rules apply to future requests. Reload the page to update resources already loaded.")))
+            .child(self.button(986,if changed{self.language.text("Сохранить настройки", "Save settings")}else{self.language.text("Сохранено", "Saved")}.into(),Setting::SaveWeb,cx));
+        form = form.child(div().mt_3().child(format!("{} · {}",self.language.text("Правила веб-вырезок","Web clip rules"),desk.workspace.clip_rules.len())))
+            .child(div().text_xs().text_color(muted).child(self.language.text("В предпросмотре вырезки можно запомнить папку и шаблон для точного адреса сайта. Протокол, поддомен и нестандартный порт учитываются отдельно.", "In the clip preview, remember a folder and template for this site. The protocol, subdomain and non-standard port are matched separately.")));
         for (i, (site, rule)) in desk.workspace.clip_rules.iter().enumerate() {
             let key = site.clone();
             let folder = if rule.folder.is_empty() {
@@ -4715,7 +5151,7 @@ impl Preferences {
             } else {
                 &rule.folder
             };
-            let template = rule.template.as_deref().unwrap_or("Стандартная вырезка");
+            let template = rule.template.as_deref().unwrap_or(self.language.text("Стандартная вырезка", "Default clip"));
             let mut info = div().flex_1().min_w_0().child(site.clone()).child(
                 div()
                     .text_xs()
@@ -4732,12 +5168,14 @@ impl Preferences {
                 div().flex().gap_2().items_center().child(info).child(
                     div()
                         .id(("forget-clip-rule", i))
+                        .role(Role::Button)
+                        .aria_label(format!("{} · {site}", self.language.text("Забыть правило", "Forget rule")))
                         .px_2()
                         .py_1()
                         .rounded_md()
                         .bg(desk.selected())
                         .cursor_pointer()
-                        .child("Забыть")
+                        .child(self.language.text("Забыть", "Forget"))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if let Some(desk) = s.desk.upgrade() {
                                 s.error = desk

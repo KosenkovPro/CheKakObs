@@ -2,10 +2,18 @@
 //! Never perform text replacement on serialized JSON, URLs, queries or revisions.
 use super::*;
 
-struct Moves<'a>(BTreeMap<&'a str, &'a str>);
+pub(crate) struct Moves<'a>(BTreeMap<&'a str, &'a str>);
 
-impl Moves<'_> {
-    fn path(&self, path: &mut String) {
+impl<'a> Moves<'a> {
+    pub(crate) fn new(moves: &'a [(String, String)]) -> Self {
+        Self(
+            moves
+                .iter()
+                .map(|(from, to)| (from.as_str(), to.as_str()))
+                .collect(),
+        )
+    }
+    pub(crate) fn path(&self, path: &mut String) {
         // The rename planner guarantees non-overlapping roots. Only an exact
         // match or a directory ending at a slash can own an original path.
         let root = self.0.get_key_value(path.as_str()).or_else(|| {
@@ -17,13 +25,13 @@ impl Moves<'_> {
         }
     }
 
-    fn paths<'a>(&self, paths: impl IntoIterator<Item = &'a mut String>) {
+    fn paths<'b>(&self, paths: impl IntoIterator<Item = &'b mut String>) {
         for path in paths {
             self.path(path);
         }
     }
 
-    fn keys<T>(&self, entries: &mut BTreeMap<String, T>) -> Result<()> {
+    pub(crate) fn keys<T>(&self, entries: &mut BTreeMap<String, T>) -> Result<()> {
         for (mut path, value) in std::mem::take(entries) {
             self.path(&mut path);
             if entries.insert(path, value).is_some() {
@@ -68,6 +76,9 @@ impl Moves<'_> {
 
     fn panel(&self, panel: &mut WindowPanel) {
         self.paths(&mut panel.pin);
+        for path in panel.pins.values_mut() {
+            self.path(path);
+        }
         if let Some(outline) = &mut panel.outline {
             self.path(&mut outline.path);
         }
@@ -104,15 +115,32 @@ impl Moves<'_> {
         );
         self.paths(l.file_slots.iter_mut().map(|(p, _)| p));
         self.keys(&mut l.file_windows)?;
+        self.keys(&mut l.canvas_window_groups)?;
+        self.keys(&mut l.extra_file_windows)?;
         self.keys(&mut l.media_windows)?;
         self.keys(&mut l.mirror_sources)?;
         self.keys(&mut l.linked_sizes)?;
         self.keys(&mut l.document_footers)?;
+        for footer in l.document_footers.values_mut() {
+            if let Some(position) = &mut footer.position {
+                self.paths(position.anchors.iter_mut().flatten());
+                for page in position.excerpts.iter_mut().flatten() {
+                    self.path(&mut page.path);
+                }
+                for paths in &mut position.exceptions {
+                    self.set(paths);
+                }
+                if !position.valid() {
+                    footer.position = None;
+                }
+            }
+        }
         self.keys(&mut l.linked_slots)?;
         self.keys(&mut l.linked_windows)?;
         self.paths(l.linked_windows.values_mut());
         self.paths(&mut l.linked_backlinks);
         self.paths(&mut l.link_pin);
+        self.paths(&mut l.outgoing_pin);
         self.paths(&mut l.property_pin);
         self.paths(&mut l.outline_pin);
         self.paths(&mut l.footnote_pin);
@@ -201,12 +229,7 @@ impl Layouts {
         if moves.is_empty() {
             return Ok(None);
         }
-        let moves = Moves(
-            moves
-                .iter()
-                .map(|(from, to)| (from.as_str(), to.as_str()))
-                .collect(),
-        );
+        let moves = Moves::new(moves);
         let mut next = self.clone();
         moves.paths(&mut next.recent);
         if next.recent != self.recent {

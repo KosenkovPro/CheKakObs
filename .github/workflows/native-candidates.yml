@@ -1,13 +1,24 @@
-name: Prepare CheKakObs 1.0.0 candidates
+name: Prepare CheKakObs 1.0.1-rc.1 candidates
 run-name: Native candidates for ${{ github.sha }}
 
 on:
   workflow_dispatch:
     inputs:
+      cargo_jobs:
+        description: 'Cargo parallelism per runner (choose 2 for a memory-constrained retry)'
+        type: choice
+        options: [auto, '2', '1']
+        default: auto
+        required: true
+      accepted_set:
+        description: 'Optional accepted run ID and SHA256SUMS.txt digest (ID:hash), for draft or prerelease on main'
+        type: string
+        required: false
+        default: ''
       delivery:
         description: 'What to do after all packages are ready'
         type: choice
-        options: [artifacts, draft, publish]
+        options: [artifacts, draft, prerelease]
         default: artifacts
         required: true
 
@@ -17,11 +28,11 @@ permissions:
 env:
   PYTHONUTF8: '1'
   CARGO_INCREMENTAL: '0'
-  CARGO_BUILD_JOBS: '2'
   RUSTUP_TOOLCHAIN: '1.100.0'
 
 jobs:
   package:
+    if: inputs.accepted_set == ''
     strategy:
       fail-fast: false
       matrix:
@@ -51,37 +62,76 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - name: Require desktop 1.0.0 before building
+      - name: Require desktop 1.0.1-rc.1 before building
         shell: python {0}
         run: |
           from pathlib import Path
           import tomllib
           version = tomllib.loads(Path("apps/desktop/Cargo.toml").read_text("utf-8"))["package"]["version"]
-          if version != "1.0.0":
-              raise SystemExit(f"Expected 1.0.0, found {version}")
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
+          if version != "1.0.1-rc.1":
+              raise SystemExit(f"Expected 1.0.1-rc.1, found {version}")
+      - name: Install Rust on Windows
+        if: runner.os == 'Windows'
+        run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Prepare Rust dependencies alongside the native toolchain
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake clang libclang-dev \
+          (
+            set -eo pipefail
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+            host=$(rustc -vV | awk '/^host:/ {print $2}')
+            cargo fetch --locked --target "$host"
+          ) &
+          rust_pid=$!
+          trap 'kill "$rust_pid" 2>/dev/null || true' EXIT
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential cmake clang libclang-dev \
             pkg-config libasound2-dev libfontconfig1-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libvulkan-dev
-      - name: Ensure Metal compiler is available
-        if: runner.os == 'macOS'
-        run: |
-          if ! xcrun metal --version; then
+          elif ! xcrun metal --version; then
             xcodebuild -downloadComponent MetalToolchain
             xcrun metal --version
           fi
-      - name: Install native Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal
+          wait "$rust_pid"
+          trap - EXIT
+      - name: Size the native build to available runner resources
+        shell: python {0}
+        env:
+          JOB_LIMIT: ${{ inputs.cargo_jobs }}
+        run: |
+          import os, subprocess, sys
+          from pathlib import Path
+          cpus = os.cpu_count() or 2
+          try:
+              if sys.platform == 'darwin':
+                  memory = int(subprocess.check_output(['sysctl', '-n', 'hw.memsize']))
+              elif sys.platform == 'win32':
+                  memory = int(subprocess.check_output(['pwsh', '-NoProfile', '-Command',
+                      '(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory']))
+              else:
+                  memory = os.sysconf('SC_PAGE_SIZE') * os.sysconf('SC_PHYS_PAGES')
+                  limit = Path('/sys/fs/cgroup/memory.max')
+                  if limit.exists() and (value := limit.read_text().strip()).isdigit():
+                      memory = min(memory, int(value))
+                  cpus = min(cpus, len(os.sched_getaffinity(0)))
+          except (OSError, ValueError, subprocess.SubprocessError):
+              memory = 0
+          # Reserve headroom for the OS and concurrent native linking.
+          by_memory = max(1, (memory - (3 << 30)) // (3 << 30)) if memory else 2
+          cap = {'auto': 4, '2': 2, '1': 1}[os.environ['JOB_LIMIT']]
+          jobs = min(cpus, by_memory, cap)
+          print(f'Logical CPUs: {cpus}, RAM: {memory / (1<<30):.1f} GiB, Cargo jobs: {jobs}')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
+              print(f'CARGO_BUILD_JOBS={jobs}', file=env)
       - name: Package native desktop, CLI and MCP
         run: python scripts/package-desktop.py --release-target ${{ matrix.target }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ matrix.target }}
-          path: target/candidates/CheKakObs-v1.0.0-${{ matrix.target }}.${{ matrix.suffix }}
+          path: target/candidates/CheKakObs-v1.0.1-rc.1-${{ matrix.target }}.${{ matrix.suffix }}
           if-no-files-found: error
           overwrite: true
           compression-level: 0
@@ -103,44 +153,86 @@ jobs:
           pattern: native-*
           merge-multiple: true
           path: incoming
-      - name: Match all four archives against the dispatched revision
-        run: python scripts/release_set.py 1.0.0 incoming --expected-commit "$GITHUB_SHA"
-      - name: Build Ubuntu and Arch packages from the staged Linux archive
+      - name: Verify the four archives while preparing the Arch builder
+        shell: bash
+        run: |
+          image=$(python scripts/linux-packages.py --builder-image)
+          (docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image") &
+          pull_pid=$!
+          trap 'kill "$pull_pid" 2>/dev/null || true' EXIT
+          python scripts/release_set.py 1.0.1-rc.1 incoming --expected-commit "$GITHUB_SHA"
+          wait "$pull_pid"
+          trap - EXIT
+      - name: Provide zstd for reading the final Arch payload
+        run: |
+          if ! command -v zstd >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zstd
+          fi
+      - name: Build and verify Ubuntu and Arch packages from the staged Linux archive
         run: python scripts/linux-packages.py
+      - name: Identify this set for acceptance
+        run: |
+          python scripts/release_links.py 1.0.1-rc.1 target/release-sets/1.0.1-rc.1
+          hash=$(sha256sum target/release-sets/1.0.1-rc.1/SHA256SUMS.txt | cut -d' ' -f1)
+          echo "Acceptance ID $GITHUB_RUN_ID:$hash" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: CheKakObs-1.0.0-${{ github.sha }}
-          path: target/release-sets/1.0.0/
+          name: CheKakObs-1.0.1-rc.1-${{ github.sha }}
+          path: target/release-sets/1.0.1-rc.1/
           if-no-files-found: error
           overwrite: true
           compression-level: 0
 
   release:
-    if: github.ref == 'refs/heads/main' && inputs.delivery != 'artifacts'
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' && inputs.delivery != 'artifacts' &&
+      ((inputs.accepted_set == '' && needs.stage.result == 'success') ||
+       (inputs.accepted_set != '' && needs.stage.result == 'skipped'))
     needs: stage
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-    concurrency: release-v1.0.0
+      actions: read
+    concurrency: release-v1.0.1-rc.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: inputs.accepted_set == ''
         with:
-          name: CheKakObs-1.0.0-${{ github.sha }}
+          name: CheKakObs-1.0.1-rc.1-${{ github.sha }}
           path: packages
+      - name: Retrieve accepted packages from the same commit
+        if: inputs.accepted_set != ''
+        env:
+          ACCEPTED: ${{ inputs.accepted_set }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$ACCEPTED" =~ ^[1-9][0-9]*:[a-f0-9]{64}$ ]] || exit 1
+          run_id=${ACCEPTED%:*}
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" |
+            jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              .head_sha == $sha and .head_branch == "main" and .head_repository.full_name == $repo and
+              .path == ".github/workflows/native-candidates.yml" and .event == "workflow_dispatch" and
+              .conclusion == "success"'
+          gh run download "$run_id" -n "CheKakObs-1.0.1-rc.1-$GITHUB_SHA" -D packages
+          echo "${ACCEPTED#*:}  packages/SHA256SUMS.txt" | sha256sum --strict -c -
       - name: Attach complete set before publication
         env:
           GH_TOKEN: ${{ github.token }}
           DELIVERY: ${{ inputs.delivery }}
         run: |
           cd packages
+          test "$(find . -mindepth 1 | wc -l)" -eq 7
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 7
+          diff -u <(find . -type f ! -name SHA256SUMS.txt -printf '%f\n' | sort) <(cut -c67- SHA256SUMS.txt | sort)
           sha256sum --strict -c SHA256SUMS.txt
           test "$(wc -l < SHA256SUMS.txt)" -eq 6
-          for file in *; do grep -Fq "/download/v1.0.0/$file)" ../docs/RELEASE-1.0.0.md; done
-          gh release create v1.0.0 --draft --target "$GITHUB_SHA" --title "CheKakObs 1.0.0" --notes-file ../docs/RELEASE-1.0.0.md ./*
-          if [ "$DELIVERY" = publish ]; then
-            gh release edit v1.0.0 --draft=false --latest
+          python ../scripts/release_links.py 1.0.1-rc.1 .
+          gh release create v1.0.1-rc.1 --draft --prerelease --target "$GITHUB_SHA" --title "CheKakObs 1.0.1-rc.1" --notes-file ../docs/RELEASE-1.0.1-rc.1.md ./*
+          if [ "$DELIVERY" = prerelease ]; then
+            gh release edit v1.0.1-rc.1 --draft=false --prerelease --latest=false
           fi

@@ -189,6 +189,8 @@ impl Target {
             Cmd::FontLarger
             | Cmd::FontSmaller
             | Cmd::FontReset
+            | Cmd::RefreshIndex
+            | Cmd::SearchRebuild(_)
             | Cmd::InterfaceZoom(_)
             | Cmd::ToggleSpellcheck
             | Cmd::ToggleDefaultView
@@ -238,6 +240,22 @@ impl Target {
             Cmd::FilesPane => d.workspace.files_enabled && d.review.is_none(),
             Cmd::Search => true,
             Cmd::Bookmarks => d.workspace.bookmarks_enabled,
+            Cmd::Bookmark => {
+                d.workspace.bookmarks_enabled
+                    && d.mark_edit.is_none()
+                    && self.note(d, h).is_some_and(|(t, _)| !t.opening)
+            }
+            Cmd::MarkCursor(_) => {
+                d.workspace.bookmarks_enabled
+                    && d.mark_edit.is_none()
+                    && self
+                        .note(d, h)
+                        .is_some_and(|(t, _)| !t.opening && t.conflict.is_none())
+                    && self
+                        .navigation_editor(d, h, cx)
+                        .is_some_and(|e| !e.read(cx).is_composing())
+            }
+            Cmd::MarkTabs => d.can_mark_group(Some(h)),
             Cmd::New | Cmd::RandomNote | Cmd::Today | Cmd::Nearby(_) | Cmd::UniqueNote => {
                 let j = &d.workspace.journal;
                 let enabled = match cmd {
@@ -258,6 +276,13 @@ impl Target {
                         .is_none_or(|(t, _)| !t.opening && !t.e.read(cx).is_composing())
             }
             Cmd::Quick => d.workspace.quick_switcher,
+            Cmd::QuickMenu => {
+                d.workspace.quick_switcher
+                    && d.picker.is_none()
+                    && self
+                        .note(d, h)
+                        .is_some_and(|(t, _)| !t.opening && !t.e.read(cx).is_composing())
+            }
             _ if matches!(self, Self::Blank(_)) && editor_menu::linked_action(cmd) => {
                 matches!(self, Self::Blank(i) if d.linked_tab(h, i).is_some_and(|link|
                     link.editor().is_some_and(|e| !e.read(cx).is_composing())
@@ -288,7 +313,14 @@ impl Target {
                 matches!(self,Self::Blank(i) if d.linked_tab(h,i).is_some()) && d.review.is_none()
             }
             Cmd::CloseOthers => {
-                count > 1 && d.review.is_none() && closed::group::available(d, h, self)
+                count > 1
+                    && d.review.is_none()
+                    && closed::group::available(d, h, self, tab_search::Side::Others)
+            }
+            Cmd::CloseSide(right) => {
+                count > 1
+                    && d.review.is_none()
+                    && closed::group::available(d, h, self, tab_search::Side::direction(*right))
             }
             Cmd::Cycle(_) => count > 1,
             Cmd::TabNumber(n) => *n == 9 || *n <= count,
@@ -335,7 +367,12 @@ impl Target {
                             && t.e.read(cx).is_editable()
                             && d.review.is_none()
                     }
-                    Cmd::Slides => d.workspace.slides && !d.audio.busy(),
+                    Cmd::Slides => {
+                        d.workspace.slides
+                            && !d.audio.busy()
+                            && t.conflict.is_none()
+                            && d.review.is_none()
+                    }
                     Cmd::Save => t.conflict.is_none(),
                     Cmd::Templates | Cmd::Clock(_) => {
                         d.workspace.journal.templates
@@ -392,6 +429,10 @@ pub(super) fn note_menu(
             let count = tab_count(d, h);
             let lang = d.appearance.language;
             let items = [
+                (
+                    lang.text("Начать презентацию", "Start presentation"),
+                    Cmd::Slides,
+                ),
                 (lang.text("Переименовать…", "Rename…"), Cmd::Rename),
                 (
                     lang.text("Переместить в папку…", "Move to folder…"),
@@ -417,10 +458,7 @@ pub(super) fn note_menu(
                     lang.text("Открыть во внешней программе", "Open in default app"),
                     Cmd::OpenExternal,
                 ),
-                (
-                    lang.text("Показать в проводнике", "Show in system file manager"),
-                    Cmd::Reveal,
-                ),
+                (crate::hotkeys::reveal_title(lang), Cmd::Reveal),
                 (
                     lang.text("Скопировать ссылку на заметку", "Copy note link"),
                     Cmd::CopyNoteLink,
@@ -454,6 +492,36 @@ pub(super) fn note_menu(
         return menu;
     };
     for (label, cmd) in items {
+        if let (Cmd::Slides, Target::Editor(id)) = (&cmd, target) {
+            let weak = weak.clone();
+            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                let _ = weak.update(cx, |p, cx| {
+                    if w.window_handle() != h
+                        || !p.presentation_ready(cx)
+                        || !p
+                            .desk
+                            .read_with(cx, |d, cx| {
+                                !d.window_slides.contains_key(&h.window_id())
+                                    && target.accepts(d, h, &Cmd::Slides, cx, tab_count(d, h))
+                            })
+                            .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    if p.id != Some(id) || p.blank.active.is_some() {
+                        p.select(id, w, cx);
+                    }
+                    if p.id == Some(id)
+                        && p.desk
+                            .read_with(cx, |d, _| Target::current(d, h) == Some(target))
+                            .unwrap_or(false)
+                    {
+                        p.window_command(Cmd::Slides, Source::Key(false), w, cx);
+                    }
+                });
+            }));
+            continue;
+        }
         if matches!(cmd, Cmd::CopyNoteLink) {
             for (markdown, title) in [
                 (false, lang.text("Копировать вики-ссылку", "Copy wikilink")),
@@ -481,6 +549,7 @@ fn reader_command(cmd: &Cmd) -> bool {
         || matches!(
             cmd,
             Cmd::Menu
+                | Cmd::Slides
                 | Cmd::Extension(..)
                 | Cmd::NoteProperties
                 | Cmd::AddProperty
@@ -503,6 +572,8 @@ fn reader_command(cmd: &Cmd) -> bool {
                 | Cmd::FontLarger
                 | Cmd::FontSmaller
                 | Cmd::FontReset
+                | Cmd::RefreshIndex
+                | Cmd::SearchRebuild(_)
                 | Cmd::InterfaceZoom(_)
                 | Cmd::ToggleSpellcheck
                 | Cmd::ToggleDefaultView
@@ -511,6 +582,8 @@ fn reader_command(cmd: &Cmd) -> bool {
                 | Cmd::FilesPane
                 | Cmd::Search
                 | Cmd::Bookmarks
+                | Cmd::Bookmark
+                | Cmd::MarkTabs
                 | Cmd::New
                 | Cmd::RandomNote
                 | Cmd::Today
@@ -519,6 +592,7 @@ fn reader_command(cmd: &Cmd) -> bool {
                 | Cmd::UniqueNote
                 | Cmd::Graph(false)
                 | Cmd::CloseOthers
+                | Cmd::CloseSide(_)
                 | Cmd::Reopen
                 | Cmd::LinkedPopout
                 | Cmd::Pin
@@ -530,6 +604,7 @@ fn reader_command(cmd: &Cmd) -> bool {
                 | Cmd::Cycle(_)
                 | Cmd::TabNumber(_)
                 | Cmd::Quick
+                | Cmd::QuickMenu
                 | Cmd::NewTab
                 | Cmd::Close
                 | Cmd::CloseWindow
@@ -570,7 +645,7 @@ fn formatting(cmd: &Cmd) -> bool {
             | Cmd::InsertQuery
             | Cmd::InsertBaseBlock
             | Cmd::CopyBlockLink(_)
-            | Cmd::CopyFragmentUri(_)
+            | Cmd::CopyFragmentUri(..)
             | Cmd::PasteClipboard
             | Cmd::PastePicture
             | Cmd::AttachFile
@@ -637,6 +712,21 @@ pub(super) struct Palette {
     _change: Subscription,
     slash: Option<slash::Target>,
     error: String,
+}
+
+fn history_available(cmd: &Cmd, reopen: bool, history: (bool,bool)) -> bool {
+    match cmd {
+        Cmd::Reopen => reopen,
+        Cmd::GoBack => history.0,
+        Cmd::GoForward => history.1,
+        Cmd::Extension(_, command) => match &command.action {
+            vault::extensions::Action::ReopenTab {} => reopen,
+            vault::extensions::Action::GoBack {} => history.0,
+            vault::extensions::Action::GoForward {} => history.1,
+            _ => true,
+        },
+        _ => true,
+    }
 }
 
 fn tab_count(d: &Desk, h: AnyWindowHandle) -> usize {
@@ -722,6 +812,10 @@ impl Palette {
                             | Cmd::Save
                             | Cmd::Close
                             | Cmd::CloseOthers
+                            | Cmd::Bookmark
+                            | Cmd::MarkCursor(_)
+                            | Cmd::MarkTabs
+                            | Cmd::CloseSide(_)
                             | Cmd::Reopen
                             | Cmd::NewTab
                             | Cmd::Quick
@@ -731,10 +825,7 @@ impl Palette {
                 }
                 let available = match cmd {
                     Cmd::RefreshReading => self.reading,
-                    Cmd::Reopen => self.reopen,
-                    Cmd::GoBack => self.history.0,
-                    Cmd::GoForward => self.history.1,
-                    _ => true,
+                    _ => history_available(cmd, self.reopen, self.history),
                 };
                 available
                     && (!self.reading || reader_command(cmd))
@@ -1054,7 +1145,7 @@ impl Popout {
             return;
         }
         if matches!(key, "pageup" | "pagedown")
-            && (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
+            && crate::hotkeys::primary(e.keystroke.modifiers)
             && let Some(jump) = &p.jump
         {
             if !e.is_held && let Some((_, cmd)) = rows.iter().find(|(_,cmd)|
@@ -1640,7 +1731,8 @@ impl Popout {
             else {
                 return false;
             };
-            if self.search.input.read(cx).is_composing() || cx.has_active_drag() {
+            if self.search.input.read(cx).is_composing() || cx.has_active_drag()
+                || !history_available(&action, self.closed.available(), (self.trail.available(true), self.trail.available(false))) {
                 return false;
             }
             if from_palette {
@@ -1986,6 +2078,8 @@ impl Popout {
             Cmd::FontLarger
             | Cmd::FontSmaller
             | Cmd::FontReset
+            | Cmd::RefreshIndex
+            | Cmd::SearchRebuild(_)
             | Cmd::InterfaceZoom(_)
             | Cmd::ToggleSpellcheck
             | Cmd::ToggleDefaultView
@@ -2094,7 +2188,18 @@ impl Popout {
                     })
                 });
                 self.format_error = match result {
-                    Ok(Ok(Ok(()))) if copy => Some("Ссылка на текущий момент скопирована".into()),
+                    Ok(Ok(Ok(()))) if copy => self
+                        .desk
+                        .read_with(cx, |d, _| {
+                            d.appearance
+                                .language
+                                .text(
+                                    "Ссылка на текущий момент скопирована",
+                                    "Timestamp link copied",
+                                )
+                                .into()
+                        })
+                        .ok(),
                     Ok(Ok(Ok(()))) => None,
                     Ok(Ok(Err(e))) => Some(e),
                     _ => Some("Главное окно недоступно".into()),
@@ -2135,10 +2240,44 @@ impl Popout {
             Cmd::FilesPane => self.show_files(w, cx),
             Cmd::Search => self.open_search(w, cx),
             Cmd::Bookmarks => self.toggle_marks(w, cx),
+            Cmd::Bookmark => {
+                let _ = self.desk.update(cx, |d, cx| {
+                    if let Some((t, _)) = target.note(d, h) {
+                        d.place_marks(vec![vault::MarkItem::File(t.n.path.clone())], w, cx);
+                    }
+                });
+            }
+            Cmd::MarkCursor(block) => {
+                let result = self.desk.update(cx, |d, cx| {
+                    let unavailable = d
+                        .appearance
+                        .language
+                        .text("Редактор недоступен", "Editor unavailable");
+                    let (t, _) = target.note(d, h).ok_or(unavailable)?;
+                    let editor = target.navigation_editor(d, h, cx).ok_or(unavailable)?;
+                    d.mark_editor_cursor(t.e.entity_id(), editor, block, w, cx)
+                });
+                self.format_error = result.ok().and_then(Result::err);
+            }
+            Cmd::MarkTabs => {
+                let _ = self
+                    .desk
+                    .update(cx, |d, cx| d.mark_window_tabs(Some(h), w, cx));
+            }
             Cmd::New | Cmd::RandomNote | Cmd::Today | Cmd::Nearby(_) | Cmd::UniqueNote => {
                 self.window_note_command(target, cmd, w, cx)
             }
             Cmd::Quick => self.show_quick(w, cx),
+            Cmd::QuickMenu => {
+                let _ = self.owner.update(cx, |_, main, cx| {
+                    let _ = self.desk.update(cx, |d, cx| {
+                        if let Some((t, _)) = target.note(d, h) {
+                            let path = t.n.path.clone();
+                            d.window_file_menu(&path, Some(h), main, cx);
+                        }
+                    });
+                });
+            }
             Cmd::NewTab => self.pick_blank(None, w, cx),
             Cmd::Close if matches!(target, Target::Blank(_)) => self.close_blank(false, w, cx),
             Cmd::CloseWindow => self.finish(true, w, cx),
@@ -2151,7 +2290,10 @@ impl Popout {
                 Target::Editor(id) => self.pin_tab(id, w, cx),
                 Target::Blank(i) => self.pin_link(i, None, w, cx),
             },
-            Cmd::CloseOthers => self.close_others(target, w, cx),
+            Cmd::CloseOthers => self.close_neighbors(target, tab_search::Side::Others, w, cx),
+            Cmd::CloseSide(right) => {
+                self.close_neighbors(target, tab_search::Side::direction(right), w, cx)
+            }
             Cmd::Reopen => self.reopen_local(w, cx),
             Cmd::Save => {
                 self.commit(false, w, cx);
@@ -2321,6 +2463,24 @@ impl Popout {
 }
 
 impl Popout {
+    pub(crate) fn preview_cli_template(
+        &mut self, id: EntityId, source: &str, w: &mut Window, cx: &mut Context<Self>,
+    ) {
+        w.activate_window();
+        if self.palette.is_some() || self.picture.is_some() || self.field_sheet.is_some()
+            || self.link_choice.is_some() || self.blank.quick.is_some()
+            || self.readers.contains_key(&id) || cx.has_active_drag()
+        {
+            self.format_error = Some("Завершите действие и вернитесь к редактированию заметки".into());
+            cx.notify();
+            return;
+        }
+        self.open_templates(id, w, cx);
+        if self.palette.is_some() {
+            self.choose_template(Some(source), true, w, cx);
+        }
+    }
+
     fn open_templates(&mut self, id: EntityId, w: &mut Window, cx: &mut Context<Self>) {
         if self.readers.contains_key(&id) {
             return;
@@ -2496,20 +2656,42 @@ impl Popout {
             if self.id != Some(id) || self.blank.active.is_some() || slot.is_some() {
                 return Err("Focus the presentation source first");
             }
+            use slides::mcp::Dispatch;
             let (reply, action) = self
                 .desk
-                .read_with(cx, |d, _| {
+                .read_with(cx, |d, cx| {
                     let show = d.window_slides.get(&handle.window_id());
                     if show.is_some_and(|s| s.source != id || !d.workspace.slides)
                         || d.window_tab(handle).is_none_or(|t| t.e.entity_id() != id)
                     {
                         return Err("Presentation source changed");
                     }
-                    slides::mcp::request(show, name, args)
+                    let source = d.window_tab(handle).filter(|_| {
+                        show.is_none()
+                            && Target::current(d, handle) == Some(target)
+                            && self.presentation_ready(cx)
+                            && target.accepts(d, handle, &Cmd::Slides, cx, tab_count(d, handle))
+                    });
+                    slides::mcp::request(d, show, source, name, args, w, cx)
                 })
                 .map_err(|_| "Workspace closed")??;
-            if let Some(action) = action {
-                self.step_show(action, w, cx);
+            match action {
+                Some(Dispatch::Start) => {
+                    self.start_show(w, cx);
+                    if !self
+                        .desk
+                        .read_with(cx, |d, _| {
+                            d.window_slides
+                                .get(&handle.window_id())
+                                .is_some_and(|s| s.source == id)
+                        })
+                        .unwrap_or(false)
+                    {
+                        return Err("Failed to open presentation");
+                    }
+                }
+                Some(Dispatch::Step(action)) => self.step_show(action, w, cx),
+                None => {}
             }
             return Ok(reply);
         }
@@ -2620,8 +2802,17 @@ impl Popout {
                             | "desktop_marker_control"
                     ) {
                         use crate::preview::NoteAction;
-                        let (reply, action) =
-                            d.mcp_note_links(Some((id, reader)), name, args, w, cx)?;
+                        let (reply, action) = d.mcp_note_links(
+                            Some((id, reader)),
+                            self.readers
+                                .get(&id)
+                                .map(|r| &r.history)
+                                .or_else(|| self.card_trail(t, cx)),
+                            name,
+                            args,
+                            w,
+                            cx,
+                        )?;
                         if let Some(
                             action @ (NoteAction::EditorJump(..) | NoteAction::EditorTask(_)),
                         ) = action
@@ -2654,6 +2845,11 @@ impl Popout {
                     NoteAction::CardMarker(page, marker, toggle) => {
                         self.card_marker(id, page, marker, toggle, w, cx)
                     }
+                    NoteAction::CardTaskHistory(page, task, redo) => {
+                        if !self.card_task(id, task, Some(page), Some(redo), w, cx) {
+                            return Err("Task history changed. Refresh desktop_note_cards");
+                        }
+                    }
                     NoteAction::CardTask(page, task) => {
                         if !self.card_task(id, task, Some(page), None, w, cx) {
                             return Err("Card task not applied. Refresh desktop_note_cards");
@@ -2665,6 +2861,11 @@ impl Popout {
                     }
                     NoteAction::Command(Cmd::SearchTag(tag, toggle)) => {
                         self.search_tag(&tag, toggle, w, cx)
+                    }
+                    NoteAction::ReaderTaskHistory(task, redo) => {
+                        if !self.reader_task(id, task, Some(redo), w, cx) {
+                            return Err("Task history changed. Refresh desktop_note_markers");
+                        }
                     }
                     NoteAction::Command(Cmd::ToggleTask(task)) => {
                         if !self.reader_task(id, task, None, w, cx) {
@@ -2746,7 +2947,7 @@ impl Popout {
         }
         if !matches!(
             name,
-            "desktop_commands" | "desktop_execute" | "desktop_palette" | "desktop_follow_shortcut"
+            "desktop_commands" | "desktop_execute" | "desktop_palette" | "desktop_follow_shortcut" | "desktop_extensions"
         ) {
             return self.mcp_picker(target, name, args, w, cx);
         }
@@ -2788,13 +2989,21 @@ impl Popout {
                         && (!reading || reader_command(cmd))
                         && target.accepts(desk, handle, cmd, cx, count)
                 };
-                if matches!(name, "desktop_palette" | "desktop_follow_shortcut") {
+                if matches!(name, "desktop_palette" | "desktop_follow_shortcut" | "desktop_extensions") {
                     let context = shortcut_context(desk, handle, target)
                         .ok_or("Window target unavailable")?;
                     let allowed = |cmd: &Cmd| match cmd {
-                        Cmd::Extension(..) => target.accepts(desk, handle, cmd, cx, count),
+                        Cmd::Extension(..) => history_available(cmd, self.closed.available(),
+                            (self.trail.available(true), self.trail.available(false)))
+                            && target.accepts(desk, handle, cmd, cx, count),
                         _ => available(cmd),
                     };
+                    if name == "desktop_extensions" {
+                        let page = crate::mcp_session::extension_command_page(
+                            desk, args, "window", &context, allowed,
+                        )?;
+                        return Ok((Some(page), None));
+                    }
                     if name == "desktop_palette" {
                         return Ok((Some(desk.palette_page(args, &context, allowed)?), None));
                     }

@@ -36,20 +36,58 @@ struct Change<'a> {
 }
 
 impl Change<'_> {
-    fn patch<T>(&mut self, location: &Spanned<T>, old: &str, new: &str) -> Result<()> {
+    // YAML folds and de-indents scalars. Only edit the physical expression
+    // when it has exactly the same tokens as the decoded expression. The
+    // complete YAML tree is compared with the intended change after patching.
+    fn multiline(&self, token: &str, old: &str, new: &str) -> Result<String> {
+        let start = if token.starts_with(['|', '>']) {
+            token.find('\n').ok_or(UNSAFE)? + 1
+        } else {
+            0
+        };
+        let body = &token[start..];
+        if Parser::tokens(body)? != Parser::tokens(old)? {
+            return Err(UNSAFE.into());
+        }
+        let changed = Parser::rename_formula(body, self.old, self.new)?.ok_or(UNSAFE)?;
+        if Parser::tokens(&changed)? != Parser::tokens(new)? {
+            return Err(UNSAFE.into());
+        }
+        Ok(format!("{}{changed}", &token[..start]))
+    }
+
+    fn patch<T>(
+        &mut self,
+        location: &Spanned<T>,
+        old: &str,
+        new: &str,
+        expression: bool,
+    ) -> Result<()> {
         let span = location.defined.span();
         let start = span.byte_offset().ok_or(UNSAFE)? as usize;
         let end = start
             .checked_add(span.byte_len().ok_or(UNSAFE)? as usize)
             .ok_or(UNSAFE)?;
         let token = self.source.get(start..end).ok_or(UNSAFE)?;
-        if token.contains(['\n', '\r'])
-            || token.starts_with(['!', '&', '*', '|', '>'])
-            || parse::<Value>(token)? != old
-        {
+        // The YAML scanner can start a block span at the first content
+        // character, even for one line at EOF without a terminal newline.
+        let own_line = expression
+            && self.source[..start]
+                .rsplit_once('\n')
+                .is_some_and(|(_, indent)| indent.trim().is_empty());
+        let replacement = if token.starts_with(['!', '&', '*']) {
             return Err(UNSAFE.into());
-        }
-        let replacement = if token.starts_with('\'') {
+        } else if token.contains(['\n', '\r'])
+            || token.starts_with(['|', '>'])
+            || (own_line && token == old)
+        {
+            if !expression {
+                return Err(UNSAFE.into());
+            }
+            self.multiline(token, old, new)?
+        } else if parse::<Value>(token)? != old {
+            return Err(UNSAFE.into());
+        } else if token.starts_with('\'') {
             format!("'{}'", new.replace('\'', "''"))
         } else {
             serde_json::to_string(new).map_err(err)?
@@ -79,10 +117,11 @@ impl Change<'_> {
                     _ => None,
                 };
                 if let Some(next) = next {
-                    if matches!(scope, Expression | Filters) {
+                    let expression = matches!(scope, Expression | Filters);
+                    if expression {
                         self.expressions += 1;
                     }
-                    self.patch(node, s, &next)?;
+                    self.patch(node, s, &next, expression)?;
                     *value = Value::String(next);
                 }
             }
@@ -140,7 +179,7 @@ impl Change<'_> {
                         if map.contains_key(&next) {
                             return Err(format!("Поле {next} уже есть"));
                         }
-                        self.patch(k, key, &next)?;
+                        self.patch(k, key, &next, false)?;
                         let item = map.remove(key).ok_or(UNSAFE)?;
                         map.insert(next, item);
                     }

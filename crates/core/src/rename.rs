@@ -8,6 +8,8 @@ pub use dependencies::DocumentLink;
 use names::Names;
 mod tree;
 pub use tree::TreeCopyPlan;
+#[cfg(not(windows))]
+pub(crate) use tree::transfer as transfer_folder;
 mod publication;
 mod targets;
 pub use targets::{MoveBlock, MoveConflict};
@@ -329,7 +331,9 @@ impl Vault {
         {
             let line_start = offset;
             offset += line.len();
-            while links.next_if(|(r, ..)| r.start < line_start).is_some() {}
+            // The address of a continued caption lives on its final row.
+            // Keep the full range for link kind and rewrite only its literal address.
+            while links.next_if(|(_, pos, _)| *pos < line_start).is_some() {}
             let mut cursor = 0;
             if yaml {
                 if row > 0 && matches!(line.trim_end(), "---" | "...") {
@@ -340,7 +344,7 @@ impl Vault {
                 && !line.starts_with("    ")
                 && !line.starts_with('\t')
             {
-                while let Some((range, pos, raw)) = links.next_if(|(r, ..)| r.start < offset) {
+                while let Some((range, pos, raw)) = links.next_if(|(_, pos, _)| *pos < offset) {
                     if range.end > offset || pos < line_start + cursor || pos + raw.len() > offset {
                         continue;
                     }
@@ -493,8 +497,8 @@ impl Vault {
                     }
                     // A case-only move still updates the spelling in the file
                     // so the link remains portable to case-sensitive systems.
-                    let respell =
-                        mapped.is_some() && resolved.to_lowercase() == target.to_lowercase();
+                    let respell = mapped.is_some()
+                        && crate::file_paths::key(&resolved) == crate::file_paths::key(target);
                     if !rebase && !respell && retains_target(old) {
                         continue;
                     }
@@ -596,31 +600,60 @@ impl Vault {
     }
     pub(super) fn write_state(&self, file: &str, data: &[u8]) -> Result<()> {
         let dir = self.rename_dir()?;
-        fs::create_dir_all(&dir).map_err(err)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(err)?;
-        write_bytes(&mut tmp, data)?;
-        sync_file(tmp.as_file())?;
+        let failure = |e| storage_error("журнал переименования в профиле", e);
+        fs::create_dir_all(&dir).map_err(failure)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(failure)?;
+        write_data(&mut tmp, data).map_err(failure)?;
+        sync_data(tmp.as_file()).map_err(failure)?;
         if fs::read(tmp.path()).map_err(err)? != data {
             return Err("Ошибка записи журнала".into());
         }
-        tmp.persist(dir.join(file)).map_err(err)?;
+        tmp.persist(dir.join(file)).map_err(|e| failure(e.error))?;
         Ok(())
     }
     pub fn auto_links(&self) -> Result<bool> {
+        use std::io::Read;
         let path = self.rename_dir()?.join("links");
-        if !path.try_exists().map_err(err)? {
-            return Ok(false);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(err(e)),
+            Ok(meta) if !meta.is_file() => return Err("Недоступная настройка ссылок".into()),
+            Ok(_) => {}
         }
-        if !path.symlink_metadata().map_err(err)?.is_file() {
-            return Err("Недоступная настройка".into());
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .map_err(err)?
+            .take(7)
+            .read_to_end(&mut bytes)
+            .map_err(err)?;
+        match bytes.as_slice() {
+            b"ask" => Ok(false),
+            b"always" => Ok(true),
+            _ => Err("Неизвестный формат настройки обновления ссылок".into()),
         }
-        Ok(fs::read(path).map_err(err)? == b"always")
     }
-    pub fn set_auto_links(&self, auto: bool) -> Result<()> {
+
+    fn write_auto_links_locked(&self, auto: bool) -> Result<()> {
         self.write_state("links", if auto { b"always" } else { b"ask" })
     }
+
+    /// Check the value shown to the user after acquiring the move journal lock.
+    pub fn change_auto_links(&self, expected: bool, auto: bool) -> Result<()> {
+        let _lock = Self::writer(&self.rename_dir()?)?;
+        if self.auto_links()? != expected {
+            return Err("Настройка обновления ссылок изменилась. Откройте настройки заново".into());
+        }
+        if expected != auto {
+            self.write_auto_links_locked(auto)?;
+        }
+        Ok(())
+    }
+
+    pub fn set_auto_links(&self, auto: bool) -> Result<()> {
+        self.change_auto_links(self.auto_links()?, auto)
+    }
     pub fn ask_about_links(&self) -> Result<()> {
-        self.write_state("links", b"ask")
+        self.set_auto_links(false)
     }
     fn journal(&self, j: &Journal) -> Result<()> {
         let data = serde_json::to_string(j).map_err(err)?;
@@ -774,7 +807,26 @@ impl Vault {
         plan: RenamePlan,
         policy: LinkPolicy,
     ) -> std::result::Result<Option<String>, RenameFailure> {
-        self.apply_guarded_rename(plan, policy, |_, _| Ok(()))
+        self.apply_guarded_rename(plan, policy, |_, _| Ok(()), |_| {})
+    }
+
+    /// Automatic dispatch is only authorized while the policy is still active.
+    /// The UI may have queued the move before another window switched to Ask.
+    pub fn apply_automatic_rename(
+        &mut self,
+        plan: RenamePlan,
+    ) -> std::result::Result<Option<String>, RenameFailure> {
+        self.apply_guarded_rename(
+            plan,
+            LinkPolicy::Once,
+            |vault, plan| {
+                if !plan.warnings().is_empty() || !vault.auto_links()? {
+                    return Err("Нужно проверить обновление ссылок перед перемещением".into());
+                }
+                Ok(())
+            },
+            |_| {},
+        )
     }
 
     pub(crate) fn apply_guarded_rename(
@@ -782,6 +834,7 @@ impl Vault {
         plan: RenamePlan,
         policy: LinkPolicy,
         guard: impl FnOnce(&Vault, &RenamePlan) -> Result<()>,
+        after: impl FnOnce(&Vault),
     ) -> std::result::Result<Option<String>, RenameFailure> {
         let _lock = self
             .rename_dir()
@@ -797,14 +850,45 @@ impl Vault {
                     RenameFailure::Rejected(message)
                 }
             })?;
+        after(self);
         if policy == LinkPolicy::Always
-            && let Err(e) = self.set_auto_links(true)
+            && let Err(e) = self.auto_links().and_then(|enabled| {
+                if enabled {
+                    Ok(())
+                } else {
+                    self.write_auto_links_locked(true)
+                }
+            })
         {
             return Ok(Some(format!(
                 "Перемещение выполнено. Настройка не сохранена · {e}"
             )));
         }
         Ok(None)
+    }
+
+    fn require_clean_move_note(&self, path: &str) -> Result<()> {
+        if self.recovery_draft_exists(path)? {
+            return Err(format!("Сначала проверьте черновик · {path}"));
+        }
+        Ok(())
+    }
+
+    fn restore_move_link(
+        &self,
+        path: &str,
+        rev: &str,
+        text: &str,
+        claim: &mut NoteLock,
+    ) -> Result<String> {
+        self.write_document_guarded(
+            path,
+            rev,
+            Some(claim),
+            DocumentKind::Note,
+            |old| encode(text, old.starts_with('\u{feff}'), old.contains("\r\n")),
+            |_| self.require_clean_move_note(path),
+        )
     }
 
     fn apply_rename_locked(
@@ -832,6 +916,9 @@ impl Vault {
         if policy == LinkPolicy::Skip {
             plan.edits.clear()
         }
+        for edit in &plan.edits {
+            self.require_clean_move_note(&edit.path)?;
+        }
         if plan.tree.is_some() {
             return self.apply_tree(plan, policy, prior_paths, journal_started);
         }
@@ -843,6 +930,10 @@ impl Vault {
             return Err("План устарел. Проверьте изменения файлов и составьте новый план".into());
         }
         let source = self.checked(&plan.from)?;
+        self.require_clean_move_note(&plan.from)?;
+        if !self.note_reservation_free(&plan.to)? {
+            return Err(format!("Имя занято черновиком или открытой заметкой · {}", plan.to));
+        }
         access::preflight(&source, &self.destination(&plan.to)?)?;
         for edit in plan.edits.iter().filter(|e| e.path != plan.from) {
             let path = self.checked(&edit.path)?;
@@ -858,7 +949,11 @@ impl Vault {
         };
         *journal_started = true;
         self.journal(&j)?;
-        match self.create_guarded(&j.plan.to, j.plan.target(), Some(&source), |path| {
+        match self.create_checked(&j.plan.to, j.plan.target(), Some(&source), |v, path| {
+            v.require_clean_move_note(&j.plan.from)?;
+            if !v.note_reservation_free(&j.plan.to)? {
+                return Err("Во время переноса имя занял черновик или открытая заметка".into());
+            }
             let lock = NoteLock::acquire(path)?;
             Ok((lock.key()?, lock))
         }) {
@@ -960,6 +1055,8 @@ impl Vault {
         if !access::matches_bytes(&destination, p.target().as_bytes())? {
             return Err("Новый файл изменился".into());
         }
+        self.require_clean_move_note(&p.from)?;
+        self.require_clean_move_note(&p.to)?;
         self.detach_locked(&p.from, &p.rev, take_claim(claims, &p.from)?)?;
         #[cfg(test)]
         trash::interrupt("rename-moved");
@@ -990,13 +1087,14 @@ impl Vault {
         expected: Option<&str>,
         guard: impl FnOnce(&[(String, String)]) -> Result<()>,
     ) -> Result<UndoChanges> {
-        self.undo_moves_reviewed(expected, |_, moves| guard(moves))
+        self.undo_moves_reviewed(expected, |_, moves| guard(moves), |_| {})
     }
 
     pub(crate) fn undo_moves_reviewed(
         &mut self,
         expected: Option<&str>,
         guard: impl FnOnce(&Vault, &[(String, String)]) -> Result<()>,
+        after: impl FnOnce(&Vault),
     ) -> Result<UndoChanges> {
         let _lock = Self::writer(&self.rename_dir()?)?;
         if self.pending_composition()? {
@@ -1018,6 +1116,7 @@ impl Vault {
         } else {
             self.rollback(&mut j, &mut Claims::new())?;
         }
+        after(self);
         Ok((moves, changes))
     }
     fn rollback(&mut self, j: &mut Journal, claims: &mut Claims) -> Result<(String, String)> {
@@ -1075,16 +1174,29 @@ impl Vault {
                 return Err(format!("Ссылка изменена извне · {}", e.path));
             }
         }
+        for (edit, _) in &restore {
+            self.require_clean_move_note(&edit.path)?;
+        }
+        if created {
+            self.require_clean_move_note(&p.to)?;
+        }
+        if !present && !self.note_reservation_free(&p.from)? {
+            return Err(format!("Исходное имя зарезервировано · {}", p.from));
+        }
         j.phase = Phase::Reverting;
         self.journal(j)?;
         if !present {
             let source = created.then(|| self.checked(&p.to)).transpose()?;
-            let lock =
-                self.create_guarded(&p.from, &p.raw, source.as_deref(), NoteLock::acquire)?;
+            let lock = self.create_checked(&p.from, &p.raw, source.as_deref(), |v, file| {
+                if !v.note_reservation_free(&p.from)? {
+                    return Err(format!("Исходное имя зарезервировано · {}", p.from));
+                }
+                NoteLock::acquire(file)
+            })?;
             claims.insert(p.from.clone(), lock);
         }
         for (e, rev) in restore {
-            self.save_claimed(
+            self.restore_move_link(
                 &e.path,
                 &rev,
                 &normalized(&e.before),
@@ -1104,6 +1216,7 @@ impl Vault {
             {
                 return Err("Исходный путь изменился".into());
             }
+            self.require_clean_move_note(&p.to)?;
             self.detach_locked(&p.to, &target_rev, take_claim(claims, &p.to)?)?;
         }
         j.phase = Phase::Undone;
@@ -1196,6 +1309,34 @@ mod tests {
             fs::read_to_string(root.join("Index.md")).unwrap(),
             "external change"
         );
+    }
+
+    #[test]
+    fn archive_tracks_exact_attachment_names_until_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Old.pdf"), b"%PDF-1.7").unwrap();
+        let mut v = Vault::open(root).unwrap();
+        v.index_history_path("Old.pdf").unwrap();
+        for (from, to) in [("Old.pdf", "Next.pdf"), ("Next.pdf", "Current.pdf")] {
+            let plan = v.plan_rename(from, to).unwrap();
+            v.apply_rename(plan, LinkPolicy::Once).unwrap();
+        }
+        let catalog = Vault::open(root)
+            .unwrap()
+            .recovery_catalog(|| false)
+            .unwrap();
+        assert_eq!(catalog.renamed_to("Old.pdf"), Some("Current.pdf"));
+        assert!(catalog.matches_current_path("Old.pdf", "Current.pdf"));
+        assert!(!catalog.matches_current_path("Old.pdf", "current.pdf"));
+        assert!(!catalog.matches_current_path("Sub/Current.pdf", "Current.pdf"));
+        assert!(catalog.matches_path("Sub/Current.pdf", "current.pdf"));
+        fs::write(root.join("Old.pdf"), b"%PDF-1.4").unwrap();
+        let catalog = Vault::open(root)
+            .unwrap()
+            .recovery_catalog(|| false)
+            .unwrap();
+        assert_eq!(catalog.renamed_to("Old.pdf"), None);
     }
 
     #[test]

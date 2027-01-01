@@ -46,7 +46,7 @@ def verify_tree(root, expected):
             raise ValueError(f"Missing or changed file: {key}")
 
 
-def probe(programs, version, mcp_version, temp, windows):
+def probe(programs, version, mcp_version, temp):
     home = temp / "profile"
     home.mkdir()
     env = os.environ.copy()
@@ -104,14 +104,12 @@ def probe(programs, version, mcp_version, temp, windows):
             or list(vault.iterdir()) != [note] or note.read_bytes() != raw):
         raise ValueError("MCP read-only round trip failed")
 
-    if windows:
-        check = subprocess.run([programs["ckobs"], "install:check", "format=json"], cwd=temp, env=env,
-                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=180)
-        if check.returncode:
-            print(check.stdout.decode("utf-8", errors="replace"), file=sys.stderr)
-            check.check_returncode()
-        return json.loads(check.stdout)
-    return None
+    check = subprocess.run([programs["ckobs"], "install:check", "format=json"], cwd=temp, env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=180)
+    if check.returncode:
+        print(check.stdout.decode("utf-8", errors="replace"), file=sys.stderr)
+        check.check_returncode()
+    return json.loads(check.stdout)
 
 
 def main():
@@ -185,10 +183,11 @@ def main():
                        check=True, timeout=110)
         probes.append("linux-runtime")
     with tempfile.TemporaryDirectory(prefix="CheKakObs candidate ") as temp:
-        installation = probe(programs, version, mcp, Path(temp).resolve(), system == "windows")
+        installation = probe(programs, version, mcp, Path(temp).resolve())
+    release_set.check_installation(installation, host, version, files)
     if system == "windows":
         release_set.check_windows_report(installation, files, manifest)
-        probes.append("windows-install-check")
+    probes.append(system + "-install-check")
     verify_tree(installed, files)
     if digest(archive) != checksum:
         raise ValueError("Archive changed during probe")
@@ -199,8 +198,7 @@ def main():
                   probes=probes + ["versions", "desktop-formula", "cli-config", "mcp-read-only"])
     if args.local_windows:
         report["localSourceSha256"] = source
-    if installation is not None:
-        report["installation"] = installation
+    report["installation"] = installation
     with args.report.open("x", encoding="utf8") as stream:
         json.dump(report, stream, indent=2)
 

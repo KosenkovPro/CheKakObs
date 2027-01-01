@@ -103,6 +103,7 @@ pub(super) struct LastLayout {
     pub(super) line_number_width: Pixels,
     /// Resolved gap between the text and the gutter columns for this frame.
     pub(super) gutter_gap: Pixels,
+    pub(super) fold_width: Pixels,
     /// Width reserved for the column of the line decorations' gutter icons and
     /// its gap toward the line numbers, zero while no provider has gutter icons.
     /// Part of `line_number_width`.
@@ -143,26 +144,73 @@ pub(crate) struct ListGaps {
     pub version: Option<usize>,
     pub step: f64,
     pub rows: Rc<[(usize, usize)]>, // (buffer line, first display row)
+    pub(super) base: Pixels,
+    pub(super) heights: Rc<[HeightSpan]>,
+}
+
+#[derive(Debug)]
+pub(super) struct HeightSpan {
+    pub line: usize,
+    pub line_end: usize,
+    pub rows: Range<usize>,
+    pub height: f64,
+    pub prior: f64,
+    pub gap: f64,
+}
+
+pub(super) struct HeadingHeights {
+    pub revision: u64,
+    // Buffer line, level, first physical line of this heading.
+    pub lines: std::sync::Arc<[(usize, usize, bool)]>,
+    pub gap: Pixels,
+    pub sizes: [Option<Pixels>; 6],
 }
 
 impl ListGaps {
     pub(super) fn before(&self, row: usize) -> f64 {
-        self.rows.partition_point(|&(_, r)| r < row) as f64 * self.step
+        let ix = self.heights.partition_point(|span| span.rows.start < row);
+        let adjustment = if ix == 0 { 0. } else {
+            let span = &self.heights[ix - 1];
+            let count = row.min(span.rows.end) - span.rows.start;
+            span.prior + span.gap + count as f64 * (span.height - f64::from(f32::from(self.base)))
+        };
+        self.rows.partition_point(|&(_, r)| r < row) as f64 * self.step + adjustment
+    }
+
+    pub(super) fn offset(&self, row: usize) -> f64 {
+        let heading = self.heights.binary_search_by_key(&row, |span| span.rows.start)
+            .map_or(0., |i| self.heights[i].gap);
+        self.before(row) + heading + if self.rows.binary_search_by_key(&row, |&(_, r)| r).is_ok() { self.step } else { 0. }
+    }
+
+    pub(super) fn height(&self, row: usize, base: f64) -> f64 {
+        let ix = self.heights.partition_point(|span| span.rows.end <= row);
+        self.heights.get(ix).filter(|span| span.rows.contains(&row)).map_or(base, |span| span.height)
+    }
+
+    pub(super) fn line_height(&self, line: usize, base: Pixels) -> Pixels {
+        let ix = self.heights.partition_point(|span| span.line_end <= line);
+        self.heights.get(ix).filter(|span| span.line <= line)
+            .map_or(base, |span| px(span.height as f32))
     }
 
     pub(super) fn y(&self, row: usize, height: f64) -> f64 {
-        row as f64 * height + self.before(row.saturating_add(1))
+        row as f64 * height + self.offset(row)
     }
 
     pub(super) fn row_at(&self, y: f64, height: f64) -> usize {
-        if self.rows.is_empty() { return (y / height).floor() as usize; }
+        if self.rows.is_empty() && self.heights.is_empty() { return (y / height).floor() as usize; }
         // Choose the next text row inside a gap. Its above-spacer covers
         // the gap itself and the text starts at y(row).
         let mut lo = 0;
         let mut hi = (y / height).floor() as usize;
+        // A shorter heading can put the target beyond the uniform-grid estimate.
+        while hi < usize::MAX && self.y(hi, height) + self.height(hi, height) <= y {
+            hi = hi.saturating_mul(2).saturating_add(1);
+        }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if self.y(mid, height) + height <= y { lo = mid + 1; } else { hi = mid; }
+            if self.y(mid, height) + self.height(mid, height) <= y { lo = mid + 1; } else { hi = mid; }
         }
         lo
     }
@@ -183,7 +231,10 @@ impl LastLayout {
         {
             px(self.list_gaps.step as f32)
         } else { px(0.) };
-        (self.line_height * above + gap, self.line_height * below)
+        let heading = self.visible_buffer_lines.get(ix).and_then(|line|
+            self.list_gaps.heights.binary_search_by_key(line, |span| span.line).ok()
+        ).map_or(px(0.), |i| px(self.list_gaps.heights[i].gap as f32));
+        (self.line_height * above + gap + heading, self.line_height * below)
     }
 
     /// The top and height of each laid-out row, in `visible_buffer_lines` order.
@@ -239,10 +290,64 @@ impl LastLayout {
         self.visible_top + self.line_height * (row_offset as f32)
     }
 
+    pub(super) fn set_lines(&mut self, mut lines: Vec<LineLayout>) {
+        if !self.list_gaps.heights.is_empty() {
+            for (line, &row) in lines.iter_mut().zip(&self.visible_buffer_lines) {
+                line.row_height = Some(self.list_gaps.line_height(row, self.line_height));
+            }
+        }
+        self.lines = Rc::new(lines);
+    }
+
     pub(super) fn display_row_y(&self, display_row: usize) -> Pixels {
         let delta = display_row as f64 - self.anchor_display_row as f64;
-        let extra = self.list_gaps.before(display_row.saturating_add(1))
+        let extra = self.list_gaps.offset(display_row)
             - self.list_gaps.before(self.anchor_display_row);
         self.visible_top + px((f64::from(f32::from(self.line_height)) * delta + extra) as f32)
+    }
+}
+
+#[cfg(test)]
+mod heading_gap_tests {
+    use super::*;
+
+    #[test]
+    fn compact_paragraph_rows_preserve_hit_testing() {
+        let gaps = ListGaps {
+            base: px(20.),
+            heights: vec![
+                HeightSpan { line: 1, line_end: 3, rows: 1..3, height: 4., prior: 0., gap: 0. },
+                HeightSpan { line: 4, line_end: 5, rows: 4..5, height: 26., prior: -32., gap: 8. },
+            ].into(),
+            ..Default::default()
+        };
+        for (row, start) in [0., 20., 24., 28., 56., 82.].into_iter().enumerate() {
+            assert_eq!(gaps.y(row, 20.), start);
+            assert_eq!(gaps.row_at(start, 20.), row);
+        }
+        assert_eq!(gaps.row_at(27.99, 20.), 2);
+        assert_eq!(gaps.line_height(2, px(20.)), px(4.));
+        assert_eq!(gaps.line_height(3, px(20.)), px(20.));
+    }
+
+    #[test]
+    fn wrapped_heading_has_one_gap_and_keeps_list_offsets() {
+        let gaps = ListGaps {
+            base: px(20.),
+            rows: vec![(1, 1)].into(),
+            step: 3.,
+            heights: vec![
+                HeightSpan { line: 1, line_end: 2, rows: 1..4, height: 24., prior: 0., gap: 8. },
+                HeightSpan { line: 2, line_end: 3, rows: 4..5, height: 16., prior: 20., gap: 0. },
+            ].into(),
+            ..Default::default()
+        };
+        assert_eq!(gaps.before(1), 0.);
+        for (row, start) in [0., 31., 55., 79., 103., 119.].into_iter().enumerate() {
+            assert_eq!(gaps.y(row, 20.), start);
+            assert_eq!(gaps.row_at(start, 20.), row);
+        }
+        assert_eq!(gaps.row_at(22., 20.), 1);
+        assert_eq!(gaps.row_at(54.9, 20.), 1);
     }
 }

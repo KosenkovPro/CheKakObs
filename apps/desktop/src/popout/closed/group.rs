@@ -49,11 +49,13 @@ impl Strip {
     }
 }
 
-pub(in crate::popout) fn available(d: &Desk, h: AnyWindowHandle, anchor: Target) -> bool {
-    Strip::capture(d, h)
-        .targets(anchor, Side::Others)
-        .next()
-        .is_some()
+pub(in crate::popout) fn available(
+    d: &Desk,
+    h: AnyWindowHandle,
+    anchor: Target,
+    side: Side,
+) -> bool {
+    Strip::capture(d, h).targets(anchor, side).next().is_some()
 }
 
 pub(in crate::popout) fn menu(
@@ -88,13 +90,14 @@ pub(in crate::popout) fn menu(
 }
 
 impl Popout {
-    pub(in crate::popout) fn close_others(
+    pub(in crate::popout) fn close_neighbors(
         &mut self,
         anchor: Target,
+        side: Side,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_group(anchor, Side::Others, None, w, cx)
+        self.close_group(anchor, side, None, w, cx)
     }
 
     pub(crate) fn mcp_close_neighbors(

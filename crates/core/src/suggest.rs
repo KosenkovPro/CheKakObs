@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+pub use tag_completion::CanvasTagDraft;
 
 #[derive(Debug, Clone)]
 pub struct Query {
@@ -61,7 +62,7 @@ impl Query {
     }
 
     pub fn searches_fragments(&self) -> bool {
-        self.input.contains('#') || self.input.starts_with("^^")
+        matches!(self.parts().0, Mode::Fragment(..))
     }
 
     pub fn first_pass(&self) -> Option<Self> {
@@ -124,14 +125,67 @@ pub struct Choice {
     pub link: String,
     pub excluded: bool,
     pub tag_count: Option<usize>,
+    /// Other unsaved notes contributing to tag_count, not occurrences.
+    pub tag_draft_count: usize,
+    /// Canvas files with an exact occurrence, separate from Markdown notes.
+    pub tag_canvas_count: usize,
+    pub tag_canvas_draft_count: usize,
     /// Source rows of a Markdown target before accepting the completion.
     pub target_rows: Option<Range<usize>>,
     alias: Option<String>,
+    draft_digest: Option<blake3::Hash>,
     fragment: Option<String>,
     anchor: Option<block_links::Anchor>,
     rev: Option<String>,
 }
 impl Choice {
+    pub fn is_alias(&self) -> bool {
+        self.alias.is_some()
+    }
+
+    pub fn draft_alias(&self) -> bool {
+        self.is_alias() && self.draft_digest.is_some()
+    }
+
+    pub fn note_fragment(&self) -> bool {
+        self.fragment.is_some() && self.base_view().is_none()
+    }
+
+    pub fn draft_fragment(&self) -> bool {
+        self.note_fragment() && self.draft_digest.is_some()
+    }
+
+    /// Supply the current unsaved destination, or None for a clean file.
+    /// A newly dirty target also invalidates a disk-based suggestion.
+    pub fn confirm_fragment(mut self, current: Option<&str>) -> Option<Self> {
+        if !self.note_fragment()
+            || current.map(|text| blake3::hash(text.as_bytes())) != self.draft_digest
+        {
+            return None;
+        }
+        self.draft_digest = None;
+        Some(self)
+    }
+
+    /// The editor must supply the destination's current committed header.
+    /// The saved revision is checked independently by valid() before editing.
+    pub fn confirm_alias(mut self, header: Option<&str>) -> Option<Self> {
+        if !self.is_alias() {
+            return None;
+        }
+        if let Some(expected) = self.draft_digest {
+            if blake3::hash(header?.as_bytes()) != expected {
+                return None;
+            }
+            self.draft_digest = None;
+        } else if let (Some(alias), Some(header)) = (&self.alias, header)
+            && !aliases(header).contains(alias)
+        {
+            return None;
+        }
+        Some(self)
+    }
+
     pub fn source_revision(&self) -> Option<&str> {
         self.rev.as_deref()
     }
@@ -258,6 +312,9 @@ impl Choice {
         format!("[[{}]]", self.link)
     }
     pub fn valid(&self, v: &Vault, from: &str, draft: &str) -> bool {
+        if self.draft_digest.is_some() {
+            return false;
+        }
         if self.tag_count.is_some() {
             return self.path == from
                 && self.link.starts_with('#')
@@ -327,8 +384,34 @@ struct State {
     root: PathBuf,
     items: HashMap<String, Entry>,
 }
+#[derive(Clone)]
+struct AliasDraft {
+    revision: String,
+    header: blake3::Hash,
+    names: Vec<String>,
+}
+
+#[derive(Clone)]
+struct DocumentDraft {
+    revision: String,
+    read: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+}
+
+struct FragmentMatch {
+    address: String,
+    anchor: Option<block_links::Anchor>,
+    rows: Range<usize>,
+    digest: Option<blake3::Hash>,
+}
+
 #[derive(Clone, Default)]
-pub struct Cache(Arc<Mutex<State>>, Arc<Mutex<tag_completion::Cache>>);
+pub struct Cache {
+    files: Arc<Mutex<State>>,
+    tags: Arc<Mutex<tag_completion::Cache>>,
+    drafts: HashMap<String, AliasDraft>,
+    documents: HashMap<String, DocumentDraft>,
+    canvas_drafts: HashMap<String, Vec<CanvasTagDraft>>,
+}
 #[derive(Default)]
 pub struct Suggestions {
     pub choices: Vec<Choice>,
@@ -408,30 +491,44 @@ pub(crate) fn fragments(
             }
         }
     } else {
-        let headings = outline(text);
+        let headings = navigation_outline(text);
+        let query = references::heading_key(needle);
+        let needle = query.as_str();
         let mut counts = HashMap::new();
+        // Both rendered captions and their Markdown are valid destinations.
+        // Qualify a caption if it collides with either form of another row.
         for h in &headings {
-            *counts.entry(h.title.to_lowercase()).or_insert(0usize) += 1
+            let display = references::heading_key(&h.title);
+            if h.source_title != h.title {
+                let raw = references::heading_key(&h.source_title);
+                if raw != display {
+                    *counts.entry(raw).or_insert(0usize) += 1;
+                }
+            }
+            *counts.entry(display).or_insert(0usize) += 1;
         }
         let mut ancestors = Vec::new();
         for h in &headings {
             ancestors.truncate(h.depth);
             ancestors.push(h.title.as_str());
             let full = ancestors.join("#");
-            if !full.to_lowercase().contains(needle)
-                && !link_format::encode_trail(ancestors.iter().copied(), false)
-                    .to_lowercase()
-                    .contains(needle)
+            if !references::heading_key(&full).contains(needle)
+                && !references::heading_key(&link_format::encode_trail(
+                    ancestors.iter().copied(),
+                    false,
+                ))
+                .contains(needle)
             {
                 continue;
             }
-            let qualified = counts[&h.title.to_lowercase()] > 1 || needle.contains('#');
+            let qualified = counts[&references::heading_key(&h.title)] > 1 || needle.contains('#');
             let parts = if qualified {
                 &ancestors[..]
             } else {
                 &ancestors[h.depth..]
             };
-            if parts[0].starts_with('^')
+            if parts.len() > 64
+                || parts[0].starts_with('^')
                 || parts
                     .iter()
                     .any(|part| part.is_empty() || part.contains(['|', '[', ']', '\n', '\r']))
@@ -440,7 +537,7 @@ pub(crate) fn fragments(
             }
             let address = link_format::encode_trail(parts.iter().copied(), false);
             if qualified
-                && references::heading_range(&headings, &address)
+                && references::navigation_range(&headings, &address)
                     .is_none_or(|rows| rows.start != h.row)
             {
                 continue;
@@ -497,6 +594,48 @@ impl Query {
 type Ranked<'a> = (usize, Box<dyn Iterator<Item = Choice> + 'a>);
 
 impl Cache {
+    /// A request-local overlay, never written into the shared disk cache.
+    /// Even an empty header masks previously saved aliases.
+    pub fn with_alias_drafts(
+        mut self,
+        drafts: impl Iterator<Item = (String, String, String)>,
+    ) -> Self {
+        self.drafts = drafts
+            .map(|(path, revision, header)| {
+                let item = AliasDraft {
+                    revision,
+                    header: blake3::hash(header.as_bytes()),
+                    names: aliases(&header),
+                };
+                (path, item)
+            })
+            .collect();
+        self
+    }
+
+    /// Lazily read editor snapshots for tags and matching fragment targets.
+    /// An unavailable editor masks its disk copy. Draft text is never cached.
+    pub fn with_document_drafts<F>(
+        mut self,
+        drafts: impl Iterator<Item = (String, String, F)>,
+    ) -> Self
+    where
+        F: Fn() -> Option<String> + Send + Sync + 'static,
+    {
+        self.documents = drafts
+            .map(|(path, revision, read)| {
+                (
+                    path,
+                    DocumentDraft {
+                        revision,
+                        read: Arc::new(read),
+                    },
+                )
+            })
+            .collect();
+        self
+    }
+
     pub fn complete(
         &self,
         v: &Vault,
@@ -549,11 +688,7 @@ impl Cache {
         cancel: impl Fn() -> bool,
     ) -> Option<Ranked<'a>> {
         if q.tag {
-            return self
-                .1
-                .lock()
-                .unwrap()
-                .complete(v, from, draft, q, excluded, cancel);
+            return self.complete_tags(v, from, draft, q, excluded, cancel);
         }
         let (mode, key) = q.parts();
         if let Mode::Fragment(Some(target), _) = mode
@@ -561,9 +696,18 @@ impl Cache {
         {
             return base_views::choices(v, from, q, target, resolved, excluded, cancel);
         }
-        let needle = key.trim().to_lowercase();
+        let needle = if matches!(mode, Mode::File) {
+            crate::file_paths::key(key.trim()).into_owned()
+        } else {
+            key.trim().to_lowercase()
+        };
+        let target_key = if let Mode::Fragment(Some(target), _) = mode {
+            Some(crate::file_paths::key(target))
+        } else {
+            None
+        };
         let mut aliases_cache = (matches!(mode, Mode::File) && !needle.is_empty() && !q.names_only)
-            .then(|| self.0.lock().unwrap());
+            .then(|| self.files.lock().unwrap());
         if let Some(state) = aliases_cache.as_deref_mut()
             && state.root != v.root
         {
@@ -579,10 +723,12 @@ impl Cache {
                         label: String,
                         rank: u8,
                         alias: Option<String>,
-                        item: Option<(String, Option<block_links::Anchor>, Range<usize>)>,
+                        item: Option<FragmentMatch>,
                         rev: Option<String>| {
-            let (fragment, anchor, target_rows) =
-                item.map_or((None, None, None), |(f, a, r)| (Some(f), a, Some(r)));
+            let (fragment, anchor, target_rows, digest) = match item {
+                Some(hit) => (Some(hit.address), hit.anchor, Some(hit.rows), hit.digest),
+                None => (None, None, None, None),
+            };
             let excluded = excluded.matches(path);
             ranked.push(
                 rank,
@@ -591,8 +737,16 @@ impl Cache {
                     label,
                     link: String::new(),
                     tag_count: None,
+                    tag_draft_count: 0,
+                    tag_canvas_count: 0,
+                    tag_canvas_draft_count: 0,
                     target_rows,
                     excluded,
+                    draft_digest: if alias.is_some() && path != from {
+                        self.drafts.get(path).map(|d| d.header)
+                    } else {
+                        digest
+                    },
                     alias,
                     fragment,
                     anchor,
@@ -607,7 +761,7 @@ impl Cache {
                 return None;
             }
             let base = path.rsplit('/').next().unwrap();
-            *counts.entry(base).or_insert(0usize) += 1;
+            *counts.entry(crate::file_paths::key(base)).or_insert(0usize) += 1;
             if !safe(path) {
                 continue;
             }
@@ -615,8 +769,8 @@ impl Cache {
             let name = if note { &base[..base.len() - 3] } else { base };
             match mode {
                 Mode::File => {
-                    let lower = name.to_lowercase();
-                    let found = path.to_lowercase().contains(&needle);
+                    let lower = crate::file_paths::key(name);
+                    let found = crate::file_paths::key(path).contains(&needle);
                     if found {
                         let rank = if lower == needle {
                             0
@@ -638,7 +792,7 @@ impl Cache {
                             if cancel() {
                                 return;
                             }
-                            let a = alias.to_lowercase();
+                            let a = crate::file_paths::key(alias);
                             if a.contains(&needle) && a != lower {
                                 push(
                                     path,
@@ -659,6 +813,10 @@ impl Cache {
                     };
                     if path == from {
                         add_alias(&aliases(draft), None);
+                        continue;
+                    }
+                    if let Some(overlay) = self.drafts.get(path) {
+                        add_alias(&overlay.names, Some(&overlay.revision));
                         continue;
                     }
                     let stamp = scan.stamp(&v.root, path);
@@ -722,8 +880,7 @@ impl Cache {
                         } else if ![name, path.as_str(), &path[..path.len() - 3], base]
                             .iter()
                             .any(|s| {
-                                s.eq_ignore_ascii_case(target)
-                                    || s.to_lowercase() == target.to_lowercase()
+                                target_key.as_deref() == Some(crate::file_paths::key(s).as_ref())
                             })
                             && !(target.starts_with('.')
                                 && v.resolve(from, target).as_ref() == Some(path))
@@ -731,13 +888,20 @@ impl Cache {
                             continue;
                         }
                     }
-                    let n;
-                    let (text, rev) = if path == from {
-                        (draft, None)
+                    let snapshot;
+                    let (text, rev, digest) = if path == from {
+                        (draft, None, None)
+                    } else if let Some(target) = self.documents.get(path) {
+                        let Some(value) = (target.read)() else {
+                            continue;
+                        };
+                        snapshot = value;
+                        let hash = blake3::hash(snapshot.as_bytes());
+                        (snapshot.as_str(), Some(target.revision.clone()), Some(hash))
                     } else {
                         let Ok(note) = v.read(path) else { continue };
-                        n = note;
-                        (n.text.as_str(), Some(n.rev))
+                        snapshot = note.text;
+                        (snapshot.as_str(), Some(note.rev), None)
                     };
                     for (fragment, label, rows) in fragments(text, blocks, &needle) {
                         if cancel() {
@@ -753,11 +917,18 @@ impl Cache {
                             label,
                             rank,
                             None,
-                            Some((fragment, None, rows)),
+                            Some(FragmentMatch {
+                                address: fragment,
+                                anchor: None,
+                                rows,
+                                digest,
+                            }),
                             rev.clone(),
                         )
                     }
-                    if blocks && !q.existing_only {
+                    // Creating an ID in another document is a two-file
+                    // operation and requires a clean destination revision.
+                    if blocks && !q.existing_only && digest.is_none() {
                         block_links::visit_candidates(
                             text,
                             &needle,
@@ -773,7 +944,12 @@ impl Cache {
                                     label,
                                     2,
                                     None,
-                                    Some((anchor.fragment().to_owned(), Some(anchor), rows)),
+                                    Some(FragmentMatch {
+                                        address: anchor.fragment().to_owned(),
+                                        anchor: Some(anchor),
+                                        rows,
+                                        digest: None,
+                                    }),
                                     rev.clone(),
                                 );
                                 true
@@ -794,7 +970,12 @@ impl Cache {
             let mut link = if local {
                 String::new()
             } else {
-                address(v, from, &choice.path, counts[base] > 1)
+                address(
+                    v,
+                    from,
+                    &choice.path,
+                    counts[crate::file_paths::key(base).as_ref()] > 1,
+                )
             };
             if let Some(fragment) = &choice.fragment {
                 link.push_str(fragment)

@@ -1,4 +1,4 @@
-use super::{Action, Field, Result, body, fields};
+use super::{Action, Field, Result, body, panel_fields, values_only};
 use std::ops::Range;
 
 const INVALID: &str = "Невозможно изменить порядок свойств или элементов списка";
@@ -55,8 +55,25 @@ fn field_span(src: &str, lines: &[usize], field: &Field) -> Result<Range<usize>>
     Ok(start..line_end(src, end)?)
 }
 
+pub fn can_move_field(fields: &[Field], from: usize, to: usize) -> bool {
+    if from == to || from.max(to) >= fields.len() {
+        return false;
+    }
+    let group = &fields[from.min(to)..=from.max(to)];
+    if group.iter().any(|f| f.read_only) {
+        return false;
+    }
+    if !values_only(fields) {
+        return true;
+    }
+    let parent = fields[from].key.rsplit_once('.').map(|(p, _)| p);
+    group
+        .iter()
+        .all(|f| f.key.rsplit_once('.').map(|(p, _)| p) == parent)
+}
+
 pub(super) fn change_order(src: &str, key: &str, action: Action) -> Result<(Range<usize>, String)> {
-    let data = fields(src)?;
+    let data = panel_fields(src)?;
     let at = data
         .iter()
         .position(|f| f.key == key && !f.read_only)
@@ -73,12 +90,34 @@ pub(super) fn change_order(src: &str, key: &str, action: Action) -> Result<(Rang
                     .match_indices('\n')
                     .map(|(i, _)| i + 1),
             );
-            let spans = data
-                .iter()
-                .map(|f| field_span(src, &lines, f))
-                .collect::<Result<Vec<_>>>()?;
+            let first = at.min(to);
+            let last = at.max(to);
+            if !can_move_field(&data, at, to) {
+                return Err(INVALID.into());
+            }
+            let group = &data[first..=last];
+            let spans = if group[0].row == group[group.len() - 1].row {
+                let (_, anchors) = super::leaves::located_leaves(src).ok_or(INVALID)?;
+                group
+                    .iter()
+                    .map(|f| {
+                        let key = anchors.get(&f.key.to_lowercase()).ok_or(INVALID)?;
+                        let mut end = f.values.last().map_or(key.end + 1, |v| v.span.end);
+                        if f.list {
+                            // Only the closing bracket after the final scalar belongs to this field.
+                            end += src[end..].find(']').ok_or(INVALID)? + 1;
+                        }
+                        Ok(key.start..end)
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                group
+                    .iter()
+                    .map(|f| field_span(src, &lines, f))
+                    .collect::<Result<Vec<_>>>()?
+            };
             expected = indices.iter().map(|&i| &data[i]).collect();
-            rearrange(src, &spans, &indices)?
+            rearrange(src, &spans, &order(group.len(), at - first, to - first)?)?
         }
         Action::MoveItem { from, to } if field.list => {
             let indices = order(field.values.len(), from, to)?;
@@ -104,7 +143,7 @@ pub(super) fn change_order(src: &str, key: &str, action: Action) -> Result<(Rang
     };
     let mut updated = src.to_owned();
     updated.replace_range(span.clone(), &token);
-    let next = fields(&updated)?;
+    let next = super::panel_fields(&updated)?;
     if next.len() != expected.len() || body(src) != body(&updated) {
         return Err(INVALID.into());
     }
@@ -125,4 +164,20 @@ pub(super) fn change_order(src: &str, key: &str, action: Action) -> Result<(Rang
         }
     }
     Ok((span, token))
+}
+
+#[test]
+fn reorder_only_siblings() {
+    let mut src = "---\na: {b: ['x]', 2, ], c: 1, d: []} # tail\nz: 0\n---\nBody".to_string();
+    let (span, token) = change_order(&src, "a.b", Action::MoveProperty(2)).unwrap();
+    src.replace_range(span, &token);
+    assert_eq!(
+        src,
+        "---\na: {c: 1, d: [], b: ['x]', 2, ]} # tail\nz: 0\n---\nBody"
+    );
+    assert!(change_order(&src, "a.b", Action::MoveProperty(3)).is_err());
+    let mut block = "---\na:\n  b: 2 # b\n  c:\n    - x # c\n---\n".to_string();
+    let (span, token) = change_order(&block, "a.c", Action::MoveProperty(0)).unwrap();
+    block.replace_range(span, &token);
+    assert_eq!(block, "---\na:\n  c:\n    - x # c\n  b: 2 # b\n---\n");
 }

@@ -139,6 +139,7 @@ mod tests {
         row.item = MarkItem::Target(Bookmark::Heading {
             path: "a.md".into(),
             trail: vec!["A".into(), "Б".into()],
+            nested: false,
             occurrence: 1,
         });
         assert_eq!(

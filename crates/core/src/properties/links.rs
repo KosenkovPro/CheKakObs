@@ -18,6 +18,7 @@ pub struct PropertyLink {
 
 fn internal_link(raw: &str) -> Option<(String, String)> {
     let text = raw.trim();
+    let embedded = text.starts_with('!');
     let text = text.strip_prefix('!').unwrap_or(text);
     if !text.starts_with('[') {
         return None;
@@ -36,7 +37,7 @@ fn internal_link(raw: &str) -> Option<(String, String)> {
         return None;
     }
     let label = if text.starts_with("[[") {
-        references::link_label(&target)
+        references::wiki_label(&target, embedded)
     } else {
         let caption = &text[graph::inline_caption(text)?];
         if caption.is_empty() {
@@ -87,7 +88,8 @@ impl Value {
     }
 
     pub fn internal_link_label(&self) -> Option<String> {
-        let (_, label) = internal_link(self.link_text()?)?;
+        self.link_text()?;
+        let (_, label) = internal_link(&self.text)?;
         (!label.is_empty() && !unsafe_text(&label)).then_some(label)
     }
 
@@ -100,6 +102,34 @@ impl Value {
 }
 
 impl Vault {
+    /// Index-only styling hint. Existing short names (even ambiguous ones),
+    /// attachments and invalid addresses must not invite note creation.
+    pub fn unresolved_note_link(&self, from: &str, target: &str) -> bool {
+        let name = crate::references::path_part(target);
+        if name.is_empty() || name.contains(':') || name.len() > 12288 {
+            return false;
+        }
+        self.resolve(from, target).is_none()
+            && self.file_target(from, target).is_none()
+            && self.unresolved_destination(from, target).is_some()
+    }
+
+    fn unresolved_destination(&self, from: &str, target: &str) -> Option<String> {
+        // Render from the index alone. Recheck the filesystem at dispatch,
+        // never substitute a different destination for the displayed one.
+        if !self.paths.contains(from) {
+            return None;
+        }
+        self.unresolved_paths(from, target)?.into_iter().find(|p| {
+            self.validate_note_path(p).is_ok()
+                && p.trim() == p
+                && p.len() <= 4096
+                && !self.paths.contains(p)
+                && !self.folders.contains(&format!("{p}/"))
+                && p.rfind('/').is_none_or(|i| self.folders.contains(&p[..=i]))
+        })
+    }
+
     fn property_destination(&self, from: &str, target: &str) -> Option<(FileKind, String)> {
         if let Some(file) = self.file_target(from, target) {
             return Some(file.ok()?.destination());
@@ -107,19 +137,7 @@ impl Vault {
         if let Some(path) = self.resolve(from, target) {
             return Some((FileKind::Note, path));
         }
-        // Render from the index alone. Recheck the filesystem at dispatch,
-        // never substitute a different destination for the displayed one.
-        if !self.paths.contains(from) {
-            return None;
-        }
-        let path = self.unresolved_paths(from, target)?.into_iter().find(|p| {
-            self.validate_note_path(p).is_ok()
-                && p.trim() == p
-                && p.len() <= 4096
-                && !self.paths.contains(p)
-                && !self.folders.contains(&format!("{p}/"))
-                && p.rfind('/').is_none_or(|i| self.folders.contains(&p[..=i]))
-        })?;
+        let path = self.unresolved_destination(from, target)?;
         Some((FileKind::MissingNote, path))
     }
 
@@ -245,5 +263,47 @@ impl Vault {
             label,
             path,
         })
+    }
+}
+
+#[cfg(test)]
+mod unresolved_style_tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_color_uses_only_indexed_names_and_source_context() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for folder in ["A", "B"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("Existing.md"), "").unwrap();
+        }
+        std::fs::write(root.join("A/Source.md"), "").unwrap();
+        std::fs::write(root.join("A/photo.png"), "image").unwrap();
+        let index = Vault::open(root).unwrap();
+        let from = "A/Source.md";
+        for link in [
+            "Existing",
+            "existing.md#Section",
+            "#Here",
+            "photo.png",
+            "Unknown.pdf",
+            "https://example.com",
+            "mailto:a@example.com",
+            "../../Outside",
+            ".hidden",
+            "MissingFolder/File",
+            "%2Fabsolute",
+            "Bad%3Aname",
+        ] {
+            assert!(!index.unresolved_note_link(from, link), "{link}");
+        }
+        assert!(!index.unresolved_note_link("Absent.md", "New"));
+        for link in ["New", "./New.md", "../B/New", "New#Heading", "New%20file"] {
+            assert!(index.unresolved_note_link(from, link), "{link}");
+        }
+        std::fs::write(root.join("A/New.md"), "").unwrap();
+        assert!(index.unresolved_note_link(from, "New"));
+        assert!(!Vault::open(root).unwrap().unresolved_note_link(from, "New"));
     }
 }

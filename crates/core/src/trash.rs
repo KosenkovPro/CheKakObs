@@ -1,19 +1,21 @@
 use super::*;
 use std::time::SystemTime;
+mod batch;
+mod folder;
+pub use batch::TreeTrashPlan;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Deleted {
     pub path: String,
     pub modified: SystemTime,
     source: PathBuf,
+    folder_key: Option<[u64; 3]>,
     rev: String,
-    #[cfg(windows)]
     key: [u64; 3],
 }
 
 impl Deleted {
     fn verify_source(&self, file: &fs::File) -> Result<()> {
-        #[cfg(windows)]
         if NoteLock::file_key(file)? != self.key {
             return Err("Запись корзины была заменена. Обновите список".into());
         }
@@ -35,14 +37,11 @@ impl Vault {
     fn bin(&self) -> Result<PathBuf> {
         self.state_dir("trash", &self.root)
     }
-    #[cfg(not(windows))]
-    fn record(&self, source: &Path) -> Result<Record> {
-        self.pinned_record(source).map(|(record, _)| record)
-    }
     fn pinned_record(&self, source: &Path) -> Result<(Record, fs::File)> {
-        if source.parent() != Some(&self.bin()?)
-            || !source.symlink_metadata().map_err(err)?.is_file()
-        {
+        if source.parent() != Some(&self.bin()?) {
+            return self.portable_folder_record(source);
+        }
+        if !source.symlink_metadata().map_err(err)?.is_file() {
             return Err("Недоступная запись корзины".into());
         }
         let (bytes, file) = access::read_pinned(source, u64::MAX)?;
@@ -60,28 +59,38 @@ impl Vault {
     }
     pub fn trash_listing(&self, cancelled: impl Fn() -> bool) -> Result<RecoveryListing<Deleted>> {
         let dir = self.bin()?;
-        if !dir.try_exists().map_err(err)? {
-            return Ok(RecoveryListing {
-                entries: vec![],
-                skipped: 0,
-            });
-        }
         let mut rows = vec![];
         let mut skipped = 0;
-        for item in fs::read_dir(dir).map_err(err)? {
+        let mut sources = Vec::new();
+        if dir.try_exists().map_err(err)? {
+            for item in fs::read_dir(dir).map_err(err)? {
+                if cancelled() {
+                    return Err("Поиск отменён".into());
+                }
+                let path = item.map_err(err)?.path();
+                if path.extension().is_some_and(|s| s == "json") {
+                    sources.push(path);
+                }
+            }
+        }
+        self.folder_records(&mut sources, &mut skipped, &cancelled)?;
+        for source in sources {
             if cancelled() {
                 return Err("Поиск отменён".into());
-            }
-            let item = item.map_err(err)?;
-            let source = item.path();
-            if source.extension().is_none_or(|s| s != "json") {
-                continue;
             }
             let Ok((r, file)) = self.pinned_record(&source) else {
                 skipped += 1;
                 continue;
             };
-            #[cfg(windows)]
+            let folder_key = if r.path.ends_with('/') {
+                let Ok(key) = self.folder_record_key(&r.path, &r.raw) else {
+                    skipped += 1;
+                    continue;
+                };
+                Some(key)
+            } else {
+                None
+            };
             let Ok(key) = NoteLock::file_key(&file) else {
                 skipped += 1;
                 continue;
@@ -92,8 +101,8 @@ impl Vault {
                 Err(e) => return Err(err(e)),
             };
             rows.push(Deleted {
-                #[cfg(windows)]
                 key,
+                folder_key,
                 path: r.path,
                 rev: r.rev,
                 modified,
@@ -121,18 +130,19 @@ impl Vault {
     }
     fn write_bin_record(&self, path: &str, rev: &str, raw: String) -> Result<fs::File> {
         let dir = self.bin()?;
-        fs::create_dir_all(&dir).map_err(err)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(err)?;
+        let bin_error = |e| storage_error("копию в корзине", e);
+        fs::create_dir_all(&dir).map_err(bin_error)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(bin_error)?;
         let payload = serde_json::to_vec(&Record {
             path: path.into(),
             rev: rev.into(),
             raw,
         })
         .map_err(err)?;
-        write_bytes(&mut tmp, &payload)?;
-        sync_file(tmp.as_file())?;
+        write_data(&mut tmp, &payload).map_err(bin_error)?;
+        sync_data(tmp.as_file()).map_err(bin_error)?;
         let source = tmp.path().with_extension("json");
-        tmp.persist_noclobber(&source).map_err(err)?;
+        tmp.persist_noclobber(&source).map_err(|e| bin_error(e.error))?;
         let copy = access::pinned_copy(&source)?;
         if self.bin()? != dir || !access::matches_bytes(&copy, &payload)? {
             return Err("Не удалось подтвердить копию в корзине".into());
@@ -162,6 +172,16 @@ impl Vault {
         verify: impl FnOnce(&Vault) -> Result<()>,
     ) -> Result<()> {
         let _guard = Self::writer(&self.history_dir(path)?)?;
+        let (raw, _) = self.trash_source(path, rev, &lock)?;
+        let _archive = self.write_bin_record(path, rev, raw)?;
+        if self.changed(path, rev) {
+            return Err("Заметка изменилась".into());
+        }
+        #[cfg(test)]
+        interrupt("before-trash");
+        self.detach_guarded(path, rev, lock, verify)
+    }
+    fn trash_source(&self, path: &str, rev: &str, lock: &NoteLock) -> Result<(String, [u64; 3])> {
         let p = self.checked(path)?;
         lock.verify(&p)?;
         if self.destination(path)? != p {
@@ -176,6 +196,7 @@ impl Vault {
         };
         let (bytes, source) = access::read_pinned(&p, limit)?;
         lock.verify_file(&source)?;
+        let key = NoteLock::file_key(&source)?;
         let raw = String::from_utf8(bytes).map_err(err)?;
         drop(source);
         let actual = self.revision(path, raw.as_bytes());
@@ -184,14 +205,9 @@ impl Vault {
         }
         Self::decode_note(path, &raw, actual)?;
         access::preflight(&p, &p)?;
-        let _archive = self.write_bin_record(path, rev, raw)?;
-        if self.changed(path, rev) {
-            return Err("Заметка изменилась".into());
-        }
-        #[cfg(test)]
-        interrupt("before-trash");
-        self.detach_guarded(path, rev, lock, verify)
+        Ok((raw, key))
     }
+
     pub(super) fn detach_locked(&mut self, path: &str, rev: &str, lock: NoteLock) -> Result<()> {
         self.detach_guarded(path, rev, lock, |_| Ok(()))
     }
@@ -257,7 +273,7 @@ impl Vault {
         exact: Option<&str>,
     ) -> Result<((String, Option<Note>), bool)> {
         let bin = self.bin()?;
-        if item.source.parent() != Some(&bin) {
+        if item.source.parent() != Some(&bin) && !item.path.ends_with('/') {
             return Err("Недоступная запись корзины".into());
         }
         let _guard = Self::writer(&bin)?;
@@ -266,17 +282,27 @@ impl Vault {
         if item.rev != r.rev || item.path != r.path {
             return Err("Запись изменилась".into());
         }
+        if item.path.ends_with('/') {
+            return self.restore_folder_record(item, r, source, force_copy, exact, false);
+        }
+        let confirm = |v: &Self| {
+            let (current, file) = v.pinned_deleted_bytes(item)?;
+            if current != r.raw {
+                return Err("Запись корзины изменилась".into());
+            }
+            Ok(file)
+        };
         let name = if let Some(path) = exact {
             // An explicit choice must never silently become a numbered copy.
             self.validate_recovery_copy(path)?;
             self.require_recovery_name(path)?;
-            self.create_recovery_checked(path, &r.raw, |_| item.verify_source(&source))?;
+            self.create_recovery_checked(path, &r.raw, confirm)?;
             path.to_owned()
         } else if !force_copy && self.recovery_name_free(&r.path)? {
-            self.create_recovery_checked(&r.path, &r.raw, |_| Ok(()))?;
+            self.create_recovery_checked(&r.path, &r.raw, confirm)?;
             r.path.clone()
         } else {
-            self.free_copy(&r.path, &r.raw)?
+            self.free_copy_checked(&r.path, &r.raw, confirm)?
         };
         let restored = self.checked(&name)?;
         if self.changed(&name, &self.revision(&name, r.raw.as_bytes())) {
@@ -305,34 +331,35 @@ impl Vault {
         } else {
             false
         };
-        // On other platforms isolate the public record before cleanup.
+        // A surviving .json stage remains discoverable in the bin after interruption.
         #[cfg(not(windows))]
-        let removed = if self
-            .pinned_deleted_bytes(item)
-            .is_ok_and(|(raw, _)| raw == r.raw)
-            && let Ok(tmp) = tempfile::Builder::new()
+        let removed = (|| -> Result<()> {
+            let payload = serde_json::to_vec(&r).map_err(err)?;
+            let copy = access::pinned_copy(&restored)?;
+            if !access::matches_bytes(&copy, r.raw.as_bytes())? {
+                return Err("Восстановленная заметка изменилась".into());
+            }
+            let tmp = tempfile::Builder::new()
                 .prefix("restored-")
+                .rand_bytes(16)
                 .suffix(".json")
                 .tempfile_in(&bin)
-            && let Ok((file, stage)) = tmp.keep()
-        {
-            drop(file);
-            if fs::rename(&item.source, &stage).is_ok() {
-                if self.record(&stage).is_ok_and(|moved| {
-                    moved.path == r.path && moved.rev == r.rev && moved.raw == r.raw
-                }) && fs::read(&restored).is_ok_and(|bytes| bytes == r.raw.as_bytes())
+                .map_err(err)?;
+            let stage = tmp.path().to_owned();
+            tmp.close().map_err(err)?;
+            access::staged_remove(&item.source, &stage, None, |record| {
+                item.verify_source(record)?;
+                let current = access::pinned_copy(&restored)?;
+                if NoteLock::file_key(&current)? != NoteLock::file_key(&copy)?
+                    || !access::matches_bytes(record, &payload)?
+                    || !access::matches_bytes(&current, r.raw.as_bytes())?
                 {
-                    fs::remove_file(stage).is_ok()
-                } else {
-                    false
+                    return Err("Версия изменилась при очистке корзины".into());
                 }
-            } else {
-                let _ = fs::remove_file(stage);
-                false
-            }
-        } else {
-            false
-        };
+                Ok(())
+            })
+        })()
+        .is_ok();
         Ok((self.prepare_recovered_note(name, &r.raw), removed))
     }
 }

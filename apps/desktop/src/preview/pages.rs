@@ -79,7 +79,9 @@ impl Desk {
             .result
             .as_mut()
             .and_then(|r| r.as_mut().ok())
-            .filter(|data| data.picture.is_none() && index < data.pages.count())
+            .filter(|data| {
+                data.picture.is_none() && data.media.is_none() && index < data.pages.count()
+            })
             .ok_or("Unknown preview page")?;
         if let Some(base) = &data.base
             && self.v.base_changed(&data.path, &base.revision)

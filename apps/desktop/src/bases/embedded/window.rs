@@ -309,7 +309,7 @@ impl Desk {
             let _ = owner.update(cx, |_, main, cx| {
                 let _ = desk.update(cx, |s, cx| {
                     if !match action {
-                        WindowAction::Base(_) | WindowAction::Computed(_) => s.workspace.bases,
+                        WindowAction::Base(..) | WindowAction::Computed(_) => s.workspace.bases,
                         WindowAction::BasePlace(..) | WindowAction::BaseWeb { .. } => {
                             s.workspace.bases
                                 && vault.ptr_eq(&Arc::downgrade(&s.v))
@@ -354,7 +354,7 @@ impl Desk {
                         return;
                     }
                     if let WindowAction::BaseWeb { agent, opening } = action {
-                        s.launch_base_web(&path, agent, opening, main, cx);
+                        s.launch_viewer_link(&path, agent, opening, main, cx);
                         return;
                     }
                     if let WindowAction::BasePlace(fragment, opening) = action {
@@ -426,7 +426,7 @@ impl Desk {
                         return;
                     }
                     if let WindowAction::Search(_, hit, opening, version) = &action
-                        && matches!(opening, crate::search_panel::SearchOpen::Place(_))
+                        && opening.file_placement(&s.v, &path)
                     {
                         if main_group.ptr_eq(&Arc::downgrade(&s.main_links[0].group)) {
                             s.place_file_result(
@@ -465,11 +465,17 @@ impl Desk {
                             cx,
                         );
                         main.activate_window();
-                    } else if let WindowAction::Base(Some(i)) = action {
+                    } else if let WindowAction::Base(i, revision) = action {
                         if !s.v.is_base(&path) {
                             return;
                         }
-                        s.show_base(path, Some(i), main, cx);
+                        s.open_base_request(
+                            path,
+                            Some(i),
+                            Some(TabRequest::Numbered(revision)),
+                            main,
+                            cx,
+                        );
                         main.activate_window();
                     } else if s.v.contains_note(&path) {
                         if !s

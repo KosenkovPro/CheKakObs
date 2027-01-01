@@ -93,9 +93,11 @@ impl Desk {
         let lease = ticket.clone();
         cx.notify();
         let opening_guard = std::rc::Rc::downgrade(&self.window_openings);
+        let cli_focus = self.cli_focus.clone();
         let pending = cx.open_window(options, move |win, cx| {
             let handle = win.window_handle();
             let panel = cx.new(|cx| {
+                cli_focus.track(win, cx);
                 if let Some(parent) = desk.upgrade() {
                     cx.observe(&parent, move |panel: &mut Floating, parent, cx| {
                         let d = parent.read(cx);

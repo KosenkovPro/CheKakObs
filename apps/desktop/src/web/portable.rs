@@ -11,28 +11,112 @@ use std::{
     time::{Duration, Instant},
 };
 
-const WIDTH: u32 = 960;
-const HEIGHT: u32 = 540;
-const FPS: u64 = 24;
-const FRAME: usize = WIDTH as usize * HEIGHT as usize * 4;
+mod audio_status;
+#[cfg(target_os = "macos")]
+mod av;
+#[cfg(windows)]
+mod mf;
+mod profile;
+use audio_status::AudioStatus;
+#[cfg(target_os = "macos")]
+pub(crate) use av::av_reader;
+#[cfg(windows)]
+pub(crate) use mf::mf_thumbnail;
+enum Stream {
+    Audio(u32, bool),
+    Video(profile::Output, bool),
+}
+
+mod error_text {
+    pub(super) const CODEC: &str =
+        "Не удалось прочитать видео. Проверьте кодек и поддержку fd в FFmpeg";
+    pub(super) const AV_READ: &str = "AVFoundation не удалось прочитать видео. Для дополнительных кодеков можно установить FFmpeg";
+    pub(super) const NO_FALLBACK: &str = "Нет резервного потока";
+    pub(super) const THREAD_EXIT: &str = "Поток проигрывателя завершён";
+    pub(super) const STOPPED: &str = "Декодер остановлен";
+    pub(super) const TIMEOUT: &str = "Декодер не отвечает";
+    pub(super) const CANCELLED: &str = "Отменено";
+    pub(super) const NO_OUTPUT: &str = "Нет потока декодера";
+    pub(super) const CONTAINER: &str = "Неподдерживаемый контейнер";
+    pub(super) const INSTALL_FFMPEG: &str =
+        "Для просмотра установите FFmpeg с поддержкой fd или задайте CK_FFMPEG";
+    pub(super) const FFMPEG_PATH: &str =
+        "CK_FFMPEG должен указывать на исполняемый файл по абсолютному пути";
+}
+
+#[cfg(windows)]
+pub(super) fn system_tool(name: &str) -> Option<PathBuf> {
+    use std::{
+        os::windows::fs::MetadataExt,
+        path::{Component, Prefix},
+    };
+    use windows::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
+    };
+    // Never search the vault, working directory or PATH for an automatic fallback.
+    // SAFETY: the shell returns a task-allocated, NUL-terminated known folder.
+    let mut path = unsafe {
+        let raw = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DONT_VERIFY, None).ok()?;
+        let text = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast()));
+        PathBuf::from(text.ok()?)
+    };
+    if !path.is_absolute()
+        || !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
+    {
+        return None;
+    }
+    for part in ["FFmpeg", "bin", name] {
+        path.push(part);
+        let info = path.symlink_metadata().ok()?;
+        if info.file_attributes() & 0x400 != 0
+            || (if part == name {
+                !info.is_file()
+            } else {
+                !info.is_dir()
+            })
+        {
+            return None;
+        }
+    }
+    Some(path)
+}
 
 fn executable() -> vault::Result<PathBuf> {
     if let Some(path) = std::env::var_os("CK_FFMPEG").map(PathBuf::from) {
         if path.is_absolute() && path.is_file() {
             return Ok(path);
         }
-        return Err("CK_FFMPEG должен указывать на исполняемый файл по абсолютному пути".into());
+        return Err(error_text::FFMPEG_PATH.into());
     }
-    [
+    #[cfg(windows)]
+    let found = system_tool("ffmpeg.exe");
+    #[cfg(not(windows))]
+    let found = [
         "/usr/bin/ffmpeg",
         "/opt/homebrew/bin/ffmpeg",
         "/usr/local/bin/ffmpeg",
     ]
     .into_iter()
     .map(PathBuf::from)
-    .find(|p| p.is_absolute() && p.is_file())
-    .ok_or_else(|| "Для просмотра установите FFmpeg с поддержкой fd или задайте CK_FFMPEG".into())
+    .find(|p| p.is_absolute() && p.is_file());
+    found.ok_or_else(|| error_text::INSTALL_FFMPEG.into())
 }
+fn decoder_process(tool: PathBuf) -> Command {
+    let mut cmd = Command::new(&tool);
+    // Keep the launch directory independent of the current vault or CLI cwd.
+    if let Some(bin) = tool.parent() {
+        cmd.current_dir(bin);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
 struct Decoder(Child);
 impl Drop for Decoder {
     fn drop(&mut self) {
@@ -40,26 +124,29 @@ impl Drop for Decoder {
         let _ = self.0.wait();
     }
 }
+fn container(mime: &str) -> vault::Result<&'static str> {
+    let container = match mime {
+        "video/mp4" | "video/quicktime" | "video/3gpp" => "mov",
+        "video/webm" | "video/x-matroska" => "matroska",
+        "video/ogg" => "ogg",
+        _ => return Err(error_text::CONTAINER.into()),
+    };
+    Ok(container)
+}
 fn decoder(
     file: File,
     mime: &str,
     at: u64,
     end: Option<u64>,
-    audio: Option<u32>,
+    stream: Stream,
     speed: u32,
 ) -> vault::Result<(Decoder, std::process::ChildStdout)> {
-    let container = match mime {
-        "video/mp4" | "video/quicktime" | "video/3gpp" => "mov",
-        "video/webm" | "video/x-matroska" => "matroska",
-        "video/ogg" => "ogg",
-        _ => return Err("Неподдерживаемый контейнер".into()),
-    };
-    let mut cmd = Command::new(executable()?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
+    #[cfg(target_os = "macos")]
+    if let Some(mut cmd) = av::decoder_command(mime, at, end, &stream, speed)? {
+        return pipe(&mut cmd, file, "AVFoundation");
     }
+    let container = container(mime)?;
+    let mut cmd = decoder_process(executable()?);
     let stamp = |n: u64| format!("{}.{:03}", n / 1000, n % 1000);
     cmd.env_remove("FFREPORT").args([
         "-nostdin",
@@ -81,31 +168,42 @@ fn decoder(
         cmd.arg("-t").arg(stamp(end.saturating_sub(at)));
     }
     cmd.args(["-i", "fd:", "-sn", "-dn", "-map_metadata", "-1"]);
-    if let Some(rate) = audio {
-        let mut filter = "aresample=async=1:first_pts=0".to_owned();
-        if speed != 100 {
-            filter.push_str(&format!(",atempo={:.2}", speed as f64 / 100.));
+    match stream {
+        Stream::Audio(rate, native) => {
+            debug_assert!(!native);
+            let mut filter = "aresample=async=1:first_pts=0".to_owned();
+            if speed != 100 {
+                filter.push_str(&format!(",atempo={:.2}", speed as f64 / 100.));
+            }
+            cmd.args(["-map", "0:a:0", "-vn", "-ac", "2", "-ar"])
+                .arg(rate.to_string())
+                .args(["-af", &filter, "-f", "s16le"]);
         }
-        cmd.args(["-map", "0:a:0", "-vn", "-ac", "2", "-ar"])
-            .arg(rate.to_string())
-            .args(["-af", &filter, "-f", "s16le"]);
-    } else {
-        // Consume FPS frames per real second. Sample the source timeline
-        // at the reciprocal rate to keep sound and timestamps in sync.
-        let source_fps = FPS * 100;
-        cmd.args(["-map","0:V:0","-an","-vf"]).arg(format!(
-            "fps={source_fps}/{speed}:start_time=0,scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,format=bgra"
-        )).args(["-threads","1","-f","rawvideo"]);
+        Stream::Video(format, single) => {
+            if single {
+                cmd.args(["-frames:v", "1"]);
+            }
+            cmd.args(["-map", "0:V:0", "-an", "-vf"])
+                .arg(format.filter(speed))
+                .args(["-threads", "1", "-f", "rawvideo"]);
+        }
     }
+    pipe(cmd.arg("pipe:1"), file, "FFmpeg")
+}
+
+fn pipe(
+    cmd: &mut Command,
+    file: File,
+    label: &str,
+) -> vault::Result<(Decoder, std::process::ChildStdout)> {
     let mut child = Decoder(
-        cmd.arg("pipe:1")
-            .stdin(Stdio::from(file))
+        cmd.stdin(Stdio::from(file))
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("FFmpeg · {e}"))?,
+            .map_err(|e| format!("{label} · {e}"))?,
     );
-    let output = child.0.stdout.take().ok_or("Нет потока декодера")?;
+    let output = child.0.stdout.take().ok_or(error_text::NO_OUTPUT)?;
     Ok((child, output))
 }
 fn audio(
@@ -115,9 +213,18 @@ fn audio(
     end: Option<u64>,
     volume: Arc<AtomicU32>,
     speed: u32,
-) -> vault::Result<(VideoSound, Decoder)> {
-    let (sound, tx) = VideoSound::prepare(volume)?;
-    let (child, mut input) = decoder(file, mime, start, end, Some(sound.rate()), speed)?;
+    native: bool,
+) -> std::result::Result<(VideoSound, Decoder), AudioStatus> {
+    let (sound, tx) = VideoSound::prepare(volume).map_err(|_| AudioStatus::DeviceError)?;
+    let (child, mut input) = decoder(
+        file,
+        mime,
+        start,
+        end,
+        Stream::Audio(sound.rate(), native),
+        speed,
+    )
+    .map_err(|_| AudioStatus::DecoderError)?;
     std::thread::Builder::new()
         .name("video-pcm".into())
         .spawn(move || {
@@ -147,7 +254,7 @@ fn audio(
                 }
             }
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| AudioStatus::Unavailable)?;
     Ok((sound, child))
 }
 enum Tick {
@@ -156,9 +263,33 @@ enum Tick {
     End,
 }
 
+// Do not let a silent decoder or a disconnected audio device freeze video.
+// Only retry before the first sample, so an audible prefix is never replayed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioStep {
+    Wait,
+    Retry,
+    Release,
+}
+fn audio_step(played: bool, finished: bool, stalled: Duration, can_retry: bool) -> AudioStep {
+    if !finished && stalled < Duration::from_secs(3) {
+        AudioStep::Wait
+    } else if !played && can_retry {
+        AudioStep::Retry
+    } else {
+        AudioStep::Release
+    }
+}
+
 struct Session {
+    audio_progress: Option<Instant>,
+    audio_backup: Option<(File, &'static str)>,
+    #[cfg(target_os = "macos")]
+    fallback: Option<(File, &'static str)>,
+    format: profile::Output,
     video: Decoder,
     sound: Option<(VideoSound, Decoder)>,
+    audio_status: AudioStatus,
     frames: mpsc::Receiver<Vec<u8>>,
     first: u64,
     next: u64,
@@ -167,37 +298,88 @@ struct Session {
     progress: Instant,
 }
 impl Session {
-    fn start(req: &Request) -> vault::Result<Self> {
+    fn start(req: &Request, cache: &mut profile::Cache) -> vault::Result<Self> {
         let v = &req.vault;
         let path = &req.path;
+        let (mut file, track, mime) = v.video_streams(path)?;
+        if let Some((_, expected)) = &req.thumbnail
+            && profile::stamp(&file) != Some(*expected)
+        {
+            return Err(error_text::CANCELLED.into());
+        }
+        if req.output.is_closed() {
+            return Err(error_text::CANCELLED.into());
+        }
+        let format = cache.output(&mut file, mime, req)?;
+        Self::decode(req, file, track, mime, format)
+    }
+
+    fn decode(
+        req: &Request,
+        file: File,
+        track: File,
+        mime: &'static str,
+        format: profile::Output,
+    ) -> vault::Result<Self> {
         let first = req.start;
         let end = req.end;
-        let (file, track, mime) = v.video_streams(path)?;
-        if req.output.is_closed() {
-            return Err("Отменено".into());
-        }
-        let (video, mut input) = decoder(file, mime, first, end, None, req.speed)?;
-        let (tx, frames) = mpsc::sync_channel(2);
-        std::thread::Builder::new()
-            .name("video-bgra".into())
-            .spawn(move || {
-                loop {
-                    let mut frame = vec![0; FRAME];
-                    if input.read_exact(&mut frame).is_err() || tx.send(frame).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        if req.output.is_closed() {
-            return Err("Отменено".into());
-        }
-        let sound = if req.preview {
-            None
+        // Native video uses pread. Its fallback keeps a handle to the same
+        // file without duplicating or disturbing the separate audio stream.
+        #[cfg(target_os = "macos")]
+        let mut fallback = if format.native && executable().is_ok() {
+            file.try_clone().ok().map(|video| (video, mime))
         } else {
-            audio(track, mime, first, end, req.volume.clone(), req.speed).ok()
+            None
+        };
+        let started = Self::video_stream(req, file, mime, format);
+        #[cfg(target_os = "macos")]
+        let (format, started) = match started {
+            Err(_) if fallback.is_some() && !req.output.is_closed() => {
+                let (video, mime) = fallback.take().ok_or(error_text::NO_FALLBACK)?;
+                let external = profile::Output {
+                    native: false,
+                    ..format
+                };
+                (external, Self::video_stream(req, video, mime, external))
+            }
+            result => (format, result),
+        };
+        let (video, frames) = started?;
+        if req.output.is_closed() {
+            return Err(error_text::CANCELLED.into());
+        }
+        let audio_backup = if !req.preview && format.audio.native() && executable().is_ok() {
+            track.try_clone().ok().map(|file| (file, mime))
+        } else {
+            None
+        };
+        let (sound, audio_status) = if req.preview || matches!(format.audio, profile::Audio::None) {
+            (
+                None,
+                if format.has_audio_track == Some(false) {
+                    AudioStatus::NoTrack
+                } else {
+                    AudioStatus::Unavailable
+                },
+            )
+        } else {
+            AudioStatus::started(audio(
+                track,
+                mime,
+                first,
+                end,
+                req.volume.clone(),
+                req.speed,
+                format.audio.native(),
+            ))
         };
         Ok(Self {
+            audio_status,
+            audio_progress: None,
+            audio_backup: audio_backup.filter(|_| audio_status != AudioStatus::DeviceError),
+            #[cfg(target_os = "macos")]
+            fallback,
+            format,
             video,
             sound,
             frames,
@@ -208,24 +390,118 @@ impl Session {
             progress: Instant::now(),
         })
     }
-    fn tick(&mut self) -> vault::Result<Tick> {
-        let now = Instant::now();
-        if self.progress.elapsed() > Duration::from_secs(20) {
-            return Err("Декодер не отвечает".into());
-        }
-        if self.next > 0 {
-            if let Some((sound, _)) = &self.sound {
-                sound.pause(false);
-                self.elapsed = Duration::from_millis(sound.elapsed_ms());
-                if sound.finished() {
-                    self.sound = None
+    fn video_stream(
+        req: &Request,
+        file: File,
+        mime: &'static str,
+        format: profile::Output,
+    ) -> vault::Result<(Decoder, mpsc::Receiver<Vec<u8>>)> {
+        let (video, mut input) = decoder(
+            file,
+            mime,
+            req.start,
+            req.end,
+            Stream::Video(format, req.preview),
+            req.speed,
+        )?;
+        let single = req.preview;
+        let (tx, frames) = mpsc::sync_channel(2);
+        std::thread::Builder::new()
+            .name("video-bgra".into())
+            .spawn(move || {
+                loop {
+                    let mut frame = vec![0; format.frame_bytes()];
+                    if input.read_exact(&mut frame).is_err() || tx.send(frame).is_err() || single {
+                        break;
+                    }
                 }
-            } else {
-                self.elapsed += now.duration_since(self.last);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok((video, frames))
+    }
+
+    fn update_clock(&mut self, req: &Request, now: Instant) {
+        let mut completion = None;
+        let step = if let Some((sound, _)) = &self.sound {
+            sound.pause(false);
+            let elapsed = Duration::from_millis(sound.elapsed_ms());
+            let progress = self.audio_progress.get_or_insert(now);
+            if elapsed > self.elapsed {
+                *progress = now;
+                self.elapsed = elapsed;
+            }
+            let played = sound.has_played();
+            completion = sound.completion().map(|result| result.is_ok());
+            if played {
+                self.audio_status = AudioStatus::Active;
+                self.format.has_audio_track = Some(true);
+            }
+            if played || completion == Some(false) {
+                self.audio_backup = None;
+            }
+            audio_step(
+                played,
+                completion.is_some(),
+                now.duration_since(*progress),
+                self.audio_backup.is_some(),
+            )
+        } else if self.audio_backup.is_some() {
+            // The native helper failed before its output stream was ready.
+            AudioStep::Retry
+        } else {
+            self.elapsed += now.duration_since(self.last);
+            return;
+        };
+        if step == AudioStep::Wait {
+            return;
+        }
+        self.audio_progress = None;
+        if let Some((sound, mut decoder)) = self.sound.take() {
+            let (played, ms) = sound.stop_and_position();
+            let failed = decoder
+                .0
+                .try_wait()
+                .ok()
+                .flatten()
+                .is_some_and(|s| !s.success());
+            self.audio_status =
+                AudioStatus::released(played, completion, failed, self.format.has_audio_track);
+            drop(decoder);
+            self.elapsed = Duration::from_millis(ms);
+            if played {
+                self.audio_backup = None;
+                return;
             }
         }
+        if step == AudioStep::Retry
+            && let Some((mut file, mime)) = self.audio_backup.take()
+            && !req.output.is_closed()
+            && std::io::Seek::rewind(&mut file).is_ok()
+        {
+            self.format.audio = profile::Audio::External;
+            (self.sound, self.audio_status) = AudioStatus::started(audio(
+                file,
+                mime,
+                self.first,
+                req.end,
+                req.volume.clone(),
+                req.speed,
+                false,
+            ));
+        }
+    }
+
+    fn tick(&mut self, req: &Request) -> vault::Result<Tick> {
+        let now = Instant::now();
+        if self.progress.elapsed() > Duration::from_secs(20) {
+            return Err(error_text::TIMEOUT.into());
+        }
+        if self.next > 0 {
+            self.update_clock(req, now);
+        }
         self.last = now;
-        let wanted = self.elapsed.as_millis() as u64 * FPS / 1000;
+        let wanted =
+            (self.elapsed.as_micros() * u128::from(self.format.milli_fps) / 1_000_000_000) as u64;
         let mut latest = None;
         while self.next <= wanted {
             match self.frames.try_recv() {
@@ -246,10 +522,10 @@ impl Session {
                             .flatten()
                             .is_some_and(|s| !s.success())
                     {
-                        return Err(
-                            "Не удалось прочитать видео. Проверьте кодек и поддержку fd в FFmpeg"
-                                .into(),
-                        );
+                        if self.format.native {
+                            return Err(error_text::AV_READ.into());
+                        }
+                        return Err(error_text::CODEC.into());
                     }
                     return Ok(Tick::End);
                 }
@@ -261,6 +537,11 @@ impl Session {
 // The stream and both decoders stay on one owner thread. Superseded seeks
 // lose their receiver immediately, even during a blocking device open.
 struct Request {
+    // Set only for a hover. Reject a replacement between reading the
+    // duration, opening the decoder and handing back its first frame.
+    thumbnail: Option<(File, profile::Stamp)>,
+    wake: async_channel::Sender<()>,
+    viewport: Option<(u32, u32)>,
     speed: u32,
     preview: bool,
     vault: Arc<Vault>,
@@ -270,39 +551,109 @@ struct Request {
     volume: Arc<AtomicU32>,
     output: async_channel::Sender<vault::Result<Update>>,
 }
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.output.close();
+        let _ = self.wake.try_send(());
+    }
+}
+
 struct Update {
+    format: profile::Output,
     bytes: Vec<u8>,
     at: u64,
-    audio: bool,
+    audio: AudioStatus,
 }
 impl Request {
-    fn play(&self) -> vault::Result<()> {
+    fn verify_thumbnail(&self) -> vault::Result<()> {
+        if let Some((source, expected)) = &self.thumbnail {
+            if profile::stamp(source) != Some(*expected) || self.output.is_closed() {
+                return Err(error_text::CANCELLED.into());
+            }
+            let (current, _) = self.vault.video_source(&self.path)?;
+            if profile::stamp(&current) != Some(*expected) {
+                return Err(error_text::CANCELLED.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn play(&self, cache: &mut profile::Cache) -> vault::Result<()> {
         if self.output.is_closed() {
             return Ok(());
         }
-        let mut session = Session::start(self)?;
+        #[cfg(windows)]
+        if self.thumbnail.is_some() && std::env::var_os("CK_FFMPEG").is_none() {
+            if let Some(frame) = mf::read(self) {
+                self.verify_thumbnail()?;
+                let _ = self.output.try_send(Ok(frame));
+                return Ok(());
+            }
+            self.verify_thumbnail()?;
+        }
+        let mut session = Session::start(self, cache)?;
         while !self.output.is_closed() {
-            let tick = session.tick()?;
+            let tick = match session.tick(self) {
+                #[cfg(target_os = "macos")]
+                Err(_)
+                    if session.next == 0
+                        && session.fallback.is_some()
+                        && !self.output.is_closed() =>
+                {
+                    // Audio is paused until the first frame. Preserve its decoder,
+                    // buffered samples and device while switching only the picture.
+                    let (video, mime) = session.fallback.take().ok_or(error_text::NO_FALLBACK)?;
+                    session.format.native = false;
+                    (session.video, session.frames) =
+                        Session::video_stream(self, video, mime, session.format)?;
+                    session.progress = Instant::now();
+                    continue;
+                }
+                result => result?,
+            };
             if matches!(tick, Tick::End) {
                 // Dropping the sender lets the UI drain the last queued frames.
                 break;
             }
             if let Tick::Frame(bytes) = tick {
+                #[cfg(target_os = "macos")]
+                {
+                    session.fallback = None;
+                    if session.next == 1 && !session.format.native {
+                        cache.use_external_video();
+                    }
+                    // Reuse a working audio fallback for seeks on the same file.
+                    // A missing device or an empty segment must not poison the cache.
+                    if matches!(session.format.audio, profile::Audio::External)
+                        && session
+                            .sound
+                            .as_ref()
+                            .is_some_and(|(sound, _)| sound.has_played())
+                    {
+                        cache.use_external_audio();
+                    }
+                }
                 let offset = session
                     .next
                     .saturating_sub(1)
-                    .saturating_mul(10 * u64::from(self.speed))
-                    / FPS;
+                    .saturating_mul(10_000 * u64::from(self.speed))
+                    / session.format.milli_fps;
                 let at = session
                     .first
                     .saturating_add(offset)
                     .min(self.end.unwrap_or(u64::MAX).saturating_sub(1));
+                self.verify_thumbnail()?;
                 let update = Update {
+                    format: session.format,
                     bytes,
                     at,
-                    audio: session.sound.is_some(),
+                    audio: session.audio_status,
                 };
-                if self.output.force_send(Ok(update)).is_err() || self.preview {
+                if self.output.force_send(Ok(update)).is_err() {
+                    break;
+                }
+                let _ = self.wake.try_send(());
+                if self.preview {
                     break;
                 }
             }
@@ -311,6 +662,49 @@ impl Request {
         Ok(())
     }
 }
+/// A dedicated one-frame request shares the player codec selection, never
+/// its session, position or audio device. Dropping the hover task drops the
+/// only receiver, which cancels both metadata probing and frame decoding.
+pub(crate) async fn thumbnail(
+    vault: Arc<Vault>,
+    path: String,
+    time: vault::MediaTime,
+    source: File,
+    timeout: impl std::future::Future,
+) -> Option<(Arc<RenderImage>, [u32; 2], Option<u64>)> {
+    use std::task::Poll;
+    let (start, end) = time.milliseconds();
+    let (output, updates) = async_channel::bounded(1);
+    let stamp = profile::stamp(&source)?;
+    let request = Request {
+        thumbnail: Some((source, stamp)),
+        wake: async_channel::bounded(1).0,
+        viewport: Some((640, 360)),
+        speed: 100,
+        preview: true,
+        vault,
+        path,
+        start,
+        end,
+        volume: Arc::new(AtomicU32::new(0)),
+        output,
+    };
+    worker().ok()?.try_send(request).ok()?;
+    let mut receive = std::pin::pin!(updates.recv());
+    let mut timer = std::pin::pin!(timeout);
+    let update = std::future::poll_fn(|cx| {
+        if let Poll::Ready(value) = receive.as_mut().poll(cx) {
+            return Poll::Ready(value.ok().and_then(|r| r.ok()));
+        }
+        timer.as_mut().poll(cx).map(|_| None)
+    })
+    .await?;
+    let format = update.format;
+    let buffer = image::RgbaImage::from_raw(format.width, format.height, update.bytes)?;
+    let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
+    Some((image, [format.width, format.height], format.duration))
+}
+
 struct Feed {
     waiting: bool,
     updates: async_channel::Receiver<vault::Result<Update>>,
@@ -332,8 +726,9 @@ fn worker() -> vault::Result<async_channel::Sender<Request>> {
     std::thread::Builder::new()
         .name("video-session".into())
         .spawn(move || {
+            let mut cache = profile::Cache::default();
             while let Ok(req) = rx.recv_blocking() {
-                if let Err(e) = req.play() {
+                if let Err(e) = req.play(&mut cache) {
                     let _ = req.output.force_send(Err(e));
                 }
             }
@@ -341,35 +736,66 @@ fn worker() -> vault::Result<async_channel::Sender<Request>> {
         .map_err(|e| e.to_string())?;
     Ok(tx)
 }
-#[derive(Clone, Copy)]
-enum Op {
-    Seek(u64),
-    Speed,
-    CopyTime,
-    CopyTimeUri,
-    Louder,
-    Quieter,
-    Mute,
-    Toggle,
-    Restart,
-    Forward,
-    Back,
+use super::controls::{Controls, Op};
+// UI events may arrive faster than the worker wake-up channel drains.
+// Only adjacent absolute seeks supersede each other. Relative steps, mute,
+// speed and play/pause must retain their order.
+#[derive(Default)]
+struct Commands(
+    std::cell::RefCell<std::collections::VecDeque<Op>>,
+    std::cell::Cell<u64>,
+);
+impl Commands {
+    fn changed(&self) {
+        self.1.set(self.1.get().wrapping_add(1));
+    }
+    fn push(&self, op: Op) {
+        self.changed();
+        let mut q = self.0.borrow_mut();
+        if matches!(op, Op::Seek(_) | Op::Percent(_))
+            && matches!(q.back(), Some(Op::Seek(_) | Op::Percent(_)))
+        {
+            q.pop_back();
+        }
+        if q.len() >= 64 {
+            let at = q
+                .iter()
+                .position(|op| matches!(op, Op::Forward | Op::Back | Op::Louder | Op::Quieter))
+                .unwrap_or(0);
+            q.remove(at);
+        }
+        q.push_back(op);
+    }
+    fn pop(&self) -> Option<Op> {
+        self.0.borrow_mut().pop_front()
+    }
+    fn pending(&self) -> bool {
+        !self.0.borrow().is_empty()
+    }
+    fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
 }
+
 pub(super) struct Player {
+    viewport: Rc<Cell<Option<(u32, u32)>>>,
+    format: profile::Output,
     wake: async_channel::Sender<()>,
     worker: Option<async_channel::Sender<Request>>,
     session: Option<Feed>,
     volume: u32,
     speed: u32,
     muted: bool,
-    has_audio: bool,
+    audio_status: AudioStatus,
+    webview_error: Option<u64>,
     obscured: Rc<Cell<bool>>,
     paused: Cell<bool>,
     ended: bool,
-    action: Rc<Cell<Option<Op>>>,
+    action: Rc<Commands>,
     preview: bool,
     position: u64,
     displayed_at: Option<u64>,
+    restoring: bool,
     segment: (u64, Option<u64>),
     duration: Option<u64>,
     metadata: Option<mpsc::Receiver<Option<u64>>>,
@@ -379,13 +805,16 @@ pub(super) struct Player {
 impl Player {
     pub(super) fn new(wake: async_channel::Sender<()>, time: vault::MediaTime) -> Self {
         Self {
+            viewport: Rc::default(),
+            format: profile::Output::fallback(),
             wake,
             worker: None,
             session: None,
             volume: 100,
             speed: 100,
             muted: false,
-            has_audio: true,
+            audio_status: AudioStatus::Starting,
+            webview_error: None,
             obscured: Rc::default(),
             paused: Cell::new(false),
             ended: false,
@@ -393,6 +822,7 @@ impl Player {
             preview: false,
             position: time.milliseconds().0,
             displayed_at: None,
+            restoring: false,
             segment: time.milliseconds(),
             duration: None,
             metadata: None,
@@ -400,6 +830,58 @@ impl Player {
             message: String::new(),
         }
     }
+    #[cfg(windows)]
+    pub(super) fn from_webview(
+        wake: async_channel::Sender<()>,
+        time: vault::MediaTime,
+        state: &serde_json::Value,
+    ) -> Self {
+        let mut player = Self::new(wake, time);
+        player.webview_error = state["error"].as_u64();
+        if let Some(ms) = state["positionMs"]
+            .as_u64()
+            .filter(|ms| *ms >= player.segment.0 && player.segment.1.is_none_or(|end| *ms < end))
+        {
+            player.position = ms;
+        }
+        player.volume = state["volumePercent"].as_u64().unwrap_or(100).min(100) as u32;
+        player.muted = state["muted"].as_bool().unwrap_or(false);
+        player.speed = state["speedPercent"]
+            .as_u64()
+            .filter(|n| matches!(n, 50 | 75 | 100 | 125 | 150 | 175 | 200))
+            .unwrap_or(100) as u32;
+        player
+    }
+
+    pub(super) fn backend(&self) -> &'static str {
+        if self.format.native {
+            "avfoundation"
+        } else if cfg!(target_os = "macos") && self.image.is_none() && self.session.is_some() {
+            "detecting"
+        } else {
+            "ffmpeg"
+        }
+    }
+    pub(super) fn playback(&self) -> vault::VideoPlayback {
+        vault::VideoPlayback {
+            position_ms: if self.ended || !self.accepts_position(self.position) {
+                self.segment.0
+            } else {
+                self.position
+            },
+            speed_percent: self.speed,
+            volume_percent: self.volume,
+            muted: self.muted,
+        }
+    }
+
+    pub(super) fn restore(&mut self, state: vault::VideoPlayback) {
+        self.speed = state.speed_percent;
+        self.volume = state.volume_percent;
+        self.muted = state.muted;
+        self.position = state.position_ms;
+    }
+
     pub(super) fn prepare(&mut self, v: Arc<Vault>, path: String, cx: &App) {
         // Fetch only the first video frame. Never open the audio device until Play.
         self.paused.set(true);
@@ -407,6 +889,8 @@ impl Player {
         if let Err(message) = self.start(&v, &path, self.position, self.segment.1) {
             self.preview = false;
             self.message = message;
+        } else {
+            self.restoring = self.position > self.segment.0;
         }
         let _ = self.wake.try_send(());
         let (tx, rx) = mpsc::channel();
@@ -429,35 +913,57 @@ impl Player {
         }
         let target = self.position.max(start).saturating_add(10_000);
         self.timeline_end().map_or(target, |end| {
-            target.min(self.last_seek_position(end).max(self.position))
+            target.min(self.last_seek_position(end).max(self.position.min(end - 1)))
         })
     }
 
+    fn percent_position(&self, percent: u8) -> Option<u64> {
+        let end = self.timeline_end()?;
+        super::controls::percent_position(
+            self.segment.0,
+            end,
+            self.last_seek_position(end),
+            percent,
+        )
+    }
     fn timeline_end(&self) -> Option<u64> {
-        let (start, end) = self.segment;
-        let duration = self.duration.filter(|&ms| ms > start && ms > self.position);
-        match (duration, end) {
-            (Some(ms), Some(limit)) => Some(ms.min(limit)),
-            _ => duration.or(end),
-        }
-        .filter(|&ms| ms > start)
+        super::controls::timeline_end(self.segment, self.duration)
+    }
+
+    pub(super) fn duration(&self) -> Option<u64> {
+        self.duration
+    }
+
+    fn accepts_position(&self, ms: u64) -> bool {
+        super::controls::contains_position(self.segment, self.duration, ms)
     }
 
     fn last_seek_position(&self, end: u64) -> u64 {
-        // Leave one output frame for the decoder before EOF.
-        let frame_ms = (10 * u64::from(self.speed)).div_ceil(FPS);
-        end.saturating_sub(frame_ms).max(self.segment.0)
+        super::controls::last_seek_position(self.segment.0, end, self.format.source_fps, self.speed)
     }
 
     pub(super) fn timestamp(&self) -> Option<u64> {
         self.displayed_at.filter(|&at| {
             at == self.position
-                && self.action.get().is_none()
+                && self.accepts_position(at)
+                && !self.action.pending()
                 && !self.obscured.get()
                 && !self.session.as_ref().is_some_and(|s| s.waiting)
         })
     }
 
+    pub(super) fn wake_if_pending(&self) {
+        // Commands, end-of-stream and frame events may coalesce into one
+        // wake-up. A command can finish before consuming the last frame.
+        if self.action.pending()
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|feed| !feed.updates.is_empty() || feed.updates.is_closed())
+        {
+            let _ = self.wake.try_send(());
+        }
+    }
     pub(super) fn running(&self) -> bool {
         self.session.is_some()
     }
@@ -469,14 +975,18 @@ impl Player {
         move || {
             // An idle worker sleeps until the next command. Don't leave a stale
             // pause pending for the user's next click after scrolling back.
-            if running || action.take().is_some() {
+            if running || action.pending() {
+                action.clear();
                 obscured.set(true);
                 let _ = wake.try_send(());
             }
         }
     }
     pub(super) fn pause(&self) {
-        self.action.take();
+        self.action.clear();
+        self.stop_feed();
+    }
+    fn stop_feed(&self) {
         // An in-flight still has no audio and ends after one frame. Closing
         // its receiver here would be indistinguishable from decoder failure.
         if self.session.is_none() || self.preview {
@@ -484,7 +994,8 @@ impl Player {
         }
         self.paused.set(true);
         if let Some(feed) = &self.session {
-            feed.stop()
+            feed.stop();
+            let _ = self.wake.try_send(());
         }
     }
     fn gain(&self) -> u32 {
@@ -497,12 +1008,17 @@ impl Player {
         start: u64,
         end: Option<u64>,
     ) -> vault::Result<()> {
+        self.restoring = false;
         if self.worker.as_ref().is_none_or(|w| w.is_closed()) {
             self.worker = Some(worker()?);
         }
-        let (output, updates) = async_channel::bounded(2);
+        // An occluded or slow window needs only the most recent decoded frame.
+        let (output, updates) = async_channel::bounded(1);
         let volume = Arc::new(AtomicU32::new(self.gain()));
         let request = Request {
+            thumbnail: None,
+            wake: self.wake.clone(),
+            viewport: self.viewport.get(),
             speed: self.speed,
             preview: self.preview,
             vault: v.clone(),
@@ -516,7 +1032,7 @@ impl Player {
             .as_ref()
             .unwrap()
             .force_send(request)
-            .map_err(|_| "Поток проигрывателя завершён")?;
+            .map_err(|_| error_text::THREAD_EXIT)?;
         self.ended = false;
         self.session = Some(Feed {
             waiting: true,
@@ -524,10 +1040,30 @@ impl Player {
             volume,
         });
         if !self.preview {
-            self.has_audio = true;
+            self.audio_status = AudioStatus::Starting;
         }
         Ok(())
     }
+    fn pause_at_frame(&mut self, v: &Arc<Vault>, path: &str) -> vault::Result<()> {
+        // A paused seek is already silent. Let it deliver the requested frame.
+        if self.preview {
+            return Ok(());
+        }
+        let pending = self.session.as_ref().is_some_and(|s| s.waiting);
+        self.stop_feed();
+        self.session = None;
+        self.paused.set(true);
+        if pending && self.accepts_position(self.position) {
+            self.preview = true;
+            if let Err(e) = self.start(v, path, self.position, self.segment.1) {
+                self.preview = false;
+                self.message = e.clone();
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     fn set_speed(
         &mut self,
         speed: u32,
@@ -552,7 +1088,6 @@ impl Player {
         v: &Arc<Vault>,
         path: &str,
         time: vault::MediaTime,
-        markdown: bool,
         cx: &mut Context<Desk>,
     ) -> bool {
         let (start, end) = time.milliseconds();
@@ -560,7 +1095,7 @@ impl Player {
         if let Some(rx) = &self.metadata {
             match rx.try_recv() {
                 Ok(duration) => {
-                    self.duration = duration;
+                    self.duration = self.format.duration.or(duration);
                     self.metadata = None;
                     metadata_changed = true;
                 }
@@ -568,7 +1103,7 @@ impl Player {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let op = self.action.take();
+        let op = self.action.pop();
         if self.obscured.replace(false) {
             self.pause();
             self.preview = false;
@@ -585,25 +1120,6 @@ impl Player {
                 if let Err(e) = self.set_speed(speed, v, path, time) {
                     self.message = e;
                 }
-                return true;
-            }
-            if matches!(command, Op::CopyTime | Op::CopyTimeUri) {
-                let Some(at) = self.timestamp() else {
-                    self.message = "Дождитесь загрузки кадра".into();
-                    return true;
-                };
-                let text = if matches!(command, Op::CopyTimeUri) {
-                    v.media_time_uri(path, at)
-                } else {
-                    v.clipboard_video_time(path, at, markdown)
-                };
-                self.message = match text {
-                    Ok(link) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(link));
-                        "Ссылка на текущий кадр скопирована".into()
-                    }
-                    Err(e) => e,
-                };
                 return true;
             }
             if matches!(command, Op::Louder | Op::Quieter | Op::Mute) {
@@ -631,19 +1147,28 @@ impl Player {
                 return true;
             }
             if matches!(command, Op::Toggle) && self.session.is_some() && !self.paused.get() {
-                self.pause();
-                self.session = None;
+                let _ = self.pause_at_frame(v, path);
                 return true;
             } else {
                 let at = match command {
                     Op::Toggle if self.paused.get() && !self.ended => self.position.max(start),
-                    Op::Seek(ms) => ms.max(start).min(end.unwrap_or(u64::MAX).saturating_sub(1)),
+                    Op::Seek(ms) => ms,
+                    Op::Percent(percent) => match self.percent_position(percent) {
+                        Some(at) => at,
+                        None => return metadata_changed,
+                    },
                     Op::Back => self.jump_position(false),
                     Op::Forward => self.jump_position(true),
                     _ => start,
                 };
-                let preview = matches!(command, Op::Forward | Op::Back | Op::Seek(_))
-                    && (self.paused.get() || !self.running());
+                // Metadata may have shortened the interval since the bar was drawn.
+                if !self.accepts_position(at) {
+                    return metadata_changed;
+                }
+                let preview = matches!(
+                    command,
+                    Op::Forward | Op::Back | Op::Seek(_) | Op::Percent(_)
+                ) && (self.paused.get() || !self.running());
                 self.session = None;
                 self.position = at;
                 self.preview = preview;
@@ -663,7 +1188,16 @@ impl Player {
             return op.is_some() || metadata_changed;
         };
         match s.updates.try_recv() {
-            Ok(Ok(Update { bytes, at, audio })) => {
+            Ok(Ok(Update {
+                format,
+                bytes,
+                at,
+                audio,
+            })) => {
+                self.restoring = false;
+                self.format = format;
+                // Prefer the active decoder's metadata over the early demuxer hint.
+                self.duration = format.duration.or(self.duration);
                 s.waiting = false;
                 self.displayed_at = Some(at);
                 self.position = at;
@@ -671,10 +1205,10 @@ impl Player {
                     self.session = None;
                     self.preview = false;
                 } else {
-                    self.has_audio = audio;
+                    self.audio_status = audio;
                 }
-                let buffer =
-                    image::RgbaImage::from_raw(WIDTH, HEIGHT, bytes).expect("fixed BGRA frame");
+                let buffer = image::RgbaImage::from_raw(format.width, format.height, bytes)
+                    .expect("fixed BGRA frame");
                 let image = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
                 if let Some(old) = self.image.replace(image) {
                     cx.drop_image(old, None)
@@ -683,6 +1217,17 @@ impl Player {
             }
             Err(async_channel::TryRecvError::Empty) => metadata_changed,
             terminal => {
+                // A saved file may have been shortened since the layout was captured.
+                // Retry a still at the original start, never autoplay or extend its range.
+                if self.restoring && self.preview && s.waiting {
+                    self.session = None;
+                    self.position = start;
+                    if let Err(message) = self.start(v, path, start, end) {
+                        self.preview = false;
+                        self.message = message;
+                    }
+                    return true;
+                }
                 let received_frame = !s.waiting;
                 self.preview = false;
                 self.session = None;
@@ -690,13 +1235,17 @@ impl Player {
                     matches!(terminal, Err(async_channel::TryRecvError::Closed)) && received_frame;
                 self.message = match terminal {
                     Ok(Err(e)) => e,
-                    _ if self.ended => "Воспроизведение завершено".into(),
-                    _ => "Декодер остановлен".into(),
+                    _ if self.ended => String::new(),
+                    _ => error_text::STOPPED.into(),
                 };
                 true
             }
         }
     }
+    pub(super) fn review_epoch(&self) -> Option<u64> {
+        (!self.action.pending()).then(|| self.action.1.get())
+    }
+
     pub(super) fn mcp(
         &mut self,
         action: super::mcp::Action,
@@ -706,31 +1255,44 @@ impl Player {
     ) -> chekakobs_mcp::Reply {
         use super::mcp::Action;
         let playing = self.running() && !self.paused.get();
-        if !matches!(action, Action::Inspect)
-            && (self.obscured.get() || self.action.get().is_some())
-        {
+        if !matches!(action, Action::Inspect) && (self.obscured.get() || self.action.pending()) {
             return Err("Video controls busy. Refresh player state.");
+        }
+        if !matches!(action, Action::Inspect | Action::CopyTime) {
+            self.action.changed();
         }
         let (start, end) = time.milliseconds();
         match action {
             Action::Inspect => {}
+            #[cfg(windows)]
+            Action::Control(_) => return Err("Native control on portable player"),
             Action::CopyTime => return Err("Use the video timestamp handler"),
-            Action::Pause => {
-                self.pause();
-                self.session = None;
-                self.preview = false;
-                self.paused.set(true);
-            }
+            Action::Pause => self
+                .pause_at_frame(v, path)
+                .map_err(|_| "Could not load paused frame")?,
             Action::Play if playing => {}
-            Action::Play | Action::Seek(_) | Action::Jump { .. } | Action::Restart => {
+            Action::Play
+            | Action::Seek(_)
+            | Action::Percent(_)
+            | Action::Jump { .. }
+            | Action::Restart => {
                 let at = match action {
                     Action::Seek(ms) => ms,
+                    Action::Percent(percent) => self
+                        .percent_position(percent)
+                        .ok_or("Video duration or segment end unavailable")?,
                     Action::Jump { forward } => self.jump_position(forward),
                     Action::Play if self.paused.get() && !self.ended => self.position.max(start),
                     _ => start,
                 };
+                if !self.accepts_position(at) {
+                    return Err("Position outside video duration or segment");
+                }
                 self.session = None;
-                self.preview = matches!(action, Action::Seek(_) | Action::Jump { .. }) && !playing;
+                self.preview = matches!(
+                    action,
+                    Action::Seek(_) | Action::Percent(_) | Action::Jump { .. }
+                ) && !playing;
                 self.paused.set(self.preview);
                 self.position = at;
                 self.message.clear();
@@ -753,157 +1315,114 @@ impl Player {
         {
             feed.volume.store(self.gain(), Ordering::Relaxed);
         }
-        Ok(
-            serde_json::json!({"playing":self.running() && !self.paused.get(),"positionMs":self.position,
-            "durationMs":self.duration,"durationPending":self.metadata.is_some(),
+        Ok(self.snapshot())
+    }
+
+    fn current_audio(&self) -> Option<AudioStatus> {
+        if self.preview || self.paused.get() || self.session.as_ref()?.waiting {
+            return None;
+        }
+        Some(self.audio_status)
+    }
+
+    pub(super) fn snapshot(&self) -> serde_json::Value {
+        serde_json::json!({"backend":self.backend(),"playing":self.running() && !self.paused.get(),"positionMs":self.position,
+            "webViewError":self.webview_error,
+            "hasAudioTrack":self.image.as_ref().and_then(|_|self.format.has_audio_track),
+            "audioBackend":self.image.as_ref().and_then(|_|self.format.audio.backend()),
+            "audioOutputActive":self.current_audio().map(AudioStatus::output_open),
+            "audioStatus":self.current_audio(),
+            "outputFrame":self.image.as_ref().map(|_|serde_json::json!({"width":self.format.width,"height":self.format.height,"fps":self.format.milli_fps as f64/1000.,"adaptive":self.format.measured,"headerHint":self.format.header_hint})),
+            "durationMs":self.duration,"durationPending":self.duration.is_none() && self.metadata.is_some(),
+            "sourceFps":self.format.source_fps,
+            "lastSeekMs":self.timeline_end().map(|end| self.last_seek_position(end)),
             "timelineEndMs":self.timeline_end(),"seeking":self.session.as_ref().is_some_and(|s| s.waiting),
             "ended":self.ended,"timestampMs":self.timestamp(),
-            "speedPercent":self.speed,"volumePercent":self.volume,"muted":self.muted,"message":self.message,"previewPending":self.preview}),
-        )
+            "readyState":if self.timestamp().is_some(){2}else if self.duration.is_some(){1}else{0},
+            "error":if self.session.is_none() && !self.ended && !self.message.is_empty(){Some(3)}else{None},
+            "speedPercent":self.speed,"volumePercent":self.volume,"muted":self.muted,"message":self.message,"previewPending":self.preview})
     }
 
-    fn timeline(&self, end: u64) -> impl IntoElement + use<> {
-        let start = self.segment.0;
-        let span = end - start;
-        let last = self.last_seek_position(end) - start;
-        let progress =
-            (self.position.saturating_sub(start) as f64 / span as f64).clamp(0., 1.) as f32;
-        let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-        let measure = bounds.clone();
-        let wake = self.wake.clone();
-        let action = self.action.clone();
-        div()
-            .id("video-timeline")
-            .relative()
-            .w_full()
-            .h(px(20.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .child(
-                canvas(move |b, _, _| measure.set(b), |_, _, _, _| {})
-                    .absolute()
-                    .inset_0(),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(5.))
-                    .rounded_full()
-                    .bg(rgb(0x45454e))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(progress))
-                            .rounded_full()
-                            .bg(rgb(0xa58af9)),
-                    ),
-            )
-            .on_click(move |event, _, cx| {
-                cx.stop_propagation();
-                let b = bounds.get();
-                if b.size.width > px(0.) {
-                    let ratio = (f32::from(event.position().x - b.left())
-                        / f32::from(b.size.width))
-                    .clamp(0., 1.);
-                    let offset = (f64::from(ratio) * span as f64) as u64;
-                    action.set(Some(Op::Seek(start + offset.min(last))));
-                    let _ = wake.try_send(());
-                }
-            })
+    pub(super) fn dispatch(&self, op: Op) {
+        self.action.push(op);
+        let _ = self.wake.try_send(());
     }
 
-    pub(super) fn view(&self) -> Div {
-        let mut controls = div().flex().flex_wrap().gap_2().items_center().text_sm();
-        let label = if self.running() && !self.paused.get() {
-            "Пауза"
-        } else if self.ended {
-            "▶ Повторить"
-        } else if self.position == self.segment.0 {
-            "▶ Старт"
-        } else {
-            "▶ Далее"
-        };
-        let speed = match self.speed {
-            50 => "0,5×",
-            75 => "0,75×",
-            125 => "1,25×",
-            150 => "1,5×",
-            175 => "1,75×",
-            200 => "2×",
-            _ => "1×",
-        };
-        for (id, text, command) in [
-            ("toggle", label, Op::Toggle),
-            ("back", "−10 с", Op::Back),
-            ("forward", "+10 с", Op::Forward),
-            ("restart", "С начала", Op::Restart),
-            ("speed", speed, Op::Speed),
-            ("quieter", "−", Op::Quieter),
-            (
-                "sound",
-                if self.muted {
-                    "Включить звук"
-                } else {
-                    "Звук"
-                },
-                Op::Mute,
-            ),
-            ("louder", "+", Op::Louder),
-            ("copy-time", "Ссылка на время", Op::CopyTime),
-        ] {
-            let action = self.action.clone();
-            let wake = self.wake.clone();
-            controls = controls.child(
-                div()
-                    .id(id)
-                    .cursor_pointer()
-                    .rounded_md()
-                    .px_2()
-                    .py_1()
-                    .bg(rgb(0x34343c))
-                    .hover(|d| d.bg(rgb(0x56545f)))
-                    .child(text)
-                    .when(matches!(command, Op::CopyTime), |d| {
-                        d.tooltip(|w, cx| {
-                            gpui_component::tooltip::Tooltip::new("Shift + Click · CheKakObs URI")
-                                .build(w, cx)
-                        })
-                    })
-                    .on_click(move |event, _, _| {
-                        let command = if matches!(command, Op::CopyTime) && event.modifiers().shift
-                        {
-                            Op::CopyTimeUri
-                        } else {
-                            command
-                        };
-                        action.set(Some(command));
-                        let _ = wake.try_send(());
-                    }),
-            );
+    fn playback_message(&self, lang: vault::UiLanguage) -> String {
+        if self.message.is_empty()
+            && let Some(audio) = self.current_audio()
+        {
+            return audio.notice(lang).to_owned();
         }
-        let clock = |ms: u64| {
-            let sec = ms / 1000;
-            if sec >= 3600 {
-                format!("{}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60)
-            } else {
-                format!("{}:{:02}", sec / 60, sec % 60)
+        if self.message.is_empty() || lang == vault::UiLanguage::Ru {
+            return self.message.clone();
+        }
+        let message = self.message.as_str();
+        match message {
+            error_text::FFMPEG_PATH => {
+                "Set CK_FFMPEG to the absolute path of the FFmpeg executable."
             }
-        };
+            error_text::INSTALL_FFMPEG => "Install FFmpeg with fd support or set CK_FFMPEG.",
+            error_text::CONTAINER => "Unsupported video container",
+            error_text::NO_OUTPUT => "Decoder output unavailable",
+            error_text::CANCELLED => "Cancelled",
+            error_text::TIMEOUT => "Video decoder timed out",
+            error_text::STOPPED | error_text::THREAD_EXIT => "Video decoder stopped",
+            error_text::NO_FALLBACK => "Fallback stream unavailable",
+            error_text::AV_READ => {
+                "AVFoundation could not read this video. Install FFmpeg for additional codecs."
+            }
+            error_text::CODEC => "Could not read the video. Check codec and fd support in FFmpeg.",
+            other => other,
+        }
+        .to_owned()
+    }
+
+    pub(super) fn controls(&self, lang: vault::UiLanguage) -> Controls {
+        let action = self.action.clone();
+        let wake = self.wake.clone();
         let end = self.timeline_end();
-        let mut stamp = clock(self.position);
-        if let Some(limit) = end {
-            stamp.push_str(" / ");
-            stamp.push_str(&clock(limit));
+        Controls {
+            start: self.segment.0,
+            end,
+            last: end.map(|limit| self.last_seek_position(limit)),
+            position: self.position,
+            speed: self.speed,
+            volume: self.gain(),
+            muted: self.muted,
+            playing: self.running() && !self.paused.get(),
+            ended: self.ended,
+            silent: self.format.has_audio_track == Some(false)
+                || self
+                    .current_audio()
+                    .is_some_and(|audio| !audio.output_open()),
+            message: self.playback_message(lang),
+            dispatch: Rc::new(move |op| {
+                action.push(op);
+                let _ = wake.try_send(());
+            }),
         }
-        controls = controls.child(stamp);
-        if self.session.is_some() && !self.preview && !self.has_audio {
-            controls = controls.child("Без звука")
-        } else {
-            controls = controls.child(format!("{}%", self.gain()))
-        }
+    }
+
+    pub(super) fn view(&self, lang: vault::UiLanguage) -> Div {
+        // Use the physical viewport on the next play or seek. Dragging a
+        // splitter must never restart the decoder or interrupt sound.
+        let viewport = self.viewport.clone();
+        let measure = gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, w, _| {
+                let pixels = |n: gpui::Pixels| (f32::from(n) * w.scale_factor()).ceil() as u32;
+                let size = (pixels(bounds.size.width), pixels(bounds.size.height));
+                if size.0 > 0 && size.1 > 0 {
+                    viewport.set(Some(size));
+                }
+            },
+        )
+        .absolute()
+        .size_full();
         let mut screen = div()
+            .relative()
+            .child(measure)
             .min_h_0()
             .flex_1()
             .flex()
@@ -916,20 +1435,75 @@ impl Player {
                     .object_fit(ObjectFit::Contain),
             )
         } else if self.session.is_some() {
-            screen = screen.child("Открытие видео…")
+            screen = screen.child(lang.text("Открытие видео…", "Opening video…"))
         }
+        let dispatch = self.controls(lang).dispatch;
         div()
-            .flex()
-            .flex_col()
             .size_full()
-            .min_h_0()
             .bg(rgb(0x111111))
             .text_color(rgb(0xeeeeee))
-            .child(screen)
-            .when_some(end, |d, limit| {
-                d.child(div().px_2().flex_shrink_0().child(self.timeline(limit)))
-            })
-            .when(!self.message.is_empty(), |d| d.child(self.message.clone()))
-            .child(controls.p_2())
+            .child(
+                screen
+                    .size_full()
+                    .id("play-video")
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        dispatch(Op::Toggle);
+                    }),
+            )
+    }
+}
+
+#[cfg(test)]
+mod audio_tests {
+    use super::{AudioStep, Duration, audio_step};
+
+    #[test]
+    fn audio_stall_retries_only_before_the_first_sample() {
+        let short = Duration::from_millis(2999);
+        let stalled = Duration::from_secs(3);
+        assert_eq!(audio_step(false, false, short, true), AudioStep::Wait);
+        assert_eq!(audio_step(false, false, stalled, true), AudioStep::Retry);
+        assert_eq!(audio_step(false, true, short, true), AudioStep::Retry);
+        assert_eq!(audio_step(false, false, stalled, false), AudioStep::Release);
+        assert_eq!(audio_step(true, true, short, true), AudioStep::Release);
+        assert_eq!(audio_step(true, false, stalled, true), AudioStep::Release);
+        assert_eq!(audio_step(true, false, short, false), AudioStep::Wait);
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::{Commands, Op};
+
+    #[test]
+    fn rapid_video_commands_preserve_relative_steps_and_transport_order() {
+        let q = Commands::default();
+        for op in [
+            Op::Forward,
+            Op::Forward,
+            Op::Seek(200),
+            Op::Percent(50),
+            Op::Mute,
+            Op::Toggle,
+            Op::Seek(400),
+        ] {
+            q.push(op);
+        }
+        assert!(matches!(q.pop(), Some(Op::Forward)));
+        assert!(matches!(q.pop(), Some(Op::Forward)));
+        assert!(matches!(q.pop(), Some(Op::Percent(50))));
+        assert!(matches!(q.pop(), Some(Op::Mute)));
+        assert!(matches!(q.pop(), Some(Op::Toggle)));
+        assert!(matches!(q.pop(), Some(Op::Seek(400))));
+        assert!(!q.pending());
+        q.push(Op::Toggle);
+        for _ in 0..80 {
+            q.push(Op::Back);
+        }
+        assert!(matches!(q.pop(), Some(Op::Toggle)));
+        q.clear();
+        assert!(!q.pending());
     }
 }

@@ -6,6 +6,7 @@ use std::rc::Rc;
 #[derive(Clone)]
 pub(crate) enum Destination {
     Internal(yaml::PropertyLink),
+    Below(yaml::PropertyLink),
     Web(String),
     Tag(String),
     Search(String),
@@ -64,6 +65,14 @@ impl Jump {
             return None;
         }
         match &self.destination {
+            Destination::Below(link)
+                if crate::navigation::LinkOpen::supports_split(link.kind)
+                    && d.can_split_document(&link.path)
+                    && d.v
+                        .journal_link_current(&d.workspace.journal, &self.path, link) =>
+            {
+                Some(Cmd::property_below(self.path.clone(), link.clone()))
+            }
             Destination::Internal(link)
                 if d.v
                     .journal_link_current(&d.workspace.journal, &self.path, link) =>
@@ -267,7 +276,7 @@ impl Desk {
                         lang.text("Переименовать здесь", "Rename here")
                     }
                 } else {
-                    lang.text("Только чтение", "Read only")
+                    lang.text("Найти по свойству", "Search by property")
                 };
                 let value = item
                     .and_then(|i| field.values.get(i))
@@ -303,7 +312,7 @@ impl Desk {
                     .on_click(move |event, w, cx| {
                         cx.stop_propagation();
                         let modifiers = event.modifiers();
-                        let chosen = if modifiers.control || modifiers.platform {
+                        let chosen = if edit.is_none() || modifiers.control || modifiers.platform {
                             &search
                         } else {
                             &edit
@@ -403,7 +412,7 @@ impl Desk {
                 let label = lang.text("Добавить значение", "Add value");
                 values = values.child(action(
                     div()
-                        .id(("mirror-append", field.row))
+                        .id(("mirror-append", index))
                         .role(Role::Button)
                         .aria_label(format!("{label} · {}", field.key))
                         .cursor_pointer()
@@ -424,7 +433,7 @@ impl Desk {
             }
             let icon = match field.conversion_target(&self.workspace) {
                 Some(kind) => action(
-                    self.inline_type_button(field),
+                    self.inline_type_button(field, index),
                     field.key.clone(),
                     Op::Convert(kind),
                 )

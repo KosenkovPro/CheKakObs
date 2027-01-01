@@ -18,11 +18,10 @@ pub(crate) struct PdfOccurrence {
 }
 impl PdfOccurrence {
     pub fn reveal_live(&self, cx: &mut App) {
-        let at = self
-            .editor
-            .read(cx)
-            .text()
-            .line_to_byte_idx(self.row, ropey::LineType::LF);
+        let at = self.slot.as_ref().map_or_else(
+            || self.editor.read(cx).text().line_to_byte_idx(self.row, ropey::LineType::LF),
+            |slot| slot.marker,
+        );
         live::video::reveal_embed(at, &self.editor, cx);
     }
 }
@@ -70,6 +69,7 @@ pub(crate) enum ResultPage {
     Pdf(PdfOccurrence),
     List(Value),
     Open(Target),
+    PreviewMedia(Target),
     Picture {
         row: usize,
         path: String,
@@ -123,6 +123,8 @@ impl Desk {
             let mut item = json!({"row":row,"origin":origin,"line":line+1,"path":path,"kind":kind});
             if let Some(time) = time {
                 let (start, end) = time.milliseconds();
+                item["canPreview"] = json!(self.workspace.page_preview);
+                item["explicitTime"] = json!(time.is_explicit());
                 item["startMs"] = json!(start);
                 item["endMs"] = json!(end);
             }
@@ -229,9 +231,19 @@ impl Desk {
                 return Ok(());
             }
             let count = self.pdf.page_count(target);
-            records.push(json!({"row":row,"origin":origin,"line":line+1,"kind":"pdf","path":target.path,"page":target.page,"originalPage":initial}));
-            counts.insert(row, count);
-            if a["row"] == row && a["path"] == target.path {
+            let marker = slot.as_ref().map(|s| s.marker);
+            let mut item = json!({"row":row,"origin":origin,"line":line+1,"kind":"pdf","path":target.path,"page":target.page,"originalPage":initial});
+            if let Some(at) = marker {
+                item["markerByte"] = json!(at);
+            }
+            records.push(item);
+            counts.insert((row, marker), count);
+            if a["row"] == row && a["path"] == target.path
+                && (a.get("markerByte").is_none() || marker.is_some_and(|at| a["markerByte"] == at))
+            {
+                if selected.is_some() {
+                    return Err("Several PDFs match. Pass markerByte from desktop_media_embeds");
+                }
                 selected = Some(ResultPage::Pdf(PdfOccurrence {
                     row,
                     target: target.clone(),
@@ -308,10 +320,10 @@ impl Desk {
                     ResultPage::Canvas {
                         marker: Some(_),
                         ..
-                    }
+                    } | ResultPage::Pdf(PdfOccurrence { slot: Some(_), .. })
                 )
             {
-                return Err("markerByte requires a visible Live Preview Canvas");
+                return Err("markerByte requires a visible Live Preview Canvas or PDF");
             }
             if matches!(target, ResultPage::Canvas { .. }) {
                 if a["operation"] == "preview" && !self.workspace.page_preview {
@@ -325,6 +337,10 @@ impl Desk {
                 {
                     return Err("Canvas supports open, reveal or preview");
                 }
+            } else if matches!(target, ResultPage::Open(_)) && a["operation"] == "preview" {
+                if !self.workspace.page_preview || a.get("page").is_some() {
+                    return Err("Enable page preview and omit page for media");
+                }
             } else if !matches!(target, ResultPage::Pdf(_))
                 && (a.get("page").is_some()
                     || a.get("operation").is_some() && a["operation"] != "open")
@@ -337,6 +353,11 @@ impl Desk {
                 if !self.current_link_origin(&t.n.path, &origin.path, sources, cx) {
                     return Err(STALE);
                 }
+            }
+            if a["operation"] == "preview"
+                && let ResultPage::Open(player) = target
+            {
+                return Ok(ResultPage::PreviewMedia(player));
             }
             if let ResultPage::Open(ref player) = target
                 && self.audio.busy()
@@ -369,7 +390,8 @@ impl Desk {
             if record["kind"] == "pdf"
                 && let Some(row) = record["row"].as_u64()
             {
-                record["pages"] = json!(counts.get(&(row as usize)).copied().flatten());
+                let marker = record["markerByte"].as_u64().map(|value| value as usize);
+                record["pages"] = json!(counts.get(&(row as usize, marker)).copied().flatten());
             }
         }
         let total = records.len();
@@ -480,6 +502,14 @@ impl Desk {
                 }
                 self.show_picture(Some(path), w, cx);
                 return Ok(json!({"dispatched":true,"kind":"image"}));
+            }
+            ResultPage::PreviewMedia(target) => {
+                return self.preview_visit(
+                    vault::PreviewTarget::Media(target.path, target.time),
+                    None,
+                    w,
+                    cx,
+                );
             }
             ResultPage::Open(target) => target,
         };

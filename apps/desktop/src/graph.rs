@@ -9,6 +9,7 @@ mod edge;
 pub(crate) mod editor;
 mod gesture;
 mod group_order;
+mod import;
 mod issues;
 mod labels;
 mod menu;
@@ -50,6 +51,45 @@ impl GroupInput {
         }
     }
 }
+pub(crate) struct GraphWatch {
+    snapshot: Arc<vault::graph::Snapshot>,
+    timeline: Option<Arc<vault::graph::Timeline>>,
+}
+
+impl GraphWatch {
+    fn capture(graph: &Graph) -> Option<Self> {
+        if graph.loading || graph.error.is_some() {
+            return None;
+        }
+        Some(Self {
+            snapshot: graph.snapshot.clone()?,
+            timeline: graph.applied.as_ref().map(|a| a.timeline.clone()),
+        })
+    }
+
+    pub(crate) fn changed(&self, vault: &Vault) -> bool {
+        self.snapshot.changed(vault)
+            || self
+                .timeline
+                .as_ref()
+                .is_some_and(|t| t.attachments_changed(vault))
+    }
+
+    fn current(&self, graph: &Graph) -> bool {
+        !graph.loading
+            && graph.error.is_none()
+            && graph
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(s, &self.snapshot))
+            && match (&self.timeline, &graph.applied) {
+                (Some(t), Some(applied)) => Arc::ptr_eq(t, &applied.timeline),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 struct Applied {
     options: Options,
     rules: String,
@@ -118,6 +158,7 @@ pub(super) struct Graph {
     sections: [bool; 4],
     sliders: sliders::Sliders,
     before_reset: Option<Box<vault::GraphState>>,
+    import: Option<Result<Rc<import::Plan>, &'static str>>,
     zoom: f32,
     pan: Point<Pixels>,
     drag: Option<gesture::Drag>,
@@ -143,6 +184,7 @@ impl Drop for Graph {
 }
 impl Graph {
     fn invalidate_after_move(&mut self, moves: &[(String, String)]) {
+        self.import = None;
         // Detach the old layout and index together. Neither indices nor a late
         // result from the old job may be used for a click after relocation.
         self.cancel.store(true, Ordering::Relaxed);
@@ -663,27 +705,7 @@ impl Desk {
     }
 
     fn initial_graph(anchor: Option<String>, follow_note: bool) -> vault::GraphState {
-        vault::GraphState {
-            panel_open: Some(false),
-            tab_pinned: false,
-            active: true,
-            follow_note,
-            follow_editor: None,
-            options: Options {
-                local: anchor,
-                ..Default::default()
-            },
-            colors: String::new(),
-            groups: vec![],
-            sections: [true, false, false, false],
-            zoom: 1.,
-            pan: [0.; 2],
-            arrows: false,
-            highlight: Default::default(),
-            radius: 1.,
-            thickness: 1.,
-            fade: 0.,
-        }
+        vault::GraphState::initial(anchor, follow_note)
     }
 
     pub(crate) fn local_graph_window(
@@ -829,6 +851,7 @@ impl Desk {
             sections: state.sections,
             sliders,
             before_reset: None,
+            import: None,
             zoom: state.zoom,
             pan: point(px(state.pan[0]), px(state.pan[1])),
             drag: None,
@@ -848,16 +871,8 @@ impl Desk {
             playback: Arc::new(()),
         }
     }
-    pub(super) fn graph_watch(&self) -> Option<Arc<vault::graph::Snapshot>> {
-        self.graph
-            .as_ref()
-            .filter(|g| !g.loading && g.error.is_none())?
-            .snapshot
-            .clone()
-    }
     // A published, scoped graph has no cached document for excluded sources.
     // In-flight or parked graphs may still be using earlier rules.
-    #[cfg(windows)]
     pub(super) fn graph_sources_affected(
         &self,
         paths: &std::collections::BTreeSet<String>,
@@ -892,11 +907,7 @@ impl Desk {
         paths: Option<&std::collections::BTreeSet<String>>,
         cx: &mut Context<Self>,
     ) {
-        let invalidate = |graph: &mut Graph| {
-            // Cancel before invalidating. A late job cannot clear newer writes.
-            graph.cancel.store(true, Ordering::Relaxed);
-            graph.dirty = true;
-            graph.move_pending = true;
+        self.invalidate_graph_jobs(cx, |graph| {
             let Some(paths) = paths else {
                 graph.snapshot = None;
                 graph.rewritten = Arc::default();
@@ -912,6 +923,23 @@ impl Desk {
                     graph.rewritten = Arc::default();
                 }
             }
+        });
+    }
+
+    pub(super) fn graph_catalog_changed(&mut self, cx: &mut Context<Self>) {
+        // Recompute edges and ambiguous targets against the new path list.
+        // Unchanged source documents can still reuse their parsed snapshots.
+        self.invalidate_graph_jobs(cx, |_| {});
+        self.refresh_visible_graphs(cx);
+    }
+
+    fn invalidate_graph_jobs(&mut self, cx: &mut Context<Self>, update: impl Fn(&mut Graph)) {
+        let invalidate = |graph: &mut Graph| {
+            // Cancel before invalidating. A late job cannot clear newer writes.
+            graph.cancel.store(true, Ordering::Relaxed);
+            graph.dirty = true;
+            graph.move_pending = true;
+            update(graph);
         };
         for graph in self
             .graph
@@ -1952,9 +1980,11 @@ impl Desk {
                                                 lang.text("Настройки графа", "Graph settings"),
                                             ),
                                         )
+                                        .child(self.graph_import_button(g, cx))
                                         .child(self.graph_defaults_button(g, cx))
                                         .child(self.tool(70091, Icon::Close, Cmd::ToggleRight, cx)),
                                 )
+                                .children(self.graph_import_panel(g, cx))
                                 .children(self.graph_issue_bar(g, cx))
                                 .child(panel)
                         })

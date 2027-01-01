@@ -8,6 +8,146 @@ fn anchors(origin: i32, extent: u32) -> [i32; 3] {
         origin.saturating_add_unsigned(extent),
     ]
 }
+#[derive(Clone, Copy, Default)]
+pub(super) struct Modifiers {
+    pub constrain: bool,
+    pub free: bool,
+}
+
+fn proportional(original: Geometry, width: u32, height: u32) -> (u32, u32) {
+    let w = f64::from(original.width.max(1));
+    let h = f64::from(original.height.max(1));
+    let sx = f64::from(width) / w;
+    let sy = f64::from(height) / h;
+    let factor = if (sx - 1.).abs() >= (sy - 1.).abs() {
+        sx
+    } else {
+        sy
+    };
+    let min = (32. / w.min(h)).min(1.);
+    let max = (1_000_000. / w.max(h)).max(min);
+    let factor = factor.clamp(min, max);
+    ((w * factor).round() as u32, (h * factor).round() as u32)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Grip(i8, i8);
+
+impl Grip {
+    const ALL: [Self; 8] = [
+        Self(1, 1),
+        Self(-1, -1),
+        Self(1, -1),
+        Self(-1, 1),
+        Self(-1, 0),
+        Self(1, 0),
+        Self(0, -1),
+        Self(0, 1),
+    ];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self(-1, -1) => "topLeft",
+            Self(1, -1) => "topRight",
+            Self(-1, 1) => "bottomLeft",
+            Self(1, 1) => "bottomRight",
+            Self(-1, 0) => "left",
+            Self(1, 0) => "right",
+            Self(0, -1) => "top",
+            _ => "bottom",
+        }
+    }
+
+    pub(super) fn cursor(self) -> gpui::CursorStyle {
+        use gpui::CursorStyle::*;
+        match self {
+            Self(0, _) => ResizeUpDown,
+            Self(_, 0) => ResizeLeftRight,
+            Self(x, y) if x == y => ResizeUpLeftDownRight,
+            _ => ResizeUpRightDownLeft,
+        }
+    }
+
+    fn bounds(self, r: Bounds<Pixels>) -> Bounds<Pixels> {
+        let thickness = if self.0 == 0 || self.1 == 0 {
+            px(4.)
+        } else if self == Self(1, 1) {
+            px(14.)
+        } else {
+            px(10.)
+        };
+        let axis = |dir, start: Pixels, end: Pixels| match dir {
+            -1 => (start, thickness),
+            1 => (end - thickness, thickness),
+            _ => (
+                start + px(10.),
+                end - start - px(if self.0 == 1 || self.1 == 1 { 24. } else { 20. }),
+            ),
+        };
+        let (x, w) = axis(self.0, r.left(), r.right());
+        let (y, h) = axis(self.1, r.top(), r.bottom());
+        Bounds::new(point(x, y), size(w, h))
+    }
+
+    fn resized(self, old: Geometry, x: i32, y: i32, constrain: bool) -> Geometry {
+        let extent = |dir, origin: i32, n: u32, edge: i32| {
+            let raw = match dir {
+                -1 => origin.saturating_add_unsigned(n).saturating_sub(edge),
+                1 => edge.saturating_sub(origin),
+                _ => return n,
+            };
+            raw.clamp(32.min(n) as i32, 1_000_000) as u32
+        };
+        let width = extent(self.0, old.x, old.width, x);
+        let height = extent(self.1, old.y, old.height, y);
+        let (width, height) = if constrain {
+            proportional(old, width, height)
+        } else {
+            (width, height)
+        };
+        let origin = |dir, start: i32, old: u32, new: u32| {
+            let delta = old as i32 - new as i32;
+            start.saturating_add(match dir {
+                -1 => delta,
+                0 => delta / 2,
+                _ => 0,
+            })
+        };
+        Geometry {
+            x: origin(self.0, old.x, old.width, width),
+            y: origin(self.1, old.y, old.height, height),
+            width,
+            height,
+        }
+    }
+
+    fn step(self, old: Geometry, current: Geometry, dx: i32, dy: i32) -> Geometry {
+        let edge = |dir, origin: i32, size: u32, delta: i32| {
+            let start = if dir == 1 {
+                origin.saturating_add_unsigned(size)
+            } else {
+                origin
+            };
+            start.saturating_add(delta)
+        };
+        let mut next = self.resized(
+            old,
+            edge(self.0, current.x, current.width, dx),
+            edge(self.1, current.y, current.height, dy),
+            false,
+        );
+        if self.0 == 0 {
+            next.width = current.width;
+            next.x = current.x;
+        }
+        if self.1 == 0 {
+            next.height = current.height;
+            next.y = current.y;
+        }
+        next
+    }
+}
+
 pub(super) struct Gesture {
     targets: [Vec<i32>; 2],
     pub(super) guides: [Option<i32>; 2],
@@ -16,7 +156,7 @@ pub(super) struct Gesture {
     duplicate: bool,
     scale: f32,
     viewport: (Size<Pixels>, Point<Pixels>, Point<Pixels>),
-    resize: bool,
+    pub(super) grip: Option<Grip>,
     options: Options,
     original: Geometry,
     current: Geometry,
@@ -25,7 +165,7 @@ impl Gesture {
     pub(super) fn kind(&self) -> &'static str {
         if self.duplicate {
             "duplicate"
-        } else if self.resize {
+        } else if self.grip.is_some() {
             "resize"
         } else if self.start.is_some() {
             "drag"
@@ -85,7 +225,7 @@ impl View {
                 duplicate: false,
                 scale: self.scale(),
                 viewport: (self.bounds.get().size, self.center, self.pan),
-                resize: false,
+                grip: None,
                 options,
                 original,
                 current: original,
@@ -96,13 +236,8 @@ impl View {
             return false;
         };
         g.guides = [None; 2];
-        if g.resize {
-            let adjust = |size: u32, original: u32, step: i32| {
-                size.saturating_add_signed(step)
-                    .clamp(32.min(original), 1_000_000)
-            };
-            g.current.width = adjust(g.current.width, g.original.width, dx);
-            g.current.height = adjust(g.current.height, g.original.height, dy);
+        if let Some(grip) = g.grip {
+            g.current = grip.step(g.original, g.current, dx, dy);
             return true;
         }
         let x = g.current.x - g.original.x + dx;
@@ -126,28 +261,30 @@ impl View {
             self.draw_marquee(e.position, e.position);
             return;
         }
-        if self.read_only || e.modifiers.shift || open::placement_chord(e.modifiers) {
+        if self.read_only || open::placement_chord(e.modifiers) {
             return;
         }
         self.gesture = self.drag_at(local, e.modifiers.alt, options);
     }
 
-    pub(super) fn resize_handle(r: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
-        (r.size.width >= px(32.) && r.size.height >= px(32.)).then(|| {
-            Bounds::new(
-                point(r.right() - px(14.), r.bottom() - px(14.)),
-                size(px(14.), px(14.)),
-            )
-        })
+    pub(super) fn resize_handles(
+        r: Bounds<Pixels>,
+    ) -> impl Iterator<Item = (Grip, Bounds<Pixels>)> {
+        let enabled = r.size.width >= px(32.) && r.size.height >= px(32.);
+        Grip::ALL
+            .into_iter()
+            .filter(move |_| enabled)
+            .map(move |g| (g, g.bounds(r)))
     }
 
     fn drag_at(&self, local: Point<Pixels>, duplicate: bool, options: Options) -> Option<Gesture> {
         let n = &self.data.nodes[self.action_layer(local)?];
-        let resize = !duplicate
-            && Self::resize_handle(self.screen(n)).is_some_and(|handle| handle.contains(&local));
+        let grip = Self::resize_handles(self.screen(n))
+            .find_map(|(g, b)| (!duplicate && b.contains(&local)).then_some(g));
+        let resize = grip.is_some();
         let original = Geometry::from(n);
         let draft = if resize {
-            self.data.geometry_draft(&self.path, &n.id)
+            self.data.resize_draft(&self.path, &n.id)
         } else {
             self.data.selection_draft(&self.path, &n.id, &self.multi)
         };
@@ -183,7 +320,7 @@ impl View {
             duplicate,
             scale: self.scale(),
             viewport: (self.bounds.get().size, self.center, self.pan),
-            resize,
+            grip,
             options,
             original,
             current: original,
@@ -197,6 +334,7 @@ impl View {
         id: &str,
         kind: &str,
         options: Options,
+        modifiers: Modifiers,
     ) -> Result<(), &'static str> {
         if self.read_only || !self.mcp_idle() {
             return Err("Canvas busy or locked. Cancel an existing preview first");
@@ -210,12 +348,14 @@ impl View {
         if g.draft.id() != id {
             return Err("Another card is at the start point");
         }
-        if g.resize != (kind == "resize") {
-            return Err("Start resize on the bottom right handle, drag elsewhere");
+        if g.grip.is_some() != (kind == "resize") {
+            return Err(
+                "Start resize on a side or corner away from connection dots, drag elsewhere",
+            );
         }
         self.gesture = Some(g);
         self.hot_node = None;
-        self.update_drag(end - start);
+        self.update_drag(end - start, modifiers);
         Ok(())
     }
 
@@ -223,6 +363,7 @@ impl View {
         &mut self,
         end: Point<Pixels>,
         options: Options,
+        modifiers: Modifiers,
     ) -> Result<(), &'static str> {
         let g = self
             .gesture
@@ -237,11 +378,11 @@ impl View {
                 "No compatible drag preview. Cancel and restart after viewport or option changes",
             )?;
         let start = g.start.ok_or("Not a drag preview")?;
-        self.update_drag(end - start);
+        self.update_drag(end - start, modifiers);
         Ok(())
     }
 
-    pub(super) fn update_drag(&mut self, delta: Point<Pixels>) {
+    pub(super) fn update_drag(&mut self, delta: Point<Pixels>, modifiers: Modifiers) {
         let Some(g) = &mut self.gesture else { return };
         let d = |distance: Pixels| (f32::from(distance) / g.scale).round() as i32;
         let (x, y) = (d(delta.x), d(delta.y));
@@ -251,14 +392,28 @@ impl View {
             g.current = old;
             return;
         }
+        let (delta_x, delta_y) = (delta.x, delta.y);
         let axis = |index: usize, origin: i32, extent: u32, delta: i32| {
-            let start = if g.resize {
+            let dir = g.grip.map(|g| [g.0, g.1][index]);
+            if dir == Some(0) {
+                return (origin, None);
+            }
+            let start = if dir == Some(1) {
                 origin.saturating_add_unsigned(extent)
             } else {
                 origin
             };
             let raw = start.saturating_add(delta);
-            let edges = anchors(raw, if g.resize { 0 } else { extent });
+            if modifiers.constrain
+                && g.grip.is_none()
+                && index == usize::from(delta_x.abs() >= delta_y.abs())
+            {
+                return (origin, None);
+            }
+            if modifiers.free {
+                return (raw, None);
+            }
+            let edges = anchors(raw, if dir.is_some() { 0 } else { extent });
             let targets = &g.targets[index];
             let mut best = None;
             for edge in edges {
@@ -284,16 +439,8 @@ impl View {
         };
         let (left, gx) = axis(0, old.x, old.width, x);
         let (top, gy) = axis(1, old.y, old.height, y);
-        g.current = if g.resize {
-            let size = |origin: i32, n: u32, edge: i32| {
-                edge.saturating_sub(origin)
-                    .clamp(32.min(n) as i32, 1_000_000) as u32
-            };
-            Geometry {
-                width: size(old.x, old.width, left),
-                height: size(old.y, old.height, top),
-                ..old
-            }
+        g.current = if let Some(grip) = g.grip {
+            grip.resized(old, left, top, modifiers.constrain)
         } else {
             g.draft
                 .moved(left.saturating_sub(old.x), top.saturating_sub(old.y))
@@ -372,7 +519,7 @@ impl View {
         if let Some(g) = &self.gesture {
             let a = if g.draft.id() == n.id {
                 g.current
-            } else if !g.resize
+            } else if g.grip.is_none()
                 && self
                     .data
                     .index
@@ -415,5 +562,68 @@ impl View {
             self.zoom = (self.zoom * scale / self.scale()).clamp(0.1, 128.);
             self.pan += (self.center - center) * self.scale();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resize_keeps_opposite_edges_and_respects_inactive_axis() {
+        let old = Geometry {
+            x: -20,
+            y: 10,
+            width: 100,
+            height: 80,
+        };
+        for grip in Grip::ALL {
+            let next = grip.resized(
+                old,
+                if grip.0 < 0 { -40 } else { 100 },
+                if grip.1 < 0 { -30 } else { 130 },
+                false,
+            );
+            assert_eq!(next.x, if grip.0 < 0 { -40 } else { -20 });
+            assert_eq!(next.y, if grip.1 < 0 { -30 } else { 10 });
+            assert_eq!(next.width, if grip.0 == 0 { 100 } else { 120 });
+            assert_eq!(next.height, if grip.1 == 0 { 80 } else { 120 });
+        }
+        let left = Grip(-1, 0);
+        let next = left.resized(old, -70, 0, true);
+        assert_eq!(
+            (next.x, next.y, next.width, next.height),
+            (-70, -10, 150, 120)
+        );
+        let adjusted = left.step(old, next, 1, 7);
+        assert_eq!(
+            (adjusted.x, adjusted.y, adjusted.width, adjusted.height),
+            (-69, -10, 149, 120)
+        );
+        let small = Grip(-1, -1).resized(old, 500, 500, false);
+        assert_eq!(
+            (small.x, small.y, small.width, small.height),
+            (48, 58, 32, 32)
+        );
+    }
+
+    #[test]
+    fn proportional_resize_respects_small_and_large_edges() {
+        let wide = Geometry {
+            x: -40,
+            y: 30,
+            width: 240,
+            height: 120,
+        };
+        assert_eq!(proportional(wide, 360, 120), (360, 180));
+        assert_eq!(proportional(wide, 240, 60), (120, 60));
+        assert_eq!(proportional(wide, 32, 32), (64, 32));
+        assert_eq!(proportional(wide, 240, 1_000_000), (1_000_000, 500_000));
+        let tiny = Geometry {
+            width: 16,
+            height: 80,
+            ..wide
+        };
+        assert_eq!(proportional(tiny, 16, 40), (16, 80));
     }
 }

@@ -11,8 +11,8 @@ pub(crate) struct Cache {
 #[derive(Clone)]
 pub(crate) struct Columns {
     font: Pixels,
-    family: &'static str,
-    code_family: &'static str,
+    generation: u64,
+    fixed: bool,
     desired: Rc<[Pixels]>,
     tracks: Rc<RefCell<Tracks>>,
     leader: bool,
@@ -72,13 +72,14 @@ impl Cache {
         table: &vault::ReadingRow,
         cx: &App,
     ) -> Columns {
-        let font = px(desk.appearance.font as f32);
+        let font = px(desk.appearance.note_font() as f32);
         let family = crate::fonts::note(desk.appearance.mono);
-        let code_family = crate::fonts::mono();
+        let generation = crate::fonts::generation();
+        let fixed = desk.appearance.mono;
         let mut entries = self.entries.borrow_mut();
         if let Some(columns) = entries
             .get(&i)
-            .filter(|c| c.font == font && c.family == family && c.code_family == code_family)
+            .filter(|c| c.font == font && c.generation == generation && c.fixed == fixed)
         {
             return columns.clone();
         }
@@ -96,6 +97,7 @@ impl Cache {
         let system = gpui::WindowTextSystem::new(cx.text_system().clone());
         let mut base = TextStyle {
             font_family: family.into(),
+            font_fallbacks: Some(crate::fonts::Family::body(fixed).fallbacks()),
             ..TextStyle::default()
         };
         for line in lines[first..].iter().take_while(|line| same(line)) {
@@ -105,16 +107,18 @@ impl Cache {
                 continue;
             }
             base.font_weight = if current.original.header == current.original.row {
-                FontWeight::SEMIBOLD
+                FontWeight(colors::tasks(desk.appearance.light).semibold_weight())
             } else {
-                FontWeight::NORMAL
+                FontWeight(colors::tasks(desk.appearance.light).body_weight())
             };
             let mut runs = Vec::new();
             let mut at = 0;
-            let emphasis = line
-                .formats
-                .iter()
-                .map(|(r, f)| (r.clone(), format_style(*f, desk.appearance.light)));
+            let emphasis = line.formats.iter().map(|(r, f)| {
+                (
+                    r.clone(),
+                    format_with_weight(*f, desk.appearance.light, base.font_weight),
+                )
+            });
             for (r, style) in combine_highlights(emphasis, std::iter::empty()) {
                 if at < r.start {
                     runs.push(base.to_run(r.start - at));
@@ -138,8 +142,8 @@ impl Cache {
         }
         let mut columns = Columns {
             font,
-            family,
-            code_family,
+            generation,
+            fixed,
             desired: desired.into(),
             tracks: Rc::new(RefCell::new(Tracks {
                 available: px(0.),

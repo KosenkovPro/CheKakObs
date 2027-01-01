@@ -2,163 +2,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use vault::shortcut_import::{Entry, Shortcut};
 
-const IMPORT_IDS: &[(&str, &str)] = &[
-    ("app:go-back", "back"),
-    ("app:go-forward", "forward"),
-    ("app:open-settings", "settings"),
-    ("theme:use-light", "theme-light"),
-    ("theme:use-dark", "theme-dark"),
-    ("theme:switch", "theme-switch"),
-    ("app:toggle-left-sidebar", "left"),
-    ("app:toggle-right-sidebar", "right"),
-    ("app:go-to-last-tab", "tab-last"),
-    ("workspace:export-pdf", "export-note"),
-    ("workspace:new-tab", "new-tab"),
-    ("workspace:copy-path", "copy-path"),
-    ("workspace:copy-relative-path", "copy-vault-path"),
-    ("workspace:copy-url", "copy-obsidian-uri"),
-    ("workspace:reveal-file-in-os", "reveal"),
-    ("workspace:close-window", "close-window"),
-    ("workspace:close", "close"),
-    ("workspace:close-others", "close-others"),
-    ("workspace:next-tab", "next-tab"),
-    ("workspace:previous-tab", "prev-tab"),
-    ("workspace:toggle-pin", "pin"),
-    ("workspace:toggle-stacked-tabs", "stack-tabs"),
-    ("workspace:split-vertical", "split-right"),
-    ("workspace:split-horizontal", "split-down"),
-    ("workspace:undo-close-pane", "reopen"),
-    ("editor:save-file", "save"),
-    ("editor:follow-link", "follow-link"),
-    ("editor:follow-link-in-new-leaf", "follow-link-beside"),
-    ("editor:duplicate-line", "duplicate-line"),
-    ("editor:select-next-occurrence", "select-next-occurrence"),
-    ("editor:paste-as-plain-text", "paste-plain"),
-    ("editor:open-search", "find-in-note"),
-    ("editor:open-search-replace", "replace-in-note"),
-    ("markdown:toggle-preview", "read"),
-    ("editor:toggle-source", "toggle-source-mode"),
-    ("editor:toggle-spellcheck", "toggle-spellcheck"),
-    ("app:toggle-default-new-pane-mode", "toggle-default-view"),
-    ("app:open-vault", "folder"),
-    ("app:delete-file", "delete"),
-    ("workspace:edit-file-title", "rename"),
-    ("workspace:move-to-new-window", "popout"),
-    ("workspace:open-in-new-window", "linked-popout"),
-    ("workspace:goto-last-tab", "tab-last"),
-    ("workspace:goto-tab-1", "tab-1"),
-    ("workspace:goto-tab-2", "tab-2"),
-    ("workspace:goto-tab-3", "tab-3"),
-    ("workspace:goto-tab-4", "tab-4"),
-    ("workspace:goto-tab-5", "tab-5"),
-    ("workspace:goto-tab-6", "tab-6"),
-    ("workspace:goto-tab-7", "tab-7"),
-    ("workspace:goto-tab-8", "tab-8"),
-    ("editor:focus-top", "focus-group-up"),
-    ("editor:focus-bottom", "focus-group-down"),
-    ("editor:focus-left", "focus-group-left"),
-    ("editor:focus-right", "focus-group-right"),
-    ("editor:set-heading-0", "heading-0"),
-    ("editor:set-heading-1", "heading-1"),
-    ("editor:set-heading-2", "heading-2"),
-    ("editor:set-heading-3", "heading-3"),
-    ("editor:set-heading-4", "heading-4"),
-    ("editor:set-heading-5", "heading-5"),
-    ("editor:set-heading-6", "heading-6"),
-    ("editor:rename-heading", "rename-heading"),
-    ("editor:open-link-in-new-leaf", "follow-link-beside"),
-    ("editor:open-link-in-new-split", "follow-link-split"),
-    ("editor:open-link-in-new-window", "follow-link-window"),
-    ("editor:insert-link", "edit-link"),
-    ("editor:insert-wikilink", "insert-wikilink"),
-    ("editor:insert-embed", "insert-embed"),
-    ("editor:attach-file", "attach-file"),
-    ("editor:insert-tag", "insert-tag"),
-    ("editor:insert-horizontal-rule", "insert-horizontal-rule"),
-    ("file-explorer:open", "files-pane"),
-    ("file-explorer:move-file", "move-current-note"),
-    ("open-with-default-app:open", "open-note-external"),
-    ("open-with-default-app:show", "reveal"),
-    ("insert-template", "templates"),
-    ("insert-current-date", "date"),
-    ("insert-current-time", "time"),
-    ("note-composer:merge-file", "merge-note"),
-    ("note-composer:split-file", "extract"),
-    ("file-recovery:open", "history"),
-    ("editor:toggle-fold", "toggle-fold"),
-    ("editor:fold-more", "fold-more"),
-    ("editor:fold-less", "fold-less"),
-    ("editor:fold-all", "collapse-reading"),
-    ("editor:unfold-all", "expand-reading"),
-    ("editor:toggle-bold", "bold"),
-    ("editor:toggle-italics", "italic"),
-    ("editor:toggle-strikethrough", "strike"),
-    ("editor:toggle-highlight", "highlight"),
-    ("editor:toggle-code", "inline-code"),
-    ("editor:toggle-blockquote", "quote"),
-    ("editor:toggle-comments", "toggle-comment"),
-    ("editor:toggle-bullet-list", "bullet-list"),
-    ("editor:toggle-numbered-list", "numbered-list"),
-    ("editor:toggle-checklist-status", "task"),
-    ("editor:insert-callout", "insert-callout"),
-    ("editor:insert-codeblock", "toggle-code-block"),
-    ("editor:insert-mathblock", "insert-display-math"),
-    ("editor:insert-table", "table-insert"),
-    ("editor:indent-list", "list-indent"),
-    ("editor:unindent-list", "list-outdent"),
-    ("editor:swap-line-up", "raw-line-up"),
-    ("editor:swap-line-down", "raw-line-down"),
-    ("editor:add-cursor-above", "cursor-above"),
-    ("editor:add-cursor-below", "cursor-below"),
-    ("file-explorer:new-file", "new"),
-    ("file-explorer:new-folder", "new-folder"),
-    ("file-explorer:reveal-active-file", "reveal-tree"),
-    ("global-search:open", "search"),
-    ("switcher:open", "quick"),
-    ("graph:open", "graph"),
-    ("graph:open-local", "local-graph"),
-    ("daily-notes", "today"),
-    ("daily-notes:goto-prev", "previous-day"),
-    ("daily-notes:goto-next", "next-day"),
-    ("outline:open", "outline"),
-    ("templates:insert-template", "templates"),
-    ("canvas:new-file", "new-canvas"),
-    ("random-note", "random-note"),
-    ("zk-prefixer", "unique-note"),
-    ("bookmarks:open", "bookmarks"),
-    ("backlink:open", "backlinks"),
-    ("outgoing-links:open", "outgoing"),
-    ("tag-pane:open", "tags"),
-    ("command-palette:open", "palette"),
-    ("app:go-to-tab-1", "tab-1"),
-    ("app:go-to-tab-2", "tab-2"),
-    ("app:go-to-tab-3", "tab-3"),
-    ("app:go-to-tab-4", "tab-4"),
-    ("app:go-to-tab-5", "tab-5"),
-    ("app:go-to-tab-6", "tab-6"),
-    ("app:go-to-tab-7", "tab-7"),
-    ("app:go-to-tab-8", "tab-8"),
-];
-
-fn target(id: &str) -> Option<Command> {
-    let (_, command) = IMPORT_IDS.iter().find(|(source, _)| *source == id)?;
-    COMMANDS.iter().find(|cmd| cmd.id == *command).copied()
-}
-
-pub(crate) fn matches_source(command: &str, query: &str, exact: bool) -> bool {
-    !query.is_empty()
-        && IMPORT_IDS.iter().any(|&(source, id)| {
-            id == command
-                && (source == query || (!exact && query.contains(':') && source.contains(query)))
-        })
-}
-
-pub(crate) fn import_ids(command: &str) -> Vec<&'static str> {
-    IMPORT_IDS
-        .iter()
-        .filter_map(|&(source, target)| (target == command).then_some(source))
-        .collect()
-}
+include!("../command_aliases.rs");
 
 mod decode;
 
@@ -173,6 +17,7 @@ pub(crate) struct Row {
     pub source: String,
     pub command: Option<Command>,
     pub accepted: Vec<String>,
+    pub indices: BTreeMap<String, Vec<usize>>,
     pub before: Vec<String>,
     pub after: Vec<String>,
     pub status: &'static str,
@@ -181,6 +26,19 @@ pub(crate) struct Row {
 }
 
 impl Row {
+    pub fn numbered_key(&self, chord: &str) -> String {
+        let label = display_chord(chord);
+        let Some(indices) = self.indices.get(chord) else {
+            return label;
+        };
+        let numbers = indices
+            .iter()
+            .map(|n| format!("№{}", n + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{numbers} · {label}")
+    }
+
     pub fn partial(&self) -> bool {
         !self.problems.is_empty() && !self.accepted.is_empty()
     }
@@ -273,7 +131,7 @@ impl Plan {
                     Binding::Package(id) => ("extension", id.as_str()),
                     Binding::Layout(name) => ("layout", name.as_str()),
                 };
-                json!({"chord":c.chord,"kind":kind,"id":id,"proposed":c.proposed})
+                json!({"chord":c.chord,"indices":r.indices.get(&c.chord),"kind":kind,"id":id,"proposed":c.proposed})
             })
             .collect::<Vec<_>>();
         let supported = r.selectable();
@@ -294,13 +152,14 @@ impl Plan {
         json!({
             "module":module.map(|m|m.setting()), "moduleDisabled":module.is_some_and(|m|!m.active(&d.workspace)),
             "manual":self.mappings.contains_key(&r.source),"canMap":self.can_map(r),
-            "partial":r.partial(),"acceptedKeys":r.accepted,
+            "partial":r.partial(),"acceptedKeys":r.accepted,"keyIndices":r.indices,
+            "displayKeys":r.accepted.iter().map(|key|display_chord(key)).collect::<Vec<_>>(),
             "omittedKeys":self.omitted.get(&r.source).into_iter().flatten().collect::<Vec<_>>(),
             "additive":self.merge || r.partial() || self.omitted.contains_key(&r.source),
             "unmappedKeys":(r.status=="unknown" && (r.problems.is_empty() || r.partial())).then_some(&r.accepted),
             "sourceId":r.source,"command":r.command.map(|c|c.id),"title":r.command.map(|c|c.title_in(d.appearance.language)),
             "selectable":supported,"selected":self.selected.contains(&r.source),"conflicts":conflicts,"aliasSources":aliases,
-            "problems":r.problems.iter().map(|p|json!({"index":p.index,"input":p.input,"reason":p.reason})).collect::<Vec<_>>(),
+            "problems":r.problems.iter().map(|p|json!({"index":p.index,"lastIndex":p.last_index,"input":p.input,"normalized":p.normalized,"reason":p.reason})).collect::<Vec<_>>(),
             "status":r.status,"before":r.before,"after":supported.then_some(&r.after)
         })
     }
@@ -476,7 +335,8 @@ impl Plan {
             {
                 return Err("A command can appear only once in the import");
             }
-            let (accepted, problems) = decode::decode(entry);
+            let mut indices = BTreeMap::new();
+            let (accepted, problems) = decode::decode(entry, &mut indices);
             if manual.is_some() && accepted.is_empty() {
                 return Err("Cannot map a source without usable shortcuts");
             }
@@ -484,6 +344,7 @@ impl Plan {
                 source: id,
                 command,
                 accepted,
+                indices,
                 before: Vec::new(),
                 after: Vec::new(),
                 status: "unknown",
@@ -670,6 +531,7 @@ mod tests {
             source: source.into(),
             command: target(source),
             accepted: vec![],
+            indices: BTreeMap::new(),
             before: vec![],
             after: vec![],
             status: "change",

@@ -223,10 +223,7 @@ impl Desk {
         let Some(p) = &self.split else { return };
         let side = p.state.second_active as usize;
         let file = self.active_file_path();
-        if file
-            .as_ref()
-            .is_some_and(|p| self.files_out.contains_key(p))
-        {
+        if file.as_ref().is_some_and(|p| self.active_file_parked(p)) {
             return;
         }
         let note = self
@@ -316,7 +313,7 @@ impl Desk {
         if self.review.is_some()
             || self.move_progress.is_some()
             || self.deleting.is_some()
-            || self.graph.is_some()
+            || self.graph_host.is_some()
             || self.group_input_pending(cx)
             || !self.guard_file_edit(cx)
             || !self.sync(w, cx)
@@ -433,7 +430,7 @@ impl Desk {
                 .ok_or("Дождитесь открытия исходной заметки")?;
             vault::Visit::At(Box::new(view))
         } else {
-            let tab = self.tab(self.v.read(path)?, w, cx);
+            let tab = self.tab(self.read_note_for_tab(path)?, w, cx);
             self.linked_sources.insert(tab.e.entity_id(), tab);
             vault::Visit::Path(path.to_owned())
         };
@@ -784,7 +781,7 @@ impl Desk {
         let mut trailing = Vec::new();
         let mut positions = Vec::new();
         let closable = |pick: &Pick| match pick {
-            Pick::File(path) => !self.files_out.contains_key(path),
+            Pick::File(path) => !self.file_parked_in(path, &p.branch_links),
             Pick::Note(path) => self
                 .tabs
                 .iter()
@@ -974,7 +971,11 @@ impl Desk {
                         let Some(desk) = owner.upgrade() else {
                             return menu;
                         };
-                        let linked = desk.read(cx).files_out.contains_key(&path);
+                        let linked = desk
+                            .read(cx)
+                            .files_out
+                            .for_group(&path, Some(&group))
+                            .is_some();
                         let lang = desk.read(cx).appearance.language;
                         let label = if linked {
                             lang.text("Перейти в отдельное окно", "Focus separate window")
@@ -992,7 +993,9 @@ impl Desk {
                                     })
                                     && s.sync(w, cx)
                                 {
-                                    s.detach_file(path.clone(), None, w, cx);
+                                    let group =
+                                        Arc::downgrade(&s.grid.branches[i].1.branch_links.group);
+                                    s.detach_from_strip(path.clone(), group, None, w, cx);
                                 }
                             });
                         }))
@@ -1108,6 +1111,13 @@ impl Desk {
             body.child(self.peer_web_view(page, target, cx))
         } else if blank {
             body.child(self.empty_view(target, cx))
+        } else if let Some(parked) = p
+            .state
+            .selected_file
+            .as_deref()
+            .and_then(|path| self.parked_file_content(path, &p.branch_links))
+        {
+            body.child(parked)
         } else if let Some(view) = &p.file {
             let content = self.file_content(view, cx);
             body.child(div().absolute().inset_0().child(content)).child(

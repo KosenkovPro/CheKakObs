@@ -14,7 +14,7 @@ pub(crate) const WAIT: &str = "Wait for the requested reference panel to refresh
 pub(crate) struct Session {
     next: u64,
     sources: Vec<(Weak<()>, u64)>,
-    property_index: Option<(Weak<Vault>, vault::Journal, u64)>,
+    navigation_index: Option<(Weak<Vault>, vault::Journal, u64)>,
 }
 
 pub(crate) enum Data<'a> {
@@ -47,22 +47,23 @@ pub(crate) enum Effect {
     Note(NoteAction),
     Property(props::Event),
     Link(String, crate::navigation::LinkOpen),
-    Hit(vault::SearchHit, bool),
+    Web(String, crate::search_panel::SearchOpen),
+    Hit(vault::SearchHit, crate::search_panel::SearchOpen),
 }
 
 impl Session {
     // The same editor text can resolve to a different file after an index
     // refresh or a change to the daily-note folder and date format.
-    fn property_index_epoch(&mut self, vault: &Arc<Vault>, journal: &vault::Journal) -> u64 {
+    fn navigation_epoch(&mut self, vault: &Arc<Vault>, journal: &vault::Journal) -> u64 {
         let current = Arc::downgrade(vault);
-        if let Some((index, prior, epoch)) = &self.property_index
+        if let Some((index, prior, epoch)) = &self.navigation_index
             && index.ptr_eq(&current)
             && prior == journal
         {
             return *epoch;
         }
         self.next += 1;
-        self.property_index = Some((current, journal.clone(), self.next));
+        self.navigation_index = Some((current, journal.clone(), self.next));
         self.next
     }
 
@@ -134,9 +135,12 @@ impl Session {
                 heading,
                 lang,
                 matches!(p.data, Data::Properties(_, _, true)),
+                matches!(p.data, Data::Links(..) | Data::Properties(..))
+                    .then(|| self.navigation_epoch(&desk.v, &workspace.journal)),
+                matches!(p.data, Data::Links(..))
+                    .then_some((workspace.web, &workspace.web_domains)),
                 match &p.data {
                     Data::Properties(fields, _, _) => Some((
-                        self.property_index_epoch(&desk.v, &workspace.journal),
                         workspace.search_enabled,
                         workspace.web,
                         (0..total)
@@ -264,6 +268,7 @@ impl Session {
                         })
                     }
                     Data::Properties(fields,_,writable)=>{
+                        let only = vault::properties::values_only(fields);
                         let search = &workspace.search_enabled;
                         let f=&fields[i];
                         let first=start.unwrap_or(0);
@@ -276,6 +281,7 @@ impl Session {
                                 let link = desk.v.journal_property_link(&workspace.journal, p.path, v);
                                 let tag = vault::tags::property_tag(&f.key, &v.text);
                                 values.push(json!({"occurrence":j,"item":item,"tagName":tag,"propertyLink":link,
+                                    "canOpenTab":link.as_ref().is_some_and(|l| desk.can_open_document_tab(&l.path)),
                                     "canOpenWindow":link.as_ref().is_some_and(|l| desk.can_window_document(l.kind, &l.path)),
                                     "canSplit":link.as_ref().is_some_and(|l| crate::navigation::LinkOpen::supports_split(l.kind)
                                         && desk.can_split_document(&l.path)),
@@ -283,23 +289,27 @@ impl Session {
                             }
                         }
                         json!({"index":pos,"field":i,"fieldCount":fields.len(),"itemCount":f.values.len(),
-                            "conversionTarget":f.conversion_target(workspace),"property":f.key,"canSearch":*search && vault::properties::searchable(&f.key,None),"line":f.row+1,"selected":selected==Some((i,None)),"list":f.list,"writable":writable,"count":count,"occurrencePage":first/USES,"values":values})
+                            "valuesOnly":only,"canRemoveProperty":*writable&&vault::properties::can_delete_field(fields,&f.key),"canMoveProperty":*writable&&crate::properties::reorder::has_neighbor(fields,i),"canRename":*writable&&!f.read_only,"canAppend":*writable && (f.list || f.values.is_empty()),"canRemoveItem":*writable && f.list && !f.values.is_empty(),"conversionTarget":f.conversion_target(workspace),"property":f.key,"canSearch":*search && vault::properties::searchable(&f.key,None),"line":f.row+1,"selected":selected==Some((i,None)),"list":f.list,"writable":writable,"count":count,"occurrencePage":first/USES,"values":values})
                     }
                     Data::Links(text, links, ..) => {
                         let link = &links[i];
+                        let context = vault::OutgoingFilter::new(&query).context_hit(link, text);
                         let uses = start.map(|first| {
                             (first..(first + USES).min(link.count)).filter_map(|j| {
                                 let hit = link.location(text, j)?;
                                 Some(json!({
-                                    "occurrence": j, "selected":selected==Some((i,Some(j))), "line": hit.row + 1, "before": hit.before,
+                                    "occurrence": j, "embedded":link.embedded(j), "selected":selected==Some((i,Some(j))), "line": hit.row + 1, "before": hit.before,
                                     "matched": hit.matched, "after": hit.after, "matchBytes":hit.match_bytes()
                                 }))
                             }).collect::<Vec<_>>()
                         });
                         json!({
                             "index": pos, "label": link.label, "target": link.target,
+                            "destination":start.map(|_|desk.outgoing_destination(p.path,&link.target)),
+                            "canOpenWeb":desk.outgoing_web_allowed(&link.target),
                             "canFollow": can_follow(&link.target),"selected":selected==Some((i,None)),
-                            "count": link.count, "occurrencePage": start.map(|n| n / USES), "uses": uses
+                            "contextOccurrence":context,"contextPage":context.map(|j| j / USES),
+                            "count": link.count, "embedCount": link.embed_count, "occurrencePage": start.map(|n| n / USES), "uses": uses
                         })
                     }
                 }
@@ -308,6 +318,12 @@ impl Session {
             return Ok(Effect::Done(json!({
                 "kind": kind, "token": token, "path": p.path, "pinned": p.pinned,
                 "folded":heading.map(|_|folded), "headingStyle":heading,
+                "sourceOperations": ["go","duplicate","sourceRight","sourceDown","sourceWindow"],
+                "sourceOccurrence": match &p.data {
+                    Data::Notes(..) => "optional",
+                    Data::Properties(..) => "forbidden",
+                    Data::Links(..) => "required",
+                },
                 "canAddProperty":matches!(p.data,Data::Properties(_,_,true)),
                 "missingDefinitionCount": match &p.data { Data::Notes(e, _) => Some(e.missing), _ => None },
                 "duplicateDefinitionCount": match &p.data { Data::Notes(e, _) => Some(e.duplicates), _ => None },
@@ -341,8 +357,18 @@ impl Session {
                 "removeItem" => &["view", "panel", "index", "occurrence"],
                 "collapse" | "renameProperty" | "convertProperty" | "appendValue"
                 | "removeProperty" => &["view", "panel", "index"],
+                "openWeb" => &[
+                    "view",
+                    "panel",
+                    "index",
+                    "target",
+                    "reviewedWeb",
+                    "paneType",
+                ],
                 "follow" => &["view", "panel", "index", "target", "beside"],
-                "followSplit" | "followWindow" => &["view", "panel", "index", "target"],
+                "followSplit" | "followBelow" | "followWindow" => {
+                    &["view", "panel", "index", "target"]
+                }
                 "copyResult" => &["view", "panel", "index", "part", "occurrence"],
                 "searchProperty" => &["view", "panel", "index", "occurrence"],
                 "setChecked" => &["view", "panel", "index", "occurrence", "enabled"],
@@ -363,9 +389,8 @@ impl Session {
                     "destination",
                     "paneType",
                 ],
-                "select" | "go" | "duplicate" | "editUse" => {
-                    &["view", "panel", "index", "occurrence"]
-                }
+                "select" | "go" | "duplicate" | "editUse" | "sourceRight" | "sourceDown"
+                | "sourceWindow" => &["view", "panel", "index", "occurrence"],
                 _ => &["view", "panel"],
             },
         )?;
@@ -378,7 +403,10 @@ impl Session {
                 )));
             }
             "openYaml" if matches!(p.data, Data::Properties(..)) => {
-                return Ok(Effect::Property(props::Event::Source(0, false)));
+                return Ok(Effect::Property(props::Event::Source(
+                    0,
+                    crate::search_panel::SearchOpen::Current,
+                )));
             }
             "filter" => {
                 let query = a["query"]
@@ -429,8 +457,9 @@ impl Session {
                     Data::Properties(fields, ..) => props::step(
                         fields, &query, cursor, p.start, p.limit, p.expanded, p.scroll, direction,
                     ),
-                    Data::Links(_, rows, indices, ..) => cursor.step(
-                        rows, indices, p.start, p.limit, p.expanded, p.scroll, direction,
+                    Data::Links(text, rows, indices, ..) => cursor.step(
+                        rows, text, &query, indices, p.start, p.limit, p.expanded, p.scroll,
+                        direction,
                     ),
                 }
                 .ok_or(INVALID)?;
@@ -500,6 +529,18 @@ impl Session {
                     "duplicate" if a.get("occurrence").is_none() => {
                         NoteAction::Duplicate(n.row, n.body.clone())
                     }
+                    "sourceRight" | "sourceDown" | "sourceWindow" => {
+                        let place = crate::sidebar::link_menu::source_place(op).ok_or(INVALID)?;
+                        let (row, range) = if a.get("occurrence").is_some() {
+                            n.uses
+                                .get(occurrence(start.unwrap_or(0))?)
+                                .ok_or(INVALID)?
+                                .clone()
+                        } else {
+                            (n.row, n.body.clone())
+                        };
+                        NoteAction::Place(row, range, place)
+                    }
                     "copyResult" => {
                         let part = a["part"].as_str().ok_or(INVALID)?;
                         let at = a
@@ -523,6 +564,9 @@ impl Session {
                 }))
             }
             Data::Properties(fields, _, writable) => {
+                if op == "removeProperty" && !vault::properties::can_delete_field(fields,&fields[i].key) {
+                    return Err(INVALID);
+                }
                 let f = &fields[i];
                 let count = props::items(f, &query).count();
                 use vault::properties::Action as Op;
@@ -562,12 +606,18 @@ impl Session {
                                             == (l.kind == vault::FileKind::MissingNote)
                                 })
                                 .ok_or(STALE)?;
+                            let below = a["paneType"] == "down";
                             let modifiers = crate::navigation::LinkOpen::property_modifiers(
                                 link.kind,
-                                a["paneType"].as_str(),
+                                if below {
+                                    Some("split")
+                                } else {
+                                    a["paneType"].as_str()
+                                },
                             )
                             .ok_or(INVALID)?;
-                            if (a["paneType"] == "split" && !desk.can_split_document(&link.path))
+                            if ((below || a["paneType"] == "split")
+                                && !desk.can_split_document(&link.path))
                                 || (a["paneType"] == "window"
                                     && !desk.can_window_document(link.kind, &link.path))
                             {
@@ -577,7 +627,11 @@ impl Session {
                                 desk.v
                                     .check_missing_property(&workspace.journal, p.path, &link)?;
                             }
-                            props::Navigation::Link(link, modifiers)
+                            if below {
+                                props::Navigation::Below(link)
+                            } else {
+                                props::Navigation::Link(link, modifiers)
+                            }
                         };
                         Ok(Effect::Property(props::Event::Navigate(route)))
                     }
@@ -643,9 +697,14 @@ impl Session {
                         }))
                     }
                     "details" => Ok(Effect::Property(props::Event::Page(i, page_start(count)?))),
-                    "go" | "duplicate" if a.get("occurrence").is_none() => Ok(Effect::Property(
-                        props::Event::Source(f.row, op == "duplicate"),
-                    )),
+                    "go" | "duplicate" | "sourceRight" | "sourceDown" | "sourceWindow"
+                        if a.get("occurrence").is_none() =>
+                    {
+                        Ok(Effect::Property(props::Event::Source(
+                            f.row,
+                            source_opening(op)?,
+                        )))
+                    }
                     "editUse" if *writable => {
                         let j = occurrence(start.unwrap_or(0))?;
                         let item = props::items(f, &query).nth(j).ok_or(INVALID)?;
@@ -678,11 +737,14 @@ impl Session {
                     }
                     "details" => Ok(Effect::Details(i, Some(page_start(row.count)?))),
                     "collapse" if start.is_some() => Ok(Effect::Details(i, None)),
-                    "go" | "duplicate" => Ok(Effect::Hit(
-                        row.location(text, occurrence(start.ok_or(INVALID)?)?)
-                            .ok_or(INVALID)?,
-                        op == "duplicate",
-                    )),
+                    "go" | "duplicate" | "sourceRight" | "sourceDown" | "sourceWindow" => {
+                        let opening = source_opening(op)?;
+                        Ok(Effect::Hit(
+                            row.location(text, occurrence(start.ok_or(INVALID)?)?)
+                                .ok_or(INVALID)?,
+                            opening,
+                        ))
+                    }
                     "copyResult" => {
                         let part = a["part"].as_str().ok_or(INVALID)?;
                         let at = if part == "fullMatch" {
@@ -695,12 +757,29 @@ impl Session {
                         crate::sidebar::link_menu::copy(row, text, at, part, cx).ok_or(INVALID)?;
                         Ok(Effect::Done(json!({"state":"copied","part":part})))
                     }
-                    "follow" | "followSplit" | "followWindow"
+                    "openWeb"
+                        if a["target"] == row.target
+                            && a["reviewedWeb"] == true
+                            && desk.outgoing_web_allowed(&row.target) =>
+                    {
+                        use crate::search_panel::SearchOpen;
+                        let opening = match a["paneType"].as_str() {
+                            Some("tab") => SearchOpen::Duplicate,
+                            Some("split") => SearchOpen::split(false),
+                            Some("down") => SearchOpen::split(true),
+                            Some("window") => SearchOpen::WINDOW,
+                            _ => return Err(INVALID),
+                        };
+                        Ok(Effect::Web(row.target.clone(), opening))
+                    }
+                    "follow" | "followSplit" | "followBelow" | "followWindow"
                         if a["target"] == row.target && can_follow(&row.target) =>
                     {
                         use crate::navigation::LinkOpen;
                         let opening = if op == "followSplit" {
                             LinkOpen::Split
+                        } else if op == "followBelow" {
+                            LinkOpen::Below
                         } else if op == "followWindow" {
                             LinkOpen::Window
                         } else if a["beside"] == true {
@@ -727,6 +806,15 @@ pub(crate) fn dispatched() -> Value {
     json!({"dispatched":true})
 }
 
+pub(crate) fn source_opening(op: &str) -> Result<crate::search_panel::SearchOpen, &'static str> {
+    use crate::search_panel::SearchOpen;
+    Ok(match op {
+        "go" => SearchOpen::Current,
+        "duplicate" => SearchOpen::Duplicate,
+        _ => SearchOpen::Place(crate::sidebar::link_menu::source_place(op).ok_or(INVALID)?),
+    })
+}
+
 fn outgoing_menu(
     desk: &Desk,
     path: &str,
@@ -741,7 +829,7 @@ fn outgoing_menu(
     let internal = link_menu::internal_target(&link.target);
     let follow = can_follow(&link.target);
     let places = desk.link_places(path, &link.target);
-    link_menu::items(desk.appearance.language, internal, occurrence.is_some())
+    link_menu::items(desk.appearance.language, internal, desk.outgoing_web_allowed(&link.target), occurrence.is_some())
         .into_iter()
         .map(|entry| {
             let Some((label, action)) = entry else {
@@ -750,8 +838,13 @@ fn outgoing_menu(
             let mut control = json!({"panel":"outgoing", "index":index});
             let mut needs_target = false;
             let available = match action {
-                Action::Source(duplicate) => {
-                    control["operation"] = json!(if duplicate { "duplicate" } else { "go" });
+                Action::Source(opening) => {
+                    use crate::search_panel::SearchOpen;
+                    control["operation"] = json!(match opening {
+                        SearchOpen::Current => "go",
+                        SearchOpen::Duplicate => "duplicate",
+                        SearchOpen::Place(place) => link_menu::source_operation(place),
+                    });
                     control["occurrence"] = json!(occurrence);
                     true
                 }
@@ -767,12 +860,25 @@ fn outgoing_menu(
                         _ => true,
                     }
                 }
+                Action::Web(opening) => {
+                    use crate::search_panel::{SearchOpen, SearchPlace};
+                    needs_target = true;
+                    control["operation"] = json!("openWeb");
+                    control["paneType"] = json!(match opening {
+                        SearchOpen::Place(SearchPlace::Split { down: true }) => "down",
+                        SearchOpen::Place(SearchPlace::Split { down: false }) => "split",
+                        SearchOpen::WINDOW => "window",
+                        _ => "tab",
+                    });
+                    true
+                }
                 Action::Follow(mode) => {
                     // Require the client to review the exact target separately.
                     needs_target = true;
                     control["operation"] = json!(match mode {
                         LinkOpen::Current | LinkOpen::Beside => "follow",
                         LinkOpen::Split => "followSplit",
+                        LinkOpen::Below => "followBelow",
                         LinkOpen::Window => "followWindow",
                     });
                     if matches!(mode, LinkOpen::Beside) {
@@ -782,7 +888,7 @@ fn outgoing_menu(
                 }
             };
             json!({"kind":"item","label":label,"control":control,
-                "requiresTarget":needs_target,"available":available})
+                "requiresTarget":needs_target,"requiresWebReview":matches!(action, Action::Web(_)),"available":available})
         })
         .collect()
 }
@@ -803,16 +909,16 @@ mod property_index_tests {
         let original = Arc::new(Vault::open(tmp.path()).unwrap());
         let mut session = Session::default();
         let mut journal = vault::Journal::default();
-        let before = session.property_index_epoch(&original, &journal);
+        let before = session.navigation_epoch(&original, &journal);
         assert_eq!(
             before,
-            session.property_index_epoch(&original.clone(), &journal)
+            session.navigation_epoch(&original.clone(), &journal)
         );
         journal.folder = "Дневник".into();
-        let moved = session.property_index_epoch(&original, &journal);
+        let moved = session.navigation_epoch(&original, &journal);
         assert_ne!(before, moved);
         std::fs::write(tmp.path().join("Цель.md"), "текст").unwrap();
         let updated = Arc::new(Vault::open(tmp.path()).unwrap());
-        assert_ne!(moved, session.property_index_epoch(&updated, &journal));
+        assert_ne!(moved, session.navigation_epoch(&updated, &journal));
     }
 }

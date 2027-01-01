@@ -27,6 +27,50 @@ pub(super) struct Edit {
     after: String,
 }
 
+// Model the exact local namespace that apply_move_links will reconstruct.
+// The local side may already have the new name (upload) or still have the
+// old name (download). Only indexed names are needed, never excluded bytes.
+fn local_projection(local: &Vault, source: &str, target: &str, at_target: bool) -> Result<Vault> {
+    let (from, to) = if at_target {
+        (target, source)
+    } else {
+        (source, target)
+    };
+    let mut projected = local.clone();
+    let names = if attachment_path(from) {
+        &mut projected.assets
+    } else {
+        &mut projected.paths
+    };
+    if !names.remove(from) || !names.insert(to.to_owned()) {
+        return Err(STALE.into());
+    }
+    projected.index_folders(to);
+    Ok(projected)
+}
+
+fn before_download_copy(index: &Vault, target: &str) -> Result<Vault> {
+    let mut before = index.clone();
+    let names = if attachment_path(target) {
+        &mut before.assets
+    } else {
+        &mut before.paths
+    };
+    if !names.remove(target) {
+        return Err(STALE.into());
+    }
+    Ok(before)
+}
+
+fn same_namespace(a: &Vault, b: &Vault) -> bool {
+    a.root == b.root
+        && a.paths.iter().eq(b.paths.iter())
+        && a.assets.iter().eq(b.assets.iter())
+        && a.canvases.iter().eq(b.canvases.iter())
+        && a.bases == b.bases
+        && a.folders == b.folders
+}
+
 impl Inventory {
     pub fn link_edit_paths(&self) -> impl ExactSizeIterator<Item = &String> {
         self.edits.keys()
@@ -91,7 +135,13 @@ impl Inventory {
             || self.journal != previous.journal
             || self.files != previous.files
             || self.collections != previous.collections
+            || !self.moves.contains_key(source)
             || self.moves.get(source) != previous.moves.get(source)
+            || !self
+                .move_index
+                .as_ref()
+                .zip(previous.move_index.as_ref())
+                .is_some_and(|(current, prior)| same_namespace(current, prior))
         {
             return Err(STALE.into());
         }
@@ -100,7 +150,7 @@ impl Inventory {
 }
 
 impl Endpoint {
-    /// Resolve against the receiving side only. Never resolve a remote path by
+    /// Compare the receiving side with the complete local index. Never resolve a remote path by
     /// opening it locally unless the local comparison recorded identical bytes.
     #[expect(
         clippy::too_many_arguments,
@@ -132,6 +182,11 @@ impl Endpoint {
             ..Vault::default()
         };
         for (path, file) in &inv.files {
+            // On resume the verified destination already exists. Rebuild
+            // the receiving namespace as it was before the copy.
+            if path == target && inv.move_copied(source) {
+                continue;
+            }
             check()?;
             progress.check()?;
             let digest = if remote {
@@ -165,6 +220,24 @@ impl Endpoint {
         }
         let mut inspect =
             tree.project_move_links(&next, BTreeMap::from([(source.to_owned(), target.clone())]));
+        let indexed = inv.move_index.as_ref().ok_or(STALE)?;
+        // An interrupted download still has both names locally. Drop the
+        // verified copy from the simulated pre-move index only.
+        let prior;
+        let indexed = if !remote && inv.move_copied(source) {
+            prior = before_download_copy(indexed, target)?;
+            &prior
+        } else {
+            indexed.as_ref()
+        };
+        let projected = local_projection(indexed, source, target, remote)?;
+        let (before, after) = if remote {
+            (&projected, indexed)
+        } else {
+            (indexed, &projected)
+        };
+        let mut inspect_local =
+            before.project_move_links(after, BTreeMap::from([(source.to_owned(), target.clone())]));
         let mut remaining = 512 * 1024 * 1024usize;
         let paths = tree
             .paths
@@ -210,7 +283,17 @@ impl Endpoint {
                 report.skipped += 1;
                 continue;
             };
-            let (text, changes, warnings) = inspect(&note, None);
+            let (text, mut changes, mut warnings) = inspect(&note, None);
+            if !changes.is_empty() && warnings.is_empty() {
+                let (local_text, _, local_warnings) = inspect_local(&note, None);
+                if local_text != text || !local_warnings.is_empty() {
+                    changes.clear();
+                    warnings.push(
+                        "Полный местный индекс даёт другое разрешение ссылок. Правка пропущена."
+                            .into(),
+                    );
+                }
+            }
             // The moved note will be equal at the new path after the copy.
             // Other notes must already match on both sides.
             if !changes.is_empty()
@@ -294,6 +377,7 @@ impl Endpoint {
         {
             return Err(STALE.into());
         }
+        let transfer = progress.transfer_guard(local)?;
         let v = Vault::open_interruptible(&local.root, || progress.check())?;
         if v.root != local.root || v.workspace()?.pair_selection != *selection {
             return Err(STALE.into());
@@ -305,16 +389,7 @@ impl Endpoint {
         {
             return Err(STALE.into());
         }
-        let mut before = v.clone();
-        let names = if attachment_path(target) {
-            &mut before.assets
-        } else {
-            &mut before.paths
-        };
-        if !names.remove(target) || !names.insert(source.to_owned()) {
-            return Err(STALE.into());
-        }
-        before.index_folders(source);
+        let before = local_projection(&v, source, target, true)?;
         let mut inspect =
             before.project_move_links(&v, BTreeMap::from([(source.to_owned(), target.clone())]));
         let mut revisions = BTreeMap::new();
@@ -363,7 +438,7 @@ impl Endpoint {
             revisions.insert(path, current.rev);
         }
         for (i, (path, edit)) in reviewed.edits.iter().enumerate() {
-            if progress.stopping() {
+            if transfer.stopping() {
                 return progress.interrupted().map(|_| ());
             }
             progress.update(Phase::Writing, i, reviewed.edits.len(), path);
@@ -379,5 +454,79 @@ impl Endpoint {
             .map_err(|e| format!("{path} · {e}"))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_preview_preserves_out_of_scope_names_in_both_directions() {
+        for ext in ["md", "png"] {
+            let from = format!("Shared/Old.{ext}");
+            let to = format!("Shared/New.{ext}");
+            let outside = format!("Private/Old.{ext}");
+            let mut original = Vault::default();
+            original.index_folders(&from);
+            original.index_folders(&outside);
+            let names = if ext == "md" {
+                &mut original.paths
+            } else {
+                &mut original.assets
+            };
+            names.insert(from.clone());
+            names.insert(outside.clone());
+            let moved = local_projection(&original, &from, &to, false).unwrap();
+            let names = if ext == "md" {
+                &moved.paths
+            } else {
+                &moved.assets
+            };
+            assert!(names.contains(&outside) && names.contains(&to) && !names.contains(&from));
+            let mut interrupted = original.clone();
+            let names = if ext == "md" {
+                &mut interrupted.paths
+            } else {
+                &mut interrupted.assets
+            };
+            names.insert(to.clone());
+            let prior = before_download_copy(&interrupted, &to).unwrap();
+            assert!(same_namespace(&prior, &original));
+            assert!(same_namespace(
+                &local_projection(&prior, &from, &to, false).unwrap(),
+                &moved
+            ));
+            let restored = local_projection(&moved, &from, &to, true).unwrap();
+            assert!(same_namespace(&original, &restored));
+            assert!(local_projection(&original, &from, &outside, false).is_err());
+        }
+    }
+
+    #[test]
+    fn new_excluded_name_invalidates_move_before_copy() {
+        fn inventory(index: Vault) -> Inventory {
+            Inventory {
+                move_index: Some(Box::new(index)),
+                moves: BTreeMap::from([("Old.md".into(), "New.md".into())]),
+                preview: Some(("Old.md".into(), MoveLinks::default())),
+                ..Inventory::default()
+            }
+        }
+        let mut tree = Vault::default();
+        tree.paths.insert("Old.md".into());
+        tree.index_folders("Private/Other.md");
+        let approved = inventory(tree.clone());
+        assert!(
+            inventory(tree.clone())
+                .verify_move_links(&approved, "Old.md")
+                .is_ok()
+        );
+        tree.paths.insert("Private/Old.md".into());
+        assert!(
+            inventory(tree)
+                .verify_move_links(&approved, "Old.md")
+                .is_err()
+        );
     }
 }

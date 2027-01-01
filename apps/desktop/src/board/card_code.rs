@@ -3,11 +3,13 @@ use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 use vault::board::{CardCode, CardStyle};
 
+pub(super) type BaseSources =
+    std::collections::HashMap<String, std::collections::BTreeMap<usize, vault::bases::Embed>>;
 pub(super) type Unwrapped =
     std::collections::HashMap<String, std::collections::BTreeMap<usize, LineScroll>>;
 pub(super) struct LineScroll {
     contents: Arc<str>,
-    width: std::cell::Cell<Option<(&'static str, Pixels, usize, Pixels)>>,
+    width: std::cell::Cell<Option<(u64, Pixels, usize, Pixels)>>,
     handle: ScrollHandle,
 }
 
@@ -45,6 +47,29 @@ impl View {
     }
 
     pub(super) fn restore_code_wrap(&mut self) {
+        self.base_sources.retain(|id, entries| {
+            let Some(card) = self.previews.get_mut(id) else {
+                return false;
+            };
+            entries.retain(|i, definition| {
+                let Some(block) = card.blocks.get_mut(*i) else {
+                    return false;
+                };
+                if !block
+                    .objects
+                    .iter()
+                    .any(|o| o.base_definition() == Some(&*definition))
+                {
+                    return false;
+                }
+                let CardStyle::Code(code) = &mut block.style else {
+                    return false;
+                };
+                code.base_source = Some(true);
+                true
+            });
+            !entries.is_empty()
+        });
         self.unwrapped.retain(|id,entries|{
             let Some(card)=self.previews.get(id) else {return false};
             entries.retain(|i,entry|matches!(card.blocks.get(*i).map(|b|&b.style),Some(CardStyle::Code(c)) if !c.info.diagram && c.info.contents==entry.contents));
@@ -68,14 +93,15 @@ impl View {
         let size = px(14. * self.scale().min(4.));
         let body = div()
             .min_w_0()
-            .font_family(face)
+            .map(crate::fonts::code_style)
             .text_size(size)
             .child(content);
         let Some(entry) = self.line_scroll(&node.id, index) else {
             return body.into_any_element();
         };
-        let width = if let Some((family, font, len, width)) = entry.width.get()
-            && family == face
+        let generation = crate::fonts::generation();
+        let width = if let Some((cached, font, len, width)) = entry.width.get()
+            && cached == generation
             && font == size
             && len == text.len()
         {
@@ -84,6 +110,7 @@ impl View {
             let system = gpui::WindowTextSystem::new(cx.text_system().clone());
             let style = TextStyle {
                 font_family: face.into(),
+                font_fallbacks: Some(crate::fonts::Family::Code.fallbacks()),
                 ..TextStyle::default()
             };
             let width = text
@@ -96,7 +123,7 @@ impl View {
                         + px(8.)
                 })
                 .fold(px(1.), Pixels::max);
-            entry.width.set(Some((face, size, text.len(), width)));
+            entry.width.set(Some((generation, size, text.len(), width)));
             width
         };
         div()
@@ -187,6 +214,36 @@ impl View {
                 };
                 scroll.set_offset(point(px(-next.clamp(0., limit)), px(0.)));
             }
+            "baseSource" | "basePreview" if code.base_source.is_some() && !code.folded => {
+                let definition = block
+                    .objects
+                    .first()
+                    .and_then(|o| o.base_definition())
+                    .ok_or("Missing base source")?
+                    .clone();
+                let Some(CardStyle::Code(active)) = self
+                    .previews
+                    .get_mut(id)
+                    .and_then(|card| card.blocks.get_mut(index))
+                    .map(|block| &mut block.style)
+                else {
+                    return Err("Refresh codeFor");
+                };
+                let source = op == "baseSource";
+                active.base_source = Some(source);
+                if source {
+                    self.base_sources
+                        .entry(id.to_owned())
+                        .or_default()
+                        .insert(index, definition);
+                } else if let Some(entries) = self.base_sources.get_mut(id) {
+                    entries.remove(&index);
+                    if entries.is_empty() {
+                        self.base_sources.remove(id);
+                    }
+                }
+                self.invalidate_find_display();
+            }
             "collapse" | "expand" if code.foldable() => {
                 self.set_card_fold(id, index, op == "collapse")
             }
@@ -234,7 +291,8 @@ impl View {
             records.push(json!({"wrap":scroll.is_none(),"left":scroll.map_or(0.,|s|-f32::from(s.offset().x)),
                 "maxLeft":scroll.map_or(0.,|s|f32::from(s.max_offset().x)),"index":index,"previewLine":info.start+1,"language":info.language.as_ref(),
                 "grammar":syntax::grammar(info),"contents":info.contents.as_ref(),"fenced":info.fenced,"diagram":info.diagram,
-                "partial":code.partial,"foldable":code.foldable(),"folded":code.folded}));
+                "partial":code.partial,"foldable":code.foldable(),"folded":code.folded,
+                "baseSource":code.base_source,"baseReady":self.inline_base_ready(block)}));
         }
         let token = mcp_session::digest_hex(
             &json!([self.path, self.data.file_revision(), id, card.text, records]).to_string(),
@@ -366,7 +424,18 @@ impl Desk {
             ("copy", lang.text("Скопировать код", "Copy code"))
         };
         header = header.child(div().flex_1().min_w_0().truncate().child(title));
-        if !code.info.diagram {
+        let inline = code
+            .base_source
+            .filter(|_| self.workspace.bases && !code.folded);
+        if let Some(source) = inline {
+            let (op, label, glyph) = if source {
+                ("basePreview", lang.text("Показать базу", "Show base"), "▦")
+            } else {
+                ("baseSource", lang.text("Показать YAML", "Show YAML"), "<>")
+            };
+            header = header.child(action(op, label, div().child(glyph).into_any_element()));
+        }
+        if !code.info.diagram && inline != Some(false) {
             if view.line_scroll(&node.id, index).is_some() {
                 for (op, label, symbol) in [
                     ("left", lang.text("Прокрутить влево", "Scroll left"), "‹"),

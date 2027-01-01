@@ -35,7 +35,8 @@ impl Hit {
                 _ => "attachment",
             },
             Pick::Current if self.place == Place::Graph => "graph",
-            Pick::Current if self.video_path.is_some() => "video",
+            Pick::Current if self.media_kind == Some(vault::LocalMedia::Video) => "video",
+            Pick::Current if self.video_path.is_some() => "attachment",
             Pick::Current => "web",
             _ => "blank",
         }

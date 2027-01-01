@@ -10,6 +10,44 @@ pub struct Grouping {
     pub limit: Option<usize>,
 }
 impl Grouping {
+    /// Indices are ranks in groupOrder, including empty groups. The destination
+    /// is the final rank, and the intervening groups keep their relative order.
+    pub fn move_value(order: &mut [Value], from: usize, to: usize) -> bool {
+        if from == to || from >= order.len() || to >= order.len() {
+            return false;
+        }
+        if from < to {
+            order[from..=to].rotate_left(1);
+        } else {
+            order[to..=from].rotate_right(1);
+        }
+        true
+    }
+
+    /// Ranks refer to the saved order, or to the complete sorted catalog
+    /// before the view limit. Never promote a partial catalog to groupOrder.
+    pub fn move_rank(
+        &mut self,
+        choices: Option<&crate::bases::GroupChoices>,
+        from: usize,
+        to: usize,
+    ) -> Result<()> {
+        if self.property.is_empty() {
+            return Err("Выберите группировку".into());
+        }
+        let mut order = match &self.order {
+            Some(saved) => saved.clone(),
+            None => choices
+                .and_then(|c| c.reveal_all(&[]))
+                .ok_or("Список групп неполный. Проверьте группировку и обновите доску")?,
+        };
+        if !Self::move_value(&mut order, from, to) {
+            return Err("Выберите две разные колонки".into());
+        }
+        self.order = Some(order);
+        Ok(())
+    }
+
     fn from_view(view: View) -> Self {
         Self {
             descending: view

@@ -54,6 +54,13 @@ impl Desk {
         }
     }
     pub(super) fn canvas_options(&self, v: &View, cx: &Context<Self>) -> Div {
+        if v.help_open {
+            return self.canvas_help_panel(v, cx);
+        }
+        if let Some(export) = v.png_export {
+            return self.canvas_export_panel(v, export, cx);
+        }
+        let lang = self.appearance.language;
         let opts = self.workspace.canvas_options;
         let mut panel = div()
             .flex()
@@ -61,21 +68,51 @@ impl Desk {
             .p_2()
             .gap_1()
             .text_sm()
-            .child(div().px_2().py_1().child("Настройки холста"))
-            .child(div().px_2().text_xs().child("Для текущего хранилища"));
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .child(lang.text("Настройки холста", "Canvas settings")),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .child(lang.text("Для текущего хранилища", "For this vault")),
+            );
         for (i, (label, active)) in [
-            ("Показать сетку", opts.dots),
-            ("Привязка к сетке", opts.snap),
-            ("Шаг 12", opts.spacing == 12),
-            ("Шаг 24", opts.spacing == 24),
-            ("Шаг 48", opts.spacing == 48),
-            ("Привязка к объектам", opts.objects),
-            ("Названия над карточками", opts.titles),
-            ("Прокрутка колесом", opts.vertical_wheel),
-            ("Связь из карточки по Ctrl + Drag", opts.ctrl_drag),
-            ("Масштаб 100%", false),
-            ("Сбросить настройки", false),
-            ("Готово", false),
+            (lang.text("Показать сетку", "Show grid"), opts.dots),
+            (lang.text("Привязка к сетке", "Snap to grid"), opts.snap),
+            (lang.text("Шаг 12", "Spacing 12"), opts.spacing == 12),
+            (lang.text("Шаг 24", "Spacing 24"), opts.spacing == 24),
+            (lang.text("Шаг 48", "Spacing 48"), opts.spacing == 48),
+            (
+                lang.text("Привязка к объектам", "Snap to objects"),
+                opts.objects,
+            ),
+            (
+                lang.text("Названия над карточками", "Show card titles"),
+                opts.titles,
+            ),
+            (
+                lang.text("Прокрутка колесом", "Scroll with mouse wheel"),
+                opts.vertical_wheel,
+            ),
+            (
+                lang.text(
+                    "Связь из карточки по Ctrl + Drag",
+                    "Connect cards with Ctrl + Drag",
+                ),
+                opts.ctrl_drag,
+            ),
+            (lang.text("Масштаб 100%", "Zoom to 100%"), false),
+            (lang.text("Сбросить настройки", "Reset settings"), false),
+            (
+                lang.text("Экспортировать как изображение…", "Export as image…"),
+                false,
+            ),
+            (lang.text("Перейти к группе…", "Jump to group…"), false),
+            (lang.text("Готово", "Done"), false),
         ]
         .into_iter()
         .enumerate()
@@ -114,9 +151,27 @@ impl Desk {
                             9 => {
                                 v.magnify(1. / v.scale(), Default::default());
                                 v.options_open = false;
-                                s.status = format!("Масштаб холста · {:.1}%", v.scale() * 100.);
+                                s.status = format!(
+                                    "{} · {:.1}%",
+                                    lang.text("Масштаб холста", "Canvas zoom"),
+                                    v.scale() * 100.
+                                );
                             }
                             10 => next = Options::default(),
+                            11 => {
+                                if let Err(message) = s.canvas_export_action("pngOpen", w, cx) {
+                                    s.status = lang
+                                        .text(
+                                            "Откройте непустой холст и завершите редактирование",
+                                            message,
+                                        )
+                                        .to_owned();
+                                }
+                            }
+                            12 => {
+                                s.open_group_jump(w, cx);
+                                return;
+                            }
                             _ => v.options_open = false,
                         }
                         if next != s.workspace.canvas_options
@@ -130,9 +185,9 @@ impl Desk {
             );
             if i == 7 {
                 panel = panel.child(div().px_2().text_xs().child(if opts.vertical_wheel {
-                    "Ctrl + колесо меняет масштаб"
+                    lang.text("Ctrl + колесо меняет масштаб", "Ctrl + wheel to zoom")
                 } else {
-                    "Ctrl + колесо прокручивает холст"
+                    lang.text("Ctrl + колесо прокручивает холст", "Ctrl + wheel to scroll")
                 }));
             }
         }

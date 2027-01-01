@@ -2,8 +2,12 @@
 //! without truncating it, and reject replacements with different access rules.
 use super::{Result, err};
 use std::{fs, path::Path};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod exchange;
 #[cfg(windows)]
 mod publish;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use exchange::replace;
 pub(crate) mod stage;
 #[cfg(windows)]
 pub(super) use publish::replace;
@@ -22,6 +26,56 @@ fn single_file(file: &fs::File) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn change_stamp(file: &fs::File) -> Result<(u64, i64, i64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata().map_err(err)?;
+    Ok((
+        m.len(),
+        m.ctime(),
+        m.ctime_nsec(),
+        m.mtime(),
+        m.mtime_nsec(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub(super) fn verify_identity(path: &Path, file: &fs::File) -> Result<()> {
+    let opened = file.metadata().map_err(err)?;
+    let named = path.symlink_metadata().map_err(err)?;
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        opened.dev() == named.dev() && opened.ino() == named.ino()
+    };
+    #[cfg(not(unix))]
+    let same = same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)?
+        == same_file::Handle::from_path(path).map_err(err)?;
+    if !same || !opened.is_file() || !named.is_file() || path.canonicalize().map_err(err)? != path {
+        return Err("Путь к файлу изменился".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(super) fn unique_input(path: &Path, file: &fs::File) -> Result<()> {
+    verify_identity(path, file)?;
+    if !crate::reader::unique(file) {
+        return Err(
+            "Не подтверждена единственная жёсткая ссылка на файл. Изменение отменено".into(),
+        );
+    }
+    Ok(())
+}
+
+// Reject redirected names and avoid waiting on a substituted FIFO.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+fn no_follow(options: &mut fs::OpenOptions) {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
 }
 
 // Keep a staging directory fixed while its children are changing. Opening
@@ -97,7 +151,7 @@ pub(crate) fn plain_directory(path: &Path) -> Result<bool> {
 /// Unlike recovery copies, ordinary notes may be read-only or carry an ADS.
 pub(super) fn external_input(path: &Path) -> Result<fs::File> {
     #[cfg(not(windows))]
-    return fs::File::open(path).map_err(err);
+    return pin_reference(path);
     #[cfg(windows)]
     {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -122,23 +176,55 @@ pub(super) fn external_input(path: &Path) -> Result<fs::File> {
 }
 
 pub(super) fn external_bytes(path: &Path) -> Result<Vec<u8>> {
-    #[cfg(not(windows))]
-    return fs::read(path).map_err(err);
-    #[cfg(windows)]
-    {
-        use std::io::Read;
-        let mut file = external_input(path)?;
-        let meta = file.metadata().map_err(err)?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(usize::try_from(meta.len()).map_err(err)?)
-            .map_err(err)?;
-        file.read_to_end(&mut bytes).map_err(err)?;
-        if bytes.len() as u64 != meta.len() {
-            return Err("Размер файла изменился во время чтения".into());
-        }
-        Ok(bytes)
+    external_bytes_limited(path, u64::MAX)
+}
+
+pub(super) fn external_bytes_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    read_stable_bytes(
+        path,
+        external_input(path)?,
+        limit,
+        "Превышен допустимый размер файла",
+    )
+}
+
+pub(super) fn read_stable_bytes(
+    path: &Path,
+    mut file: fs::File,
+    limit: u64,
+    too_large: &str,
+) -> Result<Vec<u8>> {
+    use std::io::Read;
+    #[cfg(unix)]
+    let stamp = change_stamp(&file)?;
+    let meta = file.metadata().map_err(err)?;
+    if meta.len() > limit {
+        return Err(too_large.into());
     }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(meta.len()).map_err(err)?)
+        .map_err(err)?;
+    (&mut file)
+        .take(meta.len().saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(err)?;
+    #[cfg(not(windows))]
+    {
+        verify_identity(path, &file)?;
+        #[cfg(unix)]
+        if change_stamp(&file)? != stamp {
+            return Err("Файл изменился во время чтения".into());
+        }
+    }
+    #[cfg(windows)]
+    if path.canonicalize().map_err(err)? != path {
+        return Err("Путь к файлу изменился во время чтения".into());
+    }
+    if bytes.len() as u64 != meta.len() {
+        return Err("Размер файла изменился во время чтения".into());
+    }
+    Ok(bytes)
 }
 
 // Keep the verified recovery copy open through removal of the other version.
@@ -146,6 +232,10 @@ pub(super) fn external_bytes(path: &Path) -> Result<Vec<u8>> {
 // Do not require write permission merely to verify a read-only archive.
 pub(super) fn pinned_copy(path: &Path) -> Result<fs::File> {
     let file = pin_reference(path)?;
+    #[cfg(not(windows))]
+    if !crate::reader::unique(&file) {
+        return Err("Копия имеет дополнительные жёсткие ссылки".into());
+    }
     #[cfg(windows)]
     {
         single_file(&file)?;
@@ -169,10 +259,14 @@ pub(super) fn pin_reference(path: &Path) -> Result<fs::File> {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .share_mode(FILE_SHARE_READ);
     }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+    no_follow(&mut options);
     let file = options.open(path).map_err(err)?;
-    let meta = file.metadata().map_err(err)?;
+    #[cfg(not(windows))]
+    verify_identity(path, &file)?;
     #[cfg(windows)]
     {
+        let meta = file.metadata().map_err(err)?;
         use std::os::windows::fs::MetadataExt;
         if meta.file_attributes()
             & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
@@ -180,9 +274,9 @@ pub(super) fn pin_reference(path: &Path) -> Result<fs::File> {
         {
             return Err("Путь к файлу перенаправлен".into());
         }
-    }
-    if !meta.is_file() || path.canonicalize().map_err(err)? != path {
-        return Err("Путь к копии изменился".into());
+        if !meta.is_file() || path.canonicalize().map_err(err)? != path {
+            return Err("Путь к копии изменился".into());
+        }
     }
     Ok(file)
 }
@@ -195,8 +289,61 @@ pub(super) fn read_copy_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
 
 /// Keep the very handle used for verification alive while publishing a copy.
 pub(super) fn read_pinned(path: &Path, limit: u64) -> Result<(Vec<u8>, fs::File)> {
+    read_held(path, limit).map(|(bytes, guard)| (bytes, guard.file))
+}
+
+/// Keep the verified file alive across an asynchronous editor handoff.
+/// On Unix an open descriptor does not prevent replacement of the name.
+#[must_use]
+pub struct RecoveryPin {
+    pub(super) file: fs::File,
+    #[cfg(not(windows))]
+    path: std::path::PathBuf,
+    #[cfg(unix)]
+    stamp: (u64, i64, i64, i64, i64),
+}
+
+impl RecoveryPin {
+    pub(super) fn open(path: &Path) -> Result<Self> {
+        Self::track(path, pinned_copy(path)?)
+    }
+
+    pub(super) fn external(path: &Path) -> Result<Self> {
+        Self::track(path, external_input(path)?)
+    }
+
+    fn track(_path: &Path, file: fs::File) -> Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            stamp: change_stamp(&file)?,
+            #[cfg(not(windows))]
+            path: _path.to_owned(),
+            file,
+        })
+    }
+
+    pub(crate) fn verify_optional(source: Option<&Self>) -> Result<()> {
+        source.map_or(Ok(()), Self::verify)
+    }
+
+    /// Check only metadata here. The worker already checked the full content.
+    pub fn verify(&self) -> Result<()> {
+        #[cfg(not(windows))]
+        unique_input(&self.path, &self.file)?;
+        #[cfg(unix)]
+        if change_stamp(&self.file)? != self.stamp {
+            return Err("Содержимое или атрибуты файла изменились".into());
+        }
+        #[cfg(windows)]
+        single_file(&self.file)?;
+        Ok(())
+    }
+}
+
+pub(super) fn read_held(path: &Path, limit: u64) -> Result<(Vec<u8>, RecoveryPin)> {
     use std::io::Read;
-    let file = pinned_copy(path)?;
+    let guard = RecoveryPin::open(path)?;
+    let file = &guard.file;
     let len = file.metadata().map_err(err)?.len();
     if len > limit {
         return Err("Размер копии превышает допустимый".into());
@@ -205,14 +352,14 @@ pub(super) fn read_pinned(path: &Path, limit: u64) -> Result<(Vec<u8>, fs::File)
     bytes
         .try_reserve_exact(usize::try_from(len).map_err(err)?)
         .map_err(err)?;
-    (&file)
-        .take(len.saturating_add(1))
+    file.take(len.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(err)?;
     if bytes.len() as u64 != len {
         return Err("Размер копии изменился".into());
     }
-    Ok((bytes, file))
+    guard.verify()?;
+    Ok((bytes, guard))
 }
 
 pub(super) fn writable(path: &Path) -> Result<fs::File> {
@@ -226,11 +373,15 @@ pub(super) fn writable(path: &Path) -> Result<fs::File> {
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+    no_follow(&mut options);
     let file = options
         .read(true)
         .write(true)
         .open(path)
         .map_err(|e| format!("Не удалось открыть заметку для записи · {e}"))?;
+    #[cfg(not(windows))]
+    unique_input(path, &file)?;
     #[cfg(windows)]
     {
         single_file(&file)?;
@@ -544,8 +695,33 @@ pub(super) fn compatible(original: &fs::File, replacement: &fs::File) -> Result<
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+mod metadata;
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+pub(super) use metadata::compatible;
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android"
+)))]
 pub(super) fn compatible(_: &fs::File, _: &fs::File) -> Result<()> {
+    Ok(())
+}
+
+// Called after staging has copied the original permissions. A mode change
+// by another application during a save must not be silently undone.
+#[cfg(not(windows))]
+pub(super) fn compatible_mode(original: &fs::File, replacement: &fs::File) -> Result<()> {
+    compatible(original, replacement)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if original.metadata().map_err(err)?.mode() != replacement.metadata().map_err(err)?.mode() {
+            return Err("Права файла изменились во время записи. Проверьте исходник".into());
+        }
+    }
     Ok(())
 }
 
@@ -570,13 +746,27 @@ pub(super) fn staged_remove(
     #[cfg(windows)]
     let input = removal_handle(source, claim.is_some())?;
     #[cfg(not(windows))]
-    let _guard = claim.map(|_| final_input(source)).transpose()?;
+    let original = if claim.is_some() {
+        final_input(source)?
+    } else {
+        pinned_copy(source)?
+    };
     if let Some(lock) = claim {
         lock.verify(source)?;
     }
     #[cfg(windows)]
     rename_verified(&input, moved)?;
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, source, CWD, moved, RenameFlags::NOREPLACE).map_err(err)?;
+    }
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    )))]
     fs::rename(source, moved).map_err(err)?;
 
     let outcome = (|| {
@@ -589,18 +779,37 @@ pub(super) fn staged_remove(
             return Err("Путь к перемещённому файлу изменился".into());
         }
         #[cfg(not(windows))]
-        let input = fs::File::open(moved).map_err(err)?;
+        let input = &original;
+        #[cfg(not(windows))]
+        unique_input(moved, input)?;
+        #[cfg(not(windows))]
+        verify(input)?;
+        #[cfg(windows)]
         verify(&input)?;
         #[cfg(windows)]
         return dispose(&input);
         #[cfg(not(windows))]
-        fs::remove_file(moved).map_err(err)
+        {
+            unique_input(moved, input)?;
+            fs::remove_file(moved).map_err(err)
+        }
     })();
 
     if let Err(reason) = outcome {
         #[cfg(windows)]
         let restored = rename_verified(&input, source).is_ok();
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+        let restored = {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            verify_identity(moved, &original).is_ok()
+                && renameat_with(CWD, moved, CWD, source, RenameFlags::NOREPLACE).is_ok()
+        };
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android"
+        )))]
         let restored = moved.symlink_metadata().is_ok_and(|m| m.is_file())
             && fs::hard_link(moved, source).is_ok()
             && fs::remove_file(moved).is_ok();

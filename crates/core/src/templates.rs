@@ -9,8 +9,10 @@ mod calendar;
 mod capture;
 mod insertion;
 pub use calendar::DateLocale;
+pub(crate) use calendar::DisplayTime;
 use calendar::{Daily, Pattern};
 pub use insertion::TemplateInsertion;
+pub(crate) use insertion::merge_template_header;
 
 pub fn check_insertion(target: &str, start: usize, text: &str) -> Result<()> {
     if text.is_empty() {
@@ -132,13 +134,25 @@ impl Default for Journal {
     }
 }
 pub(super) fn now() -> Result<DateTime> {
-    Ok(TimeZone::try_system()
-        .map_err(err)?
-        .to_datetime(Timestamp::now()))
+    Ok(clock()?.datetime())
+}
+pub(crate) fn clock() -> Result<jiff::Zoned> {
+    Ok(Timestamp::now().to_zoned(TimeZone::try_system().map_err(err)?))
+}
+
+pub(crate) fn ensure_review_time(stamp: &jiff::Zoned) -> Result<()> {
+    let now = clock()?;
+    if now.date() != stamp.date() || now.time_zone() != stamp.time_zone() {
+        return Err("Дата или часовой пояс изменились. Повторите предпросмотр".into());
+    }
+    Ok(())
 }
 
 pub(super) fn format_at(at: DateTime, fmt: &str) -> Result<String> {
-    Ok(Pattern::parse(fmt, DateLocale::En, false)?.format(at))
+    DisplayTime::Local(at).format(fmt, DateLocale::En)
+}
+pub(super) fn format_instant(at: &jiff::Zoned, fmt: &str, locale: DateLocale) -> Result<String> {
+    DisplayTime::Exact(at).format(fmt, locale)
 }
 pub(super) fn prefix(dir: &str) -> String {
     if dir.is_empty() || dir == "/" {
@@ -167,17 +181,44 @@ impl Journal {
                 }
             })
         };
+        self.map_paths(map, |_| {})
+    }
+
+    /// Preview the same fields as relocation without exposing unrelated exclusion rules.
+    pub fn planned_fields(&self, plan: &RenamePlan) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        self.clone().map_paths(
+            |path| {
+                if path.is_empty() || path == "/" {
+                    return None;
+                }
+                plan.remap(path).or_else(|| {
+                    plan.remap(&format!("{path}/"))
+                        .map(|s| s.trim_end_matches('/').to_owned())
+                })
+            },
+            |key| fields.push(key),
+        );
+        fields
+    }
+
+    fn map_paths(
+        &mut self,
+        map: impl Fn(&str) -> Option<String>,
+        mut record: impl FnMut(&'static str),
+    ) -> bool {
         let mut changed = false;
-        for path in [
-            &mut self.folder,
-            &mut self.template,
-            &mut self.library,
-            &mut self.unique_folder,
-            &mut self.unique_template,
-            &mut self.composer_template,
+        for (key, path) in [
+            ("dailyFolder", &mut self.folder),
+            ("dailyTemplate", &mut self.template),
+            ("templateFolder", &mut self.library),
+            ("uniqueFolder", &mut self.unique_folder),
+            ("uniqueTemplate", &mut self.unique_template),
+            ("composerTemplate", &mut self.composer_template),
         ] {
             if let Some(next) = map(path) {
                 *path = next;
+                record(key);
                 changed = true;
             }
         }
@@ -196,6 +237,7 @@ impl Journal {
             })
             .collect::<Vec<_>>();
         if updated {
+            record("excluded");
             self.excluded = rules.join("|");
         }
         changed || updated
@@ -240,14 +282,31 @@ impl Journal {
             .ok_or("Включите день, часы, минуты или секунды в формат имени")?;
         Ok((pattern, step))
     }
-    fn format(&self, at: DateTime, fmt: &str) -> Result<String> {
-        Ok(Pattern::parse(fmt, self.template_locale, false)?.format(at))
+    fn format(&self, at: DisplayTime<'_>, fmt: &str) -> Result<String> {
+        at.format(fmt, self.template_locale)
     }
     pub(crate) fn choose_unique(
         &self,
         at: DateTime,
+        accept: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<String> {
+        self.choose_named_unique(at, "", accept)
+    }
+
+    pub(crate) fn choose_named_unique(
+        &self,
+        at: DateTime,
+        suffix: &str,
         mut accept: impl FnMut(&str) -> Result<bool>,
     ) -> Result<String> {
+        if suffix.len() > 255
+            || suffix.trim() != suffix
+            || suffix.contains(['/', '\\'])
+            || suffix.chars().any(char::is_control)
+            || suffix.ends_with('.')
+        {
+            return Err("Для уникальной заметки укажите имя без пути".into());
+        }
         if !self.unique {
             return Err("Уникальная заметка выключена".into());
         }
@@ -257,7 +316,11 @@ impl Journal {
             let stamp = at
                 .checked_add(jiff::SignedDuration::from_millis(offset * step))
                 .map_err(err)?;
-            let name = fmt.format(stamp);
+            let mut name = fmt.format(stamp);
+            if !suffix.is_empty() {
+                name.push(' ');
+                name.push_str(suffix);
+            }
             let path = format!("{}{name}.md", prefix(&self.unique_folder));
             if !seen.insert(path.clone()) {
                 break;
@@ -294,21 +357,40 @@ impl Journal {
         self.checked_daily_path(now()?)
     }
     pub fn template_examples(&self) -> Result<[String; 2]> {
-        let at = now()?;
+        let instant = clock()?;
+        let at = DisplayTime::Exact(&instant);
         Ok([self.format(at, &self.date)?, self.format(at, &self.time)?])
     }
     pub fn examples(&self) -> Result<[String; 3]> {
-        let at = now()?;
+        let instant = clock()?;
+        let at = DisplayTime::Exact(&instant);
         Ok([
-            self.checked_daily_path(at)?,
+            self.checked_daily_path(instant.datetime())?,
             self.format(at, &self.date)?,
             self.format(at, &self.time)?,
         ])
     }
     pub fn clock_text(&self, time: bool) -> Result<String> {
-        self.format(now()?, if time { &self.time } else { &self.date })
+        self.format(
+            DisplayTime::Exact(&clock()?),
+            if time { &self.time } else { &self.date },
+        )
     }
-    pub(crate) fn expand(&self, source: &str, target: &str, at: DateTime) -> Result<String> {
+    pub(crate) fn expand<'a>(
+        &self,
+        source: &str,
+        target: &str,
+        at: impl Into<DisplayTime<'a>>,
+    ) -> Result<String> {
+        self.expand_title(source, title(target), at.into())
+    }
+
+    pub(crate) fn expand_title(
+        &self,
+        source: &str,
+        target: &str,
+        at: DisplayTime<'_>,
+    ) -> Result<String> {
         static VAR: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(r"\{\{(title|date|time)(?::([^{}\r\n]*))?\}\}").unwrap()
         });
@@ -339,9 +421,14 @@ impl Journal {
         Ok(out)
     }
 
-    fn variable(&self, cap: &regex::Captures<'_>, target: &str, at: DateTime) -> Result<String> {
+    fn variable(
+        &self,
+        cap: &regex::Captures<'_>,
+        target: &str,
+        at: DisplayTime<'_>,
+    ) -> Result<String> {
         match &cap[1] {
-            "title" if cap.get(2).is_none() => Ok(title(target).to_owned()),
+            "title" if cap.get(2).is_none() => Ok(target.to_owned()),
             "title" => Ok(cap[0].to_owned()),
             key => self.format(
                 at,
@@ -424,7 +511,7 @@ impl Vault {
     }
     // Keep the checked source open until the new note and any attachments
     // have been published. Windows denies writers and renames for this handle.
-    pub(crate) fn pin_template(&self, path: &str, expected: &str) -> Result<fs::File> {
+    pub(crate) fn pin_template(&self, path: &str, expected: &str) -> Result<RecoveryPin> {
         self.pin_template_limited(path, expected, u64::MAX)
     }
 
@@ -433,52 +520,105 @@ impl Vault {
         path: &str,
         expected: &str,
         limit: u64,
-    ) -> Result<fs::File> {
+    ) -> Result<RecoveryPin> {
+        self.pin_journal_file(path, expected, limit, true)
+    }
+
+    /// Recheck both the approved bytes and the original file identity.
+    /// Windows holds an exclusive deny-write/deny-delete sharing mode.
+    pub(crate) fn verify_template_pin(
+        &self,
+        source: Option<(&str, &str)>,
+        pin: Option<&RecoveryPin>,
+    ) -> Result<()> {
+        match (source, pin) {
+            (None, None) => Ok(()),
+            (Some((path, revision)), Some(pin)) => {
+                if cfg!(unix) {
+                    let _checked = self.pin_template(path, revision)?;
+                }
+                pin.verify()
+            }
+            _ => Err("Повторите предпросмотр шаблона".into()),
+        }
+    }
+
+    fn pin_journal_file(
+        &self,
+        path: &str,
+        expected: &str,
+        limit: u64,
+        template: bool,
+    ) -> Result<RecoveryPin> {
         use std::io::Read;
-        let file = access::pinned_copy(&self.checked(path)?)?;
-        if file.metadata().map_err(err)?.len() > limit {
+        let source = self.checked(path)?;
+        let pin = if template {
+            RecoveryPin::open(&source)?
+        } else {
+            RecoveryPin::external(&source)?
+        };
+        if pin.file.metadata().map_err(err)?.len() > limit {
             return Err("Превышен размер шаблона".into());
         }
         let mut digest = self.revision_hasher(path);
         digest
-            .update_reader((&file).take(limit.saturating_add(1)))
+            .update_reader((&pin.file).take(limit.saturating_add(1)))
             .map_err(err)?;
+        pin.verify()?;
         if digest.finalize().to_hex().as_str() != expected {
-            return Err(format!("Шаблон изменился · {path}"));
+            return Err(if template {
+                format!("Шаблон изменился · {path}")
+            } else {
+                format!("Заметка изменилась. Проверьте её перед вставкой · {path}")
+            });
         }
-        Ok(file)
+        Ok(pin)
     }
 
-    /// Keep the indexed destination stable only through the in-memory edit.
-    /// Drop the handle before checkpointing or scheduling a note save.
     pub fn guard_journal_target(&self, note: &Note) -> Result<fs::File> {
-        let input = access::external_input(&self.checked(&note.path)?)?;
-        let mut digest = self.revision_hasher(&note.path);
-        digest.update_reader(&input).map_err(err)?;
-        if digest.finalize().to_hex().as_str() != note.rev {
-            return Err(format!(
-                "Заметка изменилась. Проверьте её перед вставкой · {}",
-                note.path
-            ));
-        }
-        Ok(input)
+        Ok(self
+            .pin_journal_file(&note.path, &note.rev, u64::MAX, false)?
+            .file)
     }
 
-    /// Hold the reviewed source through the editor transaction.
     pub fn guard_insertion(&self, plan: &TemplateInsertion) -> Result<impl Sized + use<>> {
+        plan.ensure_current()?;
         self.pin_template(&plan.path, &plan.revision)
     }
 
-    fn creation_template(&self, path: &str) -> Result<Option<(Note, fs::File)>> {
+    /// Keep both handles alive through the in-memory edit. Call immediately
+    /// before mutation, after encoding and editor selection checks.
+    pub fn guard_journal_edit(
+        &self,
+        note: &Note,
+        plan: Option<&TemplateInsertion>,
+    ) -> Result<impl Fn() -> Result<()> + use<>> {
+        let source = plan
+            .map(|plan| {
+                plan.ensure_current()?;
+                self.pin_journal_file(&plan.path, &plan.revision, u64::MAX, true)
+            })
+            .transpose()?;
+        let destination = self.pin_journal_file(&note.path, &note.rev, u64::MAX, false)?;
+        Ok(move || {
+            if let Some(pin) = &source {
+                pin.verify()?;
+            }
+            destination.verify()
+        })
+    }
+
+    fn creation_template(&self, path: &str) -> Result<Option<(Note, RecoveryPin)>> {
         use std::io::Read;
         if path.is_empty() {
             return Ok(None);
         }
-        let mut file = access::pinned_copy(&self.checked(path)?)?;
+        let pin = RecoveryPin::open(&self.checked(path)?)?;
         let mut raw = String::new();
-        file.read_to_string(&mut raw).map_err(err)?;
+        (&pin.file).read_to_string(&mut raw).map_err(err)?;
+        pin.verify()?;
         let note = Self::decode_note(path, &raw, self.revision(path, raw.as_bytes()))?;
-        Ok(Some((note, file)))
+        Ok(Some((note, pin)))
     }
 
     fn template_note(&self, j: &Journal, path: &str, target: &str) -> Result<Note> {
@@ -501,10 +641,17 @@ impl Vault {
         if note.text.len() > 65_536 || note.text.matches("{{").count() > 256 {
             return Err("Для вырезки нужен шаблон до 64 КиБ и до 256 подстановок".into());
         }
-        Ok((j.expand(&note.text, target, now()?)?, note.rev))
+        Ok((
+            j.expand(&note.text, target, DisplayTime::Exact(&clock()?))?,
+            note.rev,
+        ))
     }
     pub fn template_text(&self, j: &Journal, path: &str, target: &str) -> Result<String> {
-        j.expand(&self.template_note(j, path, target)?.text, target, now()?)
+        j.expand(
+            &self.template_note(j, path, target)?.text,
+            target,
+            DisplayTime::Exact(&clock()?),
+        )
     }
     pub fn random_exclusion_choices(&self, input: &str) -> Vec<(String, String)> {
         let tail = input.rsplit('|').next().unwrap_or("").trim();
@@ -573,9 +720,11 @@ impl Vault {
         Ok(())
     }
     pub fn unique_note(&mut self, j: &Journal) -> Result<String> {
-        self.unique_at(j, now()?)
+        self.unique_at(j, DisplayTime::Exact(&clock()?))
     }
-    fn unique_at(&mut self, j: &Journal, at: DateTime) -> Result<String> {
+    fn unique_at<'a>(&mut self, j: &Journal, at: impl Into<DisplayTime<'a>>) -> Result<String> {
+        let stamp = at.into();
+        let at = stamp.datetime();
         if !j.unique {
             return Err("Уникальная заметка выключена".into());
         }
@@ -587,7 +736,7 @@ impl Vault {
                 return Ok(false);
             }
             let text = if let Some((t, _)) = &template {
-                t.encoded(&j.expand(&t.text, path, at)?)?
+                t.encoded(&j.expand(&t.text, path, stamp)?)?
             } else {
                 String::new()
             };
@@ -598,7 +747,7 @@ impl Vault {
             if !self.recovery_name_free(path)? {
                 return Ok(false);
             }
-            match self.create(path, &text) {
+            match self.create_from_template(path, &text, template.as_ref().map(|(_, pin)| pin)) {
                 Ok(()) => Ok(true),
                 Err(_) if dest.try_exists().map_err(err)? => Ok(false),
                 Err(e) => Err(e),
@@ -606,9 +755,11 @@ impl Vault {
         })
     }
     pub fn today(&mut self, j: &Journal) -> Result<String> {
-        self.daily_at(j, now()?)
+        self.daily_at(j, DisplayTime::Exact(&clock()?))
     }
-    fn daily_at(&mut self, j: &Journal, at: DateTime) -> Result<String> {
+    fn daily_at<'a>(&mut self, j: &Journal, at: impl Into<DisplayTime<'a>>) -> Result<String> {
+        let stamp = at.into();
+        let at = stamp.datetime();
         if !j.daily {
             return Err("Ежедневные заметки выключены".into());
         }
@@ -630,7 +781,7 @@ impl Vault {
         }
         let template = self.creation_template(&j.template)?;
         let text = if let Some((note, _)) = &template {
-            let expanded = j.expand(&note.text, &path, at)?;
+            let expanded = j.expand(&note.text, &path, stamp)?;
             note.encoded(&expanded)?
         } else {
             String::new()
@@ -638,9 +789,19 @@ impl Vault {
         if let Some((dir, _)) = path.rsplit_once('/') {
             self.journal_folder(dir, true)?
         }
-        self.create(&path, &text)?;
+        self.create_from_template(&path, &text, template.as_ref().map(|(_, pin)| pin))?;
         Ok(path)
     }
+
+    pub(crate) fn create_from_template(
+        &mut self,
+        path: &str,
+        text: &str,
+        source: Option<&RecoveryPin>,
+    ) -> Result<()> {
+        self.create_recovery_checked(path, text, |_| RecoveryPin::verify_optional(source))
+    }
+
     pub fn indexed_daily_days(&self, j: &Journal, month: &str) -> Vec<u8> {
         self.daily_month(j, month).existing
     }
@@ -838,6 +999,49 @@ mod tests {
                 .unwrap(),
             "---\nkey: [1, [2]]\n---\nA"
         );
+    }
+
+    #[test]
+    fn journal_edit_rechecks_both_reviewed_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::create_dir(root.join("T")).unwrap();
+        fs::write(root.join("T/a.md"), "text").unwrap();
+        fs::write(root.join("target.md"), "body").unwrap();
+        let v = Vault::open(root).unwrap();
+        let j = Journal {
+            templates: true,
+            library: "T".into(),
+            ..Default::default()
+        };
+        let n = v.read("target.md").unwrap();
+        let plan = v
+            .plan_template(&j, "T/a.md", &n.path, &n.text, (4..4, false))
+            .unwrap();
+        let verify = v.guard_journal_edit(&n, Some(&plan)).unwrap();
+        verify().unwrap();
+        let source = root.join("T/a.md");
+        #[cfg(unix)]
+        {
+            fs::write(root.join("new.md"), "text").unwrap();
+            fs::rename(root.join("new.md"), &source).unwrap();
+            assert!(verify().is_err());
+        }
+        #[cfg(windows)]
+        assert!(fs::write(&source, "replacement").is_err());
+        drop(verify);
+        let verify = v.guard_journal_edit(&n, None).unwrap();
+        let change = fs::write(root.join("target.md"), "external edit");
+        #[cfg(unix)]
+        {
+            change.unwrap();
+            assert!(verify().is_err());
+        }
+        #[cfg(windows)]
+        assert!(change.is_err());
+        drop(verify);
+        fs::write(&source, "different template").unwrap();
+        assert!(v.guard_journal_edit(&n, Some(&plan)).is_err());
     }
 
     #[test]
@@ -1046,6 +1250,40 @@ mod tests {
         };
         assert_eq!(canvas(&edited), canvas(&lab.join("CKObsLab")));
     }
+    #[test]
+    fn journal_creation_keeps_original_template_identity() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        let raw = "\u{feff}{{title}}\r\n";
+        v.create("Source.md", raw).unwrap();
+        let (note, pin) = v.creation_template("Source.md").unwrap().unwrap();
+        let reviewed = Some((note.path.as_str(), note.rev.as_str()));
+        v.verify_template_pin(reviewed, Some(&pin)).unwrap();
+        let source = d.path().join("Source.md");
+        let replacement = d.path().join("Replacement.md");
+        fs::write(&replacement, raw).unwrap();
+        let change = fs::rename(&replacement, &source);
+        #[cfg(unix)]
+        {
+            change.unwrap();
+            assert!(v.verify_template_pin(reviewed, Some(&pin)).is_err());
+            assert!(
+                v.create_from_template("New.md", "text", Some(&pin))
+                    .is_err()
+            );
+            assert!(!d.path().join("New.md").exists());
+            assert!(!v.contains_note("New.md"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(change.is_err());
+            v.create_from_template("New.md", "text", Some(&pin))
+                .unwrap();
+        }
+        drop(pin);
+        assert_eq!(fs::read(source).unwrap(), raw.as_bytes());
+    }
+
     #[test]
     fn daily_capture_rejects_bom_change_before_creating_folder() {
         let d = tempfile::tempdir().unwrap();

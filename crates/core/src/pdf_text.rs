@@ -15,6 +15,10 @@ pub struct PdfText {
     // portable PDF.js item IDs. Imported anchors require independent agreement.
     #[serde(default)]
     pub runs: Vec<usize>,
+    // Byte positions of one-byte separators inferred from glyph geometry.
+    // These are searchable, but do not belong to either adjacent glyph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<usize>,
     // UTF-8 start offset and normalized glyph bounds
     pub glyphs: Vec<(usize, [u16; 4])>,
 }
@@ -199,8 +203,17 @@ impl PdfText {
             Some(at + offset(item, units)?)
         };
         let range = locate(i, a)?..locate(j, b)?;
-        if self.text.get(range.clone())?.trim().is_empty() {
+        let selected = self.text.get(range.clone())?;
+        if selected.trim().is_empty() {
             return None;
+        }
+        // UTF-16 boundaries alone do not rule out splitting a combining
+        // sequence or a joined emoji. Never round a link to a different word.
+        for at in [range.start, range.end] {
+            let mut cursor = unicode_segmentation::GraphemeCursor::new(at, self.text.len(), true);
+            if !cursor.is_boundary(&self.text, 0).ok()? {
+                return None;
+            }
         }
         Some(range)
     }
@@ -226,10 +239,16 @@ impl PdfText {
 
     pub fn rects(&self, range: Range<usize>) -> Vec<[u16; 4]> {
         let mut lines: Vec<[u16; 4]> = Vec::new();
-        let start = self
+        if range.is_empty() || self.text.get(range.clone()).is_none() {
+            return lines;
+        }
+        let mut start = self
             .glyphs
             .partition_point(|g| g.0 <= range.start)
             .saturating_sub(1);
+        if self.gaps.binary_search(&range.start).is_ok() {
+            start = (start + 1).min(self.glyphs.len());
+        }
         for &(_, b) in self.glyphs[start..].iter().take_while(|g| g.0 < range.end) {
             if let Some(last) = lines.last_mut()
                 && last[1] == b[1]
@@ -249,7 +268,12 @@ impl PdfText {
             .glyphs
             .iter()
             .position(|&(_, [l, t, r, b])| l <= x && x <= r && t <= y && y <= b)?;
-        Some(self.glyphs[i].0..self.glyphs.get(i + 1).map_or(self.text.len(), |g| g.0))
+        let start = self.glyphs[i].0;
+        let mut end = self.glyphs.get(i + 1).map_or(self.text.len(), |g| g.0);
+        if end > start && self.gaps.binary_search(&(end - 1)).is_ok() {
+            end -= 1;
+        }
+        (end > start && self.text.get(start..end).is_some()).then_some(start..end)
     }
 }
 struct Layer {
@@ -311,10 +335,16 @@ impl h::Device<'_> for Layer {
                 let h = height.max(prev_height);
                 let delta = origin - last;
                 let unit = axis.normalize();
-                if delta.cross(unit).abs() > h * 0.55 {
-                    p.text.push('\n')
+                let separator = if delta.cross(unit).abs() > h * 0.55 {
+                    Some('\n')
                 } else if delta.dot(unit) > h * 0.18 && !p.text.ends_with(' ') {
-                    p.text.push(' ')
+                    Some(' ')
+                } else {
+                    None
+                };
+                if let Some(separator) = separator {
+                    p.gaps.push(p.text.len());
+                    p.text.push(separator);
                 }
             }
             if first || p.text.ends_with('\n') {
@@ -389,6 +419,33 @@ fn extract(bytes: Vec<u8>, number: Option<u32>) -> crate::Result<(Vec<PdfText>, 
         out.push(layer.page)
     }
     Ok((out, count))
+}
+
+#[test]
+fn pdf_inferred_gaps_do_not_extend_clicked_glyphs() {
+    let a = [10, 10, 20, 20];
+    let b = [40, 10, 50, 20];
+    let c = [10, 40, 20, 50];
+    let p = PdfText {
+        text: "🧭 B\nC".into(),
+        runs: vec![0, 7],
+        gaps: vec![4, 6],
+        glyphs: vec![(0, a), (5, b), (7, c)],
+    };
+    assert_eq!(p.at(15, 15), Some(0..4));
+    assert_eq!(p.at(45, 15), Some(5..6));
+    assert_eq!(p.selection_points(5..6), Some([0, 3, 0, 4]));
+    assert_eq!(p.imported_selection([0, 3, 1, 1]), Some(5..8));
+    assert_eq!(p.imported_selection([0, 1, 0, 2]), None);
+    assert!(p.rects(4..5).is_empty());
+    assert_eq!(p.rects(6..8), vec![c]);
+    let combined = PdfText {
+        text: "e\u{301}x".into(),
+        runs: vec![0],
+        ..Default::default()
+    };
+    assert_eq!(combined.imported_selection([0, 0, 0, 1]), None);
+    assert_eq!(combined.imported_selection([0, 0, 0, 2]), Some(0..3));
 }
 
 #[test]

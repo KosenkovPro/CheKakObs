@@ -101,9 +101,12 @@ pub(super) struct Caption {
 impl Caption {
     pub fn new(c: &vault::suggest::Choice, q: &Query, lang: vault::UiLanguage) -> Self {
         let mut detail = if let Some(count) = c.tag_count {
-            format!(
-                "{} · {count}",
-                lang.text("Заметок с тегом", "Notes with tag")
+            super::tag_detail(
+                lang,
+                count,
+                c.tag_draft_count,
+                c.tag_canvas_count,
+                c.tag_canvas_draft_count,
             )
         } else {
             c.path.clone()
@@ -128,6 +131,9 @@ impl Caption {
                 format!("{first}–{}", rows.end)
             };
             detail = format!("{} {lines} · {detail}", lang.text("Стр.", "Ln"));
+        }
+        if c.draft_alias() || c.draft_fragment() {
+            detail = format!("{} · {detail}", lang.text("Черновик", "Draft"));
         }
         let term = q.search_term().to_lowercase();
         let title_marks = if c.target_rows.is_some()

@@ -158,6 +158,7 @@ impl Desk {
         if !self.workspace.files_enabled
             || self.jump_busy(cx)
             || self.mcp_dialog_open()
+            || paths.iter().any(|p| self.check_open_file(p).is_err())
             || self.window_slides.contains_key(&target.window_id())
             || !self.guard_file_edit(cx)
         {
@@ -287,7 +288,9 @@ pub(crate) struct TreeDelivery {
 }
 
 enum DeliveryAction {
+    History,
     TreeCopy(BTreeSet<String>),
+    TrashFiles(BTreeSet<String>),
     Attachment(bool),
     Open {
         target: AnyWindowHandle,
@@ -306,6 +309,7 @@ impl TreeDelivery {
         d: &mut Desk,
         main: &mut Window,
         cx: &mut Context<Desk>,
+        wait: Option<&mut Option<crate::tree_menu::CopyReply>>,
     ) -> chekakobs_mcp::Reply {
         if !d.has_window(self.from)
             || !self
@@ -317,6 +321,8 @@ impl TreeDelivery {
             return Err("Explorer changed. Refresh desktop_tree");
         }
         let result = match self.action {
+            // The archive owns focus. Keep the source explorer selection intact.
+            DeliveryAction::History => return d.tree_history(&self.drag.path, main, cx),
             DeliveryAction::Open {
                 target,
                 paths,
@@ -333,6 +339,11 @@ impl TreeDelivery {
                 main,
                 cx,
             )?,
+            DeliveryAction::TrashFiles(paths) => {
+                let result = d.request_batch_trash(paths, cx)?;
+                main.activate_window();
+                result
+            }
             DeliveryAction::TreeCopy(paths) => {
                 let result = d.request_tree_copy(paths, cx)?;
                 main.activate_window();
@@ -350,7 +361,7 @@ impl TreeDelivery {
                 if !d.workspace.files_enabled || d.jump_busy(cx) || d.mcp_dialog_open() {
                     return Err("Finish current operation in the main window");
                 }
-                let result = d.tree_note_action(&self.drag.path, cmd, main, cx)?;
+                let result = d.tree_note_action_with_reply(&self.drag.path, cmd, main, cx, wait)?;
                 main.activate_window();
                 cx.notify();
                 result
@@ -446,14 +457,39 @@ impl Popout {
             .as_ref()
             .filter(|_| f.visible && f.fresh(d))
             .ok_or("Refresh the explorer")?;
-        if (op != "requestTreeCopy"
-            && f.selection.files.len() > 1
+        if (!matches!(
+            op,
+            "requestTreeCopy" | "requestNoteTrash" | "requestTreeTrash"
+        ) && f.selection.files.len() > 1
             && f.selection.files.contains(path))
             || !rows.iter().any(|r| r == path)
         {
             return Err("Choose one visible file");
         }
-        let action = if op == "requestTreeCopy" {
+        let action = if op == "openHistory" {
+            if !d.tree_history_available(path) {
+                return Err("File history unavailable");
+            }
+            DeliveryAction::History
+        } else if op == "requestFolderTrash" {
+            if !d.can_request_folder_trash(path, &f.selection.files) {
+                return Err("Choose a closed folder");
+            }
+            DeliveryAction::TrashFiles([path.to_owned()].into())
+        } else if matches!(op, "requestNoteTrash" | "requestTreeTrash") {
+            if !f.selection.files.contains(path)
+                || (op == "requestNoteTrash" && !d.can_trash_notes(&f.selection.files))
+                || !d.can_trash_files(&f.selection.files)
+                || rows
+                    .iter()
+                    .filter(|p| f.selection.files.contains(*p))
+                    .count()
+                    != f.selection.files.len()
+            {
+                return Err("Select visible closed files");
+            }
+            DeliveryAction::TrashFiles(f.selection.files.clone())
+        } else if op == "requestTreeCopy" {
             if path.ends_with('/') {
                 DeliveryAction::TreeCopy([path.to_owned()].into())
             } else if f.selection.files.len() > 1
@@ -473,6 +509,7 @@ impl Popout {
             let cmd = crate::tree_menu::note_command(op).ok_or("Unknown file action")?;
             if !d.tree_note_target(path)
                 || (matches!(cmd, Cmd::Compose(false)) && !d.workspace.composer)
+                || (matches!(cmd, Cmd::Publish) && !d.workspace.publish)
             {
                 return Err("Choose an available action on one visible note");
             }
@@ -504,8 +541,10 @@ impl Popout {
         let note_action = matches!(
             request.action,
             DeliveryAction::Note { .. }
+                | DeliveryAction::History
                 | DeliveryAction::Attachment(_)
                 | DeliveryAction::TreeCopy(_)
+                | DeliveryAction::TrashFiles(_)
         );
         let owner = self.owner;
         let parent = self.desk.clone();
@@ -514,7 +553,7 @@ impl Popout {
             let result = owner
                 .update(cx, |_, main, cx| {
                     parent
-                        .update(cx, |d, cx| request.finish(d, main, cx))
+                        .update(cx, |d, cx| request.finish(d, main, cx, None))
                         .unwrap_or(Err("Workspace closed"))
                 })
                 .unwrap_or(Err("Main window closed"));
@@ -633,6 +672,35 @@ pub(crate) fn transfer_menu(
             add(link.window, link.view.read(cx));
         }
     }
+    if paths.len() <= 256 && paths.iter().all(|p| d.v.document_kind_at(p).is_some()) {
+        let lang = d.appearance.language;
+        for (index, target) in std::iter::once(main)
+            .chain(d.popouts.iter().copied())
+            .enumerate()
+        {
+            let Some(cursor) = drop_text::links::CursorTarget::capture(d, main, target, cx) else {
+                continue;
+            };
+            let window = if index == 0 {
+                lang.text("Главное окно", "Main window").to_owned()
+            } else {
+                format!("{} {index}", lang.text("Окно", "Window"))
+            };
+            for (embed, action) in [
+                (false, lang.text("Вставить ссылки", "Insert links")),
+                (true, lang.text("Встроить", "Embed")),
+            ] {
+                choices.push((
+                    format!("{action} · {window} · {}", cursor.path()),
+                    target,
+                    TreeAim::Insert {
+                        cursor: cursor.clone(),
+                        embed,
+                    },
+                ));
+            }
+        }
+    }
     let local = paths.len() > 1 && d.can_open_tree_selection(&paths, from, main);
     if choices.is_empty() && !local {
         return menu;
@@ -720,11 +788,7 @@ impl MenuTransfer {
         self.rows
             .as_ref()
             .is_some_and(|r| r.ptr_eq(&Rc::downgrade(&d.paths)))
-            && d.tree_cache.as_ref().is_some_and(|cache| {
-                cache.order == d.workspace.tree_order.unwrap_or_default()
-                    && cache.matches(&d.v, &d.collapsed)
-                    && Rc::ptr_eq(&cache.paths, &d.paths)
-            })
+            && d.tree_rows_current()
             && d.left
             && !d.bookmarks
             && !d.main_search_visible(w, cx)
@@ -736,6 +800,35 @@ impl MenuTransfer {
             }
     }
     fn dispatch(&self, target: AnyWindowHandle, aim: TreeAim, cx: &mut App) {
+        if let TreeAim::Insert { cursor, embed } = aim {
+            // Release the main window borrow before opening the destination,
+            // which can also be the main window.
+            let paths = self.main.update(cx, |_, w, cx| {
+                let owner = self.desk.upgrade()?;
+                let d = owner.read(cx);
+                if !self.valid(d, w, cx) {
+                    return None;
+                }
+                let rows = match &self.drag {
+                    Some(drag) => drag.view.upgrade()?.read(cx).files.rows.clone()?,
+                    None => d.paths.clone(),
+                };
+                Some(
+                    tree_selection::ordered_paths(&rows, &self.paths)?
+                        .into_iter()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            });
+            if let Ok(Some(paths)) = paths {
+                let _ = target.update(cx, |_, w, cx| {
+                    let _ = self.desk.update(cx, |d, cx| {
+                        cursor.insert(d, self.main, &paths, embed, w, cx)
+                    });
+                });
+            }
+            return;
+        }
         let _ = self.main.update(cx, |_, w, cx| {
             let _ = self.desk.update(cx, |d, cx| {
                 if !self.valid(d, w, cx) {

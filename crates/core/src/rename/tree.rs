@@ -3,10 +3,10 @@ type TreePositions = (BTreeSet<String>, Vec<(PathBuf, PathBuf)>);
 use super::*;
 mod copy;
 pub use copy::TreeCopyPlan;
-pub(super) type Snapshot = std::collections::BTreeMap<String, String>;
+pub(crate) type Snapshot = std::collections::BTreeMap<String, String>;
 
 #[cfg(windows)]
-fn transfer(source: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn transfer(source: &Path, dest: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
     // MoveFileEx without REPLACE_EXISTING or COPY_ALLOWED. Both buffers are terminated.
@@ -23,7 +23,7 @@ fn transfer(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
-fn transfer(source: &Path, dest: &Path) -> Result<()> {
+pub(crate) fn transfer(source: &Path, dest: &Path) -> Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     renameat_with(CWD, source, CWD, dest, RenameFlags::NOREPLACE).map_err(err)
 }
@@ -33,7 +33,7 @@ fn transfer(source: &Path, dest: &Path) -> Result<()> {
     target_os = "macos",
     target_os = "android"
 )))]
-fn transfer(_source: &Path, _dest: &Path) -> Result<()> {
+pub(crate) fn transfer(_source: &Path, _dest: &Path) -> Result<()> {
     Err("Платформа не поддерживает безопасный перенос".into())
 }
 // Inspect directory entries because on a case-insensitive volume both
@@ -96,7 +96,7 @@ impl Vault {
     pub(super) fn snapshot_tree(&self, path: &str) -> Result<Snapshot> {
         self.snapshot_with(path, |p| self.open_move_input(p), &|| false)
     }
-    fn snapshot_with(
+    pub(crate) fn snapshot_with(
         &self,
         path: &str,
         mut open: impl FnMut(&Path) -> Result<fs::File>,
@@ -125,12 +125,8 @@ impl Vault {
                     return Err("Папка содержит точку повторного анализа".into());
                 }
             }
-            let name = p
-                .strip_prefix(&self.root)
-                .map_err(err)?
-                .to_str()
-                .ok_or("Недопустимый путь")?
-                .replace('\\', "/");
+            let name = crate::file_paths::disk_relative(p.strip_prefix(&self.root).map_err(err)?)
+                .ok_or("Недопустимый путь")?;
             self.validate_note_path(&format!("{name}/check.md"))?;
             let key = if folder { format!("{name}/") } else { name };
             if !self.paths.contains(&key) && !self.movable_entry(&key) {
@@ -411,13 +407,43 @@ impl Vault {
         Ok(files)
     }
 
-    fn refresh_move(&mut self) -> Result<()> {
+    pub(crate) fn refresh_move(&mut self) -> Result<()> {
         if let Some(mut next) = self.rescan(&[])? {
             next.missing.clone_from(&self.missing);
             *self = next;
         }
         Ok(())
     }
+    // A folder move can restore a missing editor or adopt a checkpoint
+    // without creating any individual Markdown file through create_checked.
+    fn check_tree_destinations(&self, plan: &RenamePlan) -> Result<()> {
+        let mut reserved = None;
+        for (key, digest) in plan.tree.as_ref().ok_or("Нет снимка переноса")? {
+            if digest.is_empty() {
+                continue;
+            }
+            let original = if plan.batch.is_empty() {
+                format!("{}{key}", plan.from)
+            } else {
+                key.clone()
+            };
+            let dest = plan.translated(&original);
+            if !dest.to_ascii_lowercase().ends_with(".md") {
+                continue;
+            }
+            if reserved.is_none() {
+                reserved = Some(copy::reserved(self, &|| false)?);
+            }
+            let names = reserved.as_ref().unwrap();
+            for path in [&original, &dest] {
+                if names.contains(&crate::pair::path_key(path)) || self.legacy_draft_exists(path)? {
+                    return Err(format!("Имя занято черновиком или открытой заметкой · {path}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_tree(
         &mut self,
         plan: RenamePlan,
@@ -438,6 +464,7 @@ impl Vault {
             let file = self.checked(&edit.path)?;
             access::preflight(&file, &file)?;
         }
+        self.check_tree_destinations(&plan)?;
         let mut targets = vec![];
         for (from, to) in plan.moves() {
             let source = self.entry_destination(from.trim_end_matches('/'))?;
@@ -458,6 +485,11 @@ impl Vault {
         *journal_started = true;
         self.journal(&j)?;
         let result = (|| -> Result<()> {
+            if let Err(e) = self.check_tree_destinations(&j.plan) {
+                j.phase = Phase::Undone;
+                self.journal(&j)?;
+                return Err(e);
+            }
             let mut moved = BTreeSet::new();
             for (from, source, dest) in targets {
                 if let Err(e) = transfer(&source, &dest) {
@@ -479,6 +511,7 @@ impl Vault {
             if self.transfer_snapshot(p, &moved)? != *p.tree.as_ref().unwrap() {
                 return Err("Состав изменился при переносе".into());
             }
+            self.check_tree_destinations(p)?;
             // Only a durable Created record permits the first link rewrite.
             j.phase = Phase::Created;
             self.publish_rename_links(&mut j, &mut claims)?;
@@ -590,6 +623,12 @@ impl Vault {
         if self.transfer_snapshot(p, &moved)? != expected {
             return Err("Содержимое изменено извне. Откат остановлен".into());
         }
+        if !moved.is_empty() {
+            self.check_tree_destinations(p)?;
+        }
+        for (path, _, _) in &restore {
+            self.require_clean_move_note(path)?;
+        }
         // Prepared has never published link edits. Keep that evidence across
         // another interruption even if an unrelated destination now exists.
         if j.phase != Phase::Prepared {
@@ -597,7 +636,7 @@ impl Vault {
             self.journal(j)?;
         }
         for (path, rev, edit) in restore {
-            self.save_claimed(
+            self.restore_move_link(
                 &path,
                 &rev,
                 &normalized(&edit.before),
@@ -608,6 +647,7 @@ impl Vault {
             if self.transfer_snapshot(p, &moved)? != *p.tree.as_ref().unwrap() {
                 return Err("Файлы изменились при откате".into());
             }
+            self.check_tree_destinations(p)?;
             for (new, old) in targets.into_iter().rev() {
                 transfer(&new, &old)?;
                 #[cfg(test)]

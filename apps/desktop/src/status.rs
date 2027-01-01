@@ -1,6 +1,108 @@
 use super::*;
 use ropey::LineType;
 
+pub(crate) struct BarStyle {
+    background: Rgba,
+    text: Rgba,
+    border: Rgba,
+    font: f32,
+    widths: [f32; 4],
+    radii: [f32; 4],
+    position: &'static str,
+    scroll_padding: Option<f32>,
+}
+
+impl BarStyle {
+    pub(crate) fn new(colors: &vault::theme_colors::Colors, light: bool) -> Self {
+        let color = |key: &str, fallback: &str, day, night| {
+            colors
+                .get(light, key)
+                .or_else(|| colors.get(light, fallback))
+                .map(rgba)
+                .unwrap_or_else(|| rgb(if light { day } else { night }))
+        };
+        let (font, widths, radii) = colors.tasks(light).status_metrics();
+        let (position, scroll_padding) = colors.tasks(light).status_position(font);
+        Self {
+            background: color(
+                "--status-bar-background",
+                "--background-secondary",
+                0xf6f6f6,
+                0x262626,
+            ),
+            text: color(
+                "--status-bar-text-color",
+                "--text-muted",
+                0x606060,
+                0xb3b3b3,
+            ),
+            border: color(
+                "--status-bar-border-color",
+                "--background-modifier-border",
+                0xdcdcdc,
+                0x383838,
+            ),
+            font,
+            widths,
+            radii,
+            position,
+            scroll_padding,
+        }
+    }
+
+    pub(crate) fn apply(&self, mut bar: Div) -> Div {
+        let [top, right, bottom, left] = self.widths.map(|v| Some(px(v).into()));
+        let edges = &mut bar.style().border_widths;
+        edges.top = top;
+        edges.right = right;
+        edges.bottom = bottom;
+        edges.left = left;
+        let [tl, tr, br, bl] = self.radii.map(px);
+        bar.bg(self.background)
+            .text_color(self.text)
+            .text_size(px(self.font))
+            .border_color(self.border)
+            .rounded_tl(tl)
+            .rounded_tr(tr)
+            .rounded_br(br)
+            .rounded_bl(bl)
+    }
+
+    pub(crate) fn layout(&self, bar: Div) -> Div {
+        let bar = self.apply(bar);
+        // Keep the viewport inset outside scrollable children, so that a
+        // detached editor and the main split share the same bottom edge.
+        if matches!(self.position, "absolute" | "fixed") {
+            let reserve = self
+                .scroll_padding
+                .unwrap_or(self.font * 1.5 + 16. + self.widths[0] + self.widths[2]);
+            div()
+                .relative()
+                .flex_none()
+                .w_full()
+                .h(px(reserve))
+                .child(bar.absolute().bottom_0().right_0().max_w_full().occlude())
+        } else {
+            bar.flex_none()
+                .when_some(self.scroll_padding, |row, h| row.min_h(px(h)))
+        }
+    }
+
+    pub(crate) fn describe(&self) -> serde_json::Value {
+        use crate::tree_style::hex;
+        serde_json::json!({"background":hex(self.background),"text":hex(self.text),
+            "border":hex(self.border),"fontSizePx":self.font,
+            "borderWidthsPx":self.widths,"radiiPx":self.radii,
+            "position":self.position,"scrollPaddingPx":self.scroll_padding})
+    }
+}
+
+impl Desk {
+    pub(crate) fn status_style(&self) -> BarStyle {
+        BarStyle::new(&self.appearance.theme_colors, self.appearance.light)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
     Reading,
@@ -132,7 +234,6 @@ impl Desk {
             .flex_none()
             .items_center()
             .gap_1()
-            .text_sm()
             .whitespace_nowrap();
         if t.popout.is_some() && linked.is_none() {
             return row.child(lang.text("В отдельном окне", "In separate window"));
@@ -265,13 +366,15 @@ impl Desk {
                             .cursor_pointer()
                             .hover(move |d| d.bg(hover))
                             .child(self.glyph(icon, 15.))
-                            .when(outgoing, |d| d.child(t.n.links.len().to_string()))
+                            .when(outgoing, |d| {
+                                d.child(self.sidebar.outgoing_count.badge(editor))
+                            })
                             .when_some(incoming.filter(|_| !outgoing), |d, c| d.child(c.badge()))
                             .tooltip(move |w, cx| {
                                 let tip = if outgoing {
                                     lang.text(
-                                        "Исходящие ссылки в сохранённой заметке",
-                                        "Outgoing links in saved note",
+                                        "Исходящие ссылки в текущем тексте",
+                                        "Outgoing links in current text",
                                     )
                                     .to_owned()
                                 } else {
@@ -532,7 +635,7 @@ impl Desk {
 
     fn status_snapshot(&self, w: &Window, cx: &App) -> serde_json::Value {
         use serde_json::json;
-        let mut out = json!({"windowTitle":self.main_window_title(),"shown":self.appearance.status,"message":self.main_status_message(cx).chars().take(512).collect::<String>(),"note":null});
+        let mut out = json!({"launchRelay":self.launch_relay.name(),"vaultIdBound":!self.workspace.uri_vault_id.is_empty(),"vaultLease":self.vault_lease.is_some(),"windowTitle":self.main_window_title(),"style":self.status_style().describe(),"index":self.index_snapshot(),"shown":self.appearance.status,"message":self.main_status_message(cx).chars().take(512).collect::<String>(),"note":null});
         let Some(t) = self.visible_note().filter(|_| self.graph.is_none()) else {
             return out;
         };
@@ -610,7 +713,7 @@ impl Desk {
             "viewport":if editing {viewport_snapshot(editor,None)} else if mode == "reading" {
                 viewport_snapshot(editor,Some(&t.reading_scroll))
             } else {None},
-            "cursor":cursor,"tableSelection":cells,"counts":counts,"outgoingSaved":t.n.links.len(),
+            "cursor":cursor,"tableSelection":cells,"counts":counts,"outgoingSaved":t.n.links.len(),"outgoingCurrent":self.sidebar.outgoing_count.get(editor),
             "backlinksReport":self.status_backlinks(t).map(|c| c.snapshot()),"modeVisible":self.appearance.status && !detached && cells.is_none(),
             "primaryVisible":details && width>=px(610.) && editing && !composing && editor.selection_summary().0>1,
             "cursorVisible":details && width>=px(900.) && editing && !composing,"countsVisible":details && words::counts_visible(width) && counts.is_some(),
@@ -688,14 +791,16 @@ impl Desk {
         } else {
             None
         };
-        Ok(json!({"shown":false,"split":true,"message":"","note":{
-            "path":t.n.path,"save":self.save_snapshot(t,cx),"mode":mode.id(),"livePreview":live,"liveOverride":live_override,"editorDefault":if self.workspace.live {"live"} else {"source"},
-            "composing":composing,"conflict":t.conflict.is_some(),"saving":saving,"draft":t.draft.is_some(),
-            "viewport":viewport_snapshot(editor,pane.state.reading.then_some(&pane.scroll)),
-            "cursor":cursor,"tableSelection":cells,"counts":null,"outgoingSaved":t.n.links.len(),
-            "backlinksReport":self.status_backlinks(t).map(|c| c.snapshot()),"modeVisible":false,
-            "primaryVisible":false,"cursorVisible":false,"countsVisible":false,"countsCompact":false,"linksVisible":false,"embeddedBasePending":base_edit,"modeToken":token
-        }}))
+        Ok(
+            json!({"index":self.index_snapshot(),"shown":false,"split":true,"message":"","note":{
+                "path":t.n.path,"save":self.save_snapshot(t,cx),"mode":mode.id(),"livePreview":live,"liveOverride":live_override,"editorDefault":if self.workspace.live {"live"} else {"source"},
+                "composing":composing,"conflict":t.conflict.is_some(),"saving":saving,"draft":t.draft.is_some(),
+                "viewport":viewport_snapshot(editor,pane.state.reading.then_some(&pane.scroll)),
+                "cursor":cursor,"tableSelection":cells,"counts":null,"outgoingSaved":t.n.links.len(),"outgoingCurrent":null,
+                "backlinksReport":self.status_backlinks(t).map(|c| c.snapshot()),"modeVisible":false,
+                "primaryVisible":false,"cursorVisible":false,"countsVisible":false,"countsCompact":false,"linksVisible":false,"embeddedBasePending":base_edit,"modeToken":token
+            }}),
+        )
     }
 
     pub(super) fn mcp_split_status(

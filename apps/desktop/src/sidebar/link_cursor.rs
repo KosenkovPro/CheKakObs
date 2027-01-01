@@ -205,6 +205,8 @@ impl Cursor {
     pub fn step(
         &self,
         rows: &[vault::Outgoing],
+        text: &str,
+        query: &str,
         indices: &[usize],
         start: usize,
         limit: usize,
@@ -212,9 +214,24 @@ impl Cursor {
         scroll: &ScrollHandle,
         direction: &str,
     ) -> Option<Step> {
-        self.tree_step(indices, start, limit, expanded, scroll, direction, |id| {
-            Some(rows.get(id)?.count)
-        })
+        let mut step =
+            self.tree_step(indices, start, limit, expanded, scroll, direction, |id| {
+                Some(rows.get(id)?.count)
+            })?;
+        // First Right expands the page containing the context. A second
+        // Right enters that exact occurrence unless the user changed pages.
+        if direction == "right"
+            && let Some((id, offset)) = step.expanded
+            && let Some(hit) = vault::OutgoingFilter::new(query).context_hit(rows.get(id)?, text)
+        {
+            let page = hit - hit % EXCERPTS;
+            if expanded.is_none_or(|(old, _)| old != id) {
+                step.expanded = Some((id, page));
+            } else if offset == page && self.selected.is_none_or(|(_, occ)| occ.is_none()) {
+                step.selected = Some((id, Some(hit)));
+            }
+        }
+        Some(step)
     }
 
     #[expect(

@@ -5,7 +5,7 @@ use std::cell::{Cell, Ref, RefCell};
 pub(super) const PAGE: usize = 100;
 
 pub(super) struct Index {
-    headings: Vec<vault::Heading>,
+    headings: Vec<vault::NavigationHeading>,
     parents: Vec<Option<usize>>,
     titles: Vec<String>,
     markup: Vec<Option<String>>,
@@ -16,7 +16,7 @@ pub(super) struct Index {
 
 impl Index {
     pub(super) fn new(text: &str) -> Self {
-        let headings = vault::outline(text);
+        let headings = vault::navigation_outline(text);
         let mut path = Vec::new();
         let mut parents = Vec::with_capacity(headings.len());
         for (i, h) in headings.iter().enumerate() {
@@ -26,12 +26,13 @@ impl Index {
         }
         let titles = headings
             .iter()
-            .map(|h| h.title.to_lowercase().replace('ё', "е"))
+            .map(|h| vault::heading_key(&h.title).replace('ё', "е"))
             .collect();
         let markup = headings
             .iter()
             .map(|h| {
-                (h.source_title != h.title).then(|| h.source_title.to_lowercase().replace('ё', "е"))
+                (h.source_title != h.title)
+                    .then(|| vault::heading_key(&h.source_title).replace('ё', "е"))
             })
             .collect();
         Self {
@@ -74,7 +75,7 @@ impl Index {
             scored.into_iter().map(|(_, i)| i).collect::<Vec<_>>()
         };
         if let Some(mut parts) = vault::heading_fragment_parts(query)
-            && parts.len() <= 6
+            && parts.len() <= 64
             && parts.iter().all(|part| !part.is_empty())
         {
             for part in &mut parts {
@@ -103,9 +104,8 @@ impl Index {
             .map(|q| q.split_once('|').map_or(q, |(target, _)| target))
             .unwrap_or(query)
             .trim_start_matches('#')
-            .trim()
-            .to_lowercase()
-            .replace('ё', "е");
+            .trim();
+        let query = vault::heading_key(query).replace('ё', "е");
         if self
             .cache
             .borrow()
@@ -166,7 +166,7 @@ impl Index {
         } else {
             &h.title
         };
-        let marks = picker::match_ranges(&h.title, &self.leaf.borrow());
+        let marks = crate::outline::heading_ranges(&h.title, &self.leaf.borrow(), true);
         let (text, _) =
             picker::QuickLabel::paint_fields(title, "", &marks, &[], d.appearance.light);
         let name = div()
@@ -196,6 +196,7 @@ impl Index {
                     .border_color(d.chrome_line())
                     .child(format!("H{}", h.level)),
             )
+            .when(h.nested, |d| d.child(lang.text("Вложенный", "Nested")))
             .child(format!("{} {}", lang.text("Стр.", "Ln"), h.row + 1));
         Some((name.into_any_element(), detail.into_any_element()))
     }
@@ -211,12 +212,12 @@ impl Index {
             })
             .collect::<Vec<_>>();
         ancestors.reverse();
-        let ranges = picker::match_ranges(&h.title, &self.leaf.borrow())
+        let ranges = crate::outline::heading_ranges(&h.title, &self.leaf.borrow(), true)
             .into_iter()
             .map(|r| [r.start, r.end])
             .collect::<Vec<_>>();
         Some(
-            json!({"title":h.title,"level":h.level,"line":h.row+1,"depth":h.depth,
+            json!({"title":h.title,"level":h.level,"line":h.row+1,"depth":h.depth,"nested":h.nested,
             "syntax":if h.underline.is_some() {"setext"} else {"atx"},
             "ancestors":ancestors,"titleRanges":ranges}),
         )
@@ -238,6 +239,12 @@ impl Index {
         }
         self.offset.set(offset);
         true
+    }
+
+    pub(super) fn nested_line(&self, line: usize) -> bool {
+        self.headings
+            .binary_search_by_key(&line, |h| h.row + 1)
+            .is_ok_and(|i| self.headings[i].nested)
     }
 
     pub(super) fn line(&self, query: &str, index: usize) -> Option<usize> {
@@ -320,7 +327,7 @@ pub(super) fn page(
         let parent = index.parents[i].map(|p| &index.headings[p]);
         let mut ancestor_lines: Vec<_> = index.ancestors(i).map(|p| index.headings[p].row + 1).collect();
         ancestor_lines.reverse();
-        json!({"title":h.title, "line":h.row+1, "level":h.level, "depth":h.depth,
+        json!({"title":h.title, "line":h.row+1, "level":h.level, "depth":h.depth, "nested":h.nested,
             "start":position(h.row), "bodyStart":position(h.underline.unwrap_or(h.row)+1),
             "end":position(h.end), "ancestorLines":ancestor_lines, "parentLine":parent.map(|p|p.row+1), "parentTitle":parent.map(|p|&p.title),
             "syntax":if h.underline.is_some() {"setext"} else {"atx"},

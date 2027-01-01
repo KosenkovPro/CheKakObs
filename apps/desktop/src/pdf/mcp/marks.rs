@@ -6,8 +6,12 @@ const WAIT: &str = "Open annotations and wait for annotationState.ready";
 
 impl Desk {
     pub(super) fn pdf_marks_state(&self, t: &PdfTarget) -> Value {
+        self.pdf_mark_list_state(t, false)
+    }
+
+    fn pdf_mark_list_state(&self, t: &PdfTarget, links: bool) -> Value {
         let pdf = &self.pdf;
-        if !pdf.browse_annotations {
+        if !links && !pdf.browse_annotations {
             return Value::Null;
         }
         let Some(cached) = pdf.cache.get(&key(t)).filter(|c| c.requested_geometry) else {
@@ -29,37 +33,72 @@ impl Desk {
             (
                 &t.path,
                 t.page,
+                pdf.active.as_ref().map(|anchor| anchor.page),
                 cached.stamp,
                 &page.annotation_digest,
                 t.annotation(),
                 pdf.annotation_epoch,
+                links,
+                pdf.browse_annotations,
                 pdf.find.is_some(),
                 pdf.region.is_some()
             )
         ));
+        if links {
+            let count = page
+                .annotations
+                .iter()
+                .filter(|a| a.target_page.is_some())
+                .count();
+            return json!({"ready":true, "loading":false, "total":count, "token":token, "linksOnly":true});
+        }
         let handle = pdf.annotation_scroll.0.borrow().base_handle.clone();
         let height = f32::from(handle.bounds().size.height);
         let total = page.annotations.len();
-        let scroll =
-            (total > 0 && height > 0. && pdf.annotation_page.get() == Some(t.page)).then(|| {
-                let max = f32::from(handle.max_offset().y).max(0.);
-                let y = f32::from(-handle.offset().y).clamp(0., max);
-                let row = annotations::ROW;
-                let start = (y / row).floor() as usize;
-                let end = (((y + height) / row).ceil() as usize).min(total);
-                json!({"y":y,"height":height,"max":max,"visibleRange":[start.min(end),end],
+        let scroll = (total > 0
+            && height > 0.
+            && pdf.annotation_page.get() == Some(t.page)
+            && pdf
+                .active
+                .as_ref()
+                .is_some_and(|active| active.page == t.page))
+        .then(|| {
+            let max = f32::from(handle.max_offset().y).max(0.);
+            let y = f32::from(-handle.offset().y).clamp(0., max);
+            let row = annotations::ROW;
+            let start = (y / row).floor() as usize;
+            let end = (((y + height) / row).ceil() as usize).min(total);
+            json!({"y":y,"height":height,"max":max,"visibleRange":[start.min(end),end],
                 "token":digest_hex(&format!("{token}/{y}/{height}/{max}"))})
-            });
+        });
         json!({"ready":true,"loading":false,"token":token,"total":total,"currentIndex":current,"scroll":scroll})
     }
 
-    pub(super) fn pdf_marks_items(&self, t: &PdfTarget, a: &Value) -> Reply {
-        let state = self.pdf_marks_state(t);
+    pub(super) fn pdf_marks_items(&self, anchor: &PdfTarget, a: &Value) -> Reply {
+        let source = match a.get("page") {
+            Some(page) => page
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or(STALE)?,
+            None => anchor.page,
+        };
+        let t = self.pdf.mark_source(source).ok_or(STALE)?;
+        let links = a["part"] == "links";
+        let state = self.pdf_mark_list_state(&t, links);
         if state["ready"] != true {
-            return Err(WAIT);
+            return Err(if links {
+                "Wait for PDF link geometry"
+            } else {
+                WAIT
+            });
         }
-        let page = self.pdf.get(t).ok_or(STALE)?;
-        let total = page.annotations.len();
+        let page = self.pdf.get(&t).ok_or(STALE)?;
+        let entries = page
+            .annotations
+            .iter()
+            .enumerate()
+            .filter(|(_, mark)| !links || mark.target_page.is_some());
+        let total = entries.clone().count();
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
         let limit = a["limit"].as_u64().unwrap_or(25).clamp(1, 100) as usize;
         if offset > total
@@ -72,9 +111,8 @@ impl Desk {
             a,
             offset,
             total,
-            (offset..total.min(offset + limit)).map(|i| {
-                let mark = &page.annotations[i];
-                json!({"index":i,"id":mark.id,"kind":mark.kind,"commentPreview":mark.comment,
+            entries.skip(offset).take(limit).map(|(i, mark)| {
+                json!({"index":i,"id":mark.id,"linkType":if mark.is_direct() {"rect"} else {"annotation"},"kind":mark.kind,"targetPage":mark.target_page,"targetView":mark.target_view,"commentPreview":mark.comment,
             "bounds":mark.bounds,"lines":mark.lines,"color":mark.color.map(|v|format!("#{v:06x}")),
             "current":t.annotation()==Some(mark.id.as_str())})
             }),
@@ -91,9 +129,23 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Reply {
-        let t = self.pdf.active.as_ref().ok_or(STALE)?;
-        let state = self.pdf_marks_state(t);
-        if state["ready"] != true || a["page"] != t.page {
+        let source = a["page"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(STALE)?;
+        let t = self.pdf.mark_source(source).ok_or(STALE)?;
+        let mut state = self.pdf_marks_state(&t);
+        if op == "followLink" && (!state["token"].is_string() || state["token"] != a["token"]) {
+            state = self.pdf_mark_list_state(&t, true);
+        }
+        if state["ready"] != true
+            || (matches!(op, "scrollMarks" | "revealMark")
+                && self
+                    .pdf
+                    .active
+                    .as_ref()
+                    .is_none_or(|active| active.page != source))
+        {
             return Err(STALE);
         }
         if op == "scrollMarks" {
@@ -119,12 +171,19 @@ impl Desk {
                 .ok_or("Specify annotation index")?;
             let mark = self
                 .pdf
-                .get(t)
+                .get(&t)
                 .and_then(|p| p.annotations.get(i))
                 .ok_or("Annotation index out of range")?;
-            if op == "selectMark" {
+            if op == "followLink" {
                 let id = mark.id.clone();
-                self.select_pdf_mark(&id, true, w, cx).map_err(|_| STALE)?;
+                mark.target_page
+                    .ok_or("Annotation has no internal destination")?;
+                self.follow_pdf_link_on(source, &id, w, cx)
+                    .map_err(|_| STALE)?;
+            } else if op == "selectMark" {
+                let id = mark.id.clone();
+                self.select_pdf_mark_on(source, &id, true, w, cx)
+                    .map_err(|_| STALE)?;
             } else {
                 self.pdf
                     .annotation_scroll

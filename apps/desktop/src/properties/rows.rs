@@ -1,4 +1,5 @@
 use super::*;
+use crate::search_panel::SearchOpen;
 use crate::sidebar::link_cursor::{Cursor, EXCERPTS, Step};
 use yaml::Field;
 pub(crate) fn indices(fields: &[Field], q: &str) -> Vec<usize> {
@@ -44,7 +45,7 @@ pub(crate) fn selected(
     cursor: &Cursor,
     start: usize,
     limit: usize,
-    duplicate: bool,
+    opening: SearchOpen,
     editable: bool,
 ) -> Option<Event> {
     let (_, f) = fields
@@ -54,14 +55,14 @@ pub(crate) fn selected(
         .skip(start)
         .take(limit)
         .find(|(i, _)| cursor.selected.is_none_or(|(id, _)| id == *i))?;
-    if !duplicate
+    if opening == SearchOpen::Current
         && editable
         && !fields.iter().any(|f| f.read_only)
         && let Some((_, Some(j))) = cursor.selected
     {
         return Some(value_action(f, items(f, q).nth(j)?));
     }
-    Some(Event::Source(f.row, duplicate))
+    Some(Event::Source(f.row, opening))
 }
 
 mod menu;
@@ -77,12 +78,18 @@ pub(crate) enum Navigation {
         exact: bool,
     },
     Link(yaml::PropertyLink, Modifiers),
+    Below(yaml::PropertyLink),
 }
 
 impl Navigation {
     pub(crate) fn available(&self, d: &Desk, path: &str) -> bool {
         match self {
             Self::Web(url) => d.workspace.web && vault::web::address(url).is_ok(),
+            Self::Below(link) => {
+                crate::navigation::LinkOpen::supports_split(link.kind)
+                    && d.can_split_document(&link.path)
+                    && d.v.journal_link_current(&d.workspace.journal, path, link)
+            }
             Self::Link(link, _) => d.v.journal_link_current(&d.workspace.journal, path, link),
             Self::Tag { .. } | Self::Query(_) => d.workspace.search_enabled,
         }
@@ -94,7 +101,7 @@ pub(crate) enum Event {
     Navigate(Navigation),
     Inspect(Inspect),
     Edit(String, Op, Option<bool>),
-    Source(usize, bool),
+    Source(usize, SearchOpen),
     Page(usize, usize),
 }
 impl Event {
@@ -174,37 +181,40 @@ impl Desk {
         let hover = self.selected();
         let accent = self.accent();
         let mut id = 0usize;
-        let mut button = |label: String,
-                          row: usize,
-                          action: Option<Event>,
-                          search: Option<Inspect>| {
-            id += 1;
-            let click = click.clone();
-            div()
-                .id(("property-rail", id))
-                .role(Role::Button)
-                .cursor_pointer()
-                .rounded_sm()
-                .py_1()
-                .px_1()
-                .max_w_full()
-                .hover(move |d| d.bg(hover))
-                .child(label)
-                .on_click(cx.listener(move |d, event: &ClickEvent, w, cx| {
-                    let op = if let Some(request) = search
-                        && (event.modifiers().control || event.modifiers().platform)
-                    {
-                        Event::Inspect(request)
-                    } else if let Some(action) = &action
-                        && writable
-                    {
-                        action.clone()
-                    } else {
-                        Event::Source(row, event.modifiers().control || event.modifiers().platform)
-                    };
-                    click(d, op, w, cx)
-                }))
-        };
+        let mut button =
+            |label: String, row: usize, action: Option<Event>, search: Option<Inspect>| {
+                id += 1;
+                let click = click.clone();
+                div()
+                    .id(("property-rail", id))
+                    .role(Role::Button)
+                    .cursor_pointer()
+                    .rounded_sm()
+                    .py_1()
+                    .px_1()
+                    .max_w_full()
+                    .hover(move |d| d.bg(hover))
+                    .child(label)
+                    .on_click(cx.listener(move |d, event: &ClickEvent, w, cx| {
+                        let opening = crate::sidebar::link_menu::source_open(event.modifiers());
+                        let op = if matches!(opening, SearchOpen::Place(_))
+                            && (row != 0 || action.is_none())
+                        {
+                            Event::Source(row, opening)
+                        } else if let Some(request) = search
+                            && opening == SearchOpen::Duplicate
+                        {
+                            Event::Inspect(request)
+                        } else if let Some(action) = &action
+                            && writable
+                        {
+                            action.clone()
+                        } else {
+                            Event::Source(row, opening)
+                        };
+                        click(d, op, w, cx)
+                    }))
+            };
         header = header.child(
             button(lang.text("Открыть YAML", "Open YAML").into(), 0, None, None).text_color(accent),
         );
@@ -212,6 +222,7 @@ impl Desk {
             Ok(fs) => fs,
             Err(error) => return (header, vec![div().child(error.clone())], 1),
         };
+        let only = yaml::values_only(fields);
         if writable {
             header = header.child(
                 button(
@@ -242,7 +253,8 @@ impl Desk {
             if count <= start_field || count > start_field + limit {
                 continue;
             }
-            let edit = |op| Some(Event::edit(f.key.clone(), op));
+            let edit =
+                |op| (!only || f.allows_nested_edit(op)).then(|| Event::edit(f.key.clone(), op));
             let search = |item: Option<usize>| {
                 (self.workspace.search_enabled
                     && yaml::searchable(&f.key, item.map(|j| f.values[j].text.as_str())))

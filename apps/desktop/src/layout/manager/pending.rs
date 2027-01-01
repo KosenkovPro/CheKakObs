@@ -85,10 +85,29 @@ impl Desk {
             add(path, "property", false, lang.text("Свойство", "Property"));
         }
         for handle in &self.popouts {
-            if let Some(root) = handle.downcast::<Root>().and_then(|h| h.read(cx).ok())
-                && let Ok(view) = root.view().clone().downcast::<crate::popout::Popout>()
-                && let Some(path) = view.read(cx).pending_field_path(cx)
-            {
+            let Some(view) = handle
+                .downcast::<Root>()
+                .and_then(|h| h.read(cx).ok())
+                .and_then(|root| root.view().clone().downcast::<crate::popout::Popout>().ok())
+            else {
+                add(
+                    "",
+                    "unavailableWindow",
+                    true,
+                    lang.text("Нет доступа к окну", "Window unavailable"),
+                );
+                continue;
+            };
+            let popout = view.read(cx);
+            if popout.blank_composing(cx) {
+                add(
+                    "",
+                    "blankInput",
+                    true,
+                    lang.text("Ввод в новой вкладке", "Composing in new tab"),
+                );
+            }
+            if let Some(path) = popout.pending_field_path(cx) {
                 add(path, "property", true, lang.text("Свойство", "Property"));
             }
         }
@@ -131,16 +150,15 @@ impl Desk {
             lang.text("Требуют внимания", "Need attention")
         );
         let describe = |r: &Entry| {
-            format!(
-                "{}{} · {}",
-                r.label,
-                if r.detached {
-                    lang.text(" (отдельное окно)", " (separate window)")
-                } else {
-                    ""
-                },
-                r.path
-            )
+            let mut description = r.label.to_owned();
+            if r.detached {
+                description.push_str(lang.text(" (отдельное окно)", " (separate window)"));
+            }
+            if !r.path.is_empty() {
+                description.push_str(" · ");
+                description.push_str(&r.path);
+            }
+            description
         };
         let line = format!("{title}    {}", describe(first));
         let mut tip = rows

@@ -37,6 +37,7 @@ enum Item {
 type Images = std::collections::HashMap<vault::LiveAsset, live_media::Tile>;
 type Placed = (Bounds<Pixels>, live_media::Tile);
 struct Block {
+    patterns: Vec<(Bounds<Pixels>, colors::Pattern)>,
     tasks: Vec<(Bounds<Pixels>, bool)>,
     table_bands: Vec<table::Band>,
     table_rules: Vec<(Bounds<Pixels>, Rgba)>,
@@ -121,11 +122,20 @@ pub(super) enum Action {
     Link(String, String, Modifiers),
 }
 
-fn runs(row: &vault::LiveRow, base: TextStyle, light: bool) -> Vec<TextRun> {
-    let formats = row
-        .formats
-        .iter()
-        .map(|(r, f)| (r.clone(), reading::format_style(*f, light)));
+fn runs(
+    row: &vault::LiveRow,
+    base: TextStyle,
+    light: bool,
+    index: Option<&Vault>,
+    em: f32,
+    patterns: &mut Vec<Option<colors::Pattern>>,
+) -> Vec<TextRun> {
+    let formats = row.formats.iter().map(|(r, f)| {
+        (
+            r.clone(),
+            reading::format_with_weight(*f, light, base.font_weight),
+        )
+    });
     let link_style = HighlightStyle {
         color: Some(rgb(if light { 0x6034a0 } else { 0xc4a7ff }).into()),
         underline: Some(UnderlineStyle {
@@ -136,20 +146,17 @@ fn runs(row: &vault::LiveRow, base: TextStyle, light: bool) -> Vec<TextRun> {
         ..Default::default()
     };
     let links = row.links.iter().map(|link| {
-        (
-            link.range.clone(),
-            HighlightStyle {
-                color: Some(
-                    colors::link(
-                        light,
-                        &link.target,
-                        rgb(if light { 0x6034a0 } else { 0xc4a7ff }),
-                    )
-                    .into(),
-                ),
-                ..link_style
-            },
-        )
+        let (style, pattern) = colors::link_style(
+            light,
+            &link.target,
+            index.map(|v| (v, link.from.as_str())),
+            rgb(if light { 0x6034a0 } else { 0xc4a7ff }),
+            false,
+            true,
+            em,
+        );
+        patterns.push(pattern);
+        (link.range.clone(), style)
     });
     let markers = row.markers.iter().map(|m| {
         let style = if matches!(m.kind, vault::LiveMarkerKind::Tag(_)) {
@@ -354,6 +361,7 @@ pub(super) struct Cards {
     light: Cell<bool>,
     guides: Cell<bool>,
     palette_version: Cell<u64>,
+    link_index: RefCell<std::sync::Weak<Vault>>,
     ready: Cell<bool>,
     blocks: RefCell<BTreeMap<usize, Vec<Block>>>,
     #[cfg(test)]
@@ -367,6 +375,7 @@ impl Cards {
     pub(super) fn replace(
         &self,
         source: Vec<Source>,
+        index: &Arc<Vault>,
         light: bool,
         guides: bool,
         cache: &figures::Cache,
@@ -389,6 +398,11 @@ impl Cards {
                 }
             }
         }
+        let links = if colors::styles_missing(light) {
+            Arc::downgrade(index)
+        } else {
+            std::sync::Weak::new()
+        };
         let mut current = self.images.borrow_mut();
         let mut old = self.source.borrow_mut();
         if current.len() == images.len()
@@ -398,6 +412,7 @@ impl Cards {
             && self.light.get() == light
             && self.guides.get() == guides
             && self.palette_version.get() == colors::version()
+            && self.link_index.borrow().ptr_eq(&links)
             && old.len() == source.len()
             && old
                 .iter()
@@ -411,6 +426,7 @@ impl Cards {
         self.light.set(light);
         self.guides.set(guides);
         self.palette_version.set(colors::version());
+        self.link_index.replace(links);
         *current = images;
         *old = source;
         self.ready.set(false);
@@ -427,6 +443,7 @@ impl Cards {
         if self.ready.replace(true) && !resized {
             return false;
         }
+        let link_index = self.link_index.borrow().upgrade();
         let mut blocks = self.blocks.borrow_mut();
         blocks.clear();
         self.has_tasks.set(false);
@@ -446,6 +463,7 @@ impl Cards {
             let mut table_rules = vec![];
             let mut code_bands = vec![];
             let mut rules = vec![];
+            let mut patterns = Vec::new();
             let mut bullets = vec![];
             let mut dividers = vec![];
             let mut lines = vec![];
@@ -518,10 +536,17 @@ impl Cards {
             for (relative, row) in rows.iter().enumerate() {
                 let row_index = card.page_start(*sheet) + relative;
                 let scale = if row.heading {
-                    if !row.continuation {
-                        y += px(5.);
-                    }
                     let em = f32::from(unit) * 0.6;
+                    if !row.continuation
+                        && row.layout.heading_rows.is_none_or(|(first, _)| {
+                            row.source
+                                .as_ref()
+                                .is_none_or(|(_, source)| *source == first)
+                        })
+                    {
+                        y +=
+                            px(reading::lists::heading_gap(colors::tasks(light), em).unwrap_or(5.));
+                    }
                     colors::tasks(light)
                         .heading_size(row.heading_level, em)
                         .map_or_else(
@@ -531,35 +556,46 @@ impl Cards {
                 } else {
                     1.
                 };
-                let lh = lh * scale;
                 let unit = unit * scale;
                 let layout = row.layout;
                 let list_style = colors::tasks(light);
+                let lh = if row.heading {
+                    let font = unit * 0.6;
+                    list_style
+                        .heading_line_height(row.heading_level, f32::from(font))
+                        .map_or(lh * scale, |ratio| font * ratio)
+                } else {
+                    lh
+                };
                 let em = f32::from(unit) * 0.58;
                 if layout.marker.is_some() && !row.continuation {
                     y += px(reading::lists::spacing(list_style, em));
                 }
                 let stride = reading::lists::step(list_style, em, 18.);
+                let custom_fold = list_style.folding_offset(em).map(px);
+                let fold_width = custom_fold.unwrap_or(lh * 0.72);
+                let guide_shift = fold_width - lh * 0.72;
                 let list_indent = layout.list_depth.saturating_sub(1).min(12) as f32 * stride;
                 let plain_indent = lh * (layout.indent_columns.unwrap_or(0).min(48) as f32 * 0.29);
                 let mut x = (px(12. + row.depth as f32 * 10. + list_indent) + plain_indent)
                     .min(width * 0.4);
                 let top = y;
-                let quote_start = rules.len();
+                let guide_start = rules.len();
+                let panel_start = panels.len();
                 if self.guides.get() {
-                    let origin = px(12. + row.depth as f32 * 10.);
+                    let origin = px(12. + row.depth as f32 * 10.) + guide_shift;
                     let mut columns = layout.plain_guides;
                     while columns != 0 {
                         let at = columns.trailing_zeros();
                         columns &= columns - 1;
                         let left = origin + lh * (0.32 + at as f32 * 0.29);
-                        if left < x {
+                        if left < x + guide_shift {
                             rules.push(Bounds::new(point(left, top), size(px(1.), px(0.))));
                         }
                     }
                     for level in 0..layout.list_depth.saturating_sub(1).min(12) {
                         let left = origin + px(stride * level as f32) + lh * 0.86;
-                        if stride > 0. && left < x {
+                        if stride > 0. && left < x + guide_shift {
                             rules.push(Bounds::new(point(left, top), size(px(1.), px(0.))));
                         }
                     }
@@ -567,14 +603,32 @@ impl Cards {
                 let quotes = layout
                     .quotes
                     .saturating_sub(row.callout.as_ref().map_or(0, |p| p.level + 1));
-                for _ in 0..quotes.min(8) {
+                let guide = rgb(if light { 0xb4a8cc } else { 0x685b80 });
+                let quote = (quotes > 0 && row.callout.is_none()).then(|| {
+                    colors::quote(light, em, colors::color(light, "--text-accent", guide))
+                });
+                for level in 0..quotes.min(8) {
                     if x >= width * 0.48 {
                         break;
                     }
-                    rules.push(Bounds::new(point(x, top), size(px(2.), px(0.))));
-                    x += px(10.);
+                    // Callouts own their typography and background. Keep nested
+                    // guides separate from list rules, even for one-pixel borders.
+                    let thickness = quote.map_or(2., |q| q.width);
+                    panels.push((
+                        Bounds::new(
+                            point(x, top),
+                            size((width - x - px(4.)).max(px(0.)), px(0.)),
+                        ),
+                        quote
+                            .filter(|_| level == 0)
+                            .map_or(rgba(0), |q| q.background),
+                        colors::CalloutBorder {
+                            widths: [0., 0., 0., thickness],
+                            color: quote.map_or(guide, |q| q.border),
+                        },
+                    ));
+                    x += px(thickness + 8.);
                 }
-                let quote_end = rules.len();
                 let mut title = None;
                 let mut inset_right = px(0.);
                 let mut inset_bottom = px(0.);
@@ -598,7 +652,7 @@ impl Cards {
                             point(x, top),
                             size((width - x - px(4.)).max(px(0.)), px(0.)),
                         ),
-                        color,
+                        Rgba { a: 0.105, ..color },
                         border,
                     ));
                     y += px(border.widths[0]);
@@ -670,12 +724,14 @@ impl Cards {
                             .into_iter()
                             .next()
                     };
-                    let fold_width = lh * 0.72;
                     if layout.fold_end.is_some()
                         && let Some(closed) = card.collapsed(row_index)
                         && let Some(arrow) = shape(if closed { "▸".into() } else { "▾".into() })
                     {
-                        lines.push((point(x, y), arrow, lh));
+                        let inset = custom_fold.map_or(px(0.), |width| {
+                            ((width - arrow.size(lh).width) * 0.5).max(px(0.))
+                        });
+                        lines.push((point(x + inset, y), arrow, lh));
                         regions.push(Region {
                             area: Bounds::new(point(x, y), size(fold_width, lh)),
                             page: Arc::downgrade(page),
@@ -718,12 +774,10 @@ impl Cards {
                     |panels: &mut Vec<(Bounds<Pixels>, Rgba, colors::CalloutBorder)>,
                      rules: &mut Vec<Bounds<Pixels>>,
                      bottom: Pixels| {
-                        for bar in &mut rules[quote_start..quote_end] {
+                        for bar in &mut rules[guide_start..] {
                             bar.size.height = bottom - top;
                         }
-                        if row.callout.is_some()
-                            && let Some((area, _, _)) = panels.last_mut()
-                        {
+                        for (area, _, _) in &mut panels[panel_start..] {
                             area.size.height = bottom - top;
                         }
                     };
@@ -862,6 +916,12 @@ impl Cards {
                         regions.push(region(item, x, right - x));
                     }
                 };
+                if let Some(height) = reading::lists::paragraph_row(layout, list_style, em) {
+                    y += height;
+                    finish_panel(&mut panels, &mut rules, y);
+                    source_hits(&mut regions, y, true);
+                    continue;
+                }
                 if layout.rule || (row.text.is_empty() && row.code.is_none() && row.table.is_none())
                 {
                     if layout.rule {
@@ -893,6 +953,7 @@ impl Cards {
                         unit,
                         anchor,
                         light,
+                        link_index.as_deref(),
                         &style,
                         &images,
                         w,
@@ -901,6 +962,7 @@ impl Cards {
                         &mut placed,
                         &mut table_rules,
                         &mut table_bands,
+                        &mut patterns,
                     );
                     y += inset_bottom;
                     finish_panel(&mut panels, &mut rules, y);
@@ -936,6 +998,7 @@ impl Cards {
                     continue;
                 }
                 let mut run = style.clone();
+                run.font_weight = FontWeight(colors::tasks(light).body_weight());
                 run.color = rgb(match (light, row.heading) {
                     (true, true) => 0x653893,
                     (true, false) => 0x403e47,
@@ -947,6 +1010,17 @@ impl Cards {
                     run.color = colors::heading(light, row.heading_level, run.color.into()).into();
                 } else if let Some(color) = colors::get(light, "--text-normal") {
                     run.color = color.into();
+                }
+                if let Some(q) = quote
+                    && !row.heading
+                    && row.code.is_none()
+                {
+                    if let Some(color) = q.text {
+                        run.color = color.into();
+                    }
+                    if q.italic {
+                        run.font_style = FontStyle::Italic;
+                    }
                 }
                 if row.code.is_some()
                     && let Some(color) = colors::get(light, "--code-normal")
@@ -964,18 +1038,23 @@ impl Cards {
                 }
                 if row.heading {
                     let style = colors::tasks(light);
+                    if let Some((name, fallbacks)) = crate::fonts::heading(row.heading_level) {
+                        run.font_family = name.into();
+                        run.font_fallbacks = Some(fallbacks);
+                    }
                     run.font_weight = style
                         .heading_weight(row.heading_level)
                         .map(FontWeight)
-                        .unwrap_or(FontWeight::BOLD);
+                        .unwrap_or_else(|| FontWeight(style.semibold_weight()));
                     if style.heading_italic(row.heading_level) == Some(true) {
                         run.font_style = FontStyle::Italic;
                     }
                 } else if title.is_some() {
-                    run.font_weight = FontWeight::BOLD;
+                    run.font_weight = FontWeight(colors::tasks(light).semibold_weight());
                 }
                 if row.code.is_some() {
                     run.font_family = crate::fonts::mono().into();
+                    run.font_fallbacks = Some(crate::fonts::Family::Code.fallbacks());
                 }
                 if row.code.is_some() && row.text.trim().is_empty() {
                     finish_code(&mut code_bands, &mut y);
@@ -984,7 +1063,15 @@ impl Cards {
                     source_hits(&mut regions, y, true);
                     continue;
                 }
-                let runs = runs(row, run, light);
+                let mut row_patterns = Vec::new();
+                let runs = runs(
+                    row,
+                    run,
+                    light,
+                    link_index.as_deref(),
+                    f32::from(unit * 0.6),
+                    &mut row_patterns,
+                );
                 let mut display = row.text.clone();
                 let vector = row
                     .task
@@ -1027,6 +1114,11 @@ impl Cards {
                             );
                         }
                         for (item, area) in link_areas(&l, point(x, y), lh, row) {
+                            if let Item::Link(index) = item
+                                && let Some(Some(pattern)) = row_patterns.get(index)
+                            {
+                                patterns.push((area, *pattern));
+                            }
                             regions.push(Region {
                                 area,
                                 page: Arc::downgrade(page),
@@ -1087,6 +1179,7 @@ impl Cards {
                 y = controls(w, y, &mut lines, &mut regions);
             }
             blocks.entry(card.line).or_default().push(Block {
+                patterns,
                 panels,
                 rules,
                 bullets,
@@ -1208,7 +1301,7 @@ impl Cards {
                     shift: true,
                     ..Default::default()
                 };
-        if ev.modifiers.shift && !shift_fold && !(ev.modifiers.control || ev.modifiers.platform) {
+        if ev.modifiers.shift && !shift_fold && !crate::hotkeys::primary(ev.modifiers) {
             return false;
         }
         if hit.item == Item::MediaContext {
@@ -1312,7 +1405,7 @@ impl Cards {
             Item::Task => Action::Task(row.task.clone()?),
             Item::Marker(i) => Action::Marker(
                 row.markers.get(i)?.into(),
-                modifiers.control || modifiers.platform,
+                crate::hotkeys::primary(modifiers),
             ),
         };
         Some((page, action))
@@ -1350,10 +1443,9 @@ impl Cards {
                 ));
                 for (relative, color, border) in &block.panels {
                     let origin = at + relative.origin;
-                    w.paint_quad(fill(
-                        Bounds::new(origin, relative.size),
-                        Rgba { a: 0.105, ..*color },
-                    ));
+                    if color.a > 0. {
+                        w.paint_quad(fill(Bounds::new(origin, relative.size), *color));
+                    }
                     border.paint(Bounds::new(origin, relative.size), w);
                 }
                 for divider in &block.dividers {
@@ -1362,18 +1454,19 @@ impl Cards {
                         reading::rule_color(light),
                     ));
                 }
+                for (area, (pattern, thickness, color)) in &block.patterns {
+                    let height = (*thickness).min(area.size.height);
+                    let pos = at + area.origin + point(px(0.), area.size.height - height);
+                    pattern.paint(Bounds::new(pos, size(area.size.width, height)), *color, w);
+                }
                 for rule in &block.rules {
                     w.paint_quad(fill(
                         Bounds::new(at + rule.origin, rule.size),
-                        if rule.size.width == px(1.) {
-                            colors::color(
-                                light,
-                                "--indentation-guide-color",
-                                rgba(if light { 0x00000022 } else { 0xffffff24 }),
-                            )
-                        } else {
-                            rgb(if light { 0xb4a8cc } else { 0x685b80 })
-                        },
+                        colors::color(
+                            light,
+                            "--indentation-guide-color",
+                            rgba(if light { 0x00000022 } else { 0xffffff24 }),
+                        ),
                     ));
                 }
                 let mut rows = crate::live::hover_regions::Rows::default();
@@ -1569,7 +1662,14 @@ mod tests {
             ],
         };
         for light in [false, true] {
-            let runs = runs(&row, TextStyle::default(), light);
+            let runs = runs(
+                &row,
+                TextStyle::default(),
+                light,
+                None,
+                16.,
+                &mut Vec::new(),
+            );
             assert_eq!(runs.iter().map(|r| r.len).collect::<Vec<_>>(), [3, 12, 1]);
             assert!(runs[0].underline.is_none());
             let link = &runs[1];

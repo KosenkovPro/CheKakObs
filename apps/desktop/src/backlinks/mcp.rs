@@ -38,7 +38,11 @@ impl Desk {
                         .get(&id)
                         .filter(|r| r.visible && r.report_kind().is_some())
                         .ok_or(WAIT)?;
-                    let id = r.source(self).ok_or(WAIT)?.e.entity_id();
+                    let id = r
+                        .source(self, RightTab::Backlinks)
+                        .ok_or(WAIT)?
+                        .e
+                        .entity_id();
                     let kind = match a.get("section") {
                         Some(value) if value == "linked" => RightTab::Backlinks,
                         Some(value) if value == "plain" => RightTab::Mentions,
@@ -52,7 +56,7 @@ impl Desk {
                         report,
                         Some(report.filter.entity_id()),
                         kind == RightTab::Mentions,
-                        r.pinned_to(id),
+                        r.pinned_to(RightTab::Backlinks, id),
                     )
                 } else {
                     if !self.sidebar_visible() {
@@ -313,6 +317,8 @@ impl Desk {
             });
             if let Some(height) = footer_height {
                 out["footerHeight"] = json!(height);
+                out["scrollY"] = json!((-f32::from(p.scroll.offset().y)).max(0.));
+                out["maxScrollY"] = json!(f32::from(p.scroll.max_offset().y).max(0.));
                 out["footerHeightRange"] =
                     json!({"min":footer::MIN,"max":footer::MAX,"default":footer::DEFAULT});
             }
@@ -337,7 +343,8 @@ impl Desk {
                     let card = h.card_position().map(|(number,line)|json!({"number":number,"line":line}));
                     json!({
                         "hit":g.offset+j, "line":h.row+1, "card":card, "cardReplacement":card_replacement,
-                        "before":h.before, "matched":h.text,"matchedClipped":h.clipped(),"tableCell":h.in_table(), "after":h.after,
+                        "before":h.before, "matched":h.text,"matchedClipped":h.clipped(),"contextClipped":h.context_clipped,"tableCell":h.in_table(), "after":h.after,
+                        "individualOnly":h.individual_only(),
                         "reviewMember":candidate.is_some(), "reviewed":review.is_some_and(|r| r.selected.contains(&j)), "repeatCount":g.repeated(j).map_or(0, |v| v.len()),
                         "sourceRevision":h.source_revision(), "canLink":replacement.is_some(), "replacement":replacement
                     })
@@ -349,7 +356,7 @@ impl Desk {
                     let g = p.source(s,start+k,&visible[k]);
                     let end = g.offset + g.hits.len();
                     json!({
-                        "source":g.path, "canOpenWindow":self.tree_window_available(&g.path), "canSplit":self.can_split_document(&g.path), "count":g.count, "collapsed":closed(g), "navigable":g.navigable(),
+                        "source":g.path, "canOpenTab":self.can_open_document_tab(&g.path),"tabBehavior":self.document_tab_behavior(&g.path), "canOpenWindow":self.tree_window_available(&g.path), "canSplit":self.can_split_document(&g.path), "count":g.count, "collapsed":closed(g), "navigable":g.navigable(),
                         "start":g.offset, "loaded":g.hits.len(),
                         "previousStart":(g.offset>0).then(||g.offset.saturating_sub(PAGE_SIZE)),
                         "nextStart":(g.navigable()&&end<g.count).then_some(end)
@@ -370,6 +377,7 @@ impl Desk {
         }
         let op = a["operation"].as_str().ok_or(INVALID)?;
         let fields: &[&str] = match op {
+            "scrollFooter" => &["scrollY"],
             "resizeFooter" => &["height"],
             "resetFooter" => &[],
             "order" => &["order"],
@@ -411,6 +419,22 @@ impl Desk {
         }
         let enabled = || a["enabled"].as_bool().ok_or(INVALID);
         let num = |key: &str| a[key].as_u64().map(|n| n as usize).ok_or(INVALID);
+        if op == "scrollFooter" {
+            footer_height.ok_or(INVALID)?;
+            if phase != "ready" {
+                return Err(INVALID);
+            }
+            let y = a["scrollY"]
+                .as_f64()
+                .filter(|n| {
+                    n.is_finite() && *n >= 0. && *n <= f64::from(vault::FooterPosition::MAX_SCROLL)
+                })
+                .ok_or(INVALID)? as f32;
+            let y = px(y).min(p.scroll.max_offset().y.max(px(0.)));
+            p.scroll.set_offset(point(px(0.), -y));
+            cx.notify();
+            return Ok(json!({"state":"dispatched","scrollY":f32::from(y)}));
+        }
         if matches!(op, "resizeFooter" | "resetFooter") {
             footer_height.ok_or(INVALID)?;
             let height = if op == "resetFooter" {
@@ -489,7 +513,12 @@ impl Desk {
             "pin" if side => {
                 if pinned != enabled()? {
                     if let Some(h) = window {
-                        self.window_reference_pin(h, (!pinned).then_some(target), cx)
+                        self.window_reference_pin(
+                            h,
+                            RightTab::Backlinks,
+                            (!pinned).then_some(target),
+                            cx,
+                        )
                     } else {
                         self.toggle_panel_pin(RightTab::Backlinks)
                     }
@@ -638,7 +667,7 @@ impl Desk {
                     "right" | "down" => SearchOpen::split(op == "down"),
                     _ => SearchOpen::Current,
                 };
-                if opening == SearchOpen::Duplicate && !self.v.contains_note(&path)
+                if opening == SearchOpen::Duplicate && !self.can_open_document_tab(&path)
                     || matches!(op, "right" | "down") && !self.can_split_document(&path)
                     || opening == SearchOpen::WINDOW && !self.tree_window_available(&path)
                 {

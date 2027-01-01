@@ -117,6 +117,13 @@ impl Desk {
             let _ = self.return_to_creation(None, w, cx);
             return;
         }
+        if let Some(Mode::FileMenu(menu)) = self.picker.as_ref().map(|p| &p.mode)
+            && let Some(previous) = menu.previous.clone()
+            && self.workspace.quick_switcher
+        {
+            self.start_picker_at(Mode::Quick, None, Some(previous), w, cx);
+            return;
+        }
         if let Some(Mode::Daily(_, Some(source))) = self.picker.as_ref().map(|p| &p.mode) {
             let source = source.clone();
             self.dismiss_picker(w, cx);

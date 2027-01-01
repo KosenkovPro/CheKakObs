@@ -1,5 +1,5 @@
 //! Temporary, per-form value suggestions. Never persist property values.
-use super::{Catalog, Kind, fields, read};
+use super::{Catalog, Kind, panel_fields, read};
 use crate::{Exclusions, Vault};
 use std::{
     cmp::Reverse,
@@ -46,7 +46,10 @@ impl Catalog {
         let Ok(at) = self.keys.binary_search_by(|k| k.folded.cmp(&folded)) else {
             return Some(result);
         };
-        let existing = fields(snapshot)
+        if self.keys[at].is_group() {
+            return Some(result);
+        }
+        let existing = panel_fields(snapshot)
             .ok()?
             .into_iter()
             .filter(|f| f.key.to_lowercase() == folded)
@@ -67,7 +70,7 @@ impl Catalog {
                 let text = std::str::from_utf8(&header)
                     .ok()?
                     .trim_start_matches('\u{feff}');
-                fields(text)
+                panel_fields(text)
                     .ok()?
                     .into_iter()
                     .find(|f| f.key.to_lowercase() == folded)

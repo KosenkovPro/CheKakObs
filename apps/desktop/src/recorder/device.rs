@@ -13,6 +13,120 @@ fn error(e: impl ToString) -> String {
     e.to_string()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Microphone,
+    Audio,
+    Video,
+}
+
+impl Route {
+    fn accepts(self, config: &cpal::SupportedStreamConfig) -> bool {
+        let rate = config.sample_rate().0;
+        config.channels() != 0
+            && rate != 0
+            && (self == Self::Audio || (8000..=192000).contains(&rate))
+            && format_priority(config.sample_format()).is_some()
+    }
+
+    fn config(self, device: &cpal::Device) -> Result<cpal::SupportedStreamConfig> {
+        let default = if self == Self::Microphone {
+            device.default_input_config()
+        } else {
+            device.default_output_config()
+        };
+        let reason = match default {
+            Ok(config) if self.accepts(&config) => return Ok(config),
+            Ok(config) => format!(
+                "{} Hz, {} ch, {}",
+                config.sample_rate().0,
+                config.channels(),
+                config.sample_format()
+            ),
+            Err(e) => error(e),
+        };
+        // Never switch microphones or outputs implicitly. Query the ranges
+        // only if the default format cannot be used for this particular job.
+        let alternate = if self == Self::Microphone {
+            self.alternate(device.supported_input_configs().map_err(error)?)
+        } else {
+            self.alternate(device.supported_output_configs().map_err(error)?)
+        };
+        alternate.ok_or_else(|| format!("Нет совместимого режима аудиоустройства · {reason}"))
+    }
+
+    fn alternate(
+        self,
+        ranges: impl Iterator<Item = cpal::SupportedStreamConfigRange>,
+    ) -> Option<cpal::SupportedStreamConfig> {
+        let preferred = if self == Self::Microphone { 1 } else { 2 };
+        ranges
+            .filter_map(|range| {
+                let priority = format_priority(range.sample_format())?;
+                let channels = range.channels();
+                let min = range.min_sample_rate().0.max(8000);
+                let max = range.max_sample_rate().0.min(192000);
+                if channels == 0 || min > max {
+                    return None;
+                }
+                let rate = [48000, 44100]
+                    .into_iter()
+                    .find(|r| (min..=max).contains(r))
+                    .unwrap_or_else(|| 48000u32.clamp(min, max));
+                let score = (
+                    channels.abs_diff(preferred),
+                    rate.abs_diff(48000),
+                    priority,
+                    channels,
+                );
+                Some((score, range.try_with_sample_rate(cpal::SampleRate(rate))?))
+            })
+            .min_by_key(|(score, _)| *score)
+            .map(|(_, config)| config)
+    }
+}
+
+// One list for input, audio and video. Only dispatch native sample types
+// reported by the backend, including CPAL's 24-bit sample in a 32-bit slot.
+macro_rules! device_formats {
+    ($($format:ident => $sample:ty),+ $(,)?) => {
+        fn format_priority(format: SampleFormat) -> Option<usize> {
+            [$(SampleFormat::$format),+].iter().position(|f| *f == format)
+        }
+
+        fn open_input(device: &cpal::Device, supported: &cpal::SupportedStreamConfig,
+            tx: SyncSender<Vec<i16>>, paused: Arc<AtomicBool>, errors: ErrorTx) -> Result<Stream> {
+            let config = supported.config();
+            match supported.sample_format() {
+                $(SampleFormat::$format => input::<$sample>(device, &config, tx, paused, errors),)+
+                _ => Err("Формат микрофона не поддерживается".into()),
+            }
+        }
+
+        fn open_output(device: &cpal::Device, supported: &cpal::SupportedStreamConfig,
+            rx: Receiver<Vec<[f32; 2]>>, clock: Arc<Clock>, done: Sender<Result<()>>) -> Result<Stream> {
+            let config = supported.config();
+            match supported.sample_format() {
+                $(SampleFormat::$format => output::<$sample>(device, &config, rx, clock, done),)+
+                _ => Err("Формат воспроизведения не поддерживается".into()),
+            }
+        }
+    };
+}
+
+device_formats! {
+    F32 => f32, I16 => i16, I32 => i32, I24 => cpal::I24, U16 => u16,
+    F64 => f64, U32 => u32, I64 => i64, U64 => u64, I8 => i8, U8 => u8,
+}
+
+fn normalized(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1., 1.)
+    } else {
+        0.
+    }
+}
+
 fn mono<T: Sample>(input: &[T], channels: usize) -> Vec<i16>
 where
     f32: FromSample<T>,
@@ -20,7 +134,11 @@ where
     input
         .chunks_exact(channels)
         .map(|frame| {
-            let sample = frame.iter().map(|&s| s.to_sample::<f32>()).sum::<f32>() / channels as f32;
+            let sample = frame
+                .iter()
+                .map(|&s| normalized(s.to_sample::<f32>()))
+                .sum::<f32>()
+                / channels as f32;
             (sample.clamp(-1., 1.) * 32767.).round() as i16
         })
         .collect()
@@ -60,6 +178,46 @@ where
         .map_err(error)
 }
 
+// CPAL 0.16 exposes names across all supported hosts. Resolve a named
+// device again at start and refuse collisions or disappearance.
+fn named<T>(devices: impl Iterator<Item = (String, T)>, selected: &str) -> Result<T> {
+    let mut matching = devices.filter(|(name, _)| name == selected);
+    let (_, device) = matching
+        .next()
+        .ok_or("Выбранный микрофон недоступен. Обновите список устройств")?;
+    if matching.next().is_some() {
+        return Err("Несколько микрофонов с этим именем. Выберите системный вход".into());
+    }
+    Ok(device)
+}
+
+fn inputs() -> Result<impl Iterator<Item = (String, cpal::Device)>> {
+    Ok(cpal::default_host()
+        .input_devices()
+        .map_err(error)?
+        .filter_map(|device| {
+            let name = device.name().ok()?;
+            (!name.trim().is_empty() && name.len() <= 512 && !name.chars().any(char::is_control))
+                .then_some((name, device))
+        }))
+}
+
+pub(super) fn input_names() -> Result<Vec<String>> {
+    if cfg!(test) {
+        return Ok(vec!["Test input".into()]);
+    }
+    Ok(inputs()?.map(|(name, _)| name).collect())
+}
+
+fn choose_input(selected: Option<&str>) -> Result<cpal::Device> {
+    match selected {
+        Some(name) => named(inputs()?, name),
+        None => cpal::default_host()
+            .default_input_device()
+            .ok_or_else(|| "Микрофон недоступен".into()),
+    }
+}
+
 pub struct Capture {
     stream: Option<Stream>,
     paused: Arc<AtomicBool>,
@@ -67,10 +225,15 @@ pub struct Capture {
     pub errors: Receiver<String>,
     frames: Arc<AtomicU32>,
     peak: Arc<AtomicU32>,
-    rate: u32,
+    pub(super) rate: u32,
+    pub(super) input_channels: u16,
+    pub(super) input_format: SampleFormat,
 }
 
 impl Capture {
+    pub(super) fn frame_count(&self) -> u32 {
+        self.frames.load(Ordering::Relaxed)
+    }
     pub fn take_peak(&self) -> u32 {
         self.peak.swap(0, Ordering::Relaxed)
     }
@@ -108,11 +271,19 @@ impl Capture {
         // A final write can fail after the last UI poll, even during stop.
         Ok((recording, self.errors.try_recv().ok()))
     }
+    #[cfg(test)]
     pub fn start(v: &vault::Vault, synthetic: Option<bool>) -> Result<Self> {
+        Self::start_on(v, synthetic, None)
+    }
+    pub fn start_on(
+        v: &vault::Vault,
+        synthetic: Option<bool>,
+        selected: Option<&str>,
+    ) -> Result<Self> {
         let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(128);
         let paused = Arc::new(AtomicBool::new(false));
         let (err, errors) = mpsc::channel();
-        let (stream, rate) = if let Some(allowed) = synthetic {
+        let (stream, rate, input_channels, input_format) = if let Some(allowed) = synthetic {
             if !allowed {
                 return Err("Нет доступа к микрофону".into());
             }
@@ -121,44 +292,21 @@ impl Capture {
                 .collect();
             tx.send(tone).map_err(error)?;
             drop(tx);
-            (None, 16000)
+            (None, 16000, 1, SampleFormat::I16)
         } else {
             // The test executable never opens a physical input device.
             if cfg!(test) {
                 return Err("Нет тестового источника".into());
             }
-            let device = cpal::default_host()
-                .default_input_device()
-                .ok_or("Микрофон недоступен")?;
-            let supported = device.default_input_config().map_err(error)?;
-            let config = supported.config();
-            if config.channels == 0 {
-                return Err("Нет канала записи".into());
-            }
-            let stream = match supported.sample_format() {
-                SampleFormat::F64 => {
-                    input::<f64>(&device, &config, tx, paused.clone(), err.clone())
-                }
-                SampleFormat::I8 => input::<i8>(&device, &config, tx, paused.clone(), err.clone()),
-                SampleFormat::U8 => input::<u8>(&device, &config, tx, paused.clone(), err.clone()),
-                SampleFormat::U32 => {
-                    input::<u32>(&device, &config, tx, paused.clone(), err.clone())
-                }
-                SampleFormat::F32 => {
-                    input::<f32>(&device, &config, tx, paused.clone(), err.clone())
-                }
-                SampleFormat::I16 => {
-                    input::<i16>(&device, &config, tx, paused.clone(), err.clone())
-                }
-                SampleFormat::I32 => {
-                    input::<i32>(&device, &config, tx, paused.clone(), err.clone())
-                }
-                SampleFormat::U16 => {
-                    input::<u16>(&device, &config, tx, paused.clone(), err.clone())
-                }
-                _ => Err("Формат микрофона не поддерживается".into()),
-            }?;
-            (Some(stream), config.sample_rate.0)
+            let device = choose_input(selected)?;
+            let supported = Route::Microphone.config(&device)?;
+            let stream = open_input(&device, &supported, tx, paused.clone(), err.clone())?;
+            (
+                Some(stream),
+                supported.sample_rate().0,
+                supported.channels(),
+                supported.sample_format(),
+            )
         };
         let mut audio = v.start_recording(rate)?;
         let frames = Arc::new(AtomicU32::new(0));
@@ -184,6 +332,9 @@ impl Capture {
                             continue;
                         }
                     };
+                    if !chunk.is_empty() && audio.is_empty() {
+                        audio.preserve_draft();
+                    }
                     if let Err(e) = audio.push(&chunk) {
                         let _ = err.send(e);
                         break;
@@ -205,6 +356,8 @@ impl Capture {
             writer,
             peak,
             errors,
+            input_channels,
+            input_format,
             frames,
             rate,
         })
@@ -263,9 +416,11 @@ fn renderer<T: SizedSample + FromSample<f32>>(
                 match rx.try_recv() {
                     Ok(buf) => samples = buf.into_iter(),
                     Err(mpsc::TryRecvError::Disconnected) if !ended => {
+                        // Publish the last partial buffer before waking the playback clock.
+                        clock.played.fetch_add(consumed, Ordering::Relaxed);
                         ended = true;
                         let _ = done.send(Ok(()));
-                        break;
+                        return;
                     }
                     Err(_) => break,
                 }
@@ -301,6 +456,16 @@ fn output<T: SizedSample + FromSample<f32> + 'static>(
 }
 
 fn write_frame<T: SizedSample + FromSample<f32>>(frame: &mut [T], value: [f32; 2]) {
+    // I24 is not a primitive integer. +1.0 scales to one beyond its
+    // representable range in dasp's float conversion.
+    let value = value.map(|sample| {
+        let sample = normalized(sample);
+        if T::FORMAT == SampleFormat::I24 {
+            sample.min(8_388_607.0 / 8_388_608.0)
+        } else {
+            sample
+        }
+    });
     if frame.len() == 1 {
         frame[0] = T::from_sample((value[0] + value[1]) * 0.5)
     } else {
@@ -343,6 +508,9 @@ impl Player {
     }
     pub fn frames(&self) -> u32 {
         self.clock.frames
+    }
+    pub fn output_rate(&self) -> u32 {
+        self.clock.rate
     }
     pub fn source_rate(&self) -> u32 {
         self.clock.source_rate
@@ -398,20 +566,10 @@ impl Player {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or("Нет устройства воспроизведения")?;
-        let supported = device.default_output_config().map_err(error)?;
-        let config = supported.config();
-        let rate = config.sample_rate.0;
-        if rate == 0 || config.channels == 0 {
-            return Err("Неверные параметры воспроизведения".into());
-        }
+        let supported = Route::Audio.config(&device)?;
+        let rate = supported.sample_rate().0;
         let clock = clock(rate);
-        let stream = match supported.sample_format() {
-            SampleFormat::F32 => output::<f32>(&device, &config, rx, clock.clone(), signal.clone()),
-            SampleFormat::I16 => output::<i16>(&device, &config, rx, clock.clone(), signal.clone()),
-            SampleFormat::I32 => output::<i32>(&device, &config, rx, clock.clone(), signal.clone()),
-            SampleFormat::U16 => output::<u16>(&device, &config, rx, clock.clone(), signal.clone()),
-            _ => Err("Формат воспроизведения не поддерживается".into()),
-        }?;
+        let stream = open_output(&device, &supported, rx, clock.clone(), signal.clone())?;
         std::thread::Builder::new()
             .name("wav-player".into())
             .spawn(move || {
@@ -441,12 +599,8 @@ impl VideoSound {
         let device = cpal::default_host()
             .default_output_device()
             .ok_or("Нет устройства воспроизведения")?;
-        let supported = device.default_output_config().map_err(error)?;
-        let config = supported.config();
-        let rate = config.sample_rate.0;
-        if !(8000..=192000).contains(&rate) || config.channels == 0 {
-            return Err("Неподдерживаемая частота устройства".into());
-        }
+        let supported = Route::Video.config(&device)?;
+        let rate = supported.sample_rate().0;
         let clock = Arc::new(Clock {
             volume: Some(volume),
             paused: AtomicBool::new(true),
@@ -458,13 +612,7 @@ impl VideoSound {
         });
         let (tx, rx) = mpsc::sync_channel(8);
         let (signal, done) = mpsc::channel();
-        let stream = match supported.sample_format() {
-            SampleFormat::F32 => output::<f32>(&device, &config, rx, clock.clone(), signal),
-            SampleFormat::I16 => output::<i16>(&device, &config, rx, clock.clone(), signal),
-            SampleFormat::I32 => output::<i32>(&device, &config, rx, clock.clone(), signal),
-            SampleFormat::U16 => output::<u16>(&device, &config, rx, clock.clone(), signal),
-            _ => Err("Формат устройства недоступен".into()),
-        }?;
+        let stream = open_output(&device, &supported, rx, clock.clone(), signal)?;
         stream.play().map_err(error)?;
         Ok((
             Self {
@@ -484,14 +632,78 @@ impl VideoSound {
     pub(crate) fn elapsed_ms(&self) -> u64 {
         self.clock.played.load(Ordering::Relaxed) * 1000 / u64::from(self.rate())
     }
-    pub(crate) fn finished(&self) -> bool {
-        !matches!(self.done.try_recv(), Err(mpsc::TryRecvError::Empty))
+    pub(crate) fn completion(&self) -> Option<Result<()>> {
+        match self.done.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("Устройство вывода отключено".into()))
+            }
+        }
+    }
+    pub(crate) fn has_played(&self) -> bool {
+        self.clock.played.load(Ordering::Relaxed) != 0
+    }
+    pub(crate) fn stop_and_position(self) -> (bool, u64) {
+        // A final callback may have raced a timeout or device error.
+        self.pause(true);
+        let Self {
+            clock,
+            _stream: stream,
+            ..
+        } = self;
+        drop(stream);
+        let frames = clock.played.load(Ordering::Relaxed);
+        (frames != 0, frames * 1000 / u64::from(clock.rate))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fallback_uses_only_advertised_rates_and_channels() {
+        use cpal::{SampleRate, SupportedBufferSize, SupportedStreamConfigRange};
+        let range = |channels, min, max, format| {
+            SupportedStreamConfigRange::new(
+                channels,
+                SampleRate(min),
+                SampleRate(max),
+                SupportedBufferSize::Unknown,
+                format,
+            )
+        };
+        let options = || {
+            [
+                range(0, 48000, 48000, SampleFormat::F32),
+                range(1, 352800, 384000, SampleFormat::F32),
+                range(2, 44100, 96000, SampleFormat::I24),
+                range(1, 44100, 44100, SampleFormat::I16),
+            ]
+            .into_iter()
+        };
+        let mic = Route::Microphone.alternate(options()).unwrap();
+        assert_eq!((mic.channels(), mic.sample_rate().0), (1, 44100));
+        for route in [Route::Audio, Route::Video] {
+            let config = route.alternate(options()).unwrap();
+            assert_eq!((config.channels(), config.sample_rate().0), (2, 48000));
+            assert_eq!(config.sample_format(), SampleFormat::I24);
+        }
+        assert!(Route::Video.alternate(options().take(2)).is_none());
+    }
+
+    #[test]
+    fn conversion_keeps_pcm_in_range_and_silences_nonfinite_samples() {
+        let mut frame = [cpal::I24::EQUILIBRIUM; 2];
+        write_frame(&mut frame, [1.5, -2.0]);
+        assert_eq!(frame[0].inner(), 8_388_607);
+        assert_eq!(frame[1].inner(), -8_388_608);
+        let mut floats = [1f64; 2];
+        write_frame(&mut floats, [f32::NAN, f32::INFINITY]);
+        assert_eq!(floats, [0., 0.]);
+        assert_eq!(mono(&[f64::NAN, 1.0], 2), [16384]);
+    }
+
     #[test]
     fn pause_does_not_consume() {
         let clock = Arc::new(Clock {
@@ -557,10 +769,27 @@ mod tests {
         assert_eq!(warning, None);
         assert_eq!(recording.seconds(), 1);
         let path = v.publish_recording(&mut recording).unwrap();
+        recording.discard().unwrap();
         let (tx, rx) = mpsc::sync_channel(20);
         feed(v.playback(&path).unwrap(), 48000, tx).unwrap();
         let samples: Vec<_> = rx.into_iter().flatten().collect();
         assert_eq!(samples.len(), 48000);
         assert!(samples.iter().any(|v| v[0] > 0.1) && samples.iter().all(|v| v[0] == v[1]));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_input_must_have_one_match() {
+    let devices = || {
+        [
+            ("USB".to_owned(), 1),
+            ("Built-in".to_owned(), 2),
+            ("USB".to_owned(), 3),
+        ]
+        .into_iter()
+    };
+    assert_eq!(named(devices(), "Built-in").unwrap(), 2);
+    assert!(named(devices(), "USB").is_err());
+    assert!(named(devices(), "Removed").is_err());
 }

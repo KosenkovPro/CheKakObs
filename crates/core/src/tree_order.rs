@@ -15,6 +15,52 @@ pub enum TreeOrder {
     CreatedOldest,
 }
 
+/// Optional timestamps describe the filesystem entry without reading file contents.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerMetadata {
+    pub bytes: Option<u64>,
+    pub created_ms: Option<i64>,
+    pub modified_ms: Option<i64>,
+}
+
+impl ExplorerMetadata {
+    pub fn lines(&self, lang: crate::UiLanguage) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(size) = self.bytes {
+            lines.push(format!("{size} {}", lang.text("Б", "B")));
+        }
+        for (label, time) in [
+            (lang.text("Создано", "Created"), self.created_ms),
+            (lang.text("Изменено", "Modified"), self.modified_ms),
+        ] {
+            if let Some(t) = time.and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok()) {
+                let local = t
+                    .to_zoned(jiff::tz::TimeZone::system())
+                    .strftime("%Y-%m-%d %H:%M:%S")
+                    .to_string();
+                lines.push(format!("{label} · {local}"));
+            }
+        }
+        lines
+    }
+}
+
+impl TreeOrder {
+    pub fn label_in(self, lang: crate::UiLanguage) -> &'static str {
+        use crate::SearchOrder;
+        match self {
+            Self::Name => SearchOrder::Name,
+            Self::Reverse => SearchOrder::NameDescending,
+            Self::ModifiedNewest => SearchOrder::ModifiedNewest,
+            Self::ModifiedOldest => SearchOrder::ModifiedOldest,
+            Self::CreatedNewest => SearchOrder::CreatedNewest,
+            Self::CreatedOldest => SearchOrder::CreatedOldest,
+        }
+        .label_in(lang)
+    }
+}
+
 /// Selecting files never includes the folder rows themselves.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FolderScope {
@@ -162,7 +208,26 @@ impl Vault {
     /// Resolve a current explorer row for a native file-manager request.
     /// A copied absolute path or a previously indexed name is insufficient.
     pub fn explorer_target(&self, path: &str) -> super::Result<std::path::PathBuf> {
+        self.explorer_entry(path).map(|(target, _)| target)
+    }
+
+    pub fn explorer_metadata(&self, path: &str) -> super::Result<ExplorerMetadata> {
+        let (_, meta) = self.explorer_entry(path)?;
+        let millis = |t: std::io::Result<std::time::SystemTime>| {
+            t.ok()
+                .and_then(|v| jiff::Timestamp::try_from(v).ok())
+                .map(|v| v.as_millisecond())
+        };
+        Ok(ExplorerMetadata {
+            bytes: meta.is_file().then(|| meta.len()),
+            created_ms: millis(meta.created()),
+            modified_ms: millis(meta.modified()),
+        })
+    }
+
+    fn explorer_entry(&self, path: &str) -> super::Result<(std::path::PathBuf, std::fs::Metadata)> {
         let unavailable = "Объект изменился. Обновите дерево файлов";
+        let mut last = None;
         let folder = self.folders.contains(path);
         if !(folder
             || self.other_files.contains(path)
@@ -205,11 +270,12 @@ impl Vault {
             } else if !meta.is_file() {
                 return Err(unavailable.into());
             }
+            last = Some(meta);
         }
         if !target.starts_with(&self.root) || target.canonicalize().map_err(super::err)? != target {
             return Err(unavailable.into());
         }
-        Ok(target)
+        Ok((target, last.ok_or(unavailable)?))
     }
 
     /// Anchor to the exact folder even when the remaining search ignores case.
@@ -299,6 +365,10 @@ impl Vault {
             created,
             times: Vec::new(),
         });
+        // Store only decomposed component keys. Each visible ancestor
+        // also has its own row. Never change paths used for file access.
+        use unicode_normalization::{UnicodeNormalization, is_nfc};
+        let mut normalized = HashMap::new();
         let mut paths = Vec::new();
         for path in self.explorer_paths(folds, show_other_files) {
             if cancelled() {
@@ -312,6 +382,14 @@ impl Vault {
                 if let Some(time) = stamp {
                     times.insert(path.as_str(), time);
                 }
+            }
+            if let Some(part) = path.trim_end_matches('/').rsplit('/').next()
+                && !part.is_ascii()
+                && !is_nfc(part)
+            {
+                normalized
+                    .entry(part)
+                    .or_insert_with(|| part.nfc().collect::<String>());
             }
             paths.push(path.as_str());
         }
@@ -353,7 +431,13 @@ impl Vault {
                         return by_time;
                     }
                 }
-                let name = name_order(x, y);
+                let name = if normalized.is_empty() {
+                    name_order(x, y)
+                } else {
+                    let nx = normalized.get(x).map(String::as_str).unwrap_or(x);
+                    let ny = normalized.get(y).map(String::as_str).unwrap_or(y);
+                    name_order(nx, ny).then_with(|| x.cmp(y))
+                };
                 return if order == Reverse {
                     name.reverse()
                 } else {
@@ -363,4 +447,24 @@ impl Vault {
         });
         (paths.into_iter().map(str::to_owned).collect(), watch)
     }
+}
+
+#[test]
+fn explorer_details_are_read_only_and_bound_to_indexed_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("Папка");
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("A.md");
+    let bytes = b"\xef\xbb\xbf# A\r\n";
+    std::fs::write(&path, bytes).unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+    let row = "Папка/A.md";
+    let info = vault.explorer_metadata(row).unwrap();
+    assert_eq!(info.bytes, Some(bytes.len() as u64));
+    assert_eq!(vault.explorer_metadata("Папка/").unwrap().bytes, None);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(vault.explorer_metadata("Папка/../Папка/A.md").is_err());
+    std::fs::rename(&path, folder.join("B.md")).unwrap();
+    assert!(vault.explorer_metadata(row).is_err());
+    assert!(vault.explorer_metadata("Папка/B.md").is_err());
 }

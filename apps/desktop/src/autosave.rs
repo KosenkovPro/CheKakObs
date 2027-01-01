@@ -50,6 +50,7 @@ use std::thread;
 // written when it opened, then the current editor contents. No text is retained.
 #[derive(Default)]
 pub(super) struct LocalSaves {
+    pub(super) clock: vault::SnapshotClock,
     earlier: Option<String>,
     previous: Option<String>,
     current: Option<String>,
@@ -74,6 +75,7 @@ impl LocalSaves {
 // A draft belongs exclusively to its editor. Move it with the snapshot so
 // neither an explicit flush nor the next timer can update it concurrently.
 struct Write {
+    clock: vault::SnapshotClock,
     id: EntityId,
     note: Note,
     draft: Option<Draft>,
@@ -113,7 +115,7 @@ impl Write {
                 }
                 let links = vault::links(&n.text);
                 let headings = self.outline.then(|| vault::outline(&n.text));
-                let rev = v.save(&n.path, &n.rev, &n.text)?;
+                let rev = v.save_periodic(&n.path, &n.rev, &n.text, &mut self.clock)?;
                 Ok(Some(Saved {
                     rev,
                     links,
@@ -216,6 +218,7 @@ impl Desk {
         for Outcome {
             write:
                 Write {
+                    clock,
                     id,
                     mut note,
                     draft,
@@ -253,6 +256,7 @@ impl Desk {
                     links,
                     headings,
                 })) => {
+                    t.local_saves.clock = clock;
                     t.local_saves.record(&note.rev, &rev);
                     note.rev = rev;
                     note.links = links;
@@ -362,6 +366,7 @@ impl Desk {
             let draft_only = composing || drag == Some(t.e.entity_id());
             snapshots.push((t.e.entity_id(), text.clone(), full && !draft_only));
             writes.push(Write {
+                clock: t.local_saves.clock.clone(),
                 id: t.e.entity_id(),
                 note,
                 draft: t.draft.take(),
@@ -420,6 +425,7 @@ impl Desk {
             note.text = text.to_string();
             snapshots.push((id, text.clone(), false));
             writes.push(Write {
+                clock: t.local_saves.clock.clone(),
                 id,
                 note,
                 draft: t.draft.take(),

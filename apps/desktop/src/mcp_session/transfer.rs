@@ -258,10 +258,11 @@ impl Store {
         if args.get("source").is_some()
             || args.get("fromClipboard").is_some()
             || !(matches!(mode.as_str(), Some("merge" | "replace"))
+                || args["operation"] == "themeInstall"
                 || (mode == "snippets" && args.get("snippetNames").is_some()))
         {
             return Err(
-                "Use a CSS transfer only for merge, replace or a named snippet without inline source",
+                "Use a CSS transfer only for merge, replace, themeInstall or a named snippet without inline source",
             );
         }
         let pending = self.ready(args)?;

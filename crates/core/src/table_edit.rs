@@ -2,6 +2,7 @@ use crate::{FormatEdit, Result, cell_content, markdown_rows};
 use std::ops::Range;
 mod area;
 mod html;
+mod insert;
 mod tsv;
 pub(crate) use area::escape_pipes;
 pub use area::{
@@ -386,7 +387,6 @@ pub fn edit_table_at_corner(
     if src.get(sel.clone()).is_none() {
         return Err("Положение курсора изменилось".into());
     }
-    let newline = if src.contains("\r\n") { "\r\n" } else { "\n" };
     if matches!(action, InsertTable | InsertSized(..)) {
         let (height, width) = match action {
             InsertSized(h, w) => (h, w),
@@ -395,40 +395,7 @@ pub fn edit_table_at_corner(
         if !(1..=64).contains(&height) || !(1..=64).contains(&width) {
             return Err("Выберите от 1 до 64 строк и столбцов".into());
         }
-        let start = src[..sel.start].rfind('\n').map_or(0, |i| i + 1);
-        let end = src[start..]
-            .find(['\r', '\n'])
-            .map_or(src.len(), |i| start + i);
-        if sel.end > end || !src[start..end].trim().is_empty() {
-            return Err("Поставьте курсор на пустую строку".into());
-        }
-        let mut text = String::new();
-        if start > 0
-            && src[..start]
-                .lines()
-                .next_back()
-                .is_some_and(|s| !s.trim().is_empty())
-        {
-            text.push_str(newline)
-        }
-        let header = start + text.len();
-        for i in 0..=height {
-            if i > 0 {
-                text.push_str(newline);
-            }
-            text.push('|');
-            for _ in 0..width {
-                text.push_str(if i == 1 { " --- |" } else { "  |" });
-            }
-        }
-        if end < src.len() {
-            text.push_str(newline)
-        }
-        let edit = checked(src, start..end, text, header, height + 1, width, (0, 0))?;
-        if !edit.body_only(src) {
-            return Err("Таблица не может менять свойства заметки".into());
-        }
-        return Ok(edit);
+        return insert::insert(src, sel.clone(), height, width, None, None);
     }
     let all = markdown_rows(src);
     let active = anchor_right
@@ -467,11 +434,12 @@ pub fn edit_table_at_corner(
         return Ok(edit);
     }
     if action == DeleteTable {
-        // Only a validated cell or rectangle from one complete top-level table
-        // reaches here. Keep its final line ending as an empty editing line.
+        // Keep the list or quote prefix and final line ending in place.
         let header = rows[0].source.start;
         let line = src[..header].rfind('\n').map_or(0, |i| i + 1);
-        let start = if line == 0 && src.starts_with('\u{feff}') {
+        let start = if rows[0].line_start < header {
+            header
+        } else if line == 0 && src.starts_with('\u{feff}') {
             '\u{feff}'.len_utf8()
         } else {
             line
@@ -549,7 +517,8 @@ pub fn edit_table_at_corner(
             };
             let mut inserted = String::new();
             for _ in 0..count {
-                inserted.push_str(newline);
+                let last = rows.last().unwrap();
+                inserted.push_str(&src[rows[rows.len() - 2].source.end..last.source.start]);
                 blank.write(&mut inserted);
             }
             return checked(
@@ -982,6 +951,64 @@ mod tests {
         out.replace_range(edit.range, &edit.text);
         (out, edit.selections[0].0.clone())
     }
+    #[test]
+    fn list_tables_keep_markers_out_of_cells_and_row_templates() {
+        let task = "- [ ] A | B\n  --- | ---\n  C | D";
+        assert!(markdown_rows(task).is_empty());
+        for (start, continuation, marker) in [
+            ("- ", "  ", Some("•")),
+            ("12. ", "    ", Some("12.")),
+            ("> 1) ", ">    ", Some("1)")),
+            ("- parent\r\n\r\n  + ", "    ", Some("•")),
+            ("- parent\r\n\r\n  ", "  ", None),
+        ] {
+            let src = format!(
+                "{start}| A | B |\r\n{continuation}| --- | --- |\r\n{continuation}| Я | 2 |\r\n\r\nend"
+            );
+            let at = src.find('Я').unwrap();
+            let rows = markdown_rows(&src);
+            assert_eq!(rows.len(), 3, "{src}");
+            assert_eq!(rows[0].display_marker(), marker);
+            assert_eq!(rows[0].source.start, start.len());
+            assert!(rows[2].display_marker().is_none());
+            let data = copy_table_html(&src, at..at, TableCopy::Table).unwrap();
+            assert_eq!(data.tsv, "A\tB\nЯ\t2");
+            let (more, _) = apply(&src, at, ExtendRows(2));
+            assert_eq!(
+                more[start.len()..]
+                    .matches(&format!("\r\n{continuation}|"))
+                    .count(),
+                4
+            );
+            let (removed, _) = apply(&src, at, DeleteTable);
+            assert_eq!(removed, format!("{start}\r\n\r\nend"));
+            let (moved, _) = apply(&src, at, ColumnRight);
+            assert!(moved.starts_with(&format!("{start}| B | A |")));
+            assert!(moved.ends_with(&format!("{continuation}| 2 | Я |\r\n\r\nend")));
+        }
+    }
+
+    #[test]
+    fn nested_quote_edits_preserve_containers_and_absolute_offsets() {
+        let prefix = "---\r\nkey: keep\r\n---\r\n\r\n> [!note]\r\n>\r\n";
+        let table = "> > | A | B |\r\n> > | --- | --- |\r\n> > | Я | [[A\\|Б]] |\r\n> > | А | 2 |";
+        let src = format!("{prefix}{table}\r\n\r\nend");
+        let at = src.find('Я').unwrap();
+        let rows = markdown_rows(&src);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[2].quote_depth, 2);
+        let (sorted, sel) = apply(&src, at, SortAscending);
+        assert_eq!(&sorted[sel], "Я");
+        assert!(sorted.contains("> > | А | 2 |\r\n> > | Я | [[A\\|Б]] |"));
+        let (longer, _) = apply(&src, at, ExtendRows(2));
+        assert_eq!(longer.matches("\r\n> > |").count(), 6);
+        assert!(longer.starts_with(prefix));
+        let (removed, _) = apply(&src, at, DeleteTable);
+        assert_eq!(removed, format!("{prefix}> > \r\n\r\nend"));
+        let html = copy_table_html(&src, at..at, TableCopy::Table).unwrap();
+        assert_eq!(html.tsv, "A\tB\nЯ\tБ\nА\t2");
+    }
+
     #[test]
     fn transpose_maps_header_and_selection_without_rewriting_frontmatter() {
         let src =

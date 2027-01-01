@@ -238,3 +238,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ~~~
+
+## Декодирование Opus в 1.0.1
+
+Воспроизведение через Symphonia использует [symphonia-adapter-libopus 0.2.9](https://crates.io/crates/symphonia-adapter-libopus/0.2.9) под MIT OR Apache-2.0 и [opusic-sys 0.7.9](https://crates.io/crates/opusic-sys/0.7.9) под BSD-3-Clause со встроенной библиотекой Opus. Исходники зависимостей не менялись. Упаковщик включает LICENSE-MIT и LICENSE-APACHE адаптера, LICENSE привязок, opus/COPYING и opus/AUTHORS из пакета opusic-sys. Для двух последних файлов в scripts/release_set.py закреплены контрольные суммы. Содержимое конечных комплектов ещё не проверено. Обработка начального смещения и усиления следует [RFC 7845](https://www.rfc-editor.org/rfc/rfc7845.html#section-5.1).

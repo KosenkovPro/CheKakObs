@@ -1,5 +1,6 @@
 """Build a native local candidate. No installation, test execution or publication."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import json
@@ -15,7 +16,7 @@ import tempfile
 import tomllib
 import zipfile
 
-from release_set import require_native, BINS, TARGETS, TLS_NOTICES, check_image, check_notices, filename, mac_requirements, check_windows_paths, check_windows_sizes
+from release_set import check_installation, require_native, BINS, TARGETS, BUNDLED_NOTICES, check_image, check_notices, filename, mac_requirements, check_windows_paths, check_windows_sizes
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ["-p", "chekakobs-desktop", "-p", "chekakobs-mcp"]
@@ -110,7 +111,7 @@ def notices(target, destination, offline):
                                                "copyright", "authors", "chekakobs.md"))}
         if package["license_file"]:
             paths.add(base / package["license_file"])
-        for relative in TLS_NOTICES.get(folder, {}):
+        for relative in BUNDLED_NOTICES.get(folder, {}):
             paths.add(base / relative)
         files = set()
         for path in paths:
@@ -202,11 +203,12 @@ def app_bundle(root, version, iconset, minimum):
                                             LSHandlerRank="Alternate",
                                             LSItemContentTypes=["public.mp3", "public.mpeg-4-audio",
                                                                 "com.microsoft.waveform-audio", "org.xiph.flac",
-                                                                "org.xiph.ogg-audio"]),
+                                                                "org.xiph.ogg-audio", "org.xiph.opus"]),
                                        dict(CFBundleTypeName="Video", CFBundleTypeRole="Viewer",
                                             LSHandlerRank="Alternate",
                                             LSItemContentTypes=["public.mpeg-4", "com.apple.quicktime-movie",
-                                                                "org.matroska.mkv", "org.xiph.ogg-video"])],
+                                                                "org.matroska.mkv", "org.xiph.ogg-video",
+                                                                "org.webmproject.webm", "public.3gpp"])],
                 UTImportedTypeDeclarations=[
                     dict(UTTypeIdentifier=f"pro.kosenkov.chekakobs.{ext}", UTTypeConformsTo=[parent],
                          UTTypeDescription=label, UTTypeTagSpecification={"public.filename-extension": [ext]})
@@ -215,7 +217,18 @@ def app_bundle(root, version, iconset, minimum):
                 + [dict(UTTypeIdentifier="net.daringfireball.markdown",
                         UTTypeConformsTo=["public.plain-text"],
                         UTTypeTagSpecification={"public.filename-extension": ["md"],
-                                                "public.mime-type": ["text/markdown"]})],
+                                                "public.mime-type": ["text/markdown"]})]
+                + [dict(UTTypeIdentifier=identifier, UTTypeConformsTo=[parent],
+                        UTTypeTagSpecification={"public.filename-extension": [ext],
+                                                "public.mime-type": mime})
+                   for identifier, parent, ext, mime in [
+                       ("org.webmproject.webm", "public.audiovisual-content", "webm", ["video/webm", "audio/webm"]),
+                       ("org.matroska.mkv", "public.movie", "mkv", ["video/x-matroska"]),
+                       ("org.xiph.ogg-video", "public.movie", "ogv", ["video/ogg"]),
+                       ("org.xiph.ogg-audio", "public.audio", "ogg", ["audio/ogg"]),
+                       ("org.xiph.opus", "public.audio", "opus", ["audio/opus"]),
+                       ("org.xiph.flac", "public.audio", "flac", ["audio/flac"]),
+                   ]],
                 CFBundleURLTypes=[dict(CFBundleURLName="pro.kosenkov.chekakobs",
                                        CFBundleURLSchemes=["chekakobs"], CFBundleTypeRole="Viewer")],
                 CFBundleShortVersionString=numeric, CFBundleVersion=numeric,
@@ -230,6 +243,9 @@ def finish_mac_bundle(root, identity, profile):
     app = root / "CheKakObs.app"
     legal = app / "Contents/Resources/Legal"
     legal.mkdir()
+    # Keep browser and extension resources after dragging just the .app to Applications.
+    for folder in ("apps/clipper", "examples/extensions"):
+        shutil.copytree(root / folder, legal.parent / folder)
     shutil.copyfile(root / "LICENSE", legal / "LICENSE")
     shutil.copytree(root / "licenses", legal / "licenses")
     (legal / "docs").mkdir()
@@ -283,8 +299,18 @@ def quick_start(root, bindir, version, host, windows, mac, minimum):
     preview = (
         "Для встроенного предпросмотра и печати нужен WebView2 Runtime." if windows else
         "Просмотр и печать используют системный WebKit. Для печати из окна просмотра нужна macOS 11 или новее." if mac else
-        "Для запуска графического клиента нужны GTK 3 и WebKitGTK 4.1. Для сохранения PDF выберите печать в файл в системном диалоге."
+        "Для запуска графического клиента нужны GTK 3 и WebKitGTK 4.1."
     )
+    if windows:
+        preview += (" При ошибке кодека WebView2 для локального видео используется "
+                    r"FFmpeg с поддержкой fd из системного каталога Program Files\FFmpeg\bin. "
+                    "Для явного выбора декодера задайте абсолютные пути CK_FFMPEG и CK_FFPROBE.")
+    else:
+        preview += (" Для MP4, MOV и 3GP с системными кодеками используется AVFoundation. "
+                    "Для остальных контейнеров и кодеков установите FFmpeg с поддержкой fd. " if mac else
+                    " Для локального видео необходим FFmpeg с поддержкой протокола fd. ")
+        preview += ("Приложение ищет его в /usr/bin, /opt/homebrew/bin и /usr/local/bin. "
+                    "Другой абсолютный путь к исполняемому файлу можно задать в CK_FFMPEG.")
     if mac:
         preview += "\n\nМинимальная версия macOS по данным сборки для каждого компонента\n\n"
         preview += "\n".join(f"- {name} — macOS {minimum[name]}" for name in BINS)
@@ -343,6 +369,8 @@ def quick_start(root, bindir, version, host, windows, mac, minimum):
         "параметр, что при Upgrade. Для старого комплекта без windows-runtime.json доступен только возврат "
         "chekakobs://. Проверьте Status из прежней папки. Профиль и хранилища остаются на месте." if windows else
         "Переносите CheKakObs.app целиком. Внутри пакета находятся утилиты CLI и MCP в Contents/MacOS и лицензии в Contents/Resources/Legal. "
+        "Перед загрузкой Web Clipper в браузер скопируйте Contents/Resources/apps/clipper из пакета в отдельную папку пользователя. "
+        "Примеры расширений находятся в Contents/Resources/examples/extensions. "
         "Обработчик chekakobs:// объявлен в CheKakObs.app. Для открытия ссылки выберите хранилище в приложении. "
         "После переноса приложения выполняйте приведённые ниже команды из папки, где теперь находится CheKakObs.app." if mac else
         "Для добавления приложения в меню Linux выполните python3 linux-desktop.py install из корня распакованного архива без sudo. "
@@ -382,6 +410,7 @@ def quick_start(root, bindir, version, host, windows, mac, minimum):
 {prefix}{cli} --version
 {prefix}{server} --version
 {prefix}{cli} --help
+{prefix}{cli} install:check format=text
 ~~~
 
 Замените путь в примере абсолютным путём к тестовой папке Markdown.
@@ -428,7 +457,7 @@ def archive(root, dest, windows):
                 with path.open("rb") as src, z.open(info, "w") as out:
                     shutil.copyfileobj(src, out)
     else:
-        with dest.open("xb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0) as gz:
+        with dest.open("xb") as raw, gzip.GzipFile(filename="", fileobj=raw, mode="wb", compresslevel=6, mtime=0) as gz:
             with tarfile.open(fileobj=gz, mode="w") as tar:
                 for path in files:
                     info = tar.gettarinfo(str(path), arcname=path.relative_to(root.parent).as_posix())
@@ -441,7 +470,8 @@ def archive(root, dest, windows):
 
 def release_revision():
     paths = ["Cargo.toml", "Cargo.lock", "apps", "crates", "vendor", "prototypes",
-             "examples/extensions", "scripts/package-resources.txt", "scripts/local_windows.py", "scripts/windows_runtime.py", "scripts/package-desktop.py", "scripts/release_set.py", "scripts/tls-notices.json", "scripts/mac_signing.py",
+             "examples/extensions", "scripts/linux-packages.py", "scripts/release_links.py",
+             ".github/workflows/native-candidates.yml", "scripts/package-resources.txt", "scripts/local_windows.py", "scripts/windows_runtime.py", "scripts/package-desktop.py", "scripts/release_set.py", "scripts/tls-notices.json", "scripts/mac_signing.py",
              "scripts/chekakobs-uri.ps1", "scripts/linux-desktop.py", "scripts/windows_signing.py",
              "LICENSE", "README.md", "README.ru.md", "docs/upstream", "docs/*LICENSE*",
              "docs/DISTRIBUTION.md", "docs/EXTENSIONS.md", "docs/AUTOMATION.md",
@@ -514,10 +544,19 @@ def main():
     suffix = ".zip" if windows else ".tar.gz"
     if key and (dist / filename(version, key)).exists():
         parser.error("Versioned candidate already exists. Preserve it separately before rebuilding.")
-    build = ROOT / "target" / "candidate-build"
-    iconset = build_native(build, host, offline, mac)
+    custom_cache = os.environ.get("CK_CANDIDATE_BUILD_DIR")
+    build = Path(custom_cache) if custom_cache else ROOT / "target" / "candidate-build"
+    if not build.is_absolute():
+        parser.error("CK_CANDIDATE_BUILD_DIR must be an absolute path")
     with tempfile.TemporaryDirectory(dir=dist) as work:
         root = Path(work) / name
+        # The dependency inventory uses the locked source tree, never the built binaries.
+        # Join before signing and keep partial notices outside the candidate.
+        legal = Path(work) / "dependency-notices"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            inventory = pool.submit(notices, host, legal, offline)
+            iconset = build_native(build, host, offline, mac)
+            inventory.result()
         minimum = {}
         if mac:
             platform_key = next(k for k, triple in TARGETS.items() if triple == host)
@@ -550,10 +589,10 @@ def main():
             desktop = root / "share/applications/pro.kosenkov.chekakobs.desktop"
             desktop.parent.mkdir(parents=True)
             desktop.write_text("[Desktop Entry]\nType=Application\nName=CheKakObs\n"
-                               "Exec=CheKakObs --open-item %u\nTryExec=CheKakObs\nTerminal=false\n"
+                               "Exec=CheKakObs --open-item %U\nTryExec=CheKakObs\nTerminal=false\n"
                                "Icon=pro.kosenkov.chekakobs\n"
                                "StartupWMClass=pro.kosenkov.chekakobs\n"
-                               "MimeType=x-scheme-handler/chekakobs;text/markdown;application/pdf;application/x-chekakobs-canvas;application/x-chekakobs-base;image/png;image/jpeg;image/bmp;image/gif;image/webp;image/svg+xml;audio/x-wav;audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/webm;audio/3gpp;video/mp4;video/quicktime;video/x-matroska;video/ogg;\n"
+                               "MimeType=x-scheme-handler/chekakobs;text/markdown;application/pdf;application/x-chekakobs-canvas;application/x-chekakobs-base;image/png;image/jpeg;image/bmp;image/gif;image/webp;image/svg+xml;audio/x-wav;audio/mpeg;audio/flac;audio/ogg;audio/opus;audio/x-opus+ogg;audio/mp4;audio/webm;audio/3gpp;video/webm;video/3gpp;video/mp4;video/quicktime;video/x-matroska;video/ogg;\n"
                                "Categories=Office;TextEditor;\n", encoding="utf-8")
         quick_start(root, bindir, version, host, windows, mac, minimum)
         resources = (ROOT / "scripts/package-resources.txt").read_text("utf-8").splitlines()
@@ -565,7 +604,7 @@ def main():
                 raise ValueError(f"Invalid resource path: {file}")
             (root / file).parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(ROOT / file, root / file)
-        notices(host, root / "licenses", offline)
+        legal.rename(root / "licenses")
         if mac:
             signature = finish_mac_bundle(root, options.developer_id, options.notary_profile)
         build_info = rust + output("cargo", "-V")
@@ -591,6 +630,18 @@ def main():
         sums = "".join(f"{sha(p)}  {p.relative_to(root).as_posix()}\n"
                        for p in sorted(root.rglob("*")) if p.is_file())
         (root / "SHA256SUMS").write_text(sums, encoding="utf-8", newline="\n")
+        if key:
+            # Exercise the actual staged CLI against the signed bundle or
+            # finalized Linux tree. Leave the JSON in the job log on failure.
+            inspection = subprocess.run(
+                [bindir / ("ckobs.exe" if windows else "ckobs"), "install:check", "format=json"],
+                cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                timeout=180, encoding="utf-8", check=False)
+            print(inspection.stdout, flush=True)
+            inspection.check_returncode()
+            report = json.loads(inspection.stdout)
+            members = [p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()]
+            check_installation(report, key, version, members)
         temp = Path(work) / (name + suffix)
         archive(root, temp, windows)
         if options.local_windows:

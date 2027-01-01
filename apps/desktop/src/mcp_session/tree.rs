@@ -7,9 +7,63 @@ use std::rc::{Rc, Weak};
 pub(super) struct TreeSession {
     rows: Weak<Vec<String>>,
     generation: u64,
+    pub(super) copy: Option<crate::tree_menu::CopyReply>,
 }
 
 const STALE: &str = "Explorer changed. Refresh desktop_tree from offset zero.";
+
+impl Session {
+    // Resolve only the requested displayed row. Never accept a raw filesystem path.
+    pub(super) async fn finish_tree_metadata(
+        result: Reply,
+        req: &Request,
+        guard: &VaultReader,
+        desk: &WeakEntity<Desk>,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> Reply {
+        if req.name != "desktop_tree" || req.args.get("metadataIndex").is_none() {
+            return result;
+        }
+        let mut page = result?;
+        if page["pending"] == true || page["visible"] != true {
+            return Ok(page);
+        }
+        let index = req.args["metadataIndex"]
+            .as_u64()
+            .ok_or("Specify a displayed row index")?;
+        let path = page["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|row| row["index"] == index))
+            .and_then(|row| row["path"].as_str())
+            .ok_or("Choose metadataIndex from this page of desktop_tree")?
+            .to_owned();
+        let vault = desk
+            .read_with(cx, |d, _| guard.matches_vault(&d.v).then(|| d.v.clone()))
+            .ok()
+            .flatten()
+            .ok_or(STALE)?;
+        let source = Arc::downgrade(&vault);
+        let meta = cx
+            .background_executor()
+            .spawn(async move { vault.explorer_metadata(&path).ok() })
+            .await;
+        if req.expired.load(Ordering::Acquire)
+            || Instant::now() >= req.deadline
+            || !desk
+                .read_with(cx, |d, _| {
+                    guard.matches_vault(&d.v)
+                        && source.ptr_eq(&Arc::downgrade(&d.v))
+                        && d.workspace.files_enabled
+                })
+                .unwrap_or(false)
+        {
+            return Err(STALE);
+        }
+        page["metadataIndex"] = json!(index);
+        page["entryMetadata"] = json!(meta);
+        Ok(page)
+    }
+}
 
 impl Client {
     pub(super) fn expand_search_files(
@@ -177,6 +231,20 @@ impl Client {
 }
 
 impl TreeSession {
+    pub(super) async fn finish_copy(&mut self, result: Reply) -> Reply {
+        let Some(copy) = self.copy.take() else {
+            return result;
+        };
+        let mut reply = result?;
+        let path = copy
+            .await
+            .map_err(|_| "Workspace closed or vault changed")?
+            .map_err(|_| "Duplicate failed. Inspect desktop_state")?;
+        reply["createdPath"] = json!(path);
+        reply["state"] = json!("saved");
+        Ok(reply)
+    }
+
     pub(super) fn handle(
         &mut self,
         d: &mut Desk,
@@ -190,14 +258,9 @@ impl TreeSession {
             return Err("Enable the file explorer first");
         }
         let visible = d.left && !d.bookmarks && !d.main_search_visible(w, cx) && d.term.is_empty();
-        let order = d.workspace.tree_order.unwrap_or_default();
-        let ready = visible
-            && d.tree_cache.as_ref().is_some_and(|cache| {
-                cache.order == order
-                    && cache.show_other_files == d.workspace.show_other_files
-                    && cache.matches(&d.v, &d.collapsed)
-                    && Rc::ptr_eq(&cache.paths, &d.paths)
-            });
+        let order = d.explorer_order();
+        let ready = visible && d.tree_rows_current();
+        let can_move_group = ready && d.selection.can_move_group(d, &d.paths, &d.collapsed);
         let can_open_selection = ready
             && d.can_open_tree_selection(&d.selection.files, w.window_handle(), w.window_handle());
         let layout = crate::tree_style::Style::new(d);
@@ -227,6 +290,9 @@ impl TreeSession {
                 active,
                 d.tree_cursor,
                 d.selection.anchor,
+                d.explorer_follows(),
+                d.explorer_overrides(),
+                d.workspace.tree_order,
                 d.workspace.follow_active_file,
                 d.workspace.show_other_files,
                 d.workspace.links.markdown,
@@ -239,6 +305,8 @@ impl TreeSession {
                 d.enabled(&Cmd::Quick),
                 d.selection.revealed_folder,
                 can_open_selection,
+                d.can_move_tree(),
+                can_move_group,
                 focused,
                 style,
                 viewport,
@@ -284,15 +352,21 @@ impl TreeSession {
                     .skip(offset)
                     .take(limit)
                     .map(|(index, path)| {
-                        d.tree_record(index, path, d.collapsed.contains(path), &d.selection.files)
+                        d.tree_record(
+                            index,
+                            path,
+                            d.collapsed.contains(path),
+                            &d.selection.files,
+                            can_move_group,
+                        )
                     });
             let (items, next) = record_page(a, offset, total, records)?;
             return Ok(
                 json!({"visible":true,"pending":false,"token":token,"order":order,"active":active,
                 "cursor":d.tree_cursor,"anchor":d.selection.anchor,"revealedFolder":d.selection.revealed_folder,
-                "createKinds":d.tree_creation_kinds(),"followActive":d.workspace.follow_active_file,"showOtherFiles":d.workspace.show_other_files,"markdownLinks":d.workspace.links.markdown,
+                "createKinds":d.tree_creation_kinds(),"followActive":d.explorer_follows(),"vaultOrder":d.workspace.tree_order.unwrap_or_default(),"vaultFollowActive":d.workspace.follow_active_file,"layoutOrder":d.sidebar.saved.file_order,"layoutFollowActive":d.sidebar.saved.follow_file,"showOtherFiles":d.workspace.show_other_files,"markdownLinks":d.workspace.links.markdown,
                 "canOpenSelection":can_open_selection,"pageStep":page_rows,"focused":focused,"style":style,
-                "selectedCount":d.selection.files.len(),"total":total,"items":items,"nextOffset":next,
+                "canTrashFiles":d.can_trash_files(&d.selection.files),"canTrashNotes":d.can_trash_notes(&d.selection.files),"selectedCount":d.selection.files.len(),"total":total,"items":items,"nextOffset":next,
                 "viewportRange":viewport,"scrollY":-f32::from(scroll.offset().y),"maxScrollY":f32::from(scroll.max_offset().y)}),
             );
         }
@@ -305,8 +379,8 @@ impl TreeSession {
             a["operation"].as_str().ok_or("Missing operation")?
         };
         let fields: &[&str] = match op {
-            "navigate" => &["direction", "mode"],
-            "focusPanel" | "returnFocus" => &[],
+            "navigate" => &["direction", "mode", "prefix"],
+            "focusPanel" | "returnFocus" | "inheritExplorer" => &[],
             "send" => &["path", "selection", "targetView"],
             "sort" => &["order"],
             "followActive" | "showOtherFiles" => &["enabled"],
@@ -364,11 +438,37 @@ impl TreeSession {
                     return Err("Could not save explorer preference");
                 }
             }
+            "inheritExplorer" => d.inherit_explorer(cx),
             "followActive" => {
                 let enabled = a["enabled"].as_bool().ok_or("Specify enabled")?;
                 if !d.set_follow_file(enabled, cx) {
                     return Err("Could not save explorer preference");
                 }
+            }
+            "requestFolderTrash" => {
+                let path = a["path"].as_str().ok_or("Specify a visible folder")?;
+                if !d.can_request_folder_trash(path, &d.selection.files)
+                    || !d.paths.iter().any(|p| p == path)
+                {
+                    return Err("Choose a visible closed folder");
+                }
+                return d.request_batch_trash([path.to_owned()].into(), cx);
+            }
+            "requestNoteTrash" | "requestTreeTrash" => {
+                let path = a["path"].as_str().ok_or("Specify a selected file")?;
+                if op == "requestNoteTrash" && !d.can_trash_notes(&d.selection.files) {
+                    return Err("Select only closed notes");
+                }
+                if !d.selection.files.contains(path)
+                    || d.paths
+                        .iter()
+                        .filter(|p| d.selection.files.contains(*p))
+                        .count()
+                        != d.selection.files.len()
+                {
+                    return Err("Select visible files first");
+                }
+                return d.request_batch_trash(d.selection.files.clone(), cx);
             }
             "requestTreeCopy" => {
                 let path = a["path"]
@@ -496,8 +596,22 @@ impl TreeSession {
                     return Ok(json!({"dispatched":true,"selectedCount":d.selection.files.len()}));
                 }
                 match op {
+                    "preview" => {
+                        let origin = crate::preview::SearchSource::Explorer(
+                            Rc::downgrade(&d.paths),
+                            Arc::downgrade(&d.v),
+                            None,
+                        );
+                        return d.agent_search_preview(path.to_owned(), None, origin, w, cx);
+                    }
                     "open" if d.v.is_other_file(path) => {
                         return crate::tree_menu::reveal_system(&d.v, path, cx);
+                    }
+                    "openExternal" => {
+                        if d.selection.files.len() > 1 && d.selection.files.contains(path) {
+                            return Err("Choose a single file");
+                        }
+                        return d.tree_external(path, cx);
                     }
                     "revealSystem" => return crate::tree_menu::reveal_system(&d.v, path, cx),
                     "collapse" | "expand" if folder => {
@@ -518,26 +632,22 @@ impl TreeSession {
                             return Err("Folder search unavailable");
                         }
                     }
-                    "rename" => {
+                    "rename" | "moveToFolder" => {
                         if !d.can_move_tree()
                             || !(d.v.contains_note(path) || d.v.movable_entry(path))
                         {
                             return Err("Rename unavailable for this entry or view");
                         }
-                        if d.selection.files.len() > 1
-                            && (!d.selection.files.contains(path)
-                                || !d.enabled(&Cmd::MoveTreeFiles)
-                                || d.selection
-                                    .files
-                                    .iter()
-                                    .any(|p| !tree_selection::selectable(&d.v, p, &d.collapsed)))
-                        {
-                            return Err(
-                                "Select a movable group including this row, or clear selection first",
-                            );
-                        }
-                        let group =
-                            (d.selection.files.len() > 1).then(|| d.selection.files.clone());
+                        let group = if d.selection.files.len() > 1 {
+                            if !can_move_group || !d.selection.files.contains(path) {
+                                return Err(
+                                    "Select a movable group including this row, or clear selection first",
+                                );
+                            }
+                            Some(d.selection.files.clone())
+                        } else {
+                            None
+                        };
                         let destination = if let Some(value) = a.get("destination") {
                             let folder = value.as_str().ok_or("Specify destination folder")?;
                             if folder != "/"
@@ -559,7 +669,13 @@ impl TreeSession {
                         } else {
                             None
                         };
-                        d.review_window_entry(path.into(), group, destination, w, cx);
+                        if op == "moveToFolder" {
+                            if !d.review_folder_picker(path.into(), group, w, cx) {
+                                return Err("Cannot open destination picker");
+                            }
+                        } else {
+                            d.review_window_entry(path.into(), group, destination, w, cx);
+                        }
                         if d.rename.is_none() {
                             return Err("Could not start rename");
                         }
@@ -570,13 +686,26 @@ impl TreeSession {
                         }
                         return d.request_attachment(path, op == "requestAttachmentCopy", cx);
                     }
-                    "duplicateNote" | "requestTrash" | "mergeNote" => {
+                    "openHistory" => {
+                        if d.selection.files.len() > 1 && d.selection.files.contains(path) {
+                            return Err("Choose a single file");
+                        }
+                        return d.tree_history(path, w, cx);
+                    }
+                    "duplicateNote" | "requestTrash" | "mergeNote" | "exportNote"
+                    | "publishNote" => {
                         let cmd =
                             crate::tree_menu::note_command(op).ok_or("Unknown note action")?;
                         if d.selection.files.len() > 1 && d.selection.files.contains(path) {
                             return Err("Choose a single note");
                         }
-                        return d.tree_note_action(path, cmd, w, cx);
+                        return d.tree_note_action_with_reply(
+                            path,
+                            cmd,
+                            w,
+                            cx,
+                            Some(&mut self.copy),
+                        );
                     }
                     "openRight" | "openDown" if d.can_split_document(path) => {
                         d.split_document(path, op == "openDown", w, cx).map_err(
@@ -584,8 +713,8 @@ impl TreeSession {
                         )?;
                         d.selection = Default::default();
                     }
-                    "openDuplicate" if d.v.contains_note(path) => {
-                        d.new_note_tab(path.to_owned(), w, cx)
+                    "openDuplicate" if d.can_open_document_tab(path) => {
+                        d.open_document_tab(path, w, cx)
                             .map_err(|_| "Cannot open a new tab. Finish pending edits or wait for the source.")?;
                         d.selection = Default::default();
                     }
@@ -640,7 +769,16 @@ impl Desk {
             .files_out
             .keys()
             .chain(self.file_openings.keys())
-            .collect::<std::collections::BTreeSet<_>>();
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|path| {
+                (
+                    path,
+                    self.file_openings.contains_key(path),
+                    self.file_group_signature(path),
+                )
+            })
+            .collect::<Vec<_>>();
         json!([
             self.workspace.canvas,
             self.workspace.bases,
@@ -660,6 +798,7 @@ impl Desk {
         Value::Array(
             self.tabs
                 .iter()
+                .chain(self.linked_sources.values())
                 .map(|t| {
                     json!([
                         t.n.path,
@@ -679,9 +818,11 @@ impl Desk {
         path: &str,
         collapsed: bool,
         selection: &std::collections::BTreeSet<String>,
+        can_move_group: bool,
     ) -> Value {
         let selected = selection.contains(path);
         let single = !(selected && selection.len() > 1) && self.tree_note_target(path);
+        let writable = single && self.tree_note_write_available(path);
         let folder = path.ends_with('/');
         let kind = if folder {
             "folder"
@@ -700,15 +841,21 @@ impl Desk {
         json!({
             "index":index, "path":path, "kind":kind, "selected":selected,"revealOnly":kind=="other",
             "trashReturnsToMain":false,"detachedSource":self.detached_tree_editor(path).is_some(),
-            "noteActions":{"duplicateNote":single,"requestTrash":single,"mergeNote":single && self.workspace.composer},
+            "noteActions":{"duplicateNote":writable,"requestTrash":writable,"mergeNote":single && self.workspace.composer,
+                "exportNote":single,"publishNote":single && self.workspace.publish},
+            "openHistory":(!selected || selection.len() == 1) && self.tree_history_available(path),
+            "requestFolderTrash":folder && self.can_request_folder_trash(path, selection),
             "requestTreeCopy":folder || (selected && selection.len()>1 && kind!="other"),
             "attachmentActions":{
                 "requestAttachmentCopy":!(selected && selection.len() > 1) && self.can_review_attachment(path, true),
                 "requestAttachmentTrash":!(selected && selection.len() > 1) && self.can_review_attachment(path, false)
             },
+            "canRename":if selection.len() > 1 {selected && can_move_group} else {self.can_move_tree() && (self.v.contains_note(path) || self.v.movable_entry(path))},
+            "canPreview":self.workspace.page_preview && self.previewable_file(path),
             "canSplit":self.can_split_document(path),
-            "canOpenDuplicate":kind=="note",
+            "canOpenDuplicate":self.can_open_document_tab(path),"tabBehavior":self.document_tab_behavior(path),
             "canOpenWindow":self.tree_window_available(path),
+            "canOpenExternal":!(selected && selection.len() > 1) && self.tree_external_supported(path),
             "searchFolder":folder && self.workspace.search_enabled && self.v.folder_query(path).is_some(),
             "label":entry.label,"extensionBadge":entry.extension,
             "canCopyAbsolute":self.v.tree_absolute_path(path).is_some(),

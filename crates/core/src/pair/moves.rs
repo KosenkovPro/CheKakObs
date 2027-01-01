@@ -7,6 +7,8 @@ pub struct MoveHint {
     pub new_path: String,
     /// Folder where the move was observed. As with Row::source, 0 is local.
     pub source: usize,
+    /// Both folders already have the new path after a recorded interruption.
+    pub copied: bool,
 }
 
 impl Row {
@@ -20,7 +22,13 @@ impl Row {
 
 // Matched pairs are disjoint. Only suggest unambiguous, nonempty
 // content present once on each side and once in the last shared baseline.
-pub(super) fn detect(rows: &mut [Row], old: &Base, next: &Base, progress: &Progress) -> Result<()> {
+pub(super) fn detect(
+    rows: &mut [Row],
+    old: &Base,
+    next: &Base,
+    reversed: bool,
+    progress: &Progress,
+) -> Result<()> {
     let mut baseline = BTreeMap::new();
     for digest in old.common.values() {
         *baseline.entry(digest).or_insert(0usize) += 1;
@@ -59,16 +67,34 @@ pub(super) fn detect(rows: &mut [Row], old: &Base, next: &Base, progress: &Progr
             let added = &rows[to];
             if !previous.known
                 || added.known
-                || previous.conflict
-                || added.conflict
                 || media::category(previous.path()) != media::category(added.path())
-                || [previous, added]
-                    .iter()
-                    .any(|r| r.interrupted || r.issue.is_some())
+                || previous.issue.is_some()
+                || added.issue.is_some()
                 || previous.copies[source].is_some()
                 || added.copies[1 - source].is_some()
                 || old.common.get(&previous.path) != digest(&previous.copies[1 - source])
             {
+                return None;
+            }
+            if previous.interrupted || added.interrupted {
+                // Both queue entries must still describe the reviewed move.
+                // A standalone failed copy must never suggest a deletion.
+                let removal = old.transfers.get(previous.path())?;
+                let copy = old.transfers.get(added.path())?;
+                if !previous.interrupted
+                    || !added.interrupted
+                    || removal.merge
+                    || copy.merge
+                    || removal.move_to.as_deref() != Some(added.path())
+                    || copy.move_to.is_some()
+                    || removal.expected != copy.expected
+                    || added.resume_from != Some(source)
+                    || !removal.unchanged(&previous.copies, reversed)
+                    || !copy.unchanged(&added.copies, reversed)
+                {
+                    return None;
+                }
+            } else if previous.conflict || added.conflict {
                 return None;
             }
             Some((from, to, source))
@@ -80,6 +106,7 @@ pub(super) fn detect(rows: &mut [Row], old: &Base, next: &Base, progress: &Progr
             old_path: rows[from].path.clone(),
             new_path: rows[to].path.clone(),
             source,
+            copied: false,
         };
         rows[from].movement = Some(hint.clone());
         rows[to].movement = Some(hint);
@@ -91,7 +118,62 @@ pub(super) fn detect(rows: &mut [Row], old: &Base, next: &Base, progress: &Progr
     Ok(())
 }
 
+pub(super) fn recover(
+    rows: &mut [Row],
+    old: &Base,
+    next: &Base,
+    reversed: bool,
+    verified: &BTreeMap<&str, bool>,
+    progress: &Progress,
+) -> Result<()> {
+    for row in rows
+        .iter_mut()
+        .filter(|r| r.interrupted && r.issue.is_none())
+    {
+        progress.check()?;
+        let Some(transfer) = old.transfers.get(row.path()) else {
+            continue;
+        };
+        let Some(target) = transfer.move_to.as_ref() else {
+            continue;
+        };
+        if transfer.merge
+            || target == row.path()
+            || verified.get(target.as_str()) != Some(&true)
+            || old.common.get(row.path()) != Some(&transfer.expected)
+            || next.common.get(target) != Some(&transfer.expected)
+            || media::category(row.path()) != media::category(target)
+        {
+            continue;
+        }
+        // Compare both canonical revisions, including the absent side.
+        if !transfer.unchanged(&row.copies, reversed) {
+            continue;
+        }
+        let Some(source) = row.copies.iter().position(Option::is_none) else {
+            continue;
+        };
+        if digest(&row.copies[1 - source]) != Some(&transfer.expected) {
+            continue;
+        }
+        row.movement = Some(MoveHint {
+            old_path: row.path.clone(),
+            new_path: target.clone(),
+            source,
+            copied: true,
+        });
+    }
+    Ok(())
+}
+
 impl Pair {
+    pub fn move_candidates(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| r.movement().is_some_and(|h| r.path == h.old_path))
+            .count()
+    }
+
     pub fn stage_move(&mut self, index: usize) -> Result<()> {
         let hint = self
             .rows
@@ -104,6 +186,13 @@ impl Pair {
             .iter()
             .position(|r| r.path == hint.old_path)
             .ok_or("Нет старого пути")?;
+        if hint.copied {
+            if !self.rows[old].available(hint.source) {
+                return Err("Обновите сравнение".into());
+            }
+            self.choose(old, Some(hint.source));
+            return Ok(());
+        }
         let new = self
             .rows
             .iter()
@@ -126,6 +215,9 @@ impl Pair {
         for row in &self.rows {
             let Some(hint) = row.movement() else { continue };
             if !row.selected() {
+                continue;
+            }
+            if hint.copied {
                 continue;
             }
             if row.path == hint.new_path && row.source() == Some(hint.source) {

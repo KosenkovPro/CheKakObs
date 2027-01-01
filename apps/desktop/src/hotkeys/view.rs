@@ -19,8 +19,9 @@ pub(crate) struct CommandView {
     ribbon: Option<bool>,
     note_sidebar: Option<bool>,
     graph: bool,
-    pdf: Option<(bool, bool, bool)>,
+    pdf: Option<(bool, bool, bool, bool)>,
     pdf_search: Option<crate::pdf::SearchOptions>,
+    pdf_adapt: bool,
 }
 
 impl CommandView {
@@ -112,6 +113,24 @@ impl CommandView {
                 "enablePdfHighlightAll",
                 "PDF · Подсветить все совпадения",
                 "PDF · Highlight all matches",
+            ),
+            "pdf-adapt-theme" if self.pdf.is_some() && self.pdf_adapt => (
+                "disablePdfTheme",
+                "PDF · Показывать исходные цвета",
+                "PDF · Show original colors",
+            ),
+            "pdf-adapt-theme" if self.pdf.is_some() => (
+                "enablePdfTheme",
+                "PDF · Адаптировать к теме",
+                "PDF · Adapt to theme",
+            ),
+            "pdf-continuous" if self.pdf?.3 => {
+                ("singlePagePdf", "PDF · Одна страница", "PDF · Single page")
+            }
+            "pdf-continuous" if self.pdf.is_some() => (
+                "continuousPdf",
+                "PDF · Непрерывная прокрутка",
+                "PDF · Continuous scrolling",
             ),
             "pdf-sidebar" if self.pdf?.0 => (
                 "hidePdfSidebar",
@@ -242,6 +261,7 @@ impl Desk {
         }
         view.ribbon = Some(self.ribbon_shown());
         view.pdf = self.pdf.command_toggles();
+        view.pdf_adapt = self.appearance.pdf_adapt_theme;
         view.pdf_search = self.pdf.find.as_ref().map(|f| f.search_options());
         view.window(self.stacked, self.workspace.sync_scroll)
             .sidebars(self.left, self.right_panel_open())

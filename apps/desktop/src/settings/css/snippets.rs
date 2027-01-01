@@ -19,7 +19,9 @@ pub(crate) fn snippet_report(set: Option<&Snippets>) -> Value {
 
 impl Review {
     pub(crate) fn discards_snippets(&self) -> bool {
-        self.operation != Operation::Snippets && self.previous_snippets.is_some() && self.changed()
+        !matches!(self.operation, Operation::Snippets | Operation::Catalog)
+            && self.previous_snippets.is_some()
+            && self.changed()
     }
 
     pub(crate) fn add_snippets(
@@ -32,23 +34,33 @@ impl Review {
 
     pub(crate) fn change_snippet(
         base: &Baseline,
-        index: usize,
-        action: Action,
+        change: Option<(usize, Action)>,
         revision: Option<&str>,
     ) -> Result<Self, &'static str> {
         let old = base.snippets.as_ref().ok_or("No CSS snippets")?;
         if revision.is_some_and(|r| r != old.revision()) {
             return Err("CSS snippets changed. Refresh desktop_css_colors");
         }
-        Self::review_set(base, old.change(index, action)?)
+        let next = match change {
+            Some((index, action)) => old.change(index, action)?,
+            None => Some(old.clone()),
+        };
+        Self::review_set(base, next)
     }
 
     fn review_set(base: &Baseline, next: Option<Snippets>) -> Result<Self, &'static str> {
         let parsed = next
             .as_ref()
-            .map(Snippets::parse_enabled)
+            .map(|set| base.themes.resolve_snippets(set))
             .transpose()?
-            .unwrap_or_default();
+            .unwrap_or_else(|| theme_colors::Import {
+                colors: base
+                    .snippets
+                    .as_ref()
+                    .map(|s| s.base().clone())
+                    .unwrap_or_default(),
+                ..Default::default()
+            });
         Self::resolved(base, Operation::Snippets, parsed, String::new(), next)
     }
 
@@ -81,7 +93,13 @@ impl Review {
         }
         if let Some(old) = &self.previous_snippets {
             for (name, _, _) in old.rows() {
-                if !self.snippets.as_ref().is_some_and(|set| set.has_name(name)) {
+                if !self.snippets.as_ref().is_some_and(|set| {
+                    if set.rows().len() < old.rows().len() {
+                        set.rows().any(|(new_name, _, _)| new_name == name)
+                    } else {
+                        set.has_name(name)
+                    }
+                }) {
                     panel = panel.child(div().child(format!(
                         "{} · {name}",
                         l.text("Будет удалён", "Will remove")
@@ -97,8 +115,7 @@ impl Preferences {
     fn request_snippet_change(
         &mut self,
         expected: &Snippets,
-        index: usize,
-        action: Action,
+        change: Option<(usize, Action)>,
         cx: &mut Context<Self>,
     ) {
         let Some(owner) = self.desk.upgrade() else {
@@ -119,7 +136,7 @@ impl Preferences {
         self.load_css(
             stamp,
             baseline,
-            move |base| Review::change_snippet(base, index, action, None),
+            move |base| Review::change_snippet(base, change, None),
             cx,
         );
     }
@@ -163,6 +180,37 @@ impl Preferences {
         let Some(set) = &a.css_snippets else {
             return panel;
         };
+        let expected = set.clone();
+        let refresh = l.text(
+            "Пересчитать для этой системы…",
+            "Recalculate for this system…",
+        );
+        panel = panel
+            .child(
+                div()
+                    .id("css-snippets-refresh")
+                    .role(Role::Button)
+                    .aria_label(refresh)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .rounded_md()
+                    .bg(bg)
+                    .px_2()
+                    .py_1()
+                    .child(refresh)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.request_snippet_change(&expected, None, cx)
+                    })),
+            )
+            .child(div().text_xs().text_color(muted).child(format!(
+                "{} .{} · {}",
+                l.text("Платформа", "Platform"),
+                theme_colors::PLATFORM_CLASS,
+                l.text(
+                    "Предпросмотр из сохранённых текстов",
+                    "Preview from saved sources"
+                )
+            )));
         let count = set.rows().len();
         for (i, (name, enabled, _)) in set.rows().enumerate() {
             let mut row = div().flex().items_center().gap_1().child(
@@ -235,12 +283,70 @@ impl Preferences {
                             gpui_component::tooltip::Tooltip::new(label).build(w, cx)
                         })
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.request_snippet_change(&expected, i, action, cx)
+                            s.request_snippet_change(&expected, Some((i, action)), cx)
                         })),
                 );
             }
             panel = panel.child(row);
         }
         panel
+    }
+}
+
+impl Desk {
+    // One observer per primary Desk. Detached windows follow their owner.
+    pub(crate) fn watch_snippet_switches(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut watch = vault::SnippetWatch::default();
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let Ok(snapshot) = this.update(cx, |desk, _| {
+                    (
+                        desk.v.clone(),
+                        desk.vault_session.clone(),
+                        desk.appearance.clone(),
+                    )
+                }) else {
+                    break;
+                };
+                let (vault, session, before) = snapshot;
+                let (state, result, before) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let result = watch.poll(&vault, &before);
+                        (watch, result, before)
+                    })
+                    .await;
+                watch = state;
+                let Some(next) = result else {
+                    continue;
+                };
+                let Ok(applied) = this.update(cx, |desk, cx| {
+                    if !Arc::ptr_eq(&session, &desk.vault_session) || desk.appearance != before {
+                        return false;
+                    }
+                    crate::fonts::configure(&next);
+                    desk.appearance = next;
+                    desk.appearance_revision = desk.appearance_revision.wrapping_add(1);
+                    crate::reading::colors::configure(
+                        &desk.appearance.theme_colors,
+                        desk.appearance.light,
+                    );
+                    desk.sync_child_appearance(cx);
+                    desk.refresh_theme_editors(cx);
+                    cx.refresh_windows();
+                    cx.notify();
+                    true
+                }) else {
+                    break;
+                };
+                if !applied {
+                    watch = vault::SnippetWatch::default();
+                }
+            }
+        })
+        .detach();
     }
 }

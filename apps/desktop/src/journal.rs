@@ -54,10 +54,8 @@ impl Desk {
                 .and_then(|i| self.web.items.get(i))
                 .is_some_and(|p| {
                     if p.video.is_some() {
-                        matches!(
-                            op,
-                            web::Op::Close | web::Op::Dock | web::Op::Pin | web::Op::Fullscreen
-                        )
+                        matches!(op, web::Op::Close | web::Op::Dock | web::Op::Pin)
+                            || (p.is_video() && matches!(op, web::Op::Fullscreen))
                     } else {
                         self.workspace.web && !matches!(op, web::Op::Fullscreen)
                     }
@@ -70,6 +68,10 @@ impl Desk {
             return false;
         }
         match c {
+            Cmd::QuickMenu => self.active_tree_path().is_some(),
+            Cmd::CloseSide(right) => self.can_close_tab_side(*right),
+            Cmd::RefreshIndex => self.can_refresh_index(),
+            Cmd::SearchRebuild(stop) => self.can_rebuild_search(*stop),
             Cmd::ToggleRibbon | Cmd::FocusRibbon => {
                 self.file_host.is_none()
                     && self.graph_host.is_none()
@@ -226,7 +228,7 @@ impl Desk {
             }
             Cmd::Pdf(key) => self.pdf_command_enabled(key),
             Cmd::FindInNote(false) if self.pdf.active.is_some() => self.pdf_command_enabled("find"),
-            Cmd::FindInNote(false) if self.active_web_reader().is_some() => {
+            Cmd::FindInNote(false) if self.active_web_find_page().is_some() => {
                 self.review.is_none() && self.move_progress.is_none()
             }
             Cmd::FindInNote(false) if self.selected_link(false).is_some() => {
@@ -261,13 +263,12 @@ impl Desk {
             Cmd::SwitchTheme => true,
             Cmd::ThemeMode(mode) => settings::Scheme::current(&self.appearance) != *mode,
             Cmd::InterfaceZoom(step) => {
-                cfg!(windows)
-                    && self.main_caption.is_some()
+                self.main_caption.is_some()
                     && self.appearance.zoom_step(*step) != self.appearance.interface_zoom()
             }
-            Cmd::FontLarger => self.appearance.font < 32,
-            Cmd::FontSmaller => self.appearance.font > 10,
-            Cmd::FontReset => self.appearance.font != vault::Appearance::default().font,
+            Cmd::FontLarger => self.appearance.note_font() < 32,
+            Cmd::FontSmaller => self.appearance.note_font() > 10,
+            Cmd::FontReset => self.appearance.manual_font().is_some(),
             Cmd::ToggleTitle
             | Cmd::ToggleHeader
             | Cmd::ToggleWidth
@@ -330,7 +331,7 @@ impl Desk {
             | Cmd::InsertQuery
             | Cmd::InsertBaseBlock
             | Cmd::CopyBlockLink(_)
-            | Cmd::CopyFragmentUri(_)
+            | Cmd::CopyFragmentUri(..)
             | Cmd::CursorLink(_)
             | Cmd::PasteClipboard
             | Cmd::PastePicture
@@ -465,15 +466,8 @@ impl Desk {
                     && !self.selection.files.is_empty()
                     && !self.selection.files.iter().any(|p| self.v.is_other_file(p))
             }
-            Cmd::MarkTabs => {
-                self.workspace.bookmarks_enabled && (self.can_mark_tab() || !self.tabs.is_empty())
-            }
-            Cmd::MarkCursor(_) => {
-                self.workspace.bookmarks_enabled
-                    && self.graph.is_none()
-                    && !self.tabs.is_empty()
-                    && !self.preview()
-            }
+            Cmd::MarkTabs => self.can_mark_group(None),
+            Cmd::MarkCursor(_) => self.can_mark_cursor(),
             _ => true,
         }
     }
@@ -498,7 +492,11 @@ impl Desk {
         }
         let v = Arc::make_mut(&mut self.v);
         let path = if matches!(cmd, Cmd::New) {
-            v.untitled_in(&self.workspace.new_note_folder, current)?
+            v.untitled_localized(
+                &self.workspace.new_note_folder,
+                current,
+                self.appearance.language,
+            )?
         } else if matches!(cmd, Cmd::UniqueNote) {
             v.unique_note(&self.workspace.journal)?
         } else {
@@ -649,8 +647,8 @@ impl Desk {
             .plan_clock(time, &src, &editor.selections())?;
         let target = t.e.clone();
         {
-            let _destination = self.v.guard_journal_target(&t.n)?;
-            apply_insertion(t, &src, &edit, w, cx)?;
+            let verify = self.v.guard_journal_edit(&t.n, None)?;
+            apply_insertion(t, &src, &edit, &verify, w, cx)?;
         }
         self.preview_draft(&target, cx);
         self.status = crate::hotkeys::display_chord(
@@ -822,6 +820,7 @@ impl Desk {
         plan: &vault::TemplateInsertion,
         cx: &App,
     ) -> vault::Result<()> {
+        plan.ensure_current()?;
         if self.v.changed(&plan.path, &plan.revision) {
             return Err("Шаблон изменился. Проверьте его и откройте список снова".into());
         }
@@ -897,9 +896,8 @@ impl Desk {
         self.check_template_editor(&plan.path, &plan.revision, cx)?;
         let editor = t.e.clone();
         {
-            let _source = self.v.guard_insertion(plan)?;
-            let _destination = self.v.guard_journal_target(&t.n)?;
-            apply_insertion(t, &t.n.text, &plan.edit, w, cx)?;
+            let verify = self.v.guard_journal_edit(&t.n, Some(plan))?;
+            apply_insertion(t, &t.n.text, &plan.edit, &verify, w, cx)?;
         }
         if review.list.window.is_none() {
             self.dismiss_picker(w, cx);
@@ -919,6 +917,7 @@ fn apply_insertion(
     t: &Tab,
     src: &str,
     edit: &vault::FormatEdit,
+    verify: &impl Fn() -> vault::Result<()>,
     w: &mut Window,
     cx: &mut App,
 ) -> vault::Result<()> {
@@ -929,6 +928,7 @@ fn apply_insertion(
         if field.value().as_ref() != src || !field.can_replace_exact_range(&edit.range) {
             return Err("Редактор или текст заметки изменился".into());
         }
+        verify()?;
         field.focus(w, cx);
         if candidate == src {
             field.set_selections(edit.selections.clone(), cx);

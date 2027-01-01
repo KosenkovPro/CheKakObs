@@ -416,7 +416,7 @@ impl Selection {
         if !self.show_editor_selection(remembered, editor, page, rows, hidden, scroll)
             && let Some(top) = crate::reading::viewport::EditorTop::capture(editor)
         {
-            top.enter(editor, rows, hidden, scroll);
+            top.enter(editor, scroll);
         }
     }
 }

@@ -1,8 +1,19 @@
-use super::{Result, Vault};
+use super::{Result, UiLanguage, Vault};
+
+struct WebNote<'a> {
+    url: &'a str,
+    title: &'a str,
+    text: &'a str,
+    structured: bool,
+    lang: UiLanguage,
+}
+
 mod clip_images;
 mod clip_pdf;
 mod clip_table;
 pub mod reader;
+pub mod snapshot;
+mod visibility;
 use clip_images::Images;
 mod paste;
 pub use paste::{HtmlPaste, html_to_markdown};
@@ -165,7 +176,27 @@ impl Vault {
         title: &str,
         text: &str,
     ) -> Result<ClipDraft> {
-        self.prepare_web_note(folder, raw, title, text, false, None)
+        self.prepare_page_localized(folder, raw, title, text, UiLanguage::Ru)
+    }
+    pub fn prepare_page_localized(
+        &self,
+        folder: &str,
+        raw: &str,
+        title: &str,
+        text: &str,
+        lang: UiLanguage,
+    ) -> Result<ClipDraft> {
+        self.prepare_web_note(
+            folder,
+            WebNote {
+                url: raw,
+                title,
+                text,
+                structured: false,
+                lang,
+            },
+            None,
+        )
     }
     pub fn prepare_clip(&self, folder: &str, title: &str, clip: &Clip) -> Result<ClipDraft> {
         self.prepare_clip_with_template(folder, title, clip, None)
@@ -177,27 +208,44 @@ impl Vault {
         clip: &Clip,
         template: Option<(&super::Journal, &str)>,
     ) -> Result<ClipDraft> {
+        self.prepare_clip_localized(folder, title, clip, template, UiLanguage::Ru)
+    }
+    pub fn prepare_clip_localized(
+        &self,
+        folder: &str,
+        title: &str,
+        clip: &Clip,
+        template: Option<(&super::Journal, &str)>,
+        lang: UiLanguage,
+    ) -> Result<ClipDraft> {
         let mut draft = self.prepare_web_note(
             folder,
-            &clip.url,
-            title,
-            clip.preview(),
-            clip.is_structured(),
+            WebNote {
+                url: &clip.url,
+                title,
+                text: clip.preview(),
+                structured: clip.is_structured(),
+                lang,
+            },
             template,
         )?;
-        draft.attach(self, clip)?;
+        draft.attach(self, clip, lang)?;
         Ok(draft)
     }
     fn prepare_web_note(
         &self,
         folder: &str,
-        raw: &str,
-        title: &str,
-        text: &str,
-        structured: bool,
+        note: WebNote<'_>,
         template: Option<(&super::Journal, &str)>,
     ) -> Result<ClipDraft> {
         self.check_web_folder(folder)?;
+        let WebNote {
+            url: raw,
+            title,
+            text,
+            structured,
+            lang,
+        } = note;
         let url = address(raw)?;
         if text.trim().is_empty() || text.len() > 2_000_000 || text.contains('\0') {
             return Err("Пустая или слишком большая страница".into());
@@ -208,7 +256,7 @@ impl Vault {
             .take(72)
             .collect::<String>();
         let name = if name.trim().is_empty() {
-            "Веб-страница"
+            lang.text("Веб-страница", "Web page")
         } else {
             name.trim()
         };
@@ -219,7 +267,7 @@ impl Vault {
             fenced(&text, "text")?
         };
         let source = markdown_destination(&url);
-        let source = format!("[Источник](<{source}>)");
+        let source = format!("[{}](<{source}>)", lang.text("Источник", "Source"));
         for i in 1..=999 {
             let path = if i == 1 {
                 format!("{name}.md")
@@ -261,13 +309,13 @@ impl Vault {
         if self.root != draft.root {
             return Err("Хранилище изменилось".into());
         }
-        let _template = draft
+        let template = draft
             .template
             .as_ref()
             .map(|(path, rev)| self.pin_template(path, rev))
             .transpose()
             .map_err(|_| "Шаблон изменился или недоступен. Проверьте вырезку заново")?;
-        self.create_clip_files(&draft)?;
+        self.create_clip_files(&draft, template.as_ref())?;
         Ok(draft.path)
     }
 }
@@ -359,6 +407,8 @@ struct Block {
     #[serde(default)]
     links: Vec<ClipLink>,
     #[serde(default)]
+    marks: Vec<ClipMark>,
+    #[serde(default)]
     align: Vec<Option<clip_table::Align>>,
     header: Option<bool>,
     #[serde(default)]
@@ -416,23 +466,92 @@ fn markdown_destination(url: &str) -> String {
         .replace('&', "&amp;")
 }
 
-fn inline_clip(text: &str, links: Vec<ClipLink>, out: &mut String) -> Result<()> {
-    let bad = "Некорректная ссылка в вырезке";
-    let mut cursor = 0;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClipMark {
+    start: usize,
+    end: usize,
+    kind: MarkKind,
+}
+
+#[derive(serde::Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum MarkKind {
+    Bold,
+    Italic,
+    Strike,
+    Highlight,
+}
+
+impl MarkKind {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Bold => "**",
+            Self::Italic => "*",
+            Self::Strike => "~~",
+            Self::Highlight => "==",
+        }
+    }
+}
+
+// Markup is generated locally. A range may contain other styles or a
+// reviewed link, but it may never overlap just one end of another range.
+fn inline_clip(
+    text: &str,
+    links: Vec<ClipLink>,
+    marks: Vec<ClipMark>,
+    out: &mut String,
+) -> Result<()> {
+    let bad = "Некорректная ссылка или граница форматирования в вырезке";
+    let mut spans = Vec::with_capacity(links.len() + marks.len());
+    let mut last = 0;
     for link in links {
-        let prefix = text.get(cursor..link.start).ok_or(bad)?;
-        let label = text.get(link.start..link.end).ok_or(bad)?;
-        if label.trim().is_empty() || label.trim() != label {
+        if link.start < last {
             return Err(bad.into());
         }
+        last = link.end;
         let url = address(&link.url)?;
-        escape_fragment(prefix, out);
-        out.push('[');
-        escape_fragment(label, out);
-        out.push_str("](<");
-        out.push_str(&markdown_destination(&url));
-        out.push_str(">)");
-        cursor = link.end;
+        spans.push((
+            link.start,
+            link.end,
+            None,
+            format!("](<{}>)", markdown_destination(&url)),
+        ));
+    }
+    for mark in marks {
+        spans.push((
+            mark.start,
+            mark.end,
+            Some(mark.kind),
+            mark.kind.marker().to_owned(),
+        ));
+    }
+    spans.sort_by_key(|(start, end, _, _)| (*start, std::cmp::Reverse(*end)));
+    let mut stack: Vec<(usize, Option<MarkKind>, String)> = Vec::new();
+    let mut cursor = 0;
+    for (start, end, kind, close) in spans {
+        let label = text.get(start..end).ok_or(bad)?;
+        if label.is_empty() || label.trim() != label {
+            return Err(bad.into());
+        }
+        while stack.last().is_some_and(|s| s.0 <= start) {
+            let (at, _, suffix) = stack.pop().ok_or(bad)?;
+            escape_fragment(&text[cursor..at], out);
+            out.push_str(&suffix);
+            cursor = at;
+        }
+        if stack.last().is_some_and(|s| end > s.0) || stack.iter().any(|s| s.1 == kind) {
+            return Err(bad.into());
+        }
+        escape_fragment(&text[cursor..start], out);
+        out.push_str(kind.map_or("[", MarkKind::marker));
+        stack.push((end, kind, close));
+        cursor = start;
+    }
+    for (at, _, suffix) in stack.into_iter().rev() {
+        escape_fragment(&text[cursor..at], out);
+        out.push_str(&suffix);
+        cursor = at;
     }
     escape_fragment(&text[cursor..], out);
     Ok(())
@@ -467,6 +586,7 @@ fn render_blocks(
     let mut md = String::new();
     let mut widths: Vec<usize> = Vec::new();
     let mut link_count = 0;
+    let mut mark_count = 0;
     for Block {
         kind,
         text,
@@ -474,6 +594,7 @@ fn render_blocks(
         ordinal,
         checked,
         links,
+        marks,
         align,
         header,
         csv,
@@ -481,6 +602,10 @@ fn render_blocks(
     {
         if kind != Table && (csv || !align.is_empty() || header.is_some()) {
             return Err("Параметры таблицы недоступны для этого блока".into());
+        }
+        mark_count += marks.len();
+        if mark_count > 8192 || (kind == Code && !marks.is_empty()) {
+            return Err("Проверьте количество и расположение стилей в вырезке".into());
         }
         link_count += links.len();
         if link_count > 2048 || (kind == Code && !links.is_empty()) {
@@ -508,7 +633,7 @@ fn render_blocks(
             return Err("В строках таблицы нужен разделитель LF".into());
         }
         if kind != Table
-            && !links.is_empty()
+            && (!links.is_empty() || !marks.is_empty())
             && (text.contains(['\n', '\r']) || text.trim() != text)
         {
             return Err("Некорректные границы текста со ссылками".into());
@@ -538,7 +663,7 @@ fn render_blocks(
         }
         plain.push_str(&text);
         if kind == Table {
-            clip_table::render(&text, links, &align, header.unwrap_or(true), &mut md)?;
+            clip_table::render(&text, links, marks, &align, header.unwrap_or(true), &mut md)?;
             if csv {
                 if tables.len() >= 8 {
                     return Err("Выберите до 8 таблиц для CSV".into());
@@ -560,7 +685,7 @@ fn render_blocks(
                 Bullet | Number => "",
                 Code | Table => unreachable!(),
             });
-            inline_clip(&text, links, &mut md)?;
+            inline_clip(&text, links, marks, &mut md)?;
         }
         if md.len() > 2_000_000 || plain.len() > 2_000_000 {
             return Err("Статья после преобразования превышает 2 МБ".into());
@@ -574,6 +699,28 @@ fn render_blocks(
 pub struct ClipRule {
     pub folder: String,
     pub template: Option<String>,
+}
+
+impl super::Workspace {
+    /// A moved template may have left its library. Preserve just those site
+    /// rules whose new targets are unusable, without dropping other settings.
+    pub fn restore_invalid_clip_moves(&mut self, old: &Self, vault: &Vault) -> usize {
+        let mut skipped = 0;
+        for (site, rule) in &mut self.clip_rules {
+            let Some(before) = old.clip_rules.get(site) else {
+                continue;
+            };
+            if rule != before
+                && (rule.folder.len() > 4096
+                    || rule.template.as_ref().is_some_and(|path| path.len() > 4096)
+                    || vault.check_clip_rule(&self.journal, rule).is_err())
+            {
+                *rule = before.clone();
+                skipped += 1;
+            }
+        }
+        skipped
+    }
 }
 
 impl ClipRule {
@@ -727,6 +874,74 @@ impl Clip {
             tables: Vec::new(),
         })
     }
+    /// Rebuild Markdown only from reader text and reviewed HTTP(S) ranges.
+    /// No source markup, local paths or image downloads are used.
+    pub fn reader_links(
+        &self,
+        offset: usize,
+        links: &[reader::Link],
+        filter: &Filter,
+    ) -> Option<(Self, usize)> {
+        let (content, count) = self.reader_markdown(offset, links, filter)?;
+        if count == 0 {
+            return None;
+        }
+        let mut clip = Self::from_reader(&self.url, &self.title, &self.text).ok()?;
+        clip.structured = Some(content);
+        Some((clip, count))
+    }
+
+    /// The clipboard also accepts escaped prose without any allowed links.
+    pub fn reader_markdown(
+        &self,
+        offset: usize,
+        links: &[reader::Link],
+        filter: &Filter,
+    ) -> Option<(String, usize)> {
+        fn escaped(text: &str, out: &mut String) {
+            for part in text.split_inclusive('\n') {
+                escape_fragment(part.trim_end_matches('\n'), out);
+                if part.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+        let limit = offset.checked_add(self.text.len())?;
+        let mut content = String::new();
+        let mut count = 0;
+        let mut cursor = 0;
+        for link in links {
+            if link.range.start < offset || link.range.end > limit {
+                continue;
+            }
+            let start = link.range.start - offset;
+            let end = link.range.end - offset;
+            let label = self.text.get(start..end)?;
+            if label.is_empty() || label.trim() != label || label.contains(['\r', '\n']) {
+                continue;
+            }
+            let Ok(url) = address(&link.url) else {
+                continue;
+            };
+            if filter.blocks(&url) {
+                continue;
+            }
+            escaped(self.text.get(cursor..start)?, &mut content);
+            content.push('[');
+            escape_fragment(label, &mut content);
+            content.push_str("](<");
+            content.push_str(&markdown_destination(&url));
+            content.push_str(">)");
+            if content.len() > 2_000_000 {
+                return None;
+            }
+            cursor = end;
+            count += 1;
+        }
+        escaped(self.text.get(cursor..)?, &mut content);
+        (content.len() <= 2_000_000).then_some((content, count))
+    }
+
     pub fn preview(&self) -> &str {
         self.structured.as_deref().unwrap_or(&self.text)
     }
@@ -784,6 +999,39 @@ impl Clip {
 mod tests {
     use super::*;
     #[test]
+    fn clip_styles_follow_utf8_boundaries_links_and_table_cells() {
+        let read = |block: serde_json::Value| {
+            let data =
+                serde_json::json!({"title":"Styled","url":"https://example.org/","blocks":[block]});
+            Clip::decode(&format!("CheKakObs-Clip/2\n{data}"))
+        };
+        let clip = read(serde_json::json!({
+            "kind":"paragraph","text":"А Б 😄",
+            "links":[{"start":0,"end":5,"url":"https://example.org/"}],
+            "marks":[{"kind":"bold","start":0,"end":5},{"kind":"italic","start":3,"end":5},
+                     {"kind":"highlight","start":6,"end":10}]
+        }))
+        .unwrap();
+        assert_eq!(clip.text, "А Б 😄");
+        assert_eq!(clip.preview(), "[**А *Б***](<https://example.org/>) ==😄==");
+        let table = read(serde_json::json!({
+            "kind":"table","text":"X\tY\n1\tЯ",
+            "marks":[{"kind":"strike","start":6,"end":8}]
+        }))
+        .unwrap();
+        assert!(table.preview().ends_with("| 1 | ~~Я~~ |"));
+        for block in [
+            serde_json::json!({"kind":"paragraph","text":"Я","marks":[{"kind":"bold","start":0,"end":1}]}),
+            serde_json::json!({"kind":"table","text":"X\tY","marks":[{"kind":"bold","start":0,"end":3}]}),
+            serde_json::json!({"kind":"code","text":"x","marks":[{"kind":"italic","start":0,"end":1}]}),
+            serde_json::json!({"kind":"paragraph","text":"xyz","marks":[{"kind":"italic","start":0,"end":2},{"kind":"bold","start":1,"end":3}]}),
+            serde_json::json!({"kind":"paragraph","text":"xyz","links":[{"start":1,"end":3,"url":"https://example.org/"}],"marks":[{"kind":"italic","start":0,"end":2}]}),
+        ] {
+            assert!(read(block).is_err());
+        }
+    }
+
+    #[test]
     fn clip_tasks_and_ordered_markers_keep_utf8_link_offsets() {
         let decode = |blocks: serde_json::Value| {
             let data =
@@ -814,6 +1062,32 @@ mod tests {
     }
 
     #[test]
+    fn web_note_locale_only_changes_generated_labels() {
+        let d = tempfile::tempdir().unwrap();
+        let v = Vault::open(d.path()).unwrap();
+        let url = "https://example.org/article";
+        let body = "Источник {{source}} · 🐈\n![[literal]]";
+        let en = v
+            .prepare_page_localized("", url, "???", body, UiLanguage::En)
+            .unwrap();
+        let ru = v.prepare_page("", url, "???", body).unwrap();
+        assert_eq!(en.path(), "Web page.md");
+        assert_eq!(ru.path(), "Веб-страница.md");
+        assert!(
+            en.markdown()
+                .contains("[Source](<https://example.org/article>)")
+        );
+        assert!(
+            ru.markdown()
+                .contains("[Источник](<https://example.org/article>)")
+        );
+        for draft in [en, ru] {
+            assert!(draft.markdown().contains(body));
+            assert!(!d.path().join(draft.path()).exists());
+        }
+    }
+
+    #[test]
     fn clip_csv_is_optional_and_uses_edited_cells() {
         let d = tempfile::tempdir().unwrap();
         let mut v = Vault::open(d.path()).unwrap();
@@ -829,6 +1103,15 @@ mod tests {
         assert_eq!(clip.image_count(), 0);
         let draft = v.prepare_clip("", "Table", &clip).unwrap();
         let path = draft.csv_paths().next().unwrap().to_owned();
+        let en = v
+            .prepare_clip_localized("", "Table", &clip, None, UiLanguage::En)
+            .unwrap();
+        assert!(en.markdown().contains(&format!("[Table 1 · CSV]({path})")));
+        assert!(
+            draft
+                .markdown()
+                .contains(&format!("[Таблица 1 · CSV]({path})"))
+        );
         assert!(draft.markdown().contains(&format!("]({path})")));
         assert!(!d.path().join(&path).exists());
         v.save_clip(draft).unwrap();

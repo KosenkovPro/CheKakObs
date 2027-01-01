@@ -103,7 +103,7 @@ impl Batch {
         )
     }
 
-    fn read_batch(&mut self, a: &Value, cx: &App) -> Reply {
+    fn read_batch(&mut self, a: &Value, lang: vault::UiLanguage, cx: &App) -> Reply {
         check_parameters(a, &["offset", "itemOffset", "limit"])?;
         validate_cursor(a, &self.review.token)?;
         let mut out = json!({"token":self.review.token,"mode":if self.index.is_none(){"restore"}else{"rename"},
@@ -150,9 +150,20 @@ impl Batch {
             } else {
                 (key, plan.target())
             };
-            json!({"kind":"note","path":path,"line":row+1,"from":from,"to":to})
+            let mut item = json!({"kind":"note","path":path,"line":row+1,"from":from,"to":to});
+            if undo {
+                let state = self
+                    .source
+                    .recovery_states
+                    .get(path)
+                    .copied()
+                    .unwrap_or("unavailable");
+                item["recoveryState"] = json!(state);
+                item["needsRestore"] = json!(state == "applied");
+            }
+            item
         });
-        let deps = dependency_lines(&self.usage)
+        let deps = dependency_lines(&self.usage, lang)
             .map(|detail| json!({"kind":"dependency","detail":detail}));
         let (items, next) = record_page(
             a,
@@ -269,7 +280,7 @@ impl CatalogPanel {
             let n = self.indices.len();
             let rows=self.indices.iter().skip(offset).take(limit).map(|&i|{
                 let k=&data.keys[i];
-                json!({"property":k.name,"selected":selected==Some((i,None)),"types":k.types,"files":k.files.len(),"mismatchCount":k.mismatches(workspace.property_type(&k.name)),"format":workspace.property_type(&k.name),
+                json!({"property":k.name,"isGroup":k.is_group(),"canBeginRename":!k.is_group() && data.recovery.is_none(),"selected":selected==Some((i,None)),"types":k.types,"files":k.files.len(),"mismatchCount":k.mismatches(workspace.property_type(&k.name)),"format":workspace.property_type(&k.name),
                     "expandedOffset":self.expanded.filter(|(idx,_)|*idx==i).map(|(_,start)|start)})
             });
             (n, record_page(a, offset, n, rows)?)
@@ -356,7 +367,7 @@ impl Desk {
             && let Some(b) = &mut p.batch
         {
             if read {
-                return b.read_batch(a, cx);
+                return b.read_batch(a, self.appearance.language, cx);
             }
             if a["token"] != b.review.token || b.writing || b.input.read(cx).is_composing() {
                 return Err(STALE);
@@ -396,9 +407,16 @@ impl Desk {
                         b.usage_limit += PAGE
                     }
                     "copyImpact" => {
-                        let report = b.impact_report().ok_or(INVALID)?;
+                        let report = b.impact_report(self.appearance.language).ok_or(INVALID)?;
                         cx.write_to_clipboard(ClipboardItem::new_string(report));
-                        self.status = "Отчёт о зависимостях скопирован".into();
+                        self.status = self
+                            .appearance
+                            .language
+                            .text(
+                                "Отчёт о зависимостях скопирован",
+                                "Dependency report copied",
+                            )
+                            .into();
                     }
                     _ => return Err(INVALID),
                 }
@@ -652,7 +670,7 @@ impl Desk {
                         };
                         p.select_key(rank, file);
                     }
-                    "beginRename" if data.recovery.is_none() => {
+                    "beginRename" if !data.keys[i].is_group() && data.recovery.is_none() => {
                         self.begin_batch(Some(i), None, w, cx)
                     }
                     "expand" => {
@@ -681,7 +699,7 @@ impl Desk {
                         }
                         self.open_catalog_note(path.to_owned(), w, cx);
                     }
-                    "rename" if data.recovery.is_none() => {
+                    "rename" if !data.keys[i].is_group() && data.recovery.is_none() => {
                         let target = a["newName"]
                             .as_str()
                             .filter(|s| {

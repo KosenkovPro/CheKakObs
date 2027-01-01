@@ -7,6 +7,7 @@ pub(super) type State = Rc<RefCell<Value>>;
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum CsvScope {
     View,
+    Summaries,
     Selection,
     Search,
 }
@@ -94,6 +95,7 @@ impl View {
             || self.source
             || self.external.is_some()
             || self.checking
+            || self.row_writes.pending()
             || !self.tree.ptr_eq(&Arc::downgrade(vault))
             || (scope != CsvScope::Search && !self.mcp_idle())
         {
@@ -114,6 +116,19 @@ impl View {
         let table = doc.table.as_ref().map_err(|_| "Table unavailable")?;
         let (kind, export) = match scope {
             CsvScope::View => ("view", self.export_rows(table, None, None)?),
+            CsvScope::Summaries => {
+                let formats = if self.csv_formatted() {
+                    (0..table.headers.len())
+                        .map(|i| self.column_format(table, i))
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                (
+                    "summaries",
+                    table.summary_csv(self.csv_separator, &formats)?,
+                )
+            }
             CsvScope::Search => ("search", self.search_csv(table, cx)?),
             CsvScope::Selection => ("selection", self.selection_csv(table)?),
         };
@@ -143,7 +158,11 @@ impl View {
             .unwrap_or("Base");
         let dialog = rfd::AsyncFileDialog::new()
             .add_filter("CSV", &["csv"])
-            .set_file_name(format!("{name}.csv"))
+            .set_file_name(if scope == CsvScope::Summaries {
+                format!("{name}-summaries.csv")
+            } else {
+                format!("{name}.csv")
+            })
             .save_file();
         let state = self.csv.clone();
         let ticket = self.mcp_token(revision.as_deref().unwrap_or_default());
@@ -178,6 +197,7 @@ impl View {
                             if !generation.ptr_eq(&Arc::downgrade(&v.generation))
                                 || !Rc::ptr_eq(&state, &v.csv)
                                 || v.external.is_some()
+                                || v.row_writes.pending()
                                 || v.source
                                 || !v.tree.ptr_eq(&Arc::downgrade(&vault))
                             {
@@ -211,6 +231,13 @@ impl View {
             status["error"] = json!(result.as_ref().err());
             drop(status);
             let _ = this.update(cx, |d, cx| {
+                // The dialog may outlive its view or the entire vault session.
+                if !d
+                    .watched_bases(true)
+                    .any(|(v, _)| Rc::ptr_eq(&state, &v.csv))
+                {
+                    return;
+                }
                 let lang = d.appearance.language;
                 d.status = match result {
                     Ok(true) => lang.text("CSV сохранён", "CSV saved").into(),
@@ -233,6 +260,7 @@ impl CsvScope {
         match args["section"].as_str()? {
             "csv" => Some(Self::View),
             "csvSelection" => Some(Self::Selection),
+            "csvSummaries" => Some(Self::Summaries),
             "csvResults" => Some(Self::Search),
             _ => None,
         }
@@ -308,6 +336,7 @@ impl CsvDownloads {
         );
         let generation = Arc::downgrade(&view.generation);
         if view.external.is_some()
+            || view.row_writes.pending()
             || view.source
             || !view.tree.ptr_eq(&Arc::downgrade(vault))
             || (scope == CsvScope::Search && !view.row_query_current(cx))

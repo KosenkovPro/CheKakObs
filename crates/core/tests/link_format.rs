@@ -207,3 +207,58 @@ fn persistence_mention_and_extract() {
     v.undo_composition().unwrap();
     assert_eq!(v.read(SOURCE).unwrap().text, n.text)
 }
+
+#[test]
+fn tree_drop_keeps_order_and_resolves_duplicate_names_without_copying() {
+    let (dir, _) = fixture();
+    let other = "Архив/Дорога (1).md";
+    fs::write(dir.path().join(other), "другая").unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let before = fs::read(dir.path().join(SOURCE)).unwrap();
+    let src = v.read(SOURCE).unwrap().text;
+    let paths = [other, DEST, "Темы/Фото 1.png", "Темы/Доска 2.canvas"];
+    for style in styles() {
+        for embed in [false, true] {
+            let at = src.len();
+            let edit = v
+                .drop_document_links(SOURCE, &src, at, &paths, style, embed)
+                .unwrap();
+            assert_eq!(edit.range, at..at);
+            let expected = paths
+                .iter()
+                .map(|p| {
+                    let link = v.new_link(SOURCE, p, "", None, style).unwrap();
+                    if embed { format!("!{link}") } else { link }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(edit.text, expected.join("\n"));
+            let parsed = links(&edit.text);
+            assert_eq!(parsed.len(), 4);
+            assert_eq!(v.resolve(SOURCE, &parsed[0]).as_deref(), Some(other));
+            assert_eq!(v.resolve(SOURCE, &parsed[1]).as_deref(), Some(DEST));
+        }
+    }
+    assert_eq!(fs::read(dir.path().join(SOURCE)).unwrap(), before);
+}
+
+#[test]
+fn tree_drop_rejects_partial_results_and_preserves_a_table_cell() {
+    let (dir, v) = fixture();
+    let src = "---\na: 1\n---\n\n| A | B |\n| --- | --- |\n| Here | Y |\n\n~~~\ncode\n~~~\n[[Old]]";
+    let at = src.find("Here").unwrap() + 2;
+    let drop = |i, paths: &[&str]| {
+        v.drop_document_links(SOURCE, src, i, paths, LinkFormat::default(), false)
+    };
+    let paths = [DEST, "Темы/Фото 1.png"];
+    let edit = drop(at, &paths).unwrap();
+    assert_eq!(edit.range, at..at);
+    assert!(!edit.text.contains('\n'));
+    assert_eq!(links(&edit.text).len(), 2);
+    for marker in ["a: 1", "code", "Old"] {
+        assert!(drop(src.find(marker).unwrap(), &paths).is_err());
+    }
+    assert!(drop(at, &[DEST, DEST]).is_err());
+    assert!(drop(at, &[DEST, "Темы/"]).is_err());
+    fs::remove_file(dir.path().join(paths[1])).unwrap();
+    assert!(drop(at, &paths).is_err());
+}

@@ -163,7 +163,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 if let Some((x, line_end_affinity)) = line.closest_index_for_position(
                     Point {
                         x: preferred_x,
-                        y: next_display_point.local_row * last_layout.line_height,
+                        y: next_display_point.local_row * line.row_height.unwrap_or(last_layout.line_height),
                     },
                     last_layout,
                 ) {
@@ -436,6 +436,19 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.move_vertical(1, true, PLAIN_MOVE_REACHES_EDGE, window, cx);
     }
 
+    fn viewport_step(&self, down: bool, base: Pixels) -> isize {
+        let height = f64::from(f32::from(base));
+        let distance = f64::from(f32::from(self.input_bounds.size.height));
+        if self.list_gaps.heights.is_empty() || height <= 0. {
+            return (distance / height) as isize;
+        }
+        let offset = self.cursor();
+        let row = self.display_map.offset_to_display_row(offset, self.line_end_affinity_at(offset));
+        let y = self.list_gaps.y(row, height);
+        let target = if down { y + distance } else { (y - distance).max(0.) };
+        self.list_gaps.row_at(target, height).abs_diff(row).max(1) as isize
+    }
+
     pub(super) fn page_up(&mut self, _: &MovePageUp, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_single_line() {
             return;
@@ -445,7 +458,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         };
 
-        let display_lines = (self.input_bounds.size.height / last_layout.line_height) as isize;
+        let display_lines = self.viewport_step(false, last_layout.line_height);
         self.move_vertical(-display_lines, false, false, window, cx);
     }
 
@@ -463,7 +476,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         };
 
-        let display_lines = (self.input_bounds.size.height / last_layout.line_height) as isize;
+        let display_lines = self.viewport_step(true, last_layout.line_height);
         self.move_vertical(display_lines, false, false, window, cx);
     }
 

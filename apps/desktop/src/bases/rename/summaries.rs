@@ -33,11 +33,29 @@ pub(in crate::bases) fn label(cell: &str) -> String {
         if value.is_empty() { "—" } else { value }
     )
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Formula,
+    Rename,
+    Delete,
+}
+
 pub(super) struct Draft {
+    mode: Mode,
     key: String,
     existing: Option<String>,
     name: Entity<InputState>,
-    pub expression: Entity<InputState>,
+    expression: Entity<InputState>,
+}
+impl Draft {
+    pub(super) fn focus(&self, w: &mut Window, cx: &mut Context<Desk>) {
+        let input = if self.mode == Mode::Formula {
+            &self.expression
+        } else {
+            &self.name
+        };
+        input.update(cx, |field, cx| field.focus(w, cx));
+    }
 }
 pub(super) struct Editor {
     pub draft: Option<Draft>,
@@ -73,6 +91,7 @@ enum Action {
     Function(&'static str),
     Custom(usize),
     Define(bool),
+    Manage(usize, Mode),
     Remove,
     Clear,
 }
@@ -146,6 +165,41 @@ impl Desk {
                             let Some(name) = s.custom.get(i) else { return };
                             s.rules.insert(key.clone(), name.clone());
                         }
+                        Action::Manage(i, mode) => {
+                            let Some(old) = s.custom.get(i).cloned() else {
+                                return;
+                            };
+                            let Some(Ok(doc)) = &view.data else { return };
+                            if doc.summary_rules().as_ref().ok() != Some(&s.rules) {
+                                e.error =
+                                    Some("Сначала сохраните или отмените назначения сводок".into());
+                                cx.notify();
+                                return;
+                            }
+                            let name = cx.new(|cx| {
+                                InputState::new(w, cx)
+                                    .default_value(if mode == Mode::Rename {
+                                        old.clone()
+                                    } else {
+                                        String::new()
+                                    })
+                                    .placeholder(if mode == Mode::Rename {
+                                        "Новое название"
+                                    } else {
+                                        "Имя удаляемой сводки"
+                                    })
+                            });
+                            let expression = cx.new(|cx| InputState::new(w, cx));
+                            let draft = Draft {
+                                mode,
+                                key: key.clone(),
+                                existing: Some(old),
+                                name,
+                                expression,
+                            };
+                            draft.focus(w, cx);
+                            s.draft = Some(draft);
+                        }
                         Action::Define(create) => {
                             let (existing, value) = if create {
                                 (None, String::new())
@@ -171,6 +225,7 @@ impl Desk {
                             (if create { &name } else { &expression })
                                 .update(cx, |field, cx| field.focus(w, cx));
                             s.draft = Some(Draft {
+                                mode: Mode::Formula,
                                 key: key.clone(),
                                 existing,
                                 name,
@@ -232,12 +287,31 @@ impl Desk {
             Action::Remove,
         ));
         for (i, name) in s.custom.iter().enumerate() {
-            options = options.child(button(
-                200 + i,
-                format!("ƒ · {name}"),
-                current == Some(name.as_str()),
-                Action::Custom(i),
-            ));
+            let lang = self.appearance.language;
+            options = options.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(button(
+                        1_100_000 + 3 * i,
+                        format!("ƒ · {name}"),
+                        current == Some(name.as_str()),
+                        Action::Custom(i),
+                    ))
+                    .child(button(
+                        1_100_001 + 3 * i,
+                        lang.text("Переименовать", "Rename").into(),
+                        false,
+                        Action::Manage(i, Mode::Rename),
+                    ))
+                    .child(button(
+                        1_100_002 + 3 * i,
+                        lang.text("Удалить", "Delete").into(),
+                        false,
+                        Action::Manage(i, Mode::Delete),
+                    )),
+            );
         }
         for (i, (name, label)) in FUNCTIONS.into_iter().enumerate() {
             if s.custom.iter().any(|k| k == name) {
@@ -275,6 +349,11 @@ impl Editor {
     }
     pub fn name(&self, cx: &App) -> Option<String> {
         let d = self.draft.as_ref()?;
+        match d.mode {
+            Mode::Rename => return Some(d.name.read(cx).value().trim().to_owned()),
+            Mode::Delete => return None,
+            Mode::Formula => {}
+        }
         Some(
             d.existing
                 .clone()
@@ -286,7 +365,9 @@ impl Editor {
             (
                 &d.key,
                 self.name(cx),
-                d.existing.is_none(),
+                &d.existing,
+                d.mode as u8,
+                d.name.read(cx).value().to_string(),
                 d.expression.read(cx).value().to_string(),
             )
         });
@@ -304,6 +385,16 @@ impl Editor {
         let Some(d) = &self.draft else {
             return v.plan_base_summaries(path, doc, &self.rules);
         };
+        if d.mode != Mode::Formula {
+            let old = d.existing.as_deref().ok_or("Нет имени сводки")?;
+            if self.rules != doc.summary_rules()? {
+                return Err("Проверьте назначения сводок".into());
+            }
+            if d.mode == Mode::Delete && d.name.read(cx).value().as_ref() != old {
+                return Err("Введите точное имя удаляемой сводки".into());
+            }
+            return v.plan_base_summary_name(path, doc, old, self.name(cx).as_deref());
+        }
         let name = self.name(cx).ok_or("Нет имени сводки")?;
         let mut rules = self.rules.clone();
         rules.insert(d.key.clone(), name.clone());
@@ -318,31 +409,58 @@ impl Editor {
 impl Desk {
     pub(super) fn summary_draft(&self, edit: &Edit, d: &Draft, cx: &Context<Self>) -> Div {
         let stage = edit.stage.clone();
-        let mut form = div()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .gap_2()
-            .child(format!("Столбец · {}", d.key));
-        form = if let Some(name) = &d.existing {
-            form.child(format!("Изменение общей сводки · {name}"))
-        } else {
-            form.child(Input::new(&d.name))
-        };
-        form.child(Input::new(&d.expression))
+        let mut form = div().flex().flex_col().min_h_0().gap_2();
+        let lang = self.appearance.language;
+        if d.mode == Mode::Formula {
+            form = form.child(format!("Столбец · {}", d.key));
+            form = if let Some(name) = &d.existing {
+                form.child(format!("Изменение общей сводки · {name}"))
+            } else {
+                form.child(Input::new(&d.name))
+            };
+            form=form.child(Input::new(&d.expression))
             .child("values содержит значения столбца в текущей группе. Формула общая для всех представлений базы.")
-            .child("Для подсчёта заполненных значений используйте values.filter(!value.isEmpty()).length")
-            .child(div().id("summary-discard").cursor_pointer().text_color(self.accent())
-                .child("Отменить правку формулы и вернуться к столбцам")
-                .on_click(cx.listener(move |desk,_,w,cx|{
-                    let Some(e)=desk.base.as_mut().and_then(|v|v.edit.as_mut()) else{return};
-                    if !Arc::ptr_eq(&stage,&e.stage)||e.plan.is_some()||e.composing(cx){return}
-                    let Some(s)=&mut e.summaries else{return};
-                    s.draft=None;
-                    e.error=None;
-                    e.stage=Arc::new(());
-                    e.input.update(cx,|field,cx|field.focus(w,cx));
+            .child("Для подсчёта заполненных значений используйте values.filter(!value.isEmpty()).length");
+        } else {
+            let old = d.existing.as_deref().unwrap_or_default();
+            let prompt = if d.mode == Mode::Rename {
+                lang.text(
+                    "Переименовать во всех представлениях",
+                    "Rename in all views",
+                )
+            } else {
+                lang.text(
+                    "Для удаления неиспользуемой сводки введите её имя",
+                    "Enter the unused summary name to delete it",
+                )
+            };
+            form = form
+                .child(format!("{prompt} · {old}"))
+                .child(Input::new(&d.name));
+        }
+        form.child(
+            div()
+                .id("summary-discard")
+                .cursor_pointer()
+                .text_color(self.accent())
+                .child(lang.text(
+                    "Отменить и вернуться к столбцам",
+                    "Cancel and return to columns",
+                ))
+                .on_click(cx.listener(move |desk, _, w, cx| {
+                    let Some(e) = desk.base.as_mut().and_then(|v| v.edit.as_mut()) else {
+                        return;
+                    };
+                    if !Arc::ptr_eq(&stage, &e.stage) || e.plan.is_some() || e.composing(cx) {
+                        return;
+                    }
+                    let Some(s) = &mut e.summaries else { return };
+                    s.draft = None;
+                    e.error = None;
+                    e.stage = Arc::new(());
+                    e.input.update(cx, |field, cx| field.focus(w, cx));
                     cx.notify();
-                })))
+                })),
+        )
     }
 }

@@ -18,8 +18,10 @@ struct Navigation {
     files: navigation::Files,
     missing: Option<missing::Sources>,
     source: Option<(String, connections::Source)>,
+    opening: crate::search_panel::SearchOpen,
+    choices: Option<connections::Choices>,
     document: Option<(String, navigation::Destination)>,
-    reveal: Option<String>,
+    file_action: Option<(String, String, std::sync::Weak<AtomicBool>)>,
 }
 
 impl Navigation {
@@ -30,27 +32,34 @@ impl Navigation {
         w: &mut Window,
         cx: &mut Context<Desk>,
     ) -> Reply {
+        if let Some(choices) = self.choices {
+            result["candidateCount"] = json!(choices.open(self.opening, owner, w, cx)?);
+            result["pickerOpened"] = json!(true);
+        }
         if let Some((path, hit)) = self.source {
             result["path"] = json!(path);
             match &hit {
                 connections::Source::Markdown(h) => result["line"] = json!(h.row + 1),
-                connections::Source::Card(id, _, location) => {
-                    result["card"] = json!(id);
-                    result["sourceCardRange"] =
-                        json!(location.as_ref().map(|(row, column, span)| json!({
-                            "line":row + 1, "column":column + 1, "start":span.start, "end":span.end
-                        })));
+                connections::Source::Canvas(target, _, location) => {
+                    let (key, range, id) = match target {
+                        vault::CanvasMatch::Node(id) => ("card", "sourceCardRange", id),
+                        vault::CanvasMatch::Edge(id) => ("edge", "sourceEdgeRange", id),
+                    };
+                    result[key] = json!(id);
+                    result[range] = json!(location.as_ref().map(|(row, column, span)| json!({
+                        "line":row + 1, "column":column + 1, "start":span.start, "end":span.end
+                    })));
                 }
             }
-            hit.open(path, owner, w, cx)?;
+            hit.open(path, self.opening, owner, w, cx)?;
         }
         if let Some(sources) = self.missing {
             result["sourceCount"] = json!(sources.len());
             owner.prepare_graph_note(sources, w, cx)?;
             result["picker"] = json!(true);
         }
-        if let Some(path) = self.reveal {
-            owner.reveal_graph_file(path.clone(), w, cx)?;
+        if let Some((op, path, job)) = self.file_action {
+            owner.graph_file_action(&op, path.clone(), job, w, cx)?;
             result["path"] = json!(path);
         }
         if let Some((path, destination)) = self.document {
@@ -156,6 +165,9 @@ impl Session {
             if name != "desktop_graph_control"
                 || !match a["operation"].as_str() {
                     Some("followNote") => a["enabled"] == true && (editor == "active" || known),
+                    Some("openSource" | "openChoices") => editor
+                        .as_str()
+                        .is_some_and(|key| connections::placement(Some(key)).is_some()),
                     Some("open") => {
                         known
                             || editor
@@ -191,8 +203,10 @@ impl Session {
                 files: navigation::Files::capture(d),
                 missing: None,
                 source: None,
+                opening: crate::search_panel::SearchOpen::Current,
+                choices: None,
                 document: None,
-                reveal: None,
+                file_action: None,
             };
             let result = self.one(d, name, &args, &mut nav, key, id, w, cx)?;
             return nav.finish(d, result, w, cx);
@@ -214,9 +228,11 @@ impl Session {
             route: d.graph_note_route(graph),
             files: navigation::Files::capture(d),
             source: None,
+            opening: crate::search_panel::SearchOpen::Current,
+            choices: None,
             missing: None,
             document: None,
-            reveal: None,
+            file_action: None,
         };
         let id = graph.query.entity_id();
         let result = link
@@ -329,6 +345,7 @@ impl Session {
         let settings_available = active && !d.mcp_dialog_open();
         let can_reset = settings_available && g.can_restore_settings(false, cx);
         let can_undo = settings_available && g.can_restore_settings(true, cx);
+        let import_undo = g.import_undo(cx).filter(|_| settings_available);
         let selection = |input: &Entity<InputState>| {
             let field = input.read(cx);
             let range = field.selected_range();
@@ -357,6 +374,7 @@ impl Session {
                 can_reset,
                 can_undo,
                 g.before_reset,
+                import_undo.map(|plan| &plan.changes),
                 bookmarked,
                 draft,
                 format!("{:?}", g.group_order()),
@@ -671,6 +689,43 @@ impl Session {
             if !active {
                 return Err("Resume the graph tab and request a new token first");
             }
+            if a["operation"] == "undoImport" {
+                check_parameters(a, &[])?;
+                let plan = import_undo
+                    .cloned()
+                    .ok_or("Import can no longer be undone")?;
+                if !d.apply_graph_import(&plan, w, cx) {
+                    return Err(STALE);
+                }
+                return Ok(json!({"operation":"undoImport","dispatched":true}));
+            }
+            if matches!(
+                a["operation"].as_str(),
+                Some("previewImport" | "applyImport")
+            ) {
+                let apply = a["operation"] == "applyImport";
+                if apply {
+                    check_parameters(a, &["source", "confirm"])?;
+                } else {
+                    check_parameters(a, &["source"])?;
+                }
+                if !g.can_import(cx) {
+                    return Err("Finish editing graph settings first");
+                }
+                let source = a["source"].as_str().ok_or("Supply graph.json text")?;
+                let plan = super::import::Plan::parse(g, source, cx)?;
+                let confirm = digest_hex(&json!([g.tab_key(), source, plan.changes]).to_string());
+                if !apply {
+                    return Ok(
+                        json!({"operation":"previewImport","changes":plan.changes,"ignored":plan.ignored,
+                        "confirm":(!plan.changes.is_empty()).then_some(confirm)}),
+                    );
+                }
+                if a["confirm"] != confirm || !d.apply_graph_import(&plan, w, cx) {
+                    return Err("Review the current graph settings and source again");
+                }
+                return Ok(json!({"operation":"applyImport","dispatched":true}));
+            }
             if matches!(
                 a["operation"].as_str(),
                 Some("resetSettings" | "undoResetSettings")
@@ -779,9 +834,10 @@ impl Session {
      let index = g.index.as_ref().ok_or(STALE)?;
      let rows = g.connections();
      record_page(a, offset, total, range.map(|i| {
-         let (edge, source) = rows[i];
+         let (edge, source, occurrence) = rows[i];
          let (from, to, _) = g.layout.edges[edge];
-         let link = &index.links[source];
+         let link = index.source_at(source,occurrence).expect("connections built from the same index");
+         let candidates = index.link_candidates(source);
          let outgoing = Some(from) == g.focused;
          let reverse = g.applied.as_ref().and_then(|a| a.connections.reverse(edge));
          json!({"index":i,"edge":edge,"from":from,"to":to,
@@ -790,10 +846,18 @@ impl Session {
              "direction":if outgoing {"outgoing"} else {"incoming"},
              "neighbor":if outgoing {to} else {from},
              "sourcePath":index.nodes[link.from].path,"targetPath":index.nodes[link.to].path,
-             "target":link.raw,"ambiguous":link.ambiguous,
+             "target":link.raw,"ambiguous":link.ambiguous,"occurrence":occurrence,"occurrenceCount":index.source_count(source),
+             "candidateCount":candidates.len(),"candidatePreview":candidates.iter().take(5).map(|p|p.as_ref()).collect::<Vec<&str>>(),
+             "canOpenChoices":candidates.len()>1 && !playing,
+             "choiceEditors":if playing {vec![]} else {nav.files.choice_editors(candidates)},
              "sourceLine":link.source_row().map(|r| r+1),"sourceCard":link.source_card().map(|(id,_)|id),
              "sourceCardRange":link.card_location().map(|(row, column, span)| json!({"line":row+1,"column":column+1,"start":span.start,"end":span.end})),
-             "canOpenSource":link.source_row().is_some() || (d.workspace.canvas && link.source_card().is_some())})
+             "sourceEdge":link.source_edge().map(|(id,_)|id),
+             "sourceEdgeRange":link.source_edge().and_then(|_|link.canvas_location()).map(|(row,column,span)| json!({"line":row+1,"column":column+1,"start":span.start,"end":span.end})),
+             "sourceEditors": if !playing && ((d.workspace.canvas && link.has_canvas_source()) || link.source_row().is_some()) {
+                 nav.files.source_editors(&index.nodes[link.from].path)
+             } else {vec![]},
+             "canOpenSource":!playing && (link.source_row().is_some() || (d.workspace.canvas && link.has_canvas_source()))})
      }))?
  },
  "operators" => {
@@ -834,6 +898,8 @@ impl Session {
             "visible":active && g.panel_open && g.sections[0],
             "levels":ready.then_some(&g.layout.levels)
         })));
+        result["canUndoImport"] = json!(import_undo.is_some());
+        result["canImportSettings"] = json!(settings_available && g.can_import(cx));
         result["canResetSettings"] = json!(can_reset);
         result["canUndoResetSettings"] = json!(can_undo);
         result["noteEditor"] = json!(nav.route.destination().key());
@@ -917,14 +983,16 @@ impl Desk {
             "beginColor" | "applyColor" | "cancelColor" => &["index"],
             "groupQuery" => &["index", "query"],
             "moveGroup" => &["index", "toIndex"],
-            "showLinks" | "focusLink" | "openSource" => &["index"],
+            "openSource" | "openChoices" if a.get("editor").is_some() => &["index", "editor"],
+            "showLinks" | "focusLink" | "openSource" | "openChoices" => &["index"],
             "query" => &["query"],
             "parameter" => &["index", "value"],
             "depth" => &["value"],
             "open" if a.get("editor").is_some() => &["index", "editor"],
             "section" | "removeGroup" | "groupUp" | "groupDown" | "open" | "focus" | "hover"
-            | "pin" | "copyPath" | "copyLink" | "revealFile" | "focusConnections"
-            | "prepareNote" | "toggleTag" => &["index"],
+            | "pin" | "copyPath" | "copyLink" | "copyWiki" | "copyMarkdown" | "copyUri"
+            | "copyObsidianUri" | "bookmarkFile" | "fileMenu" | "revealFile"
+            | "focusConnections" | "prepareNote" | "toggleTag" => &["index"],
             "moveNode" => &["index", "dx", "dy"],
             _ => &[],
         };
@@ -943,9 +1011,9 @@ impl Desk {
             return Ok(json!({"operation":op, "panelVisible":visible}));
         }
         let i = a["index"].as_u64().unwrap_or(u64::MAX) as usize;
-        if op == "revealFile" {
+        if matches!(op, "revealFile" | "bookmarkFile" | "fileMenu") {
             let g = self.graph.as_ref().ok_or(STALE)?;
-            if !ready || !g.accepts_node_action(cx) || !self.workspace.files_enabled {
+            if !ready || !g.accepts_node_action(cx) {
                 return Err(INVALID);
             }
             let node = g
@@ -954,10 +1022,19 @@ impl Desk {
                 .and_then(|index| index.nodes.get(g.layout.nodes.get(i)?.id))
                 .filter(|node| matches!(node.kind, Kind::Note | Kind::Canvas | Kind::Attachment))
                 .ok_or(INVALID)?;
-            nav.reveal = Some(node.path.clone());
+            nav.file_action = Some((op.to_owned(), node.path.clone(), Arc::downgrade(&g.cancel)));
             return Ok(json!({"operation":op,"dispatched":true}));
         }
-        if matches!(op, "copyLink" | "copyPath" | "focusConnections") {
+        if matches!(
+            op,
+            "copyLink"
+                | "copyWiki"
+                | "copyMarkdown"
+                | "copyUri"
+                | "copyObsidianUri"
+                | "copyPath"
+                | "focusConnections"
+        ) {
             if !ready || playing {
                 return Err(INVALID);
             }
@@ -1126,14 +1203,20 @@ impl Desk {
                 None
             }
             "focusLink" if ready && !playing && i < g.connections().len() => {
-                let (edge, _) = g.connections()[i];
+                let (edge, _, _) = g.connections()[i];
                 let (a, b, _) = g.layout.edges[edge];
                 g.focused = Some(if g.focused == Some(a) { b } else { a });
                 g.link_offset = Some(0);
                 g.hover = None;
                 None
             }
+            "openChoices" if ready && !playing => {
+                nav.opening = connections::placement(a["editor"].as_str()).ok_or(INVALID)?;
+                nav.choices = Some(g.choices_at(i).ok_or(INVALID)?);
+                None
+            }
             "openSource" if ready && !playing => {
+                nav.opening = connections::placement(a["editor"].as_str()).ok_or(INVALID)?;
                 nav.source = Some(g.source_at(i).ok_or(INVALID)?);
                 None
             }

@@ -68,6 +68,96 @@ fn same_results_ranges_and_unicode_folding() {
     }
 }
 #[test]
+fn compound_signatures_skip_impossible_documents_without_losing_alternatives() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body) in [
+        ("one.md", "sharedword маяк\n"),
+        ("two.md", "sharedword КНИГА\n"),
+        ("three.md", "sharedword\n"),
+        ("four.md", "маяк книга\n"),
+        ("five.md", "х\n"),
+    ] {
+        fs::write(dir.path().join(name), body).unwrap();
+    }
+    let vault = Vault::open(dir.path()).unwrap();
+    let idx = SearchIndex::default();
+    check(&idx, &vault, "sharedword", 0, false);
+    for (query, count) in [
+        ("sharedword маяк", 1),
+        ("маяк OR книга", 3),
+        ("sharedword (маяк OR книга)", 2),
+        ("(sharedword маяк) OR (sharedword книга)", 2),
+        ("line:(sharedword (маяк OR книга))", 2),
+    ] {
+        let result = check(&idx, &vault, query, 0, false);
+        assert_eq!(result.files, count, "{query}");
+        let stats = idx.stats();
+        assert_eq!((stats.reads, stats.skipped), (count, 5 - count), "{query}");
+    }
+    // A branch without mandatory body trigrams must remain eligible.
+    for q in [
+        "маяк OR path:five",
+        "маяк OR х",
+        "маяк OR /х/",
+        "книга OR -sharedword",
+        "sharedword (маяк OR path:three)",
+        "(маяк OR книга) -sharedword",
+    ] {
+        check(&idx, &vault, q, 0, false);
+        check(&idx, &vault, q, 1, true);
+    }
+}
+
+#[test]
+fn regex_signatures_keep_optional_alternatives_and_normalized_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, body) in [
+        ("A.md", "\u{feff}МАЯК 42\r\nКНИГА\r\n"),
+        ("B.md", "Kelvin ſin ΟΣΟΣ\n"),
+        ("C.md", "маяк 7\n"),
+        ("D.md", "х\n"),
+        ("E.md", "отчёт\n"),
+    ] {
+        fs::write(dir.path().join(name), body).unwrap();
+    }
+    let vault = Vault::open(dir.path()).unwrap();
+    let idx = SearchIndex::default();
+    check(&idx, &vault, "заполнение", 0, false);
+    for (query, count) in [
+        (r"/^маяк\s+\d+$/", 2),
+        (r"/(?:маяк|отчёт)/", 3),
+        (r"/маяк.*\nкнига/", 1),
+        (r"/kelvin\s+sin\s+οσος/", 1),
+        (r"/(?<!x)маяк(?= )/", 2),
+        (r"/маяк(?! 42| 88| 9)/", 1),
+        (r"/(?<=мая|тест: )к 42/", 1),
+        (r"/(?:маяк\s+)?книга/", 1),
+        (r"/(?:отчёт)+/", 1),
+    ] {
+        let result = check(&idx, &vault, query, 0, false);
+        assert_eq!(result.files, count, "{query}");
+        assert!(idx.stats().skipped > 0, "{query}");
+    }
+    for query in [
+        r"/(?:маяк|х)/",
+        r"/(?:маяк )?\d/",
+        r"/[хм]а?/",
+        r"/(?i:КНИГА)|х/",
+        r"/(?:маяк){0,2}х/",
+        r"/(?<!маяк)х/",
+        r"/х(?!отчёт)/",
+        r"/(?-i:МАЯК)\s+42/",
+        r"/\p{L}+/",
+        "маяк OR /х/",
+    ] {
+        for case in [false, true] {
+            let result = check(&idx, &vault, query, 0, case);
+            assert!(result.error.is_none(), "{query}");
+        }
+    }
+}
+
+#[test]
 fn incremental_changes_rename_delete_and_root() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
@@ -304,4 +394,186 @@ fn same_stamp_write_during_search_expires_masks_and_tag_rows() {
     let rows = catalog.rows(false, false, &BTreeSet::new());
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].key, "east");
+}
+
+#[test]
+fn explicit_rebuild_respects_scope_cancellation_and_writes_during_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("А.md"), "маяк").unwrap();
+    fs::write(root.join("Б.md"), "тихо").unwrap();
+    fs::write(root.join("Hidden.md"), "секрет").unwrap();
+    fs::write(root.join("Plan.canvas"), r#"{"nodes":[],"edges":[]}"#).unwrap();
+    let v = Vault::open(root).unwrap();
+    let idx = SearchIndex::default();
+    let report = idx
+        .rebuild(&v, "Hidden.md", || false, |_| {})
+        .unwrap()
+        .unwrap();
+    assert_eq!((report.indexed, report.excluded, report.total), (3, 1, 4));
+    let before = idx.write_epoch();
+    let cancel = Cell::new(false);
+    assert!(
+        idx.rebuild(&v, "", || cancel.get(), |p| cancel.set(p.visited > 0))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(idx.write_epoch(), before);
+    assert_eq!(idx.stats().indexed, 3);
+    let modified = Cell::new(false);
+    let report = idx
+        .rebuild(
+            &v,
+            "Hidden.md",
+            || false,
+            |p| {
+                if p.visited == p.total && !modified.replace(true) {
+                    fs::write(root.join("Б.md"), "маяк").unwrap();
+                    idx.invalidate_paths(&["Б.md".to_string()].into());
+                    check(&idx, &v, "маяк", 0, false);
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!((report.indexed, report.changed), (2, 1));
+    assert_eq!(check(&idx, &v, "маяк", 0, false).groups.len(), 2);
+    assert!(
+        idx.rebuild(
+            &v,
+            "",
+            || false,
+            |p| {
+                if p.visited == p.total {
+                    idx.invalidate_all();
+                }
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn live_invalidation_bypasses_cached_negatives_in_the_same_scan() {
+    for reset in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("A.md"), "маяк").unwrap();
+        let second = root.join("B.md");
+        fs::write(&second, "поле").unwrap();
+        fs::write(root.join("C.md"), "тихо").unwrap();
+        let v = Vault::open(root).unwrap();
+        let index = SearchIndex::default();
+        index.rebuild(&v, "", || false, |_| {}).unwrap().unwrap();
+        let mut wrote = false;
+        let results = index.find(
+            &v,
+            "маяк",
+            0,
+            false,
+            || false,
+            |_| {
+                if wrote {
+                    return;
+                }
+                wrote = true;
+                fs::write(&second, "маяк").unwrap();
+                if reset {
+                    index.invalidate_all();
+                } else {
+                    index.invalidate_paths(&["B.md".to_string()].into());
+                }
+            },
+        );
+        assert!(wrote);
+        assert_eq!(results.groups.len(), 2);
+        let stats = index.try_stats(&v).unwrap();
+        assert_eq!(stats.reused, 1);
+        assert_eq!(stats.skipped, usize::from(!reset));
+        assert_eq!(check(&index, &v, "маяк", 0, false).groups.len(), 2);
+    }
+}
+
+#[test]
+fn positive_hits_reuse_only_identical_search_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("A.md");
+    fs::write(&file, "\u{feff}маяк один\r\n").unwrap();
+    let v = Vault::open(tmp.path()).unwrap();
+    let index = SearchIndex::default();
+    check(&index, &v, "маяк", 0, false);
+    assert_eq!(index.stats().reused, 0);
+    check(&index, &v, "один", 0, false);
+    assert_eq!(index.stats().reused, 1);
+    fs::write(&file, "\u{feff}маяк море\r\n").unwrap();
+    check(&index, &v, "маяк", 0, false);
+    assert_eq!(index.stats().reused, 0);
+    assert_eq!(check(&index, &v, "море", 0, false).groups.len(), 1);
+    assert_eq!(index.stats().reused, 1);
+}
+
+#[test]
+fn panel_corrects_an_earlier_hit_before_returning_and_keeps_position() {
+    use std::sync::Arc;
+    use vault::{PanelQuery, SearchOrder, SearchPosition, SearchRequest};
+    for full in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("A.md"), "маяк").unwrap();
+        fs::write(root.join("B.md"), "маяк").unwrap();
+        fs::write(root.join("C.md"), "поле").unwrap();
+        let v = Vault::open(root).unwrap();
+        let index = SearchIndex::default();
+        let owner = Arc::new(PanelQuery::default());
+        let position = SearchPosition::new("B.md", None);
+        let request = SearchRequest {
+            order: Some(SearchOrder::Name),
+            position: Some(&position),
+            ..SearchRequest::new("маяк", 0, false)
+        };
+        let mut previews = 0;
+        let result = index.find_panel(&v, request, &owner, |page| {
+            previews += 1;
+            assert_eq!(page.groups[0].path, "A.md");
+            fs::write(root.join("A.md"), "поле").unwrap();
+            fs::write(root.join("C.md"), "маяк").unwrap();
+            if full {
+                index.invalidate_all();
+            } else {
+                index.invalidate_paths(&["A.md".to_string(), "C.md".to_string()].into());
+            }
+        });
+        assert_eq!(previews, 1);
+        assert_eq!(result.paths, ["B.md", "C.md"]);
+        assert_eq!(position.resolve(&result).unwrap().0, "B.md");
+        assert!(index.changed_panels(&v).is_empty());
+        index.invalidate_paths(&["B.md".to_string()].into());
+        assert!(Arc::ptr_eq(&index.changed_panels(&v)[0], &owner));
+    }
+}
+
+#[test]
+fn panel_does_not_repeat_for_fresh_or_excluded_candidates() {
+    use std::sync::Arc;
+    use vault::{PanelQuery, SearchRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("A.md"), "маяк").unwrap();
+    fs::write(root.join("B.md"), "поле").unwrap();
+    fs::write(root.join("C.md"), "маяк").unwrap();
+    let v = Vault::open(root).unwrap();
+    let index = SearchIndex::default();
+    let owner = Arc::new(PanelQuery::default());
+    let request = SearchRequest {
+        excluded: "C.md",
+        ..SearchRequest::new("маяк", 0, false)
+    };
+    let result = index.find_panel(&v, request, &owner, |_| {
+        fs::write(root.join("B.md"), "маяк").unwrap();
+        index.invalidate_paths(&["B.md".to_string(), "C.md".to_string()].into());
+    });
+    assert_eq!(result.files, 2);
+    // A corrective scan would have reused A's signature.
+    assert_eq!(index.stats().reused, 0);
+    assert!(index.changed_panels(&v).is_empty());
 }

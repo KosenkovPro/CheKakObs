@@ -11,9 +11,11 @@ pub(crate) enum NoteAction {
     CardPreview(PreviewTarget, CardAnchor),
     CardMarker(Arc<vault::LiveNotes>, crate::live_cards::Target, bool),
     CardTask(Arc<vault::LiveNotes>, vault::Task),
+    CardTaskHistory(Arc<vault::LiveNotes>, vault::Task, bool),
     CardPicture(Arc<vault::LiveNotes>, String),
     CardLink(Arc<vault::LiveNotes>, Cmd),
     ReaderJump(usize),
+    ReaderTaskHistory(vault::Task, bool),
     ReaderSource(source::Target, source::Action),
     EditorJump(Option<usize>, Range<usize>),
     EditorTask(usize),
@@ -42,6 +44,7 @@ impl Desk {
         t: &Tab,
         surface: live::Surface<'_>,
         reader: Option<Reader<'_>>,
+        history: Option<&reading::TaskTrail>,
         mirror: Option<&Entity<EditorState>>,
         name: &str,
         a: &Value,
@@ -57,6 +60,7 @@ impl Desk {
                 self.appearance.language,
                 line.code.as_ref().map(|c| c.info.editable_language),
                 line.callout.is_some() || line.parent_callout.is_some(),
+                line.heading,
                 self.workspace.bookmarks_enabled,
                 self.workspace.files_enabled,
             )
@@ -75,6 +79,11 @@ impl Desk {
             None
         } else {
             Some(a["index"].as_u64().ok_or("Missing marker index")? as usize)
+        };
+        let replay_step = |task: &vault::Task, redo: bool| {
+            history
+                .and_then(|trail| trail.next(t.e.entity_id(), redo))
+                .filter(|step| reader.is_some() && step.same_snapshot(task))
         };
         let mut selected = None;
         let mut records = Vec::new();
@@ -95,7 +104,8 @@ impl Desk {
         hash.update(buffer.as_bytes());
         let bullet = if kind == "list" && mode != "source" {
             let style = reading::colors::tasks(self.appearance.light);
-            reading::lists::bullet(style, self.appearance.font as f32).map(|dot| dot.describe())
+            reading::lists::bullet(style, self.appearance.note_font() as f32)
+                .map(|dot| dot.describe())
         } else {
             None
         };
@@ -151,7 +161,7 @@ impl Desk {
                         hash.update(lines[row].text.len().to_le_bytes());
                         hash.update(lines[row].text.as_bytes());
                     }
-                    json!({"done":task.done,"sourceRow":task.row})
+                    json!({"done":task.done,"sourceRow":task.row,"canUndo":replay_step(task,false).is_some(),"canRedo":replay_step(task,true).is_some()})
                 }
                 Marker::EditorTask(at, done) => json!({"done":done,"start":at}),
             };
@@ -237,8 +247,8 @@ impl Desk {
                                 None,
                                 json!({
                                     "sourceRow":line.source_row,"listDepth":line.layout.list_depth,
-                                    "listIndentPx":reading::lists::indent(line.layout.list_depth, self.appearance.font, self.appearance.light),
-                                    "listSpacingPx":f32::from(reading::lists::gap(line.layout, self.appearance.font, self.appearance.light)),
+                                    "listIndentPx":reading::lists::indent(line.layout.list_depth, self.appearance.note_font(), self.appearance.light),
+                                    "listSpacingPx":f32::from(reading::lists::gap(line.layout, self.appearance.note_font(), self.appearance.light)),
                                     "ordinal":ordinal,"listMarker":label,"folded":line.layout.folded,
                                     "taskDone":line.task.as_ref().map(|t|t.done),
                                 }),
@@ -313,8 +323,8 @@ impl Desk {
             if display.is_composing() || editor.is_composing() {
                 return Err("Finish composing before listing items");
             }
-            let step = style.editor_step(live, self.appearance.font as f32);
-            let gap = reading::lists::spacing(style, self.appearance.font as f32);
+            let step = style.editor_step(live, self.appearance.note_font() as f32);
+            let gap = reading::lists::spacing(style, self.appearance.note_font() as f32);
             surface.each_list_item(cx, |row, item, levels| {
                 let range = item.marker.clone();
                 let raw = &buffer[range.clone()];
@@ -393,6 +403,7 @@ impl Desk {
         }
         if (kind != "tag" && (a.get("tag").is_some() || a.get("toggle").is_some()))
             || (kind != "task" && a.get("done").is_some())
+            || (a.get("taskHistory").is_some() && (kind != "task" || a.get("done").is_some()))
             || (kind != "source" && a.get("sourceAction").is_some())
             || (a.get("formula").is_some()
                 && (kind != "source" || a["sourceAction"] != "copyFormula"))
@@ -497,6 +508,24 @@ impl Desk {
                 NoteAction::EditorJump(None, span)
             }
             Marker::EditorNote(_, at, body) => NoteAction::EditorJump(Some(at), body),
+            task if a.get("taskHistory").is_some() => {
+                let Marker::ReaderTask(task) = task else {
+                    return Err("Task history requires reading view");
+                };
+                let redo = match a["taskHistory"].as_str() {
+                    Some("undo") => false,
+                    Some("redo") => true,
+                    _ => return Err("Choose undo or redo"),
+                };
+                // Only the stored inverse remembers uppercase X after an uncheck.
+                let task = replay_step(&task, redo)
+                    .ok_or("Not the current history step. Refresh desktop_note_markers")?
+                    .clone();
+                return Ok((
+                    json!({"dispatched":true,"taskHistory":a["taskHistory"],"done":!task.done}),
+                    Some(NoteAction::ReaderTaskHistory(task, redo)),
+                ));
+            }
             task => {
                 let done = a["done"].as_bool().ok_or("Supply desired done state")?;
                 let (current, act) = match task {

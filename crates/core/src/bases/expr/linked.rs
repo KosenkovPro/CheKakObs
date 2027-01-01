@@ -15,8 +15,6 @@ pub(super) struct Cache {
     metadata: BTreeMap<String, Option<Stamp>>,
     props: BTreeMap<String, Value>,
     bodies: BTreeMap<String, (Vec<String>, Links)>,
-    pub(super) need_incoming: bool,
-    incoming: BTreeMap<String, Value>,
 }
 
 impl Cache {
@@ -61,21 +59,6 @@ impl Cache {
 }
 
 impl Plan {
-    pub(in crate::bases) fn linked_incoming(
-        &mut self,
-        incoming: &BTreeMap<&str, Vec<&str>>,
-    ) -> Result<()> {
-        let cache = self.linked.get_mut();
-        if cache.need_incoming {
-            for (&path, list) in incoming {
-                let value = Value::Array(list.iter().copied().map(Value::from).collect());
-                cache.charge(path, weight(&value, 0)?)?;
-                cache.incoming.insert(path.into(), value);
-            }
-        }
-        Ok(())
-    }
-
     pub(in crate::bases) fn finish_linked(&mut self, watch: &mut RowWatch) {
         watch.merge_rows(std::mem::take(&mut self.linked.get_mut().watch));
     }
@@ -102,6 +85,9 @@ impl Eval<'_> {
     }
 
     pub(super) fn linked_field(&self, path: &str, key: &str) -> Result<Value> {
+        if key == "backlinks" {
+            return (self.incoming)(path);
+        }
         let v = self.file.vault;
         let mut file = File::new(path, v);
         let mut cache = self.plan.linked.borrow_mut();
@@ -117,11 +103,6 @@ impl Eval<'_> {
                     .collect(),
             )),
             "links" => Ok(cache.body(&mut file)?.1.value()),
-            "backlinks" if cache.need_incoming => Ok(cache
-                .incoming
-                .get(path)
-                .cloned()
-                .unwrap_or_else(|| Value::Array(vec![]))),
             "size" | "ctime" | "mtime" => {
                 if let Some(stamp) = cache.metadata.get(path) {
                     file.stamp = *stamp;
@@ -188,16 +169,12 @@ impl Eval<'_> {
             }
             let mut cache = self.plan.linked.borrow_mut();
             let links = &cache.body(&mut file)?.1;
-            let name = computed::file_path(&arg)
-                .or_else(|| computed::path(&arg))
-                .or_else(|| arg.as_str())
-                .ok_or_else(bad)?;
-            let target = if computed::path(&arg).is_some() {
-                format!("{name}{}", computed::fragment(&arg))
-            } else {
-                name.into()
-            };
-            return Ok(links.has_target(&file, &target).into());
+            if let Some(path) = computed::file_path(&arg).or_else(|| computed::path(&arg)) {
+                return Ok(links.has_address(path, computed::fragment(&arg)).into());
+            }
+            return Ok(links
+                .has_target(&file, arg.as_str().ok_or_else(bad)?)
+                .into());
         }
         let name = arg.as_str().ok_or_else(bad)?;
         match op {

@@ -100,6 +100,23 @@ impl RenamePlan {
         {
             return;
         }
+        saved.positions.retain_mut(|(index, pos)| {
+            let old = *index;
+            match &self.remap {
+                Some(PositionChange::Views { from, to }) => {
+                    *index = reorder::new_index(old, *from, *to)
+                }
+                Some(PositionChange::Remove { index: removed, .. }) if old == *removed => {
+                    return false;
+                }
+                Some(PositionChange::Remove { index: removed, .. }) if old > *removed => {
+                    *index -= 1
+                }
+                _ => {}
+            }
+            self.remap_view_position(pos, old, *index);
+            true
+        });
         saved.views.retain_mut(|view| {
             let mapping = match &self.remap {
                 Some(PositionChange::Views { from, to }) => {
@@ -141,10 +158,16 @@ impl RenamePlan {
     }
 
     /// Column edits follow the property key even when headings coincide.
-    pub fn migrate_position(&self, state: &mut crate::BaseState) {
-        if state.path != self.path {
-            return;
+    /// Return false if the tab belongs to a different file or snapshot.
+    pub fn migrate_position(&self, state: &mut crate::BaseState) -> bool {
+        if state.path != self.path
+            || super::TabRequest::saved(state).is_some_and(|request| {
+                !request.matches_source(&self.original, state.view, &self.rev)
+            })
+        {
+            return false;
         }
+        state.view_revision = None;
         self.migrate_display(state);
         if matches!(&self.remap, Some(PositionChange::Rename))
             && state.view_name.as_ref() == Some(&self.old)
@@ -155,7 +178,7 @@ impl RenamePlan {
             state.view_name = None;
             state.view = views.positions.get(state.view).copied().unwrap_or(0);
             state.position = None;
-            return;
+            return true;
         }
         let old_index = state.view;
         if let Some(PositionChange::Views { from, to }) = &self.remap {
@@ -177,53 +200,57 @@ impl RenamePlan {
                 state.view_name = None;
                 state.view = *fallback;
                 state.position = None;
-                return;
+                return true;
             }
             if old_index > *index {
                 state.view -= 1;
             }
         }
-        if let Some(pos) = &mut state.position
-            && pos.revision == super::position_revision(&self.original, old_index)
-        {
-            if matches!(
-                &self.remap,
-                Some(PositionChange::Filters { common: true, .. })
-            ) || matches!(&self.remap,Some(PositionChange::FirstPage(index) | PositionChange::Filters { index, .. }) if *index == state.view)
-            {
-                pos.page = 0;
-                pos.scroll = [0; 2];
-            }
-            if let Some(PositionChange::Sort(index)) = &self.remap
-                && *index == state.view
-            {
-                pos.sort = None;
-                pos.page = 0;
-                pos.scroll = [0; 2];
-            }
-            let mapping = match &self.remap {
-                Some(PositionChange::Columns(index, mapping)) if *index == state.view => {
-                    Some(mapping)
-                }
-                Some(PositionChange::FormulaColumns(mappings)) => mappings.get(&state.view),
-                _ => None,
-            };
-            if let Some(mapping) = mapping {
-                pos.scroll[0] = 0;
-                if let Some((column, descending)) = pos.sort {
-                    pos.sort = mapping
-                        .get(column)
-                        .copied()
-                        .flatten()
-                        .map(|i| (i, descending));
-                    if pos.sort.is_none() {
-                        pos.page = 0;
-                        pos.scroll = [0; 2];
-                    }
-                }
-            }
-            pos.revision = super::position_revision(&self.replacement, state.view);
+        if let Some(pos) = &mut state.position {
+            self.remap_view_position(pos, old_index, state.view);
         }
+        true
+    }
+
+    fn remap_view_position(&self, pos: &mut super::Position, old_index: usize, new_index: usize) {
+        if pos.revision != super::position_revision(&self.original, old_index) {
+            return;
+        }
+        if matches!(
+            &self.remap,
+            Some(PositionChange::Filters { common: true, .. })
+        ) || matches!(&self.remap,Some(PositionChange::FirstPage(index) | PositionChange::Filters { index, .. }) if *index == new_index)
+        {
+            pos.page = 0;
+            pos.scroll = [0; 2];
+        }
+        if let Some(PositionChange::Sort(index)) = &self.remap
+            && *index == new_index
+        {
+            pos.sort = None;
+            pos.page = 0;
+            pos.scroll = [0; 2];
+        }
+        let mapping = match &self.remap {
+            Some(PositionChange::Columns(index, mapping)) if *index == new_index => Some(mapping),
+            Some(PositionChange::FormulaColumns(mappings)) => mappings.get(&new_index),
+            _ => None,
+        };
+        if let Some(mapping) = mapping {
+            pos.scroll[0] = 0;
+            if let Some((column, descending)) = pos.sort {
+                pos.sort = mapping
+                    .get(column)
+                    .copied()
+                    .flatten()
+                    .map(|i| (i, descending));
+                if pos.sort.is_none() {
+                    pos.page = 0;
+                    pos.scroll = [0; 2];
+                }
+            }
+        }
+        pos.revision = super::position_revision(&self.replacement, new_index);
     }
 
     pub fn before(&self) -> &str {
@@ -246,6 +273,35 @@ pub(super) fn parse<T: serde::de::DeserializeOwned>(yaml: &str) -> Result<T> {
     options.reject_unsupported_tags = true;
     serde_saphyr::from_str_with_options(yaml, options).map_err(err)
 }
+// Inspect structure only, including inactive views. Replacing an unrecognised
+// filter must surface the old subtree before the user authorises the patch.
+fn filter_fields(value: &Value, path: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 20 {
+        out.push(path.to_owned());
+        return;
+    }
+    match value {
+        Value::String(_) => {}
+        Value::Null if depth == 0 => {}
+        Value::Object(map) if map.len() == 1 => {
+            let Some((op, items)) = map.iter().next() else {
+                return;
+            };
+            let Some(items) = items.as_array().filter(|items| {
+                matches!(op.as_str(), "and" | "or") || (op == "not" && items.len() == 1)
+            }) else {
+                out.push(format!("{path}.{op}"));
+                return;
+            };
+            for (index, item) in items.iter().enumerate() {
+                filter_fields(item, &format!("{path}.{op}[{index}]"), depth + 1, out);
+            }
+        }
+        // A group with multiple operators is ambiguous as a whole.
+        _ => out.push(path.to_owned()),
+    }
+}
+
 pub(super) fn fields(root: &Value) -> Vec<String> {
     let mut out = vec![];
     let mut check = |v: &Value, prefix: &str, keys: &[&str]| {
@@ -296,6 +352,28 @@ pub(super) fn fields(root: &Value) -> Vec<String> {
                 &["property", "direction"],
             );
         }
+    }
+    filter_fields(&root["filters"], "filters", 0, &mut out);
+    if let Some(formulas) = root["formulas"].as_object() {
+        for (name, value) in formulas {
+            if !value.is_string() {
+                out.push(format!("formulas.{name}"));
+            }
+        }
+    }
+    for (i, view) in root["views"].as_array().into_iter().flatten().enumerate() {
+        if !matches!(
+            view["type"].as_str(),
+            Some("table" | "cards" | "list" | "kanban")
+        ) {
+            out.push(format!("views[{i}].type"));
+        }
+        filter_fields(
+            &view["filters"],
+            &format!("views[{i}].filters"),
+            0,
+            &mut out,
+        );
     }
     out
 }
@@ -548,7 +626,7 @@ impl Vault {
         current: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<String>> {
-        use std::{fs, io::Read};
+        use std::fs;
         if !self.is_base(path) || !self.snapshots_enabled() {
             return Ok(None);
         }
@@ -590,18 +668,14 @@ impl Vault {
             if file.canonicalize().ok().as_ref() != Some(&file) {
                 continue;
             }
-            let Ok(f) = fs::File::open(&file) else {
+            let Ok((raw, _pin)) = crate::access::read_pinned(&file, 1_048_576) else {
                 continue;
             };
-            let mut raw = Vec::new();
-            let read = f.take(1_048_577).read_to_end(&mut raw);
             budget -= raw.len();
-            if read.is_err()
-                || raw.len() > 1_048_576
-                || !file
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&format!("{}-", self.revision(&origin, &raw))))
+            if !file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&format!("{}-", self.revision(&origin, &raw))))
             {
                 continue;
             }
@@ -631,7 +705,7 @@ impl Vault {
         name: &str,
         kind: &str,
     ) -> Result<RenamePlan> {
-        if !matches!(kind, "table" | "list" | "cards") {
+        if !matches!(kind, "table" | "list" | "cards" | "kanban") {
             return Err("Неизвестный тип представления".into());
         }
         self.plan_view_change(path, doc, name, Some(CreateView::Empty(kind)))
@@ -693,7 +767,7 @@ impl Vault {
             return Err("Обновите представление базы".into());
         }
         let create = match kind {
-            Some(kind @ ("table" | "list" | "cards")) => CreateView::Empty(kind),
+            Some(kind @ ("table" | "list" | "cards" | "kanban")) => CreateView::Empty(kind),
             Some(_) => return Err("Неизвестный тип представления".into()),
             None => CreateView::Duplicate(index),
         };
@@ -704,6 +778,7 @@ impl Vault {
             let description = match create {
                 CreateView::Empty("table") => "Таблица".into(),
                 CreateView::Empty("list") => "Список".into(),
+                CreateView::Empty("kanban") => "Канбан".into(),
                 CreateView::Empty(_) => "Карточки".into(),
                 CreateView::Duplicate(i) => {
                     format!("Копия представления {} · {}", i + 1, doc.views[i])

@@ -10,6 +10,9 @@ pub(crate) struct Preview {
     error: Option<String>,
 }
 impl Preview {
+    pub(crate) fn separate(&self) -> bool {
+        false
+    }
     pub(crate) fn printable(&self) -> bool {
         self.loaded && self.browser.is_some() && self.error.is_none()
     }
@@ -69,7 +72,7 @@ impl Preview {
             match event {
                 Event::Ready(browser) => self.browser = Some(Rc::new(browser)),
                 Event::Loaded(..) => self.loaded = true,
-                Event::Failed(msg) => self.error = Some(msg),
+                Event::Failed(msg) | Event::EngineFailed(msg) => self.error = Some(msg),
                 _ => {}
             }
         }
@@ -112,7 +115,7 @@ impl Desk {
             cx.notify();
             return;
         }
-        let Some(edition) = panel.edition.clone() else {
+        let Some(edition) = panel.print_document(self.appearance.language, cx) else {
             return;
         };
         let life = Rc::new(());

@@ -12,6 +12,8 @@ fn clip_chunk(text: &str, index: usize) -> &str {
 }
 
 pub(super) struct Panel {
+    source_window: Option<AnyWindowHandle>,
+    reader_variant: Option<(Clip, usize)>,
     clip: Clip,
     site: String,
     rule_status: String,
@@ -27,6 +29,21 @@ pub(super) struct Panel {
     page: usize,
 }
 impl Panel {
+    fn switch_reader_format(&mut self) -> bool {
+        if self.draft.is_some() || self.choices.is_some() {
+            return false;
+        }
+        let Some((variant, _)) = &mut self.reader_variant else {
+            return false;
+        };
+        std::mem::swap(&mut self.clip, variant);
+        self.source_digest = crate::mcp_session::digest_hex(self.clip.preview());
+        self.review_id = self.review_id.wrapping_add(1);
+        self.page = 0;
+        self.error.clear();
+        true
+    }
+
     fn visible_page(&self) -> (usize, usize) {
         if let Some((items, start)) = &self.choices {
             return (
@@ -67,17 +84,25 @@ impl Desk {
         let clip = match result {
             Ok(c) => c,
             Err(e) => {
-                self.status = e;
+                self.status = crate::web::messages::display(&e, self.appearance.language);
                 cx.notify();
                 return;
             }
         };
-        self.show_clip(clip, w, cx);
+        self.show_clip(clip, None, None, w, cx);
     }
-    pub(super) fn show_clip(&mut self, clip: Clip, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_clip(
+        &mut self,
+        clip: Clip,
+        source_window: Option<AnyWindowHandle>,
+        reader_variant: Option<(Clip, usize)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.clip.is_some() {
             return;
         }
+        let lang = self.appearance.language;
         let site = match clip.origin() {
             Ok(site) => site,
             Err(error) => {
@@ -101,16 +126,21 @@ impl Desk {
         }
         let title = cx.new(|cx| {
             InputState::new(w, cx)
-                .placeholder("Название заметки")
+                .placeholder(lang.text("Название заметки", "Note title"))
                 .default_value(clip.title.clone())
         });
         let folder = cx.new(|cx| {
             InputState::new(w, cx)
-                .placeholder("Оставьте пустым для корня хранилища")
+                .placeholder(lang.text(
+                    "Оставьте пустым для корня хранилища",
+                    "Leave blank for the vault root",
+                ))
                 .default_value(initial_folder)
         });
         title.update(cx, |v, cx| v.focus(w, cx));
         self.clip = Some(Panel {
+            source_window,
+            reader_variant,
             source_digest: crate::mcp_session::digest_hex(clip.preview()),
             draft_digest: String::new(),
             clip,
@@ -128,8 +158,15 @@ impl Desk {
         cx.notify();
     }
     pub(super) fn close_clip(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.clip = None;
+        let source = self.clip.take().and_then(|panel| panel.source_window);
         self.focus_document(w, cx);
+        if let Some(host) = source
+            && self.web.items.iter().any(|page| page.host == Some(host))
+        {
+            cx.defer(move |cx| {
+                let _ = host.update(cx, |_, window, _| window.activate_window());
+            });
+        }
         cx.notify();
     }
     fn set_clip_rule(&mut self, remember: bool, cx: &mut Context<Self>) {
@@ -175,18 +212,24 @@ impl Desk {
                 Ok(path) => {
                     self.clip = None;
                     self.after_notes_changed([path.clone()].into(), cx);
-                    self.status = format!("Вырезка сохранена · {path}");
+                    self.status = format!(
+                        "{} · {path}",
+                        self.appearance
+                            .language
+                            .text("Вырезка сохранена", "Clip saved")
+                    );
                     self.open(path, w, cx);
                 }
             }
         } else {
-            match self.v.prepare_clip_with_template(
+            match self.v.prepare_clip_localized(
                 &p.folder.read(cx).value(),
                 &p.title.read(cx).value(),
                 &p.clip,
                 p.template
                     .as_deref()
                     .map(|path| (&self.workspace.journal, path)),
+                self.appearance.language,
             ) {
                 Ok(draft) => {
                     let checked = draft
@@ -209,6 +252,7 @@ impl Desk {
         cx.notify();
     }
     pub(super) fn clip_view(&self, p: &Panel, cx: &Context<Self>) -> impl IntoElement {
+        let lang = self.appearance.language;
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
@@ -233,18 +277,50 @@ impl Desk {
             .max_w(px(760.))
             .max_h(px(780.))
             .child(div().text_xl().child(if p.clip.is_structured() {
-                "Веб-вырезка · Markdown"
+                lang.text("Веб-вырезка · Markdown", "Web clip · Markdown")
             } else {
-                "Веб-вырезка"
+                lang.text("Веб-вырезка", "Web clip")
             }))
             .child(
                 div()
                     .text_sm()
-                    .child(format!("Источник · {}", p.clip.url))
+                    .child(format!(
+                        "{} · {}",
+                        lang.text("Источник", "Source"),
+                        p.clip.url
+                    ))
                     .max_h(px(78.))
                     .id("clip-url")
                     .overflow_y_scroll(),
             );
+        if let Some((_, count)) = &p.reader_variant
+            && p.draft.is_none()
+            && p.choices.is_none()
+        {
+            let label = if p.clip.is_structured() {
+                lang.text("Обычный текст", "Plain text")
+            } else {
+                lang.text("Markdown со ссылками", "Markdown with links")
+            };
+            panel = panel.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .text_sm()
+                    .child(format!(
+                        "{} · {count}",
+                        lang.text("Доступно ссылок", "Available links")
+                    ))
+                    .child(
+                        button("clip-format", label).on_click(cx.listener(|s, _, _, cx| {
+                            if s.clip.as_mut().is_some_and(Panel::switch_reader_format) {
+                                cx.notify();
+                            }
+                        })),
+                    ),
+            );
+        }
         let (done, total) = p.clip.task_counts();
         if total > 0 {
             let label = self
@@ -263,7 +339,11 @@ impl Desk {
                 .flex_wrap()
                 .gap_2()
                 .text_sm()
-                .child(format!("Правило · {}", p.site));
+                .child(format!(
+                    "{} · {}",
+                    lang.text("Правило", "Site rule"),
+                    p.site
+                ));
             if let Some(draft) = &p.draft
                 && saved != Some(&draft.rule())
             {
@@ -271,9 +351,9 @@ impl Desk {
                     button(
                         "clip-remember",
                         if saved.is_some() {
-                            "Обновить папку и шаблон"
+                            lang.text("Обновить папку и шаблон", "Update folder and template")
                         } else {
-                            "Запомнить папку и шаблон"
+                            lang.text("Запомнить папку и шаблон", "Remember folder and template")
                         },
                     )
                     .on_click(cx.listener(|s, _, _, cx| s.set_clip_rule(true, cx))),
@@ -281,18 +361,22 @@ impl Desk {
             }
             if saved.is_some() {
                 row = row.child(
-                    button("clip-forget", "Забыть сайт")
+                    button("clip-forget", lang.text("Забыть сайт", "Forget site"))
                         .on_click(cx.listener(|s, _, _, cx| s.set_clip_rule(false, cx))),
                 );
             }
             panel = panel.child(row);
             if !p.rule_status.is_empty() {
-                panel = panel.child(div().text_sm().child(p.rule_status.clone()));
+                panel = panel.child(
+                    div()
+                        .text_sm()
+                        .child(crate::web::messages::display(&p.rule_status, lang)),
+                );
             }
         }
         let mut footer = div().flex().items_center().flex_wrap().gap_2();
         if let Some((items, start)) = &p.choices {
-            panel = panel.child("Выберите шаблон").child(div().text_sm().child("Для размещения вырезки и ссылки добавьте {{content}} и {{source}} отдельными абзацами. По умолчанию они появятся в конце заметки."));
+            panel = panel.child(lang.text("Выберите шаблон","Choose a template")).child(div().text_sm().child(lang.text("Для размещения вырезки и ссылки добавьте {{content}} и {{source}} отдельными абзацами. По умолчанию они появятся в конце заметки.","Place {{content}} and {{source}} in separate paragraphs to position the clip and source link. By default, both appear at the end of the note.")));
             let mut list = div()
                 .id(("clip-templates", *start))
                 .flex_1()
@@ -322,21 +406,25 @@ impl Desk {
             panel = panel.child(list);
             footer = footer
                 .child(
-                    button("clip-return", "Назад").on_click(cx.listener(|s, _, _, cx| {
-                        if let Some(p) = &mut s.clip {
-                            p.choices = None;
-                            cx.notify();
-                        }
-                    })),
+                    button("clip-return", lang.text("Назад", "Back")).on_click(cx.listener(
+                        |s, _, _, cx| {
+                            if let Some(p) = &mut s.clip {
+                                p.choices = None;
+                                cx.notify();
+                            }
+                        },
+                    )),
                 )
                 .child(
-                    button("clip-none", "Без шаблона").on_click(cx.listener(|s, _, _, cx| {
-                        if let Some(p) = &mut s.clip {
-                            p.template = None;
-                            p.choices = None;
-                            cx.notify();
-                        }
-                    })),
+                    button("clip-none", lang.text("Без шаблона", "No template")).on_click(
+                        cx.listener(|s, _, _, cx| {
+                            if let Some(p) = &mut s.clip {
+                                p.template = None;
+                                p.choices = None;
+                                cx.notify();
+                            }
+                        }),
+                    ),
                 );
             let (page, pages) = p.visible_page();
             if pages > 1 {
@@ -360,56 +448,77 @@ impl Desk {
         } else {
             if p.clip.csv_count() > 0 {
                 panel = panel.child(format!(
-                    "Таблиц CSV рядом с заметкой · {}",
+                    "{} · {}",
+                    lang.text("Таблиц CSV рядом с заметкой", "CSV tables beside the note"),
                     p.clip.csv_count()
                 ));
             }
             if p.clip.image_count() > 0 {
                 panel = panel.child(format!(
-                    "Новых изображений рядом с заметкой · {}",
+                    "{} · {}",
+                    lang.text(
+                        "Новых изображений рядом с заметкой",
+                        "New images beside the note"
+                    ),
                     p.clip.image_count()
                 ));
             }
             if p.clip.pdf_pages() > 0 {
-                panel = panel.child(format!("PDF · страниц {} · белый фон", p.clip.pdf_pages()));
+                panel = panel.child(format!(
+                    "PDF · {} {} · {}",
+                    lang.text("страниц", "pages"),
+                    p.clip.pdf_pages(),
+                    lang.text("белый фон", "white background")
+                ));
                 if let Some(path) = p.draft.as_ref().and_then(|draft| draft.pdf_path()) {
                     panel = panel.child(div().text_sm().child(path.to_owned()));
                 }
             }
             let text = if let Some(d) = &p.draft {
-                panel = panel.child(format!("Новая заметка · {}", d.path())).child(
-                    div().text_sm().child(format!(
-                        "Шаблон · {}",
-                        p.template.as_deref().unwrap_or("Стандартная вырезка")
-                    )),
-                );
-                footer = footer.child(button("clip-edit", "Назад").on_click(cx.listener(
-                    |s, _, w, cx| {
+                panel = panel
+                    .child(format!(
+                        "{} · {}",
+                        lang.text("Новая заметка", "New note"),
+                        d.path()
+                    ))
+                    .child(
+                        div().text_sm().child(format!(
+                            "{} · {}",
+                            lang.text("Шаблон", "Template"),
+                            p.template
+                                .as_deref()
+                                .unwrap_or(lang.text("Стандартная вырезка", "Default clip"))
+                        )),
+                    );
+                footer = footer.child(button("clip-edit", lang.text("Назад", "Back")).on_click(
+                    cx.listener(|s, _, w, cx| {
                         if let Some(p) = &mut s.clip {
                             p.draft = None;
                             p.page = 0;
                             p.title.update(cx, |v, cx| v.focus(w, cx));
                             cx.notify()
                         }
-                    },
-                )));
+                    }),
+                ));
                 d.markdown()
             } else {
                 panel = panel
-                    .child("Название")
+                    .child(lang.text("Название", "Title"))
                     .child(Input::new(&p.title))
-                    .child("Папка в хранилище")
+                    .child(lang.text("Папка в хранилище", "Vault folder"))
                     .child(Input::new(&p.folder));
                 if p.template.is_some() {
-                    footer = footer.child(button("clip-reset", "Без шаблона").on_click(
-                        cx.listener(|s, _, _, cx| {
-                            if let Some(p) = &mut s.clip {
-                                p.template = None;
-                                p.error.clear();
-                                cx.notify();
-                            }
-                        }),
-                    ));
+                    footer = footer.child(
+                        button("clip-reset", lang.text("Без шаблона", "No template")).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                if let Some(p) = &mut s.clip {
+                                    p.template = None;
+                                    p.error.clear();
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    );
                 }
                 if self.workspace.journal.templates {
                     panel = panel.child(
@@ -417,25 +526,23 @@ impl Desk {
                             .flex()
                             .gap_2()
                             .items_center()
-                            .child(button("clip-layout", "Шаблон…").flex_none().on_click(
-                                cx.listener(|s, _, _, cx| {
-                                    if let Some(p) = &mut s.clip {
-                                        p.error.clear();
-                                        match s.v.templates(&s.workspace.journal) {
-                                            Ok(items) => p.choices = Some((items, 0)),
-                                            Err(e) => p.error = e,
-                                        }
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
                             .child(
-                                div().truncate().child(
-                                    p.template
-                                        .clone()
-                                        .unwrap_or_else(|| "Стандартная вырезка".into()),
-                                ),
-                            ),
+                                button("clip-layout", lang.text("Шаблон…", "Template…"))
+                                    .flex_none()
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        if let Some(p) = &mut s.clip {
+                                            p.error.clear();
+                                            match s.v.templates(&s.workspace.journal) {
+                                                Ok(items) => p.choices = Some((items, 0)),
+                                                Err(e) => p.error = e,
+                                            }
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(div().truncate().child(p.template.clone().unwrap_or_else(
+                                || lang.text("Стандартная вырезка", "Default clip").into(),
+                            ))),
                     );
                 }
                 p.clip.preview()
@@ -473,20 +580,20 @@ impl Desk {
             }
             footer = footer
                 .child(
-                    button("clip-close", "Отмена")
+                    button("clip-close", lang.text("Отмена", "Cancel"))
                         .on_click(cx.listener(|s, _, w, cx| s.close_clip(w, cx))),
                 )
                 .child(
                     button(
                         "clip-accept",
                         if p.draft.is_some() && (p.clip.pdf_pages() > 0 || p.clip.csv_count() > 0) {
-                            "Создать заметку и вложения"
+                            lang.text("Создать заметку и вложения", "Create note and attachments")
                         } else if p.draft.is_some() && p.clip.image_count() > 0 {
-                            "Создать заметку и картинки"
+                            lang.text("Создать заметку и картинки", "Create note and images")
                         } else if p.draft.is_some() {
-                            "Создать заметку"
+                            lang.text("Создать заметку", "Create note")
                         } else {
-                            "Проверить Markdown"
+                            lang.text("Проверить Markdown", "Review Markdown")
                         },
                     )
                     .bg(self.accent())
@@ -504,7 +611,9 @@ impl Desk {
             .p_4()
             .child(
                 panel
-                    .when(!p.error.is_empty(), |d| d.child(p.error.clone()))
+                    .when(!p.error.is_empty(), |d| {
+                        d.child(crate::web::messages::display(&p.error, lang))
+                    })
                     .child(footer),
             )
     }

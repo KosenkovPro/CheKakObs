@@ -214,8 +214,10 @@ impl View {
     pub(super) fn arrangement_idle(&self) -> bool {
         self.edit.is_none()
             && self.history.is_none()
+            && self.group_jump.is_none()
             && self.gesture.is_none()
             && self.drag.is_none()
+            && self.pan_drag.is_none()
             && self.marquee.is_none()
             && self.scroll_drag.is_none()
             && self.wire.is_none()
@@ -510,28 +512,28 @@ impl Desk {
             || !self.view_focus.is_focused(w)
             || m.shift
             || m.alt
-            || !(m.control || m.platform)
+            || !crate::hotkeys::primary(m)
         {
             return false;
         }
-        match e.keystroke.key.as_str() {
-            "a" => v.select_all_nodes(),
-            "c" | "x"
+        match crate::hotkeys::chord(&e.keystroke).as_deref() {
+            Some("Ctrl+A") => v.select_all_nodes(),
+            Some(action @ ("Ctrl+C" | "Ctrl+X"))
                 if v.viewport_ready()
                     && !v.options_open
                     && v.external.is_none()
                     && v.selected_node.is_some() =>
             {
                 if !e.is_held {
-                    self.copy_cards(e.keystroke.key == "x", w, cx);
+                    self.copy_cards(action == "Ctrl+X", w, cx);
                 }
             }
-            "v" if v.viewport_ready() && !v.options_open && v.external.is_none() => {
+            Some("Ctrl+V") if v.viewport_ready() && !v.options_open && v.external.is_none() => {
                 if !e.is_held {
                     self.paste_cards(None, w, cx);
                 }
             }
-            "d" if v.selected_node.is_some() => {
+            Some("Ctrl+D") if v.selected_node.is_some() => {
                 if !e.is_held {
                     self.edit_selection(edit::Tool::Duplicate, w, cx)
                 }

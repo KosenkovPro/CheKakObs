@@ -47,6 +47,7 @@ pub(crate) fn apply(runs: &mut [TextRun], formats: &[(Range<usize>, vault::Forma
         let end = start + run.len;
         if range.start <= start && end <= range.end {
             run.font.family = crate::fonts::mono().into();
+            run.font.fallbacks = Some(crate::fonts::Family::Code.fallbacks());
         }
         start = end;
     }

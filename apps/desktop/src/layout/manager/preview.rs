@@ -21,8 +21,17 @@ impl Document<'_> {
 fn page_detail(page: &vault::PageState, lang: vault::UiLanguage) -> String {
     let mut label = page.video_time.as_ref().map_or_else(
         || lang.text("Веб", "Web").to_owned(),
-        |t| format!("{}{t}", lang.text("Видео", "Video")),
+        |t| match page.kind() {
+            "image" => lang.text("Изображение", "Image").to_owned(),
+            "audio" => format!("{}{t}", lang.text("Аудио", "Audio")),
+            "media" => format!("{}{t}", lang.text("Медиафайл", "Media")),
+            _ => format!("{}{t}", lang.text("Видео", "Video")),
+        },
     );
+    if let Some(state) = page.playback {
+        label.push_str(" · ");
+        label.push_str(&web::playback_caption(state, lang));
+    }
     if page.pinned {
         label.push_str(lang.text(" · закреплена", " · pinned"));
     }
@@ -71,34 +80,17 @@ pub(super) struct GraphPreview<'a> {
 }
 
 pub(super) fn graphs(data: &Layout) -> impl Iterator<Item = GraphPreview<'_>> {
-    let group = data.graph_group.unwrap_or_else(|| data.active_group());
-    let primary = data.graph_slot.unwrap_or(0).min(data.extra_graphs.len());
-    let extras = || {
-        data.extra_graphs
-            .iter()
-            .enumerate()
-            .map(move |(i, (owner, state))| GraphPreview {
-                state,
-                window: None,
-                group: Some(*owner),
-                tab: Some(i + 1 + usize::from(i >= primary)),
-                visible: data.peer_graphs.contains(&(i + 1)),
-                panel: false,
-                placement: None,
-            })
-    };
-    extras()
-        .take(primary)
-        .chain(data.graph.iter().map(move |state| GraphPreview {
-            state,
+    crate::saved_tabs::group_graphs(data)
+        .enumerate()
+        .map(move |(i, graph)| GraphPreview {
+            state: graph.state,
             window: None,
-            group: Some(group),
-            tab: Some(primary + 1),
-            visible: state.active || data.peer_graphs.contains(&0),
-            panel: data.right && state.active,
+            group: Some(graph.group),
+            tab: Some(i + 1),
+            visible: graph.selected,
+            panel: data.right && graph.state.active,
             placement: None,
-        }))
-        .chain(extras().skip(primary))
+        })
         .chain(
             data.graph_windows
                 .iter()
@@ -719,7 +711,11 @@ fn media_caption(path: &str, state: &vault::MediaWindowState, lang: vault::UiLan
     } else {
         lang.text("Окно вложения", "Attachment window").to_owned()
     };
-    format!("{view} · {width}×{height} ({x}, {y}){mode} · {path}")
+    let resume = state
+        .audio_position
+        .map(|pos| format!(" · {} {}", lang.text("Продолжить", "Resume"), pos.label()))
+        .unwrap_or_default();
+    format!("{view}{resume} · {width}×{height} ({x}, {y}){mode} · {path}")
 }
 
 #[derive(PartialEq)]
@@ -1241,13 +1237,9 @@ impl Desk {
                 .map_or(page.group, |p| p.group);
             docs.push(Document {
                 page: Some((index, entry)),
-                kind: if video { "video" } else { "web" },
+                kind: page.kind(),
                 path: &page.target,
-                indexed: !video
-                    || matches!(
-                        self.v.local_media(&page.target),
-                        Some(vault::LocalMedia::Video)
-                    ),
+                indexed: !video || self.v.indexed_page_source(&page.target),
                 groups: vec![group],
                 detached: false,
                 detail,
@@ -1276,6 +1268,13 @@ impl Desk {
                     if let Some(time) = state.segment() {
                         label.push_str(" · ");
                         label.push_str(&time.segment_label());
+                    }
+                    if let Some(position) = state.audio_position {
+                        label.push_str(&format!(
+                            " · {} {}",
+                            lang.text("Продолжить", "Resume"),
+                            position.label()
+                        ));
                     }
                     ("audio", label)
                 }

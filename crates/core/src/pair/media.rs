@@ -15,7 +15,7 @@ pub(super) fn category(path: &str) -> Option<MediaKind> {
         match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
             "jpg" | "jpeg" | "png" | "webp" | "gif" | "svg" | "avif" | "bmp" => MediaKind::Image,
             "pdf" => MediaKind::Pdf,
-            "mp3" | "ogg" | "wav" | "m4a" | "flac" => MediaKind::Audio,
+            "mp3" | "ogg" | "opus" | "wav" | "m4a" | "flac" => MediaKind::Audio,
             "mp4" | "webm" | "3gp" | "ogv" | "mov" | "mkv" => MediaKind::Video,
             _ => return None,
         },
@@ -204,36 +204,73 @@ pub(super) fn retire<T>(
 ) -> Result<()> {
     let file = v.canonical_file(path)?;
     let lock = NoteLock::acquire(&file)?;
-    access::preflight(&file, &file)?;
-    verify(v, path, Some(old))?;
-    let (saved, _archive) = backup(v, path, &file, old)?;
-    let _index = check_index(v, path)?;
-    // Move the original out of the public name before checking its final bytes.
-    // A racing replacement must never be unlinked at that name.
-    verify(v, path, Some(old))?;
-    // Verification follows the potentially long archive copy. Rehash both
-    // destinations before retiring the old name, even if it was just copied.
+    let prepared = PreparedRemoval::archive(v, path, old, lock)?;
+    prepared.verify(v, path, old)?;
     let _copies = before_move()?;
-    let stage = tempfile::Builder::new()
-        .prefix(".ck-trash-")
-        .rand_bytes(16)
-        .tempdir_in(file.parent().ok_or("Нет папки вложения")?)
-        .map_err(err)?
-        .keep();
-    let moved = stage.join(file.file_name().ok_or("Нет имени вложения")?);
-    let result = access::staged_remove(&file, &moved, Some(&lock), |input| {
-        if inspect_handle(input).as_ref().ok() != Some(old)
-            || inspect_file(&saved).as_ref().ok() != Some(old)
-            || check_index(v, path).is_err()
-            || peer_missing().is_err()
-            || ensure_missing(v, path).is_err()
-        {
-            return Err(format!("Удаление отменено · проверьте версии {path}"));
-        }
-        Ok(())
-    });
-    let _ = fs::remove_dir(&stage);
-    result
+    prepared.finish(v, path, old, peer_missing)
+}
+
+// Batch operations retain both the binary archive and its recovery index
+// across the entire preparation phase, just like a single-file removal.
+pub(crate) struct PreparedRemoval {
+    lock: NoteLock,
+    saved: PathBuf,
+    _archive: fs::File,
+    _index: fs::File,
+}
+
+impl PreparedRemoval {
+    fn archive(v: &Vault, path: &str, old: &Stamp, lock: NoteLock) -> Result<Self> {
+        let file = v.canonical_file(path)?;
+        lock.verify(&file)?;
+        access::preflight(&file, &file)?;
+        verify(v, path, Some(old))?;
+        let (saved, archive) = backup(v, path, &file, old)?;
+        let index = check_index(v, path)?;
+        Ok(Self {
+            lock,
+            saved,
+            _archive: archive,
+            _index: index,
+        })
+    }
+
+    fn verify(&self, v: &Vault, path: &str, old: &Stamp) -> Result<()> {
+        self.lock.verify(&v.canonical_file(path)?)?;
+        verify(v, path, Some(old))
+    }
+
+    fn finish(
+        self,
+        v: &Vault,
+        path: &str,
+        old: &Stamp,
+        peer_missing: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let file = v.canonical_file(path)?;
+        self.lock.verify(&file)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".ck-trash-")
+            .rand_bytes(16)
+            .tempdir_in(file.parent().ok_or("Нет папки вложения")?)
+            .map_err(err)?
+            .keep();
+        let moved = stage.join(file.file_name().ok_or("Нет имени вложения")?);
+        let result = access::staged_remove(&file, &moved, Some(&self.lock), |input| {
+            if self.lock.verify_file(input).is_err()
+                || inspect_handle(input).as_ref().ok() != Some(old)
+                || inspect_file(&self.saved).as_ref().ok() != Some(old)
+                || check_index(v, path).is_err()
+                || peer_missing().is_err()
+                || ensure_missing(v, path).is_err()
+            {
+                return Err(format!("Удаление отменено · проверьте версии {path}"));
+            }
+            Ok(())
+        });
+        let _ = fs::remove_dir(&stage);
+        result
+    }
 }
 
 pub(super) fn install(
@@ -262,7 +299,7 @@ pub(super) fn install(
         let _archive = backup(v, path, &target, prior)?;
         tmp.as_file().set_permissions(permissions).map_err(err)?;
         sync_file(tmp.as_file())?;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         access::replace(
             &target,
             tmp,
@@ -270,11 +307,11 @@ pub(super) fn install(
             |f| inspect_handle(f).map(|s| &s == prior),
             |f| inspect_handle(f).map(|s| &s == incoming),
         )?;
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
             let input = access::final_input(&target)?;
             verify(v, path, Some(prior))?;
-            access::compatible(&input, tmp.as_file())?;
+            access::compatible_mode(&input, tmp.as_file())?;
             lock.verify(&target)?;
             drop(input);
             tmp.persist(&target).map_err(|e| err(e.error))?;

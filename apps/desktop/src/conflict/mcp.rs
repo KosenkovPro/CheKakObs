@@ -64,13 +64,28 @@ impl Desk {
         {
             let rows: Vec<_> = self.save_owners()
                 .filter(|(t, _)| t.conflict.is_some())
-                .map(|(t, closed)| json!({
-                    "path":t.n.path, "revision":t.n.rev, "owner":format!("{:?}",t.e.entity_id()),
-                    "detached":t.popout.is_some(), "sourceClosed":closed,
-                    "openOperation":if closed {"recoverLinked"} else {"inspect"},
-                    "manualChoices":self.review.as_ref().map_or(0,|r|r.choice_count(Some(t.e.entity_id()))),
-                    "save":self.save_snapshot(t,cx), "conflict":t.conflict
-                })).collect();
+                .map(|(t, closed)| {
+                    // The editor's base revision stays fixed across repeated external edits.
+                    // Bind the list token to the current bytes even before opening a review.
+                    let disk = self.v.review_revision(&t.n.path).ok();
+                    let state = if disk.is_some() {
+                        "present"
+                    } else if self.v.note_absent(&t.n.path) {
+                        "missing"
+                    } else {
+                        "unavailable"
+                    };
+                    json!({
+                        "path":t.n.path, "revision":t.n.rev, "owner":format!("{:?}",t.e.entity_id()),
+                        "diskState":state, "diskRevision":disk,
+                        "detached":t.popout.is_some(), "sourceClosed":closed,
+                        "window":t.popout.map(|h|format!("{:?}",h.window_id())),
+                        "opening":t.opening,
+                        "openOperation":if closed {"recoverLinked"} else {"inspect"},
+                        "manualChoices":self.review.as_ref().map_or(0,|r|r.choice_count(Some(t.e.entity_id()))),
+                        "save":self.save_snapshot(t,cx), "conflict":t.conflict
+                    })
+                }).collect();
             let stamp = self
                 .review
                 .as_ref()
@@ -101,11 +116,14 @@ impl Desk {
                         "Use recoverLinked with a fresh conflict list token to restore the editor and compare.",
                     );
                 }
-                let tab = self
+                let mut candidates = self
                     .tabs
                     .iter()
-                    .find(|t| t.conflict.is_some() && !t.opening && a["path"] == t.n.path)
-                    .ok_or(STALE)?;
+                    .filter(|t| t.conflict.is_some() && a["path"] == t.n.path);
+                let tab = candidates.next().ok_or(STALE)?;
+                if tab.opening || candidates.next().is_some() {
+                    return Err(STALE);
+                }
                 if op == "switchConflict" {
                     let id = tab.e.entity_id();
                     if self.review.as_ref().is_none_or(|r| {
@@ -219,11 +237,20 @@ impl Desk {
             .as_ref()
             .and_then(|d| d.links.as_ref())
             .map(|(index, _)| index.ptr_eq(&Arc::downgrade(&self.v)));
+        // An identical path and text can refer to a different editing context
+        // after a window transfer, a draft replacement or an autosave.
+        let owner = format!("{:?}", tab.e.entity_id());
+        let window = tab.popout.map(|h| format!("{:?}", h.window_id()));
+        let save = self.save_snapshot(tab, cx);
         let token = session
             .snapshot(
                 &r.request,
                 json!([
                     "conflict",
+                    owner,
+                    window,
+                    save,
+                    tab.opening,
                     path,
                     phase,
                     mode,
@@ -267,6 +294,11 @@ impl Desk {
         let selectable = matches!(r.mode, Mode::DiskLocal | Mode::ThreeWay);
         if op.is_empty() {
             let mut out = json!({"phase":phase,"token":token,"path":path,"mode":mode,"page":r.page,"pages":pages,"localCurrent":current,"diskCurrent":disk_current,"notice":r.notice,"draftVerifiedAtOpen":r.draft_at_open});
+            out["owner"] = json!(owner);
+            out["window"] = json!(window);
+            out["detached"] = json!(tab.popout.is_some());
+            out["opening"] = json!(tab.opening);
+            out["save"] = save;
             out["totalManualChoices"] = json!(r.choice_count(None));
             out["alternate"] = json!(r.alternate);
             if let Some(picker) = picker {
@@ -276,6 +308,8 @@ impl Desk {
             if let Some(d) = &r.data {
                 let ready = current && disk_current == Some(true);
                 out["manualChoices"] = json!(d.decisions.len());
+                out["canUndoChoice"] = json!(ready && r.can_replay(false));
+                out["canRedoChoice"] = json!(ready && r.can_replay(true));
                 out["copyInRoot"] = json!(d.copy_in_root);
                 out["diskStateAtOpen"] = json!(d.disk_state());
                 out["casePathHint"] = json!(case_path);
@@ -363,10 +397,31 @@ impl Desk {
                     if offset > total {
                         return Err("Invalid fragment offset");
                     }
-                    let rows=fragments(&d.diff,&d.pages,r.page).skip(offset).take(limit).map(|(line,from,to)|{
- let block=line.block.filter(|_|selectable);
- json!({"left":line.left,"right":line.right,"text":&line.text[from..to],"continued":from>0,"more":to<line.text.len(),"block":block.map(|i|i+1),"manual":block.is_some_and(|i|d.decisions.contains_key(&i)),"side":block.map(|i|if d.diff.pending(i){"pending"}else if d.diff.from_disk(i){"disk"}else{"local"})})
- });
+                    // Determine first visible rows before applying the MCP offset, so
+                    // fragmented records keep the same bytes across requests.
+                    let rows = fragments(&d.diff, &d.pages, r.page)
+                        .scan(None, |previous, (line, from, to)| {
+                            let block = line.block.filter(|_| selectable);
+                            let proposal = block.filter(|_| block != *previous).and_then(|i| d.diff.inline_preview(i));
+                            *previous = block;
+                            Some((line, from, to, block, proposal))
+                        })
+                        .skip(offset).take(limit)
+                        .map(|(line, from, to, block, proposal)| {
+                            json!({
+                                "left":line.left, "right":line.right, "text":&line.text[from..to],
+                                "continued":from>0, "more":to<line.text.len(), "block":block.map(|i|i+1),
+                                "manual":block.is_some_and(|i|d.decisions.contains_key(&i)),
+                                "canMergeLine":block.is_some_and(|i|d.diff.can_merge_line(i)),
+                                "mergeLineText":proposal,
+                                "canCombine":block.is_some_and(|i|d.diff.can_combine(i)),
+                                "side":block.map(|i|match d.diff.choice(i){
+                                    None=>"pending", Some(BlockChoice::Local)=>"local",
+                                    Some(BlockChoice::Disk)=>"disk", Some(BlockChoice::LocalThenDisk)=>"localThenDisk",
+                                    Some(BlockChoice::DiskThenLocal)=>"diskThenLocal", Some(BlockChoice::Inline)=>"mergeLine"
+                                })
+                            })
+                        });
                     let (items, next) = record_page(a, offset, total, rows)?;
                     out["items"] = json!(items);
                     out["total"] = json!(total);
@@ -566,15 +621,26 @@ impl Desk {
                                 Action::ResetBlock(i)
                             }
                             _ if op == "resetBlock" => return Err(INVALID),
-                            Some("local") => Action::KeepLocal(i),
-                            Some("disk") if d.diff.from_disk(i) => {
+                            Some("local") => Action::Choose(i, BlockChoice::Local),
+                            Some("mergeLine") if d.diff.can_merge_line(i) => {
+                                Action::Choose(i, BlockChoice::Inline)
+                            }
+                            Some("localThenDisk") if d.diff.can_combine(i) => {
+                                Action::Choose(i, BlockChoice::LocalThenDisk)
+                            }
+                            Some("diskThenLocal") if d.diff.can_combine(i) => {
+                                Action::Choose(i, BlockChoice::DiskThenLocal)
+                            }
+                            Some("disk") if d.diff.choice(i) == Some(BlockChoice::Disk) => {
                                 return Ok(json!({"operation":op,"changed":false}));
                             }
-                            Some("disk") => Action::Toggle(i),
+                            Some("disk") => Action::Choose(i, BlockChoice::Disk),
                             _ => return Err(INVALID),
                         }
                     }
                     "resetChoices" if selectable && !d.decisions.is_empty() => Action::ResetChoices,
+                    "undoChoice" if r.can_replay(false) => Action::ReplayChoice(false),
+                    "redoChoice" if r.can_replay(true) => Action::ReplayChoice(true),
                     "nextConflict" if selectable && d.diff.remaining() > 0 => Action::NextConflict,
                     "previousConflict" if selectable && d.diff.remaining() > 0 => {
                         Action::PreviousConflict

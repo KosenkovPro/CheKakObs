@@ -1,5 +1,6 @@
 use super::*;
 mod dates;
+mod destination;
 mod enter;
 mod layout;
 pub(crate) use dates::HistoryDates;
@@ -15,18 +16,21 @@ pub(super) struct State {
     pub(crate) properties: crate::properties::Panel,
     pub(crate) catalog: crate::properties::CatalogPanel,
     pub(super) linked_status: words::LinkedStatus,
+    pub(super) outgoing_count: words::OutgoingCount,
     pub(super) plain: bool,
     pub(super) companion_links: Option<(bool, backlinks::Panel)>,
     pub(super) outgoing: bool,
     links: outgoing::Panel,
     pub(super) pin: Option<EntityId>,
+    pub(super) outgoing_pin: Option<EntityId>,
     pub(super) footnote_pin: Option<EntityId>,
     pub(super) outline_pin: Option<EntityId>,
     pub(super) property_pin: Option<EntityId>,
     pub(super) cache: Option<(String, Vec<vault::Outgoing>)>,
     pub(super) page: usize,
     pub(super) suggestions: Option<suggestions::Panel>,
-    pub(super) details: Option<(usize, usize, String)>,
+    pub(super) details: Option<(usize, usize)>,
+    destinations: std::cell::RefCell<destination::Cache>,
     pub(super) history_scroll: UniformListScrollHandle,
     pub(super) expiry_scroll: UniformListScrollHandle,
     pub(super) history_request: Option<Arc<()>>,
@@ -64,13 +68,21 @@ impl Desk {
     }
 
     pub(super) fn supports_view_command(&self, c: &Cmd) -> bool {
+        // A package shortcut must follow the same view rules as its built-in
+        // counterpart, including search in a PDF, board or web reader.
+        if let Cmd::Extension(id, command) = c
+            && let Some(builtin @ (Cmd::FilesPane | Cmd::FindTabs | Cmd::RecentTabs
+                | Cmd::FindInNote(false) | Cmd::Read | Cmd::GoBack | Cmd::GoForward | Cmd::Cycle(_) | Cmd::NewTab | Cmd::Reopen | Cmd::Unlinked)) = self.package_builtin(id, command)
+        {
+            return self.supports_view_command(&builtin);
+        }
         !self.special_view()
             || (self.can_move_tree() && matches!(c, Cmd::RenameEntry(_) | Cmd::MoveTreeFiles | Cmd::UndoMove))
             || (self.pdf.active.is_some() && matches!(c,Cmd::Pdf(_) | Cmd::FindInNote(false)))
             || (matches!(c, Cmd::CopyUri | Cmd::CopyObsidianUri | Cmd::CopyVaultPath | Cmd::CopyNoteLink)
                 && self.reference_path().is_some())
             || (self.graph.is_some() && matches!(c, Cmd::Pin))
-            || ((self.board.is_some() || self.active_web_reader().is_some()) && matches!(c, Cmd::FindInNote(false)))
+            || ((self.board.is_some() || self.active_web_find_page().is_some()) && matches!(c, Cmd::FindInNote(false)))
             || (self.selected_link(false).is_some() && editor_menu::linked_action(c))
             || (self.selected_link(false).is_some()
                 && matches!(
@@ -108,7 +120,7 @@ impl Desk {
                         | Cmd::PinPanel(_)
                         | Cmd::AddPanelProperty(_)
                 ))
-            || matches!(c, Cmd::ToggleRibbon | Cmd::FocusRibbon | Cmd::ImportClip | Cmd::SyncScroll | Cmd::FontLarger | Cmd::FontSmaller | Cmd::FontReset | Cmd::InterfaceZoom(_) | Cmd::ToggleSpellcheck | Cmd::ToggleDefaultView | Cmd::SwitchTheme | Cmd::ThemeMode(_))
+            || matches!(c, Cmd::RefreshIndex | Cmd::SearchRebuild(_) | Cmd::ToggleRibbon | Cmd::FocusRibbon | Cmd::ImportClip | Cmd::SyncScroll | Cmd::FontLarger | Cmd::FontSmaller | Cmd::FontReset | Cmd::InterfaceZoom(_) | Cmd::ToggleSpellcheck | Cmd::ToggleDefaultView | Cmd::SwitchTheme | Cmd::ThemeMode(_))
             || (self.empty_index().is_some() && matches!(c, Cmd::Extension(..)))
             // A declarative panel can describe any main tab. Other package
             // actions must still pass their own document-specific checks.
@@ -137,6 +149,7 @@ impl Desk {
                 ))
             || (matches!(c, Cmd::Menu | Cmd::Pin)
                 && (self.web.active.is_some() || self.active_file_path().is_some()))
+            || matches!(c, Cmd::CloseSide(_) | Cmd::MarkCursor(_))
             || (matches!(c, Cmd::CloseOthers) && (self.web.active.is_some() || self.empty_index().is_some()))
             || (matches!(c, Cmd::Spread(_) | Cmd::Pin | Cmd::CloseOthers) && self.active_file_path().is_some())
             || matches!(c, Cmd::Split(_) | Cmd::Popout)
@@ -160,16 +173,17 @@ impl Desk {
             || (self.empty_index().is_some()
                 && matches!(
                     c,
-                    Cmd::PinLinks
-                        | Cmd::Link(..)
+                    Cmd::Link(..)
                         | Cmd::SplitLink(..) | Cmd::LinkBeside(..)
                         | Cmd::WindowLink(..)
                         | Cmd::LinkPage(_)
                         | Cmd::Suggest(_)
                         | Cmd::LinkDetails(..)
                         | Cmd::LinkSource(..)
-                        | Cmd::Mention(_)
                 )
+                && self.outgoing_tab().is_some())
+            || (self.empty_index().is_some()
+                && matches!(c, Cmd::PinLinks | Cmd::Mention(_))
                 && self.link_tab().is_some())
             || (self.empty_index().is_some()
                 && matches!(
@@ -235,7 +249,8 @@ impl Desk {
             RightTab::Footnotes => self.sidebar.footnote_pin,
             RightTab::Outline => self.sidebar.outline_pin,
             RightTab::Properties => self.sidebar.property_pin,
-            RightTab::Backlinks | RightTab::Outgoing | RightTab::Mentions => self.sidebar.pin,
+            RightTab::Outgoing => self.sidebar.outgoing_pin,
+            RightTab::Backlinks | RightTab::Mentions => self.sidebar.pin,
             _ => None,
         }?;
         self.link_source(id).map(|_| id)
@@ -264,6 +279,9 @@ impl Desk {
     pub(super) fn pinned_path(&self) -> Option<String> {
         self.panel_path(RightTab::Backlinks)
     }
+    pub(super) fn outgoing_tab(&self) -> Option<&Tab> {
+        self.panel_note(RightTab::Outgoing)
+    }
     pub(super) fn link_tab(&self) -> Option<&Tab> {
         self.panel_note(RightTab::Backlinks)
     }
@@ -277,7 +295,8 @@ impl Desk {
             RightTab::Footnotes => self.sidebar.footnote_pin = id,
             RightTab::Outline => self.sidebar.outline_pin = id,
             RightTab::Properties => self.sidebar.property_pin = id,
-            RightTab::Backlinks | RightTab::Outgoing | RightTab::Mentions => self.sidebar.pin = id,
+            RightTab::Outgoing => self.sidebar.outgoing_pin = id,
+            RightTab::Backlinks | RightTab::Mentions => self.sidebar.pin = id,
             _ => {}
         }
     }
@@ -338,6 +357,7 @@ impl Desk {
     pub(super) fn update_outgoing(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         for slot in [
             &mut self.sidebar.pin,
+            &mut self.sidebar.outgoing_pin,
             &mut self.sidebar.footnote_pin,
             &mut self.sidebar.outline_pin,
             &mut self.sidebar.property_pin,
@@ -349,16 +369,27 @@ impl Desk {
                 *slot = None;
             }
         }
+        let refreshed = self.sidebar.suggestions.as_ref().and_then(|p| {
+            let (tab, _) = self.outgoing_source()?;
+            self.refresh_saved_suggestions(p, tab, None, cx)
+        });
         if self
             .sidebar
             .suggestions
             .as_ref()
             .is_some_and(|p| !p.current(self))
         {
-            self.sidebar.saved.suggestion_position =
-                self.sidebar.suggestions.take().map(|p| p.snapshot());
+            self.sidebar.saved.suggestion_position = self
+                .sidebar
+                .suggestions
+                .take()
+                .filter(|p| !p.draft)
+                .map(|p| p.snapshot());
         }
         self.sync_outgoing(w, cx);
+        if let Some(panel) = refreshed {
+            self.sidebar.suggestions = Some(panel);
+        }
         self.restore_main_suggestions(cx);
     }
     pub(crate) fn history_visible(&self) -> bool {
@@ -910,7 +941,9 @@ impl Desk {
             let item = div()
                 .id(("sidebar-tab", tab as usize))
                 .role(Role::Button)
-                .aria_label(label)
+                .aria_label(if kind == tab {
+                    format!("{} · {}", label, self.appearance.language.text("выбрано", "selected"))
+                } else { label.to_owned() })
                 .when(vertical, |item| {
                     item.w(px(32.)).min_h(px(32.)).max_h(px(40.))
                 })
@@ -1056,7 +1089,7 @@ impl Desk {
                                 lang.text("Закрепить", "Pin")
                             }
                             .into(),
-                            if matches!(kind, Outline | Footnotes | Properties) {
+                            if matches!(kind, Outline | Footnotes | Properties | Outgoing) {
                                 Cmd::PinPanel(kind)
                             } else {
                                 Cmd::PinLinks

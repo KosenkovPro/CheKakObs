@@ -1,20 +1,89 @@
 use std::{fs, path::Path};
 use vault::Vault;
+const ORIGINALS: [&str; 8] = [
+    "Обзор.md", "Архив/А.md", "Проекты/А.md", "Цикл.md",
+    "Ёж 42.md", "Доска.canvas", "образец.svg", "Реестр.base",
+];
+
+fn originals() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../DebugVault/Originals")
+}
+
 fn lab() -> (tempfile::TempDir, Vault) {
     let d = tempfile::tempdir().unwrap();
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../DebugVault/Originals");
-    for e in walkdir::WalkDir::new(&src) {
-        let e = e.unwrap();
-        let dest = d.path().join(e.path().strip_prefix(&src).unwrap());
-        if e.file_type().is_file() {
-            fs::copy(e.path(), dest).unwrap();
-        } else {
-            fs::create_dir_all(dest).unwrap()
-        }
+    let src = originals().canonicalize().unwrap();
+    for name in ORIGINALS {
+        let input = src.join(name);
+        let parent = input.parent().unwrap();
+        assert_eq!(parent.canonicalize().unwrap(), parent);
+        let meta = input.symlink_metadata().unwrap();
+        assert!(meta.is_file() && !meta.is_symlink());
+        #[cfg(windows)]
+        assert_eq!(input.canonicalize().unwrap(), input);
+        let dest = d.path().join(name);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(input, dest).unwrap();
     }
     let v = Vault::open(d.path()).unwrap();
     (d, v)
 }
+#[test]
+fn c06_link_draft_blocks_rewrite_and_undo_but_not_skip() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("ref.md");
+    fs::write(&link, "[[old]]").unwrap();
+    fs::write(dir.path().join("old.md"), "body").unwrap();
+    let mut v = Vault::open(dir.path()).unwrap();
+    let plan = v.plan_rename("old.md", "new.md").unwrap();
+    assert_eq!(plan.count(), 1);
+    let mut slot = None;
+    v.checkpoint("ref.md", "draft", &mut slot).unwrap();
+    assert!(v.apply_rename(plan, vault::LinkPolicy::Once).is_err());
+    assert_eq!(fs::read_to_string(&link).unwrap(), "[[old]]");
+    assert!(!dir.path().join("new.md").exists());
+    let plan = v.plan_rename("old.md", "new.md").unwrap();
+    v.apply_rename(plan, vault::LinkPolicy::Skip).unwrap();
+    assert_eq!(fs::read_to_string(&link).unwrap(), "[[old]]");
+    v.undo_rename().unwrap();
+    slot.take().unwrap().clear().unwrap();
+    let plan = v.plan_rename("old.md", "new.md").unwrap();
+    v.apply_rename(plan, vault::LinkPolicy::Once).unwrap();
+    let updated = fs::read(&link).unwrap();
+    v.checkpoint("ref.md", "pending undo", &mut slot).unwrap();
+    assert!(v.undo_rename().is_err());
+    assert_eq!(fs::read(&link).unwrap(), updated);
+    assert!(dir.path().join("new.md").exists());
+    slot.unwrap().clear().unwrap();
+    v.undo_rename().unwrap();
+    assert_eq!(fs::read_to_string(&link).unwrap(), "[[old]]");
+}
+
+#[test]
+fn c06_late_destination_draft_blocks_folder_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("old");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a.md"), "original").unwrap();
+    let dest = dir.path().join("new");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("a.md"), "old destination").unwrap();
+    let other = Vault::open(dir.path()).unwrap();
+    fs::remove_file(dest.join("a.md")).unwrap();
+    fs::remove_dir(&dest).unwrap();
+    let mut v = Vault::open(dir.path()).unwrap();
+    let rev = v.entry_revision("old/").unwrap();
+    let plan = v.plan_entry_rename("old/", "new/", &rev).unwrap();
+    let mut slot = None;
+    other.checkpoint("new/a.md", "other", &mut slot).unwrap();
+    let error = v.apply_rename(plan, vault::LinkPolicy::Skip).unwrap_err();
+    assert!(error.contains("new/a.md"), "{error}");
+    assert_eq!(fs::read(source.join("a.md")).unwrap(), b"original");
+    assert!(!dir.path().join("new").exists());
+    let drafts = other.history("new/a.md").unwrap();
+    assert_eq!(other.snapshot_text("new/a.md", &drafts[0]).unwrap(), "other");
+    slot.unwrap().clear().unwrap();
+}
+
 #[test]
 fn c01_e01_w04_w05() {
     let (d, v) = lab();
@@ -25,16 +94,13 @@ fn c01_e01_w04_w05() {
         assert_eq!(v.save(&p, &n.rev, &n.text).unwrap(), n.rev)
     }
     drop(v);
-    for e in walkdir::WalkDir::new(d.path()) {
-        let e = e.unwrap();
-        if e.file_type().is_file() {
-            let rel = e.path().strip_prefix(d.path()).unwrap();
-            assert_eq!(
-                fs::read(e.path()).unwrap(),
-                fs::read(Path::new("../../../DebugVault/Originals").join(rel)).unwrap()
-            )
-        }
+    let src = originals();
+    for name in ORIGINALS {
+        assert_eq!(fs::read(d.path().join(name)).unwrap(), fs::read(src.join(name)).unwrap(), "{name}");
     }
+    let entries = walkdir::WalkDir::new(d.path()).into_iter()
+        .map(|e| e.unwrap()).filter(|e| !e.file_type().is_dir()).count();
+    assert_eq!(entries, ORIGINALS.len());
     let json: serde_json::Value =
         serde_json::from_slice(&fs::read(d.path().join("Доска.canvas")).unwrap()).unwrap();
     let reference: serde_json::Value =
@@ -757,6 +823,18 @@ fn originals_tag_search() {
 }
 
 #[test]
+fn paragraph_spacing_is_shared_only_by_blank_rows_between_prose() {
+    let d = tempfile::tempdir().unwrap();
+    let raw = "# Title\n\none\ncontinued\n\n\ntwo\n\n- list\n\n~~~\ncode\n\nmore\n~~~\n\nlast";
+    fs::write(d.path().join("A.md"), raw).unwrap();
+    let v = Vault::open(d.path()).unwrap();
+    let rows = v.reading("A.md").unwrap();
+    let gaps: Vec<_> = rows.iter().filter(|line| line.layout.paragraph_gap_rows != 0)
+        .map(|line| (line.source_row, line.layout.paragraph_gap_rows)).collect();
+    assert_eq!(gaps, [(4,2), (5,2)]);
+}
+
+#[test]
 fn reading_tag_ranges_follow_rendered_text() {
     let d = tempfile::tempdir().unwrap();
     let raw = "---\ntags: [проект]\n---\n# Раздел\n#город/тест\n- [ ] **Задача** #город/тест и #🧭\n~~~\n#пример\n~~~";
@@ -1010,6 +1088,104 @@ fn outline_uses_source_rows_and_section_boundaries() {
     assert_eq!(vault::fragment_row(text, "#Один#Часть"), Some(8));
     assert_eq!(vault::fragment_row(text, "#Два#часть"), Some(11));
     assert_eq!(vault::fragment_row(text, "#пропустить"), None);
+}
+
+#[test]
+fn nested_links_follow_renamed_and_reordered_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("A.md");
+    let src = "# Old\n[[#Old#Item#Quoted|caption]]\n## Item\n> ### Quoted\n\n- ### Listed\n\n# New\n## Anchor\n[read](A.md#Old#Item#Listed)\n# Tail";
+    fs::write(&file, src).unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let edit = v.rename_local_heading("A.md", src, &[(0..0, false)], "Renamed").unwrap();
+    let mut renamed = src.to_owned();
+    renamed.replace_range(edit.range, &edit.text);
+    assert_eq!(renamed, src.replace("Old", "Renamed"));
+    let options = vault::SectionDrop {
+        update_local_links: true,
+        ..Default::default()
+    };
+    let plan = v.plan_outline_drop("A.md", &renamed, 2, 8, options).unwrap();
+    renamed.replace_range(plan.edit.range, &plan.edit.text);
+    assert!(renamed.contains("[[#New#Item#Quoted|caption]]"));
+    assert!(renamed.contains("[read](A.md#New#Item#Listed)"));
+    for title in ["Quoted", "Listed"] {
+        let row = vault::fragment_row(&renamed, &format!("#New#Item#{title}")).unwrap();
+        assert!(renamed.lines().nth(row as usize).unwrap().ends_with(title));
+    }
+    assert_eq!(fs::read_to_string(file).unwrap(), src);
+}
+
+#[test]
+fn section_drop_preserves_local_destinations_across_the_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("A.md");
+    let prefix = "---\nexample: '[[#Old#Item]]'\n---\n# Old\n";
+    let src = format!(
+        "{prefix}[[#Old#Item|caption]]\n## Item\n[read](A.md#Old#Item)\n# New\n## Anchor\n`[[#Old#Item]]` [[#Item]]\n# Tail\n![[#Old#Item]]"
+    );
+    fs::write(&file, &src).unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let before = v.read("A.md").unwrap();
+    let options = vault::SectionDrop {
+        update_local_links: true,
+        ..Default::default()
+    };
+    let plan = v.plan_outline_drop("A.md", &src, 5, 8, options).unwrap();
+    let mut buffer = src.clone();
+    buffer.replace_range(plan.edit.range, &plan.edit.text);
+    assert_eq!(fs::read_to_string(&file).unwrap(), src);
+    assert!(buffer[plan.edit.selections[0].0.start..].starts_with("## Item"));
+    let change = v.drop_section("A.md", &before.rev, 5, 8, options).unwrap();
+    assert_eq!(change.note.text, buffer);
+    assert_eq!(
+        buffer,
+        format!(
+            "{prefix}[[#New#Item|caption]]\n# New\n## Anchor\n`[[#Old#Item]]` [[#Item]]\n## Item\n[read](A.md#New#Item)\n# Tail\n![[#New#Item]]"
+        )
+    );
+}
+
+#[test]
+fn section_drop_rejects_indistinguishable_new_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("A.md");
+    let src = "# Old\n## Item\n# New\n## Item\n[[#Old#Item]]";
+    fs::write(&file, src).unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let before = v.read("A.md").unwrap();
+    let options = vault::SectionDrop {
+        update_local_links: true,
+        ..Default::default()
+    };
+    assert!(v.drop_section("A.md", &before.rev, 1, 3, options).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), src);
+}
+
+#[test]
+fn section_drop_updates_editor_span_and_preserves_disk_format() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("A.md");
+    let prefix = "\u{feff}---\r\ncode: '007' # сохранить\r\n---\r\n# План\r\n";
+    let original = format!("{prefix}## Тема\r\n### Детали\r\n# Итог\r\nфинал");
+    fs::write(&file, &original).unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let before = v.read("A.md").unwrap();
+    assert!(v.drop_section("A.md", &before.rev, 4, 6, false).is_err());
+    assert!(v.drop_section("A.md", &before.rev, 4, 5, true).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    let change = v.drop_section("A.md", &before.rev, 4, 6, true).unwrap();
+    let mut buffer = before.text.clone();
+    assert_eq!(change.range.len(), change.inserted.len() + 2);
+    buffer.replace_range(change.range, &change.note.text[change.inserted]);
+    assert_eq!(buffer, change.note.text);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        format!("{prefix}# Итог\r\nфинал\r\n# Тема\r\n## Детали")
+    );
+    assert!(v.drop_section("A.md", &before.rev, 6, 4, true).is_err());
+    v.save("A.md", &change.note.rev, &before.text).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
 }
 
 #[test]
@@ -1780,4 +1956,78 @@ views:
     }
     assert!(v.base("A.base", 0, || true).unwrap().table.is_err());
     assert!(v.base("../A.base", 0, || false).is_err());
+}
+
+#[test]
+fn separate_block_marker_after_setext_includes_the_whole_title_only() {
+    let source = "---\nid: 007\n---\nПлан\nработ 🧭\n---\n\n^plan\n\nТело\n\n^body";
+    assert_eq!(vault::fragment_row(source, "#^plan"), Some(3));
+    assert_eq!(vault::fragment_row(source, "#^body"), Some(9));
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("A.md"), source).unwrap();
+    fs::write(dir.path().join("B.md"), "![[A#^plan]]").unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let page = v.reading_page("B.md", None).unwrap();
+    assert_eq!(
+        page.lines.iter().filter(|l| l.depth == 1 && l.heading)
+            .map(|l| (l.source_row, l.heading_level, l.text.as_str()))
+            .collect::<Vec<_>>(),
+        [(3, 2, "План"), (4, 2, "работ 🧭")]
+    );
+    assert!(!page.lines.iter().any(|line| line.text.contains("Тело")));
+}
+
+#[test]
+fn p2_duplicate_preserves_drafts_and_raw_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = "\u{feff}---\r\nid: 007 # keep\r\n---\r\n末";
+    fs::write(dir.path().join("A.md"), raw).unwrap();
+    let mut v = Vault::open(dir.path()).unwrap();
+    let rev = v.read("A.md").unwrap().rev;
+    let mut draft = None;
+    v.checkpoint("A.md", "local", &mut draft).unwrap();
+    assert!(v.duplicate("A.md", &rev).is_err());
+    assert!(v.duplicate_closed_note("A.md").is_err());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    draft.unwrap().clear().unwrap();
+    let copy = v.duplicate_closed_note("A.md").unwrap();
+    assert_eq!(fs::read(dir.path().join(copy)).unwrap(), raw.as_bytes());
+}
+
+#[test]
+fn p2_footnotes_keep_original_offsets_and_skip_unresolved_numbers() {
+    let src = "Я и 🧭 [^1]\n";
+    let at = src.find('🧭').unwrap();
+    let ranges = [(0.."Я".len(), true), (at..at + 4, false)];
+    for inline in [false, true] {
+        let edit = vault::insert_footnote(src, &ranges, inline).unwrap();
+        let mut next = src.to_owned();
+        next.replace_range(edit.range, &edit.text);
+        assert_eq!(edit.selections.len(), 2);
+        if inline {
+            assert_eq!(next, "^[Я] и ^[🧭] [^1]\n");
+            assert!(edit.selections[0].1);
+            assert_eq!(&next[edit.selections[1].0.clone()], "🧭");
+        } else {
+            assert_eq!(next, "Я[^2] и 🧭[^3] [^1]\n\n[^2]: \n[^3]: \n");
+            for (r, _) in edit.selections {
+                assert!(r.is_empty() && next[..r.start].ends_with(": "));
+            }
+        }
+    }
+    assert!(vault::insert_footnote("a \u{60}code\u{60}", &[(0..1, false), (4..4, false)], false).is_err());
+}
+
+#[test]
+fn p2_pdf_occurrences_in_prose_and_cells_preserve_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = "До ![[p.pdf#page=2]] и ![[p.pdf#page=3]] после\n\n| A |\n| --- |\n| ![[p.pdf#page=4]] |\n\n\u{60}![[p.pdf]]\u{60}\n\n![[p.pdf]]";
+    fs::write(dir.path().join("A.md"), raw).unwrap();
+    fs::write(dir.path().join("p.pdf"), b"%PDF-1.4\n").unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let rows = v.reading("A.md").unwrap();
+    let pages: Vec<_> = rows.iter().filter_map(|line| line.pdf.as_ref().map(|p| p.page)).collect();
+    assert_eq!(pages, [2, 3, 4, 1]);
+    assert!(rows.iter().any(|r| r.text.contains("До") && r.text.contains("после")));
+    assert_eq!(fs::read_to_string(dir.path().join("A.md")).unwrap(), raw);
 }

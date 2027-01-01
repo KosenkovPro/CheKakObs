@@ -68,6 +68,7 @@ pub(super) struct NotePath {
     origin: Origin,
     path: Arc<str>,
     files: bool,
+    header: (Option<f32>, Option<f32>, &'static str),
     language: vault::UiLanguage,
     hover: Rgba,
     muted: Rgba,
@@ -94,6 +95,68 @@ enum Action {
     Absolute,
     System,
     External,
+}
+
+fn file_padding(
+    area: Div,
+    appearance: &vault::Appearance,
+    fallback: impl FnOnce(Div) -> Div,
+) -> Div {
+    match appearance
+        .theme_colors
+        .tasks(appearance.light)
+        .file_margins(appearance.note_font())
+    {
+        Some([top, right, bottom, left]) => {
+            area.pt(px(top)).pr(px(right)).pb(px(bottom)).pl(px(left))
+        }
+        None => fallback(area),
+    }
+}
+
+pub(crate) fn file_body(appearance: &vault::Appearance, header: bool) -> Div {
+    let area = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center();
+    file_padding(area, appearance, |d| {
+        d.px_3().pb_4().when(!header, |d| d.pt_1())
+    })
+}
+
+pub(crate) fn linked_body(appearance: &vault::Appearance) -> Div {
+    let area = div().flex_1().min_h_0().flex().justify_center();
+    file_padding(area, appearance, |d| d.px_3())
+}
+
+pub(crate) mod border;
+pub(crate) use border::header_border;
+
+impl Desk {
+    pub(crate) fn file_bar(&self, bar: Div) -> Div {
+        let style = self.appearance.theme_colors.tasks(self.appearance.light);
+        header_border(bar, style, self.normal_text())
+    }
+}
+
+pub(crate) fn styled_header<T: Styled + FluentBuilder>(
+    bar: T,
+    header: (Option<f32>, Option<f32>, &'static str),
+) -> T {
+    bar.map(|bar| match header.2 {
+        "flex-start" => bar.justify_start(),
+        "flex-end" => bar.justify_end(),
+        "space-between" => bar.justify_between(),
+        "space-around" => bar.justify_around(),
+        "space-evenly" => bar.justify_evenly(),
+        _ => bar.justify_center(),
+    })
+    .text_sm()
+    .when_some(header.0, |bar, size| bar.text_size(px(size)))
+    .when_some(header.1, |bar, weight| bar.font_weight(FontWeight(weight)))
 }
 
 impl NotePath {
@@ -140,6 +203,11 @@ impl NotePath {
             origin,
             path: path.into(),
             files: s.workspace.files_enabled,
+            header: s
+                .appearance
+                .theme_colors
+                .tasks(s.appearance.light)
+                .file_header(),
             language: s.appearance.language,
             hover: s.chrome_hover(),
             muted: s.muted_text(),
@@ -543,7 +611,7 @@ impl NotePath {
             ),
             (
                 "revealSystem",
-                lang.text("Показать в проводнике", "Show in system file manager"),
+                crate::hotkeys::reveal_title(lang),
                 Action::System,
             ),
             (
@@ -649,7 +717,9 @@ impl NotePath {
             .rounded_sm()
             .px_1()
             .cursor_pointer()
-            .when(!large, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .when(!large && self.header.1.is_none(), |d| {
+                d.font_weight(FontWeight::SEMIBOLD)
+            })
             .hover(move |d| d.bg(hover))
             .child(name)
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
@@ -676,13 +746,18 @@ impl NotePath {
                 menu
             })
     }
-    pub(super) fn title(&self, s: &Desk, cx: Option<&Context<Desk>>) -> Div {
+    pub(super) fn title(
+        &self,
+        s: &Desk,
+        cx: Option<&Context<Desk>>,
+        note_width: gpui::Length,
+    ) -> Div {
         let p = &s.workspace;
         let style = s
             .appearance
             .theme_colors
             .tasks(s.appearance.light)
-            .inline_title(s.appearance.font);
+            .inline_title(s.appearance.note_font());
         let row = div()
             .w_full()
             .min_w_0()
@@ -691,7 +766,7 @@ impl NotePath {
             .px_1()
             .pt_1()
             .pb_2()
-            .when(p.readable, |d| d.max_w(px(p.readable_width() as f32)))
+            .when(p.readable, |d| d.max_w(note_width))
             .items_center();
         if let Some(cx) = cx
             && let Origin::Group(target) = self.origin
@@ -724,8 +799,7 @@ impl NotePath {
             .flex_1()
             .overflow_hidden()
             .items_center()
-            .justify_center()
-            .text_sm()
+            .map(|bar| styled_header(bar, self.header))
             .whitespace_nowrap();
         if folders.len() > 2 && self.files {
             let target = self.clone();
@@ -791,7 +865,8 @@ impl NotePath {
                 )
                 .child(div().flex_none().child("/"));
         }
-        bar.child(parents).child(self.title_button(false))
+        bar.when(!folders.is_empty(), |bar| bar.child(parents))
+            .child(self.title_button(false))
     }
 }
 
@@ -845,37 +920,84 @@ impl Desk {
         self.try_open_note_external(path, cx);
     }
 
-    fn try_open_note_external(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
-        let result = (|| -> vault::Result<()> {
-            let t = self
-                .tabs
-                .iter()
-                .find(|t| t.n.path == path)
-                .ok_or("Заметка уже закрыта")?;
-            if !path.to_ascii_lowercase().ends_with(".md") || !self.v.contains_note(path) {
-                return Err("Можно открыть только заметку Markdown".into());
-            }
-            if self.review.is_some()
-                || self.move_progress.is_some()
-                || t.opening
-                || t.e.read(cx).is_composing()
-            {
-                return Err("Сначала завершите текущую операцию".into());
+    pub(crate) fn ensure_external_note_ready(&self, path: &str, cx: &App) -> vault::Result<()> {
+        let lang = self.appearance.language;
+        if self.review.is_some()
+            || self.move_progress.is_some()
+            || self.deleting.is_some()
+            || self.rename.is_some()
+            || self.file_openings.contains_key(path)
+        {
+            return Err(lang
+                .text(
+                    "Сначала завершите текущую операцию",
+                    "Finish the current operation first",
+                )
+                .into());
+        }
+        for t in self
+            .tabs
+            .iter()
+            .chain(self.linked_sources.values())
+            .filter(|t| t.n.path == path)
+        {
+            if t.opening || t.e.read(cx).is_composing() {
+                return Err(lang
+                    .text(
+                        "Сначала завершите текущую операцию",
+                        "Finish the current operation first",
+                    )
+                    .into());
             }
             if t.conflict.is_some() || self.v.changed(path, &t.n.rev) {
-                return Err("Файл изменился на диске. Сначала сверьте версии".into());
+                return Err(lang
+                    .text(
+                        "Файл изменился на диске. Сначала сверьте версии",
+                        "The file changed on disk. Compare versions before opening it externally",
+                    )
+                    .into());
             }
-            if t.e.read(cx).value().as_ref() != t.n.text {
-                return Err("Сначала сохраните изменения заметки".into());
+            if t.committed_dirty(cx) || t.e.read(cx).value().as_ref() != t.n.text {
+                return Err(lang
+                    .text(
+                        "Сначала сохраните изменения заметки",
+                        "Save the note before opening it externally",
+                    )
+                    .into());
             }
+        }
+        Ok(())
+    }
+
+    fn try_open_note_external(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+        let lang = self.appearance.language;
+        let result = (|| -> vault::Result<()> {
+            if !self.tabs.iter().any(|t| t.n.path == path) {
+                return Err(lang
+                    .text("Заметка уже закрыта", "The note is already closed")
+                    .into());
+            }
+            if !path.to_ascii_lowercase().ends_with(".md") || !self.v.contains_note(path) {
+                return Err(lang
+                    .text(
+                        "Можно открыть только заметку Markdown",
+                        "Only Markdown notes can be opened externally",
+                    )
+                    .into());
+            }
+            self.ensure_external_note_ready(path, cx)?;
             let file = self.v.document_path(path)?;
             cx.open_with_system(&file);
             Ok(())
         })();
         let sent = result.is_ok();
-        self.status = result
-            .err()
-            .unwrap_or_else(|| "Запрос на открытие заметки передан системе".into());
+        self.status = result.err().unwrap_or_else(|| {
+            lang.text(
+                "Запрос на открытие заметки передан системе",
+                "Sent the request to open the note to the system",
+            )
+            .into()
+        });
         cx.notify();
         sent
     }

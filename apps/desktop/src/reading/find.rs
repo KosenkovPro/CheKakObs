@@ -429,7 +429,7 @@ pub(crate) trait Host: Sized + 'static {
             return true;
         }
         if k.key == "enter"
-            && (k.modifiers.control || k.modifiers.platform)
+            && crate::hotkeys::primary(k.modifiers)
             && !k.modifiers.shift
             && !k.modifiers.alt
         {

@@ -144,6 +144,9 @@ impl View {
     ) -> Vec<Option<usize>> {
         let mut targets = Vec::new();
         for (i, item) in table.rows.iter().enumerate().skip(offset).take(PAGE) {
+            if table.empty_groups_before(i).len() > 0 {
+                targets.push(None);
+            }
             let hidden = self.folds.hidden(table, i);
             if item.group.is_some() && (i == offset || !table.rows[i - 1].same_group(item)) {
                 targets.push(None);
@@ -160,6 +163,11 @@ impl View {
             if !hidden {
                 targets.push(Some(i))
             }
+        }
+        if offset + PAGE >= table.rows.len()
+            && table.empty_groups_before(table.rows.len()).len() > 0
+        {
+            targets.push(None);
         }
         targets
     }
@@ -191,17 +199,19 @@ impl View {
         else {
             return false;
         };
+        let kanban = table.kanban;
         let is_table = table.presentation == Presentation::Table;
         self.found = Some(row.path.clone());
         self.clear_row_cursor(w, cx);
-        self.link_page = None;
         self.source = false;
         if self.offset != offset || !is_table {
             self.restart_page_scroll();
         }
         self.offset = offset;
-        self.revealing_row.set(is_table);
-        self.scroll.scroll_to_item(child);
+        self.revealing_row.set(is_table || kanban);
+        if !kanban {
+            self.scroll.scroll_to_item(child);
+        }
         self.refresh_images();
         true
     }
@@ -363,7 +373,7 @@ impl Desk {
             self.begin_base_cell_at(
                 &generation,
                 row,
-                col,
+                super::super::cell::Target::Column(col),
                 &path,
                 Some((span, Box::new(search))),
                 w,
@@ -560,7 +570,7 @@ impl Desk {
             return true;
         }
         if key == "f3"
-            && (e.keystroke.modifiers.control || e.keystroke.modifiers.platform)
+            && crate::hotkeys::primary(e.keystroke.modifiers)
             && !e.keystroke.modifiers.alt
         {
             w.prevent_default();

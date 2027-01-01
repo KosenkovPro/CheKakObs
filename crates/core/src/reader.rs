@@ -3,14 +3,17 @@ mod capture;
 mod history;
 mod moves;
 mod recycle;
+mod snippet_preview;
+mod themes;
 pub use history::NoteHistory;
-pub use moves::{FileMove, MoveReview};
+pub use moves::{FileMove, LinkPreference, MoveProfile, MoveReview};
 pub use recycle::RecycleNote;
+pub use themes::ThemeChange;
 mod base_catalog;
 mod inventory;
 mod unresolved;
-pub use base_catalog::BaseCatalog;
-pub use inventory::LocalInventory;
+pub use base_catalog::{BaseCatalog, BaseItem};
+pub use inventory::{LocalInventory, LocalSearch};
 mod journal;
 pub use journal::{DailyCreation, JournalCreation};
 mod property;
@@ -19,6 +22,20 @@ pub use capture::NoteCapture;
 pub use property::{PropertyEdit, PropertyOperation};
 use same_file::Handle;
 use std::{collections::BTreeMap, io::Read};
+
+impl crate::pair::SyncState {
+    /// Only the separate profile setting is changed. No vault scan or transfer.
+    pub fn for_reader(reader: &VaultReader, paused: Option<bool>) -> Result<Self> {
+        reader.check()?;
+        let vault = Vault { root: reader.root.clone(), ..Vault::default() };
+        let before = vault.sync_state()?;
+        reader.check()?;
+        match paused {
+            Some(value) => vault.set_sync_paused(before, value),
+            None => Ok(before),
+        }
+    }
+}
 
 /// Explicit write capability confined to the folder opened by the launcher.
 pub struct BodyEditor(VaultReader);
@@ -87,7 +104,7 @@ pub(crate) fn unique(_: &fs::File) -> bool {
     false
 }
 
-fn safe_name(path: &str) -> bool {
+pub(crate) fn safe_name(path: &str) -> bool {
     path.len() <= 4096
         && !path.chars().any(char::is_control)
         && path
@@ -96,7 +113,7 @@ fn safe_name(path: &str) -> bool {
 }
 
 fn verified_input(p: &Path, limit: u64) -> Result<fs::File> {
-    let f = fs::File::open(p).map_err(err)?;
+    let f = crate::access::external_input(p).map_err(|_| UNAVAILABLE.to_owned())?;
     if !unique(&f)
         || f.metadata().map_err(err)?.len() > limit
         || p.canonicalize().map_err(err)? != p
@@ -111,24 +128,28 @@ fn verified_input(p: &Path, limit: u64) -> Result<fs::File> {
 impl Vault {
     pub(super) fn read_indexed_text(&self, path: PathBuf) -> Result<String> {
         if !self.restricted_inputs {
-            return fs::read_to_string(path).map_err(err);
+            // Opening and reloading must agree about in-progress external writes.
+            return String::from_utf8(crate::access::external_bytes(&path)?).map_err(err);
         }
-        let mut raw = String::new();
-        verified_input(&path, LIMIT)?
-            .take(LIMIT + 1)
-            .read_to_string(&mut raw)
-            .map_err(err)?;
-        if raw.len() as u64 > LIMIT {
-            return Err(UNAVAILABLE.into());
-        }
-        Ok(raw)
+        let file = verified_input(&path, LIMIT)?;
+        let bytes = crate::access::read_stable_bytes(&path, file, LIMIT, UNAVAILABLE)?;
+        String::from_utf8(bytes).map_err(err)
     }
     pub(super) fn open_move_input(&self, path: &Path) -> Result<fs::File> {
         if self.restricted_inputs {
             verified_input(path, u64::MAX)
         } else {
-            fs::File::open(path).map_err(err)
+            crate::access::external_input(path)
         }
+    }
+    pub(super) fn structured_bytes(&self, path: &str, limit: u64, message: &str) -> Result<Vec<u8>> {
+        let p = self.checked_entry(path)?;
+        let file = if self.restricted_inputs {
+            verified_input(&p, LIMIT)?
+        } else {
+            crate::access::external_input(&p)?
+        };
+        crate::access::read_stable_bytes(&p, file, limit, message)
     }
     pub(crate) fn open_indexed_input(&self, path: &str) -> Result<fs::File> {
         let p = self.checked_entry(path)?;
@@ -212,6 +233,96 @@ impl VaultReader {
         }
         Ok(())
     }
+    pub fn local_root(&self) -> Result<String> {
+        self.check()?;
+        let path = self
+            .root
+            .to_str()
+            .filter(|s| !s.chars().any(char::is_control))
+            .ok_or("Неподдерживаемый путь хранилища")?;
+        #[cfg(windows)]
+        {
+            if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+                return Ok(format!(r"\\{unc}"));
+            }
+            return Ok(path.strip_prefix(r"\\?\").unwrap_or(path).to_owned());
+        }
+        #[cfg(not(windows))]
+        Ok(path.to_owned())
+    }
+    fn profile_owner(&self) -> Result<Vault> {
+        self.check()?;
+        Ok(Vault {
+            root: self.root.clone(),
+            ..Vault::default()
+        })
+    }
+    /// Inspect pending edits without exposing note values or the journal's undo data.
+    pub fn property_recovery_status(&mut self) -> Result<Vec<(&'static str, String, String)>> {
+        let owner = self.profile_owner()?;
+        if owner.pending_property_rename()?.is_none() && !owner.pending_base_range()? {
+            self.check()?;
+            return Ok(Vec::new());
+        }
+        self.refresh(|| false)?;
+        let mut rows = Vec::new();
+        if let Some(plan) = self.index.pending_property_rename()? {
+            for (path, state) in plan.recovery_states(&self.index, &|| false)? {
+                rows.push(("properties", path, state.to_owned()));
+            }
+        }
+        if self.index.pending_base_range()? {
+            let plan = self.index.plan_range_recovery(true)?;
+            if let Some((_, _, states)) = plan.recovery_info() {
+                for (path, state, _) in states {
+                    rows.push(("bases", path.clone(), state.clone()));
+                }
+            }
+        }
+        self.check()?;
+        Ok(rows)
+    }
+
+    pub fn published_site(&self) -> Result<Option<crate::publish::PublishedSite>> {
+        let site = self.profile_owner()?.published_site()?;
+        self.check()?;
+        Ok(site)
+    }
+
+    pub fn publication_changes(&mut self) -> Result<Vec<crate::publish::PublicationChange>> {
+        let changes = self.refresh_local(
+            || false,
+            |v| {
+                v.restricted_inputs = true;
+                v.publication_changes()
+            },
+        )??;
+        self.check()?;
+        Ok(changes)
+    }
+
+    pub fn saved_appearance(&self) -> Result<crate::Appearance> {
+        let settings = self.profile_owner()?.appearance()?;
+        self.check()?;
+        Ok(settings)
+    }
+    pub fn saved_auto_links(&self) -> Result<bool> {
+        let value = self.profile_owner()?.auto_links()?;
+        self.check()?;
+        Ok(value)
+    }
+
+    pub fn saved_workspace(&self) -> Result<crate::Workspace> {
+        let settings = self.profile_owner()?.workspace()?;
+        self.check()?;
+        Ok(settings)
+    }
+    pub fn local_layouts(&self) -> Result<crate::Layouts> {
+        let layouts = self.profile_owner()?.layouts()?;
+        self.check()?;
+        Ok(layouts)
+    }
+
     /// Local profile order, including descendants of folded groups. No link resolution.
     pub fn bookmark_rows(&self) -> Result<Vec<crate::MarkRow>> {
         self.check()?;
@@ -352,15 +463,12 @@ impl VaultReader {
             .filter(|p| self.file(p).is_ok())
     }
     fn read_raw(&self, path: &str) -> Result<String> {
-        let mut text = String::new();
         let file = self.file(path)?;
-        if file
-            .take(LIMIT + 1)
-            .read_to_string(&mut text)
-            .map_err(err)?
-            > LIMIT as usize
-            || text.contains('\0')
-        {
+        let bytes = crate::access::read_stable_bytes(&self.index.checked(path)?, file, LIMIT, UNAVAILABLE)
+            .map_err(|_| UNAVAILABLE.to_owned())?;
+        self.check()?;
+        let text = String::from_utf8(bytes).map_err(|_| UNAVAILABLE.to_owned())?;
+        if text.contains('\0') {
             return Err(UNAVAILABLE.into());
         }
         Ok(text)
@@ -368,6 +476,10 @@ impl VaultReader {
     pub fn read(&self, path: &str) -> Result<(String, String)> {
         let text = self.read_raw(path)?;
         let rev = self.index.revision(path, text.as_bytes());
+        Ok((Self::normalize_text(&text)?, rev))
+    }
+
+    fn normalize_text(text: &str) -> Result<String> {
         let body = text
             .strip_prefix('\u{feff}')
             .unwrap_or(&text)
@@ -377,7 +489,7 @@ impl VaultReader {
         {
             return Err(UNAVAILABLE.into());
         }
-        Ok((body, rev))
+        Ok(body)
     }
     pub fn search(
         &self,
@@ -407,5 +519,122 @@ impl VaultReader {
             |_| {},
             |path, _| self.read(path).ok().map(|(text, _)| text.into()),
         )
+    }
+}
+
+/// The reader itself never writes. This separate capability only commits an
+/// explicitly reviewed change to an existing local snippet.
+pub struct SnippetChange {
+    from: usize,
+    to: usize,
+    enabled: bool,
+    previous: crate::Appearance,
+    next: crate::Appearance,
+    token: String,
+    owner: PathBuf,
+}
+impl SnippetChange {
+    pub fn review(reader: &VaultReader, name: &str, enabled: bool) -> Result<Self> {
+        use crate::theme_colors::snippets::Action;
+        Self::prepare(
+            reader,
+            name,
+            if enabled {
+                Action::Enable
+            } else {
+                Action::Disable
+            },
+        )
+    }
+
+    pub fn move_review(reader: &VaultReader, name: &str, earlier: bool) -> Result<Self> {
+        use crate::theme_colors::snippets::Action;
+        Self::prepare(
+            reader,
+            name,
+            if earlier {
+                Action::Earlier
+            } else {
+                Action::Later
+            },
+        )
+    }
+
+    fn prepare(
+        reader: &VaultReader,
+        name: &str,
+        action: crate::theme_colors::snippets::Action,
+    ) -> Result<Self> {
+        use crate::theme_colors::{CALLOUT_LIMIT, snippets::Action};
+        let previous = reader.saved_appearance()?;
+        let old = previous.css_snippets.as_ref().ok_or("Нет CSS-фрагментов")?;
+        let (index, (_, current, _)) = old
+            .rows()
+            .enumerate()
+            .find(|(_, row)| row.0 == name)
+            .ok_or("Нет CSS-фрагмента с таким именем")?;
+        match action {
+            Action::Enable | Action::Disable if current == matches!(action, Action::Enable) => {
+                return Err("Фрагмент уже в указанном состоянии".into());
+            }
+            Action::Earlier if index == 0 => return Err("Фрагмент уже первый".into()),
+            Action::Later if index + 1 == old.rows().len() => {
+                return Err("Фрагмент уже последний".into());
+            }
+            Action::Remove => return Err("Удаление фрагмента через CLI не поддерживается".into()),
+            _ => {}
+        }
+        let set = old
+            .change(index, action)?
+            .ok_or("Не удалось изменить CSS")?;
+        let (to, (_, enabled, _)) = set
+            .rows()
+            .enumerate()
+            .find(|(_, row)| row.0 == name)
+            .ok_or("Фрагмент не найден")?;
+        let colors = previous.themes.resolve_snippets(&set)?.colors;
+        if colors.selector_count() > CALLOUT_LIMIT {
+            return Err("Слишком много селекторов выносок".into());
+        }
+        let mut next = previous.clone();
+        next.theme_colors = colors;
+        next.css_snippets = Some(set);
+        let token = hash(
+            &serde_json::to_vec(&(
+                "css-edit",
+                reader.local_root()?,
+                name,
+                action,
+                &previous,
+                &next,
+            ))
+            .map_err(err)?,
+        );
+        Ok(Self {
+            from: index,
+            to,
+            enabled,
+            previous,
+            next,
+            token,
+            owner: reader.root.clone(),
+        })
+    }
+    pub fn positions(&self) -> (usize, usize, bool) {
+        (self.from, self.to, self.enabled)
+    }
+    pub fn changes(&self) -> Vec<serde_json::Value> {
+        snippet_preview::palette_changes(&self.previous.theme_colors, &self.next.theme_colors)
+    }
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+    pub fn apply(self, reader: &VaultReader, confirmation: &str) -> Result<()> {
+        if self.owner != reader.root || confirmation != self.token {
+            return Err("Настройки изменились или код не совпадает. Повторите просмотр".into());
+        }
+        reader
+            .profile_owner()?
+            .save_appearance(&self.previous, &self.next)
     }
 }

@@ -153,7 +153,9 @@ impl FileFilter {
     }
 }
 
+mod candidates;
 mod parser;
+pub(super) use candidates::CandidateExpr;
 mod temporal;
 pub(crate) fn affected_by_rename(
     query: &str,
@@ -229,7 +231,7 @@ impl Vault {
         mut read: impl FnMut(
             &str,
             bool,
-            Option<&str>,
+            CandidateExpr<'_>,
             Option<&mut crate::index::Scan>,
         ) -> Option<SearchDocument>,
     ) -> Results {
@@ -312,7 +314,12 @@ impl Vault {
             if metadata_only && expr.possible(path) != Some(true) {
                 continue;
             }
-            let Some(doc) = read(path, only_path || metadata_only, literal, Some(&mut scan)) else {
+            let Some(doc) = read(
+                path,
+                only_path || metadata_only,
+                CandidateExpr(&expr),
+                Some(&mut scan),
+            ) else {
                 continue;
             };
             let normalized = search_body(&doc.text);
@@ -416,7 +423,8 @@ impl Vault {
                     };
                     // Verify the ranked page against a fresh read. Its bytes may
                     // no longer correspond to the first pass's metadata.
-                    let Some(doc) = read(path, only_path || metadata, literal, None) else {
+                    let Some(doc) = read(path, only_path || metadata, CandidateExpr(&expr), None)
+                    else {
                         return stale();
                     };
                     let body = search_body(&doc.text);
@@ -455,7 +463,60 @@ impl Vault {
 /// Console clients consume one document at a time without GUI page limits.
 pub struct NoteQuery(parser::Expr);
 
+/// A single CLI result keeps the canvas projection and its anchors together.
+pub struct DocumentMatches {
+    pub count: usize,
+    rows: Vec<usize>,
+    doc: SearchDocument,
+}
+
+impl DocumentMatches {
+    pub fn lines(&self) -> impl Iterator<Item = (usize, &str, Option<&CanvasMatch>)> {
+        let mut lines = self.doc.text.split('\n');
+        let mut previous = 0;
+        self.rows.iter().map(move |&row| {
+            let text = lines
+                .nth(row - previous - 1)
+                .expect("row from this projection");
+            previous = row;
+            (row, text, self.doc.target((row - 1) as u32))
+        })
+    }
+}
+
 impl NoteQuery {
+    pub(crate) fn includes_files(&self) -> bool {
+        self.0.includes_files()
+    }
+
+    pub(crate) fn accepts_metadata(&self, path: &str) -> bool {
+        self.includes_files() && self.0.possible(path) == Some(true)
+    }
+
+    pub(crate) fn path_only(&self) -> bool {
+        self.0.path_only()
+    }
+
+    pub(crate) fn document_matches(
+        &self,
+        path: &str,
+        mut doc: SearchDocument,
+        context: bool,
+    ) -> Result<Option<DocumentMatches>> {
+        let text = if doc.canvas_revision.is_some() {
+            search_body(&doc.text)
+        } else {
+            std::borrow::Cow::Borrowed(doc.text.as_str())
+        };
+        let Some((count, rows)) = self.projected_matches(path, &doc, &text, context)? else {
+            return Ok(None);
+        };
+        if let std::borrow::Cow::Owned(normalized) = text {
+            doc.text = normalized;
+        }
+        Ok(Some(DocumentMatches { count, rows, doc }))
+    }
+
     pub fn parse(query: &str, case: bool) -> Result<Self> {
         if query.trim().is_empty() {
             return Err("Нужен непустой запрос".into());
@@ -476,10 +537,20 @@ impl NoteQuery {
         text: &str,
         context: bool,
     ) -> Result<Option<(usize, Vec<usize>)>> {
+        self.projected_matches(path, &SearchDocument::default(), text, context)
+    }
+
+    fn projected_matches(
+        &self,
+        path: &str,
+        doc: &SearchDocument,
+        text: &str,
+        context: bool,
+    ) -> Result<Option<(usize, Vec<usize>)>> {
         const LIMIT: usize = 262144;
-        let Some(found) = self
-            .0
-            .collect_hits(path, text, 0, if context { LIMIT + 1 } else { 0 })
+        let Some(found) =
+            self.0
+                .collect_document(path, doc, text, if context { LIMIT + 1 } else { 0 })
         else {
             return Ok(None);
         };
@@ -585,7 +656,6 @@ impl Group {
         forward: bool,
     ) -> Result<Self> {
         let stale = "Совпадения изменились. Обновите поиск";
-        let old = self.lines.first().ok_or(stale)?;
         let offset = if forward && self.more_lines {
             self.line_offset.checked_add(Self::SIZE)
         } else if !forward {
@@ -594,6 +664,24 @@ impl Group {
             None
         }
         .ok_or(stale)?;
+        self.excerpt_page(vault, query, case, extended, offset)
+    }
+
+    /// Re-read one excerpt page from a previously returned group. The caller
+    /// binds the requested offset to the query and the first page's stamp.
+    pub fn excerpt_page(
+        &self,
+        vault: &Vault,
+        query: &str,
+        case: bool,
+        extended: bool,
+        offset: usize,
+    ) -> Result<Self> {
+        let stale = "Совпадения изменились. Обновите поиск";
+        let old = self.lines.first().ok_or(stale)?;
+        if !offset.is_multiple_of(Self::SIZE) || offset >= self.count {
+            return Err(stale.into());
+        }
         let limit = offset.checked_add(Self::SIZE + 1).ok_or(stale)?;
         let expr = parser::Expr::parse(query.trim(), case).map_err(str::to_owned)?;
         let doc = vault.search_document(&self.path, false).ok_or(stale)?;
@@ -626,6 +714,7 @@ impl Group {
             Some(old.revision),
         );
         if next.lines.is_empty()
+            || next.line_offset != offset
             || next.count != self.count
             || next.path_matches != self.path_matches
         {

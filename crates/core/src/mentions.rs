@@ -1,10 +1,46 @@
 //! Backlink contexts and explicit conversion of one plain-text occurrence.
 use super::*;
+mod canonical;
+pub(crate) mod context;
 mod outgoing;
-pub use outgoing::Suggestions;
+pub use outgoing::{Suggestions, TargetIssue};
 use pulldown_cmark::{Event, Parser, Tag};
 use regex::{Regex, RegexBuilder};
 use std::ops::Range;
+
+// Keep the cooperating writer lock and the Windows deny-write handle
+// alive together until publication finishes.
+pub(crate) struct PinnedMention<'a> {
+    claim: crate::NoteLock,
+    _file: std::fs::File,
+    path: &'a str,
+    revision: &'a str,
+}
+
+impl PinnedMention<'_> {
+    pub(crate) fn verify<'a>(
+        &self,
+        vault: &Vault,
+        source: &str,
+        addresses: impl IntoIterator<Item = &'a str>,
+    ) -> Result<()> {
+        // A new sibling can shadow a short address while the source and its
+        // history are staged, even if the original target never changed.
+        let fresh = vault.rescan(&[])?;
+        let current = fresh.as_ref().unwrap_or(vault);
+        if addresses.into_iter().any(|address| {
+            current.resolve(source, address).as_deref() != Some(self.path)
+                || current.attachment_target(source, address).is_some()
+        }) {
+            return Err("Конфликт · адрес ссылки изменился".into());
+        }
+        // Unix locks are advisory. Verify both identity and contents again.
+        current.checked_mention_file(&self.claim, self.path, self.revision)?;
+        // The source itself could have moved during the rescan.
+        current.checked_entry(source)?;
+        Ok(())
+    }
+}
 
 #[derive(Default, Debug)]
 pub struct Report {
@@ -23,6 +59,42 @@ pub struct Source {
 
 pub const PAGE_SIZE: usize = 64;
 
+/// Restores an excerpt page only against the same source and target.
+/// No note text, review marks or pending edits are serialized.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExcerptPosition {
+    pub(crate) path: String,
+    offset: usize,
+    count: usize,
+    source: [u8; 32],
+    target: [u8; 32],
+    first: (usize, usize, u32),
+}
+
+impl ExcerptPosition {
+    pub(crate) fn valid(&self) -> bool {
+        crate::FooterPosition::valid_source(&self.path)
+            && self.offset < self.count
+            && self.first.0 <= self.first.1
+    }
+}
+
+impl Source {
+    pub fn excerpt_position(&self, target_revision: &str) -> Option<ExcerptPosition> {
+        let hit = self.hits.first()?;
+        let pos = ExcerptPosition {
+            path: self.path.clone(),
+            offset: self.offset,
+            count: self.count,
+            source: *self.revision?.as_bytes(),
+            target: *blake3::Hash::from_hex(target_revision).ok()?.as_bytes(),
+            first: (hit.span.start, hit.span.end, hit.row),
+        };
+        pos.valid().then_some(pos)
+    }
+}
+
 /// Binds a continuation to one source projection, including the case where
 /// the report's shared excerpt budget ran out before this file.
 pub struct PageRequest {
@@ -37,13 +109,13 @@ impl Source {
     /// Local indices only. Never expand a review to excerpts on another page.
     pub fn repeated(&self, seed: usize) -> Option<Vec<usize>> {
         let first = self.hits.get(seed)?;
-        if !first.can_link() {
+        if !first.can_link() || first.individual_only() {
             return None;
         }
         let mut indices = Vec::new();
         let mut end = 0;
         for (index, hit) in self.hits.iter().enumerate() {
-            if hit.can_link() && hit.spelling() == first.spelling() {
+            if hit.can_link() && !hit.individual_only() && hit.spelling() == first.spelling() {
                 let span = hit.source_span();
                 if span.start < end {
                     return None;
@@ -140,11 +212,13 @@ impl Tables {
 #[derive(Debug, Clone)]
 pub struct Mention {
     spelling: Option<std::sync::Arc<str>>,
+    code_block: bool,
     cell: Option<bool>,
     canvas: Option<(CanvasMatch, usize, u32)>,
     span: Range<usize>,
     revision: blake3::Hash,
     pub row: u32,
+    pub context_clipped: bool,
     pub before: String,
     pub text: String,
     pub after: String,
@@ -152,10 +226,12 @@ pub struct Mention {
 }
 #[derive(Debug, Clone)]
 struct Edit {
+    draft_only: bool,
     source: String,
     rev: String,
     target: String,
     target_rev: String,
+    individual_only: bool,
     range: Range<usize>,
 }
 impl Mention {
@@ -165,6 +241,11 @@ impl Mention {
 
     pub fn clipped(&self) -> bool {
         self.text.len() != self.span.len()
+    }
+
+    /// Literal markup in example code does not create a graph edge.
+    pub fn in_code_block(&self) -> bool {
+        self.code_block
     }
 
     pub fn in_table(&self) -> bool {
@@ -229,8 +310,16 @@ impl Mention {
         self.span.clone()
     }
 
+    pub fn individual_only(&self) -> bool {
+        self.code_block || self.edit.as_ref().is_some_and(|e| e.individual_only)
+    }
+
     pub fn can_link(&self) -> bool {
-        self.edit.is_some()
+        self.edit.as_ref().is_some_and(|e| !e.draft_only)
+    }
+
+    pub fn can_link_draft(&self) -> bool {
+        self.edit.as_ref().is_some_and(|e| e.draft_only)
     }
 }
 #[derive(Default)]
@@ -240,6 +329,11 @@ pub struct Options {
     pub excluded: String,
     pub expanded: bool,
 }
+fn word(c: char) -> bool {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\w$").unwrap());
+    WORD.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
 fn names(n: &Note) -> Result<Regex> {
     let filename = n.path.rsplit('/').next().unwrap();
     let mut names = vec![
@@ -250,14 +344,33 @@ fn names(n: &Note) -> Result<Regex> {
     ];
     names.extend(properties::mention_aliases(&n.text).unwrap_or_default());
     names.retain(|name| !name.is_empty() && !name.contains(['\n', '\r']));
-    names.sort_by_key(|s| std::cmp::Reverse(s.len()));
     if names.is_empty() || names.iter().map(String::len).sum::<usize>() > 65536 {
         return Err("Проверьте имя заметки и список псевдонимов".into());
     }
+    for name in &mut names {
+        if let std::borrow::Cow::Owned(normalized) = canonical::nfc(name) {
+            *name = normalized;
+        }
+    }
+    names.sort_by_key(|s| std::cmp::Reverse(s.len()));
     RegexBuilder::new(
         &names
             .iter()
-            .map(|s| regex::escape(s))
+            // Match boundaries inside each alternative. Otherwise "Red Sea"
+            // hides the valid shorter "Red" in "Red Seaside".
+            .map(|s| {
+                let left = if s.chars().next().is_some_and(word) {
+                    r"\b"
+                } else {
+                    ""
+                };
+                let right = if s.chars().next_back().is_some_and(word) {
+                    r"\b"
+                } else {
+                    ""
+                };
+                format!("{left}{}{right}", regex::escape(s))
+            })
             .collect::<Vec<_>>()
             .join("|"),
     )
@@ -267,7 +380,7 @@ fn names(n: &Note) -> Result<Regex> {
     .map_err(err)
 }
 fn plain_ranges(text: &str, re: &Regex, blocked: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    if !re.is_match(properties::body(text)) {
+    if !re.is_match(&canonical::nfc(properties::body(text))) {
         return Vec::new();
     }
     PlainText::new(text, blocked).matches(re, usize::MAX)
@@ -277,10 +390,17 @@ fn plain_ranges(text: &str, re: &Regex, blocked: Vec<Range<usize>>) -> Vec<Range
 struct PlainText<'a> {
     text: &'a str,
     spans: Vec<Range<usize>>,
+    normalized: std::collections::BTreeMap<usize, canonical::Mapped>,
     blocked: Vec<Range<usize>>,
+    code_blocks: Vec<Range<usize>>,
 }
 impl<'a> PlainText<'a> {
-    fn new(text: &'a str, mut blocked: Vec<Range<usize>>) -> Self {
+    fn new(text: &'a str, blocked: Vec<Range<usize>>) -> Self {
+        Self::parse(text, blocked, false)
+    }
+
+    fn parse(text: &'a str, mut blocked: Vec<Range<usize>>, outgoing: bool) -> Self {
+        let mut code_blocks = Vec::new();
         static SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
             r"(?is)<!--.*?(?:-->|\z)|%%.*?(?:%%|\z)|(?:https?://|mailto:|www\.)[^\s<>]+|#[\w/-]+",
@@ -292,6 +412,8 @@ impl<'a> PlainText<'a> {
             return Self {
                 text,
                 spans: Vec::new(),
+                normalized: Default::default(),
+                code_blocks,
                 blocked,
             };
         }
@@ -305,6 +427,14 @@ impl<'a> PlainText<'a> {
         for (event, r) in Parser::new(body).into_offset_iter() {
             let r = offset + r.start..offset + r.end;
             match event {
+                Event::Start(Tag::CodeBlock(kind))
+                    if outgoing && outgoing::example_block(&kind) =>
+                {
+                    // Only verbatim Text events below are searchable. Neither
+                    // the opening info string nor the fences are candidates.
+                    outgoing::protect_markup(&text[r.clone()], r.start, &mut blocked);
+                    code_blocks.push(r);
+                }
                 Event::Start(
                     Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. } | Tag::HtmlBlock,
                 ) => blocked.push(r),
@@ -313,27 +443,44 @@ impl<'a> PlainText<'a> {
             }
         }
         blocked.sort_by_key(|r| r.start);
+        // Cache only spans whose byte representation actually changed.
+        let normalized = spans
+            .iter()
+            .filter_map(|r| canonical::Mapped::new(&text[r.clone()]).map(|m| (r.start, m)))
+            .collect();
         Self {
             text,
             spans,
+            normalized,
+            code_blocks,
             blocked,
         }
     }
 
     fn matches(&self, re: &Regex, limit: usize) -> Vec<Range<usize>> {
-        static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\w$").unwrap());
         let text = self.text;
         let mut blocked = self.blocked.iter().peekable();
-        let mut end = 0;
         let mut out = Vec::new();
-        let word = |c: char| WORD.is_match(c.encode_utf8(&mut [0; 4]));
         for span in &self.spans {
-            for m in re.find_iter(&text[span.clone()]) {
-                let r = span.start + m.start()..span.start + m.end();
-                while let Some(b) = blocked.next_if(|b| b.start < r.end) {
-                    end = end.max(b.end)
-                }
-                if r.start < end {
+            let mapped = self.normalized.get(&span.start);
+            let searchable = mapped.map_or(&text[span.clone()], |s| s.text.as_str());
+            let mut cursor = 0;
+            while let Some(m) = re.find_at(searchable, cursor) {
+                // Non-empty literal names. Resume after the first character,
+                // so even a rejected match cannot hide a second alias inside it.
+                cursor = searchable.ceil_char_boundary(m.start() + 1);
+                let range = if let Some(mapped) = mapped {
+                    let Some(original) = mapped.original(m.range()) else {
+                        continue;
+                    };
+                    original
+                } else {
+                    m.range()
+                };
+                let r = span.start + range.start..span.start + range.end;
+                // Starts advance, ends can move backwards for nested matches.
+                while blocked.next_if(|b| b.end <= r.start).is_some() {}
+                if blocked.peek().is_some_and(|b| b.start < r.end) {
                     continue;
                 }
                 let left = text[..r.start].chars().next_back();
@@ -373,13 +520,34 @@ fn source(
         hits: Vec::new(),
     };
     let page = ranges
-        .into_iter()
+        .iter()
         .skip(offset)
         .take(PAGE_SIZE.min(*budget))
+        .cloned()
         .map(|r| (r, target.path.as_str(), target.rev.as_str()));
+    let plain = names.is_some();
     source.hits = excerpts(n, revision, page, names, expanded);
+    if plain {
+        restrict_batch(&mut source.hits, &ranges, offset, false);
+    }
     *budget -= source.hits.len();
     source
+}
+
+// Inspect the whole source before paging. A long alias on an earlier page
+// may cover multiple shorter matches, even past the immediately preceding hit.
+fn restrict_batch(hits: &mut [Mention], ranges: &[Range<usize>], offset: usize, incomplete: bool) {
+    let mut end = ranges.iter().take(offset).map(|r| r.end).max().unwrap_or(0);
+    for (i, hit) in hits.iter_mut().enumerate() {
+        if let Some(edit) = &mut hit.edit {
+            edit.individual_only = incomplete
+                || end > hit.span.start
+                || ranges
+                    .get(offset + i + 1)
+                    .is_some_and(|next| next.start < hit.span.end);
+        }
+        end = end.max(hit.span.end);
+    }
 }
 
 // Ranges are ordered by source position. Several targets can share a span.
@@ -390,24 +558,22 @@ fn excerpts<'a>(
     mut names: Option<&mut LongNames>,
     expanded: bool,
 ) -> Vec<Mention> {
+    let mut ranges = ranges.peekable();
+    if ranges.peek().is_none() {
+        return Vec::new();
+    }
     let mut row = 0;
     let mut pos = 0;
-    let body_start = n.text.len() - properties::body(&n.text).len();
     let tables = names.is_some().then(|| Tables::parse(&n.text));
     let mut hits = Vec::new();
+    let mut context = context::contexts(&n.text, expanded);
     for (range, path, target_rev) in ranges {
         row += n.text[pos..range.start]
             .bytes()
             .filter(|&b| b == b'\n')
             .count() as u32;
         pos = range.start;
-        let before = &n.text[if pos >= body_start { body_start } else { 0 }..pos];
-        let after = &n.text[range.end..];
-        let width = if expanded { 1024 } else { 72 };
-        let delimiter = if expanded { "\n\n" } else { "\n" };
-        let start = before.char_indices().rev().nth(width).map_or(0, |(i, _)| i);
-        let before = before[start..].rsplit(delimiter).next().unwrap();
-        let after = after.chars().take(width).collect::<String>();
+        let (before, after, context_clipped) = context(&range);
         let text = &n.text[range.clone()];
         let cell = tables.as_ref().and_then(|t| t.cell(&range));
         let safe = cell.is_some()
@@ -416,19 +582,23 @@ fn excerpts<'a>(
         let (text, spelling) = capture(text, names.as_deref_mut());
         hits.push(Mention {
             spelling,
+            code_block: false,
             cell,
             canvas: None,
             span: range.clone(),
             revision,
             row,
-            before: before.into(),
+            before,
             text,
-            after: after.split(delimiter).next().unwrap().into(),
+            after,
+            context_clipped,
             edit: safe.then(|| Edit {
+                draft_only: false,
                 source: n.path.clone(),
                 rev: n.rev.clone(),
                 target: path.to_owned(),
                 target_rev: target_rev.to_owned(),
+                individual_only: false,
                 range,
             }),
         });
@@ -456,29 +626,30 @@ impl Source {
         let skip = self.offset.saturating_sub(self.count);
         self.count += ranges.len();
         let limit = (PAGE_SIZE.saturating_sub(self.hits.len())).min(*budget);
-        let width = if expanded { 1024 } else { 72 };
-        let delimiter = if expanded { "\n\n" } else { "\n" };
+        if limit == 0 || skip >= ranges.len() {
+            return;
+        }
+        let mut context = context::contexts(text, expanded);
         let mut row = *first;
         let mut last = 0;
-        let tables =
-            (names.is_some() && limit > 0 && skip < ranges.len()).then(|| Tables::parse(text));
+        let tables = names.is_some().then(|| Tables::parse(text));
         for r in ranges.into_iter().skip(skip).take(limit) {
             row += text[last..r.start].bytes().filter(|&b| b == b'\n').count() as u32;
             last = r.start;
-            let left = &text[..r.start];
-            let at = left.char_indices().rev().nth(width).map_or(0, |(i, _)| i);
-            let right = text[r.end..].chars().take(width).collect::<String>();
+            let (before, after, context_clipped) = context(&r);
             let (excerpt, spelling) = capture(&text[r.clone()], names.as_deref_mut());
             self.hits.push(Mention {
                 spelling,
+                code_block: false,
                 cell: tables.as_ref().and_then(|t| t.cell(&r)),
                 canvas: Some((card.clone(), number, row - *first + 1)),
                 span: block.start + r.start..block.start + r.end,
                 revision: doc.canvas_revision.expect("canvas projection"),
                 row,
-                before: left[at..].rsplit(delimiter).next().unwrap().into(),
+                before,
                 text: excerpt,
-                after: right.split(delimiter).next().unwrap().into(),
+                after,
+                context_clipped,
                 edit: None,
             });
             *budget -= 1;
@@ -493,6 +664,52 @@ impl Vault {
         cancel: impl Fn() -> bool,
     ) -> Result<Report> {
         self.scan_mentions(path, options, None, cancel)
+    }
+
+    /// Reopen at most one source per section, using the freshly scanned report
+    /// as the sole authority for the paths that may be read.
+    pub fn restore_mention_pages(
+        &self,
+        target: (&str, &str),
+        options: &Options,
+        report: &Report,
+        positions: &[Option<ExcerptPosition>; 2],
+        cancel: impl Fn() -> bool,
+    ) -> [Option<(usize, Source)>; 2] {
+        let (path, revision) = target;
+        std::array::from_fn(|i| {
+            let pos = positions[i].as_ref()?;
+            if cancel()
+                || !pos.valid()
+                || blake3::Hash::from_hex(revision).ok()?.as_bytes() != &pos.target
+            {
+                return None;
+            }
+            let groups = if i == 0 {
+                &report.linked
+            } else {
+                &report.plain
+            };
+            let index = groups.iter().position(|g| g.path == pos.path)?;
+            let source = &groups[index];
+            if source.count != pos.count
+                || source.revision?.as_bytes() != &pos.source
+                || (source.offset == pos.offset && !source.hits.is_empty())
+                || self.changed(path, revision)
+            {
+                return None;
+            }
+            let page = self
+                .mention_page(path, options, source.page(i == 1, pos.offset)?, &cancel)
+                .ok()?;
+            if cancel()
+                || page.excerpt_position(revision).as_ref() != Some(pos)
+                || self.changed(path, revision)
+            {
+                return None;
+            }
+            Some((index, page))
+        })
     }
 
     pub fn mention_page(
@@ -738,23 +955,36 @@ impl Vault {
         }
         Ok(report)
     }
-    // Hold the exact reviewed destination through source publication. The
-    // cooperating-writer claim alone cannot stop an external Windows editor.
-    pub(crate) fn pin_mention_target(
+    pub(crate) fn pin_mention_target<'a>(
         &self,
+        path: &'a str,
+        revision: &'a str,
+    ) -> Result<PinnedMention<'a>> {
+        let claim = crate::NoteLock::acquire(&self.checked(path)?)?;
+        let file = self.checked_mention_file(&claim, path, revision)?;
+        Ok(PinnedMention {
+            claim,
+            _file: file,
+            path,
+            revision,
+        })
+    }
+
+    fn checked_mention_file(
+        &self,
+        claim: &crate::NoteLock,
         path: &str,
-        rev: &str,
-    ) -> Result<(crate::NoteLock, std::fs::File)> {
-        let target = self.checked(path)?;
-        let claim = crate::NoteLock::acquire(&target)?;
-        let file = crate::access::pinned_copy(&target)?;
+        revision: &str,
+    ) -> Result<std::fs::File> {
+        let file = crate::access::pinned_copy(&self.checked(path)?)?;
         claim.verify_file(&file)?;
         let mut digest = self.revision_hasher(path);
         digest.update_reader(&file).map_err(err)?;
-        if digest.finalize().to_hex().as_str() != rev {
+        if digest.finalize().to_hex().as_str() != revision {
             return Err("Конфликт · обновите упоминания".into());
         }
-        Ok((claim, file))
+        claim.verify(&self.checked(path)?)?;
+        Ok(file)
     }
 
     pub fn link_mention(&self, hit: &Mention) -> Result<Note> {
@@ -764,7 +994,8 @@ impl Vault {
     /// rereads both disk revisions and verifies resolution after substitution.
     pub fn mention_preview(&self, n: &Note, hit: &Mention, format: LinkFormat) -> Result<String> {
         let edit = hit.edit.as_ref().ok_or("Недоступная замена")?;
-        if edit.source != n.path
+        if edit.draft_only
+            || edit.source != n.path
             || edit.rev != n.rev
             || n.text.get(edit.range.clone()) != Some(hit.spelling())
         {
@@ -859,9 +1090,15 @@ impl Vault {
     /// Apply one reviewed group in a single source revision and history entry.
     pub fn link_mentions_with(&self, hits: &[Mention], format: LinkFormat) -> Result<Note> {
         let first = hits.first().ok_or("Нет упоминаний")?;
+        if hits.iter().any(Mention::can_link_draft) {
+            return Err("Упоминание относится к черновику".into());
+        }
+        if hits.len() > 1 && hits.iter().any(Mention::individual_only) {
+            return Err("Эти упоминания можно связать только по одному".into());
+        }
         let e = first.edit.as_ref().ok_or("Недоступная замена")?;
         let mut n = self.read(&e.source)?;
-        let (claim, _target_file) = self.pin_mention_target(&e.target, &e.target_rev)?;
+        let claim = self.pin_mention_target(&e.target, &e.target_rev)?;
         if n.rev != e.rev {
             return Err("Конфликт · обновите упоминания".into());
         }
@@ -924,28 +1161,31 @@ impl Vault {
         }
         n.text = output;
         let mut addresses = std::collections::BTreeSet::new();
-        for (r, _, raw) in crate::defined_links::occurrences(&n.text) {
-            if expected.remove(&(r.start, r.end)) {
-                addresses.insert(crate::references::address(raw).to_owned());
+        if first.in_code_block() {
+            let value = replacements[0]
+                .as_deref()
+                .ok_or("Недоступная замена в коде")?;
+            let span = e.range.start..e.range.start + value.len();
+            addresses.insert(outgoing::literal_address(&n.text, span.clone(), value)?);
+            expected.remove(&(span.start, span.end));
+        } else {
+            for (r, _, raw) in crate::defined_links::occurrences(&n.text) {
+                if expected.remove(&(r.start, r.end)) {
+                    addresses.insert(crate::references::address(raw).to_owned());
+                }
             }
         }
         if !expected.is_empty() {
             return Err("Не удалось проверить новые ссылки".into());
         }
-        n.rev = self.save_checked(&n.path, &e.rev, |_| {
-            let fresh = self.rescan(&[])?;
-            let current = fresh.as_ref().unwrap_or(self);
-            claim.verify(&current.checked(&e.target)?)?;
-            if current.changed(&e.target, &e.target_rev)
-                || addresses.iter().any(|address| {
-                    current.resolve(&n.path, address).as_ref() != Some(&e.target)
-                        || current.attachment_target(&n.path, address).is_some()
-                })
-            {
-                return Err("Конфликт · цель изменена".into());
-            }
-            n.encoded(&n.text)
-        })?;
+        n.rev = self.write_document_guarded(
+            &n.path,
+            &e.rev,
+            None,
+            crate::DocumentKind::Note,
+            |_| n.encoded(&n.text),
+            |_| claim.verify(self, &n.path, addresses.iter().map(String::as_str)),
+        )?;
         n.links = links(&n.text);
         Ok(n)
     }

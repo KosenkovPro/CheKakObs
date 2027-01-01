@@ -424,6 +424,16 @@ impl LinkedStatus {
 
 impl Desk {
     pub(super) fn update_linked_status(&mut self, cx: &mut Context<Self>) {
+        let mirror = self.selected_link(false).and_then(|l| l.editor());
+        let source = self.visible_note().filter(|t| {
+            self.appearance.status
+                && self.workspace.outgoing
+                && (t.popout.is_none() || self.selected_link(false).is_some())
+        });
+        let sample = source.and_then(|t| LinkInput::capture(t, mirror.as_ref(), cx));
+        self.sidebar
+            .outgoing_count
+            .sync(sample, |d| &mut d.sidebar.outgoing_count, cx);
         let source = self
             .selected_link(false)
             .filter(|_| self.appearance.status && self.graph.is_none())
@@ -446,3 +456,126 @@ impl Desk {
 
 mod reading_count;
 pub(crate) use reading_count::ReadingCount;
+
+// Count the complete committed text independently of selection, word-count
+// settings and the outgoing panel's filters or pinned source.
+#[derive(Default)]
+pub(super) struct OutgoingCount {
+    current: Option<LinkSample>,
+}
+
+pub(super) struct LinkInput {
+    editor: Entity<EditorState>,
+    saved: Option<usize>,
+}
+
+impl LinkInput {
+    pub(super) fn capture(
+        tab: &Tab,
+        mirror: Option<&Entity<EditorState>>,
+        cx: &App,
+    ) -> Option<Self> {
+        if tab.opening {
+            return None;
+        }
+        let editor = mirror.unwrap_or(&tab.e);
+        // A mirror can lag behind its writer. Only reuse the saved total
+        // when they share the very same committed buffer.
+        let same = editor == &tab.e
+            || ropey::extra::esoterica::ropes_are_instances(
+                editor.read(cx).committed_text(),
+                tab.e.read(cx).committed_text(),
+            );
+        let saved = (same && !tab.committed_dirty(cx)).then_some(tab.n.links.len());
+        Some(Self {
+            editor: editor.clone(),
+            saved,
+        })
+    }
+}
+
+struct LinkSample {
+    editor: EntityId,
+    text: gpui_component::input::Rope,
+    count: Option<usize>,
+    _job: Option<Task<()>>,
+    _watch: Subscription,
+}
+
+impl OutgoingCount {
+    pub(super) fn get(&self, editor: &EditorState) -> Option<usize> {
+        let sample = self.current.as_ref()?;
+        ropey::extra::esoterica::ropes_are_instances(editor.committed_text(), &sample.text)
+            .then_some(sample.count)
+            .flatten()
+    }
+
+    pub(super) fn badge(&self, editor: &EditorState) -> String {
+        self.get(editor)
+            .map_or_else(|| "…".into(), |n| n.to_string())
+    }
+
+    pub(super) fn sync<V: 'static>(
+        &mut self,
+        source: Option<LinkInput>,
+        slot: fn(&mut V) -> &mut Self,
+        cx: &mut Context<V>,
+    ) {
+        let Some(LinkInput { editor, saved }) = source else {
+            self.current = None;
+            return;
+        };
+        let text = editor.read(cx).committed_text();
+        if self.current.as_ref().is_some_and(|s| {
+            s.editor == editor.entity_id()
+                && ropey::extra::esoterica::ropes_are_instances(text, &s.text)
+        }) {
+            return;
+        }
+        let text = text.clone();
+        let observed = text.clone();
+        let watch = cx.observe(&editor, move |_, editor, cx| {
+            if !ropey::extra::esoterica::ropes_are_instances(
+                editor.read(cx).committed_text(),
+                &observed,
+            ) {
+                cx.notify();
+            }
+        });
+        let job = saved.is_none().then(|| {
+            let buffer = text.clone();
+            let id = editor.entity_id();
+            cx.spawn(async move |owner, cx| {
+                let executor = cx.background_executor();
+                executor
+                    .timer(
+                        live::analysis_delay(buffer.len())
+                            .unwrap_or(std::time::Duration::from_millis(45)),
+                    )
+                    .await;
+                let (buffer, count) = executor
+                    .spawn(async move {
+                        let count = vault::link_count(&buffer.to_string());
+                        (buffer, count)
+                    })
+                    .await;
+                let _ = owner.update(cx, |view, cx| {
+                    if let Some(sample) = &mut slot(view).current
+                        && sample.editor == id
+                        && ropey::extra::esoterica::ropes_are_instances(&sample.text, &buffer)
+                    {
+                        sample.count = Some(count);
+                        cx.notify();
+                    }
+                });
+            })
+        });
+        self.current = Some(LinkSample {
+            editor: editor.entity_id(),
+            text,
+            count: saved,
+            _job: job,
+            _watch: watch,
+        });
+    }
+}

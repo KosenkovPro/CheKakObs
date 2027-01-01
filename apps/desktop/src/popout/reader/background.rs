@@ -272,14 +272,7 @@ impl Popout {
                                 || (first
                                     && r.cursor == cursor
                                     && !(current && s.reader_find.is_some())
-                                    && entry_top.is_some_and(|top| {
-                                        top.enter(
-                                            e,
-                                            &r.rows,
-                                            &d.selection_hidden(&r.rows),
-                                            &r.scroll,
-                                        )
-                                    }));
+                                    && entry_top.is_some_and(|top| top.enter(e, &r.scroll)));
                             if positioned {
                                 r.cursor = cursor.min(r.source.len());
                             } else {

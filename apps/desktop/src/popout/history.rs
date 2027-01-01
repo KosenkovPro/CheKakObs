@@ -107,7 +107,7 @@ impl Desk {
             return;
         };
         let Some(t) = r
-            .source(self)
+            .source(self, RightTab::History)
             .filter(|_| r.shows(RightTab::History) && self.workspace.recovery_enabled)
         else {
             self.window_mentions.get_mut(&id).unwrap().history = None;
@@ -218,7 +218,7 @@ impl Desk {
         if !self.workspace.recovery_enabled
             || !r.shows(RightTab::History)
             || !key.ptr_eq(&Arc::downgrade(&state.stamp))
-            || !state.matches(r.source(self)?)
+            || !state.matches(r.source(self, RightTab::History)?)
         {
             return None;
         }
@@ -246,7 +246,7 @@ impl Desk {
             return Err(STALE);
         }
         let r = self.window_mentions.get(&id).ok_or(STALE)?;
-        let t = r.source(self).ok_or(STALE)?;
+        let t = r.source(self, RightTab::History).ok_or(STALE)?;
         if r.index.composing(cx) || r.report_composing(cx) || t.e.read(cx).is_composing() {
             return Err(STALE);
         }
@@ -839,7 +839,7 @@ impl Desk {
             .get(&h.window_id())
             .filter(|r| r.shows(RightTab::History) && self.workspace.recovery_enabled)
             .ok_or("Select History in the requested window")?;
-        let t = r.source(self).ok_or(STALE)?;
+        let t = r.source(self, RightTab::History).ok_or(STALE)?;
         let s = r.history.as_ref().filter(|s| s.matches(t)).ok_or(STALE)?;
         if s.preview.as_ref().is_some_and(|p| {
             p.right.is_none()
@@ -861,7 +861,7 @@ impl Desk {
                 policy,
                 local,
                 companion,
-                r.pinned_to(s.owner),
+                r.pinned_to(RightTab::History, s.owner),
                 a["view"]
             ]),
             a,
@@ -977,7 +977,7 @@ impl Desk {
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
         let limit = a["limit"].as_u64().unwrap_or(25) as usize;
         let mut out = json!({"panel":"history","token":token,"path":s.path,"revision":s.revision,"companion":companion,
-            "pinned":r.pinned_to(s.owner),"interrupted":s.interrupted,"error":s.error,"retention":policy,
+            "pinned":r.pinned_to(RightTab::History, s.owner),"interrupted":s.interrupted,"error":s.error,"retention":policy,
             "scrollY":-f32::from(s.scroll().offset().y),"maxScrollY":f32::from(s.scroll().max_offset().y),
             "canOpenArchive":s.list_visible(),"canPreviewExpiry":local && s.can_preview(policy),"canRecoverExpiry":local && s.list_visible() && s.interrupted});
         if let Some(e) = s.expiry.as_ref().filter(|_| s.preview.is_none()) {

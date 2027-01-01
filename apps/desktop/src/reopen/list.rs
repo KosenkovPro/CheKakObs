@@ -115,7 +115,10 @@ impl Row {
         } else {
             "current"
         });
-        if !matches!(self.kind, "graph" | "web" | "video") {
+        if !matches!(
+            self.kind,
+            "graph" | "web" | "video" | "audio" | "image" | "media"
+        ) {
             position["documentSlot"] = json!(place.document_slot);
         }
         self
@@ -324,7 +327,7 @@ impl List {
                         _ => {}
                     }
                 }
-                let kind = if matches!(row.kind, "web" | "video") {
+                let kind = if matches!(row.kind, "web" | "video" | "audio" | "image" | "media") {
                     lang.text("Страница", "Page")
                 } else if row.kind == "graph" {
                     lang.text("Граф", "Graph")
@@ -469,20 +472,22 @@ impl Desk {
                         place,
                         ..
                     } => (
-                        if state.video_time.is_some() {
-                            "video"
-                        } else {
-                            "web"
-                        },
+                        state.kind(),
                         state.video_time.as_ref().map(|_| state.target.clone()),
-                        if let Some(time) = &state.video_time {
+                        if state.kind() == "image" {
+                            lang.text("Изображение", "Image").to_owned()
+                        } else if let Some(time) = &state.video_time {
                             let title = if *suspended {
                                 lang.text("Без автозагрузки", "Suspended")
+                            } else if state.kind() == "media" {
+                                lang.text("Медиафайл", "Media")
+                            } else if state.kind() == "audio" {
+                                lang.text("Аудио", "Audio")
                             } else {
                                 lang.text("Видео", "Video")
                             };
                             let range = vault::MediaTime::parse(&format!("video{time}"))
-                                .map(|t| t.range_label())
+                                .map(|t| t.localized_range_label(lang))
                                 .unwrap_or_else(|_| time.clone());
                             format!("{title} · {range}")
                         } else {
@@ -562,7 +567,10 @@ impl Desk {
                         base.view,
                         base.view_name.clone(),
                     )),
-                    _ => None,
+                    None => match entry {
+                        Closed::Page { state, .. } => self.v.page_preview_target(state),
+                        _ => None,
+                    },
                 };
                 let row = Row {
                     preview,

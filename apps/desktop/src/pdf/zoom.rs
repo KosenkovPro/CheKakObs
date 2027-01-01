@@ -13,12 +13,13 @@ fn axis(extent: f32, view: f32, offset: f32, at: f32, old: f32, new: f32, fit: b
 }
 
 impl Pdf {
-    fn effective_scale(&self, p: &Page) -> f32 {
+    pub(super) fn effective_scale(&self, p: &Page) -> f32 {
         let view = self.scroll.bounds().size;
         let width = f32::from(view.width) / p.width.max(1) as f32;
         match self.zoom {
             0 => width.min(f32::from(view.height) / p.height.max(1) as f32),
             vault::PdfState::FIT_WIDTH => width,
+            vault::PdfState::FIT_HEIGHT => f32::from(view.height) / p.height.max(1) as f32,
             code => Self::zoom_scale(code),
         }
     }
@@ -40,6 +41,18 @@ impl Pdf {
         }
         let old = self.effective_scale(p);
         let new = percent as f32 / 100.;
+        if self.continuous()
+            && let Some((delta, _)) = self.stack_anchor(at, new)
+        {
+            self.zoom = code;
+            self.width_anchor.set(None);
+            self.reveal_mark.set(false);
+            self.scroll_pages(delta);
+            if let Some(find) = &self.find {
+                find.keep_zoom_anchor();
+            }
+            return Ok(());
+        }
         let offset = self.scroll.offset();
         let adjust = |extent: u32, length: Pixels, start: Pixels, anchor: Pixels| {
             px(axis(
@@ -81,7 +94,13 @@ impl Pdf {
         if !view.contains(&pos) || !factor.is_finite() || factor <= 0. {
             return false;
         }
-        let current = 100. * self.effective_scale(p);
+        let current = 100.
+            * if self.continuous() {
+                self.stack_anchor(pos - view.origin, 1.)
+                    .map_or_else(|| self.effective_scale(p), |(_, scale)| scale)
+            } else {
+                self.effective_scale(p)
+            };
         if reset {
             self.zoom_remainder = 0.;
         }

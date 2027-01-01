@@ -4,6 +4,12 @@ use vault::SidebarTabs;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Display {
+    backlink_order: vault::SearchOrder,
+    backlink_context: bool,
+    backlink_collapse: bool,
+    backlink_folded: bool,
+    mentions_folded: bool,
+    outgoing_folded: bool,
     file_order: vault::TreeOrder,
     follow_file: bool,
     search_order: vault::SearchOrder,
@@ -18,6 +24,8 @@ struct Display {
 
 #[derive(Clone, Debug, PartialEq)]
 struct State {
+    explorer_local: (bool, bool),
+    search_local: vault::LayoutSearch,
     display: Display,
     tabs: SidebarTabs,
     swapped: bool,
@@ -57,7 +65,14 @@ impl State {
         };
         let active = [nav, inspector];
         let (tag_tree, tag_order) = d.main_tag_options();
+        let (linked, plain, outgoing) = d.sidebar_link_options();
         let display = Display {
+            backlink_order: linked.order,
+            backlink_context: linked.expanded,
+            backlink_collapse: linked.collapsed,
+            backlink_folded: linked.folded[0],
+            mentions_folded: plain.folded[1],
+            outgoing_folded: outgoing,
             file_order: p.tree_order.unwrap_or_default(),
             follow_file: p.follow_active_file,
             search_order: p.search.order,
@@ -70,6 +85,8 @@ impl State {
             property_order: (d.sidebar.catalog.by_count, d.sidebar.catalog.reverse),
         };
         let mut states = vec![Self {
+            explorer_local: (false, false),
+            search_local: Default::default(),
             swapped: p.swapped_sidebars,
             widths: d.widths,
             expanded: [d.left, d.right],
@@ -81,8 +98,27 @@ impl State {
                 docked: p.navigation_inspectors.clone(),
             },
         }];
-        if d.layout_sidebar_tabs.is_some() || d.layout_swapped.is_some() {
+        let (order, follow) = d.explorer_overrides();
+        let search_local = d.sidebar.saved.search_display;
+        if d.layout_sidebar_tabs.is_some()
+            || d.layout_swapped.is_some()
+            || order.is_some()
+            || follow.is_some()
+            || !search_local.inherited()
+        {
+            let view = d.search_presentation();
+            let display = Display {
+                search_order: view.order,
+                explain: view.explain,
+                collapse: view.collapsed,
+                context: view.extended,
+                file_order: d.explorer_order(),
+                follow_file: d.explorer_follows(),
+                ..display
+            };
             states.push(Self {
+                explorer_local: (order.is_some(), follow.is_some()),
+                search_local,
                 tabs: d.sidebar_tabs_snapshot(),
                 swapped: d.sidebars_swapped(),
                 widths: d.widths,
@@ -97,6 +133,12 @@ impl State {
 
 #[derive(Clone, Copy, Debug)]
 enum Field {
+    BacklinkOrder,
+    BacklinkContext,
+    BacklinkCollapse,
+    BacklinkFolded,
+    MentionsFolded,
+    OutgoingFolded,
     FileOrder,
     FollowFile,
     SearchOrder,
@@ -123,6 +165,12 @@ impl Field {
             Self::Width(..)
                 | Self::Expanded(_)
                 | Self::Active(_)
+                | Self::BacklinkOrder
+                | Self::BacklinkContext
+                | Self::BacklinkCollapse
+                | Self::BacklinkFolded
+                | Self::MentionsFolded
+                | Self::OutgoingFolded
                 | Self::MatchCase
                 | Self::TagTree
                 | Self::TagOrder
@@ -132,6 +180,12 @@ impl Field {
 
     fn value(self, s: &State) -> Value {
         match self {
+            Self::BacklinkOrder => json!(s.display.backlink_order),
+            Self::BacklinkContext => json!(s.display.backlink_context),
+            Self::BacklinkCollapse => json!(s.display.backlink_collapse),
+            Self::BacklinkFolded => json!(s.display.backlink_folded),
+            Self::MentionsFolded => json!(s.display.mentions_folded),
+            Self::OutgoingFolded => json!(s.display.outgoing_folded),
             Self::FileOrder => json!(s.display.file_order),
             Self::FollowFile => json!(s.display.follow_file),
             Self::SearchOrder => json!(s.display.search_order),
@@ -154,6 +208,12 @@ impl Field {
 
     fn copy(self, src: &State, dst: &mut State) {
         match self {
+            Self::BacklinkOrder => dst.display.backlink_order = src.display.backlink_order,
+            Self::BacklinkContext => dst.display.backlink_context = src.display.backlink_context,
+            Self::BacklinkCollapse => dst.display.backlink_collapse = src.display.backlink_collapse,
+            Self::BacklinkFolded => dst.display.backlink_folded = src.display.backlink_folded,
+            Self::MentionsFolded => dst.display.mentions_folded = src.display.mentions_folded,
+            Self::OutgoingFolded => dst.display.outgoing_folded = src.display.outgoing_folded,
             Self::FileOrder => dst.display.file_order = src.display.file_order,
             Self::FollowFile => dst.display.follow_file = src.display.follow_file,
             Self::SearchOrder => dst.display.search_order = src.display.search_order,
@@ -283,6 +343,42 @@ impl Plan {
                 }
             }
         }
+        if let Some(value) = input.display.backlink_order {
+            fields.push(Field::BacklinkOrder);
+            for state in &mut after {
+                state.display.backlink_order = value;
+            }
+        }
+        if let Some(value) = input.display.backlink_context {
+            fields.push(Field::BacklinkContext);
+            for state in &mut after {
+                state.display.backlink_context = value;
+            }
+        }
+        if let Some(value) = input.display.backlink_collapse {
+            fields.push(Field::BacklinkCollapse);
+            for state in &mut after {
+                state.display.backlink_collapse = value;
+            }
+        }
+        if let Some(value) = input.display.backlink_folded {
+            fields.push(Field::BacklinkFolded);
+            for state in &mut after {
+                state.display.backlink_folded = value;
+            }
+        }
+        if let Some(value) = input.display.mentions_folded {
+            fields.push(Field::MentionsFolded);
+            for state in &mut after {
+                state.display.mentions_folded = value;
+            }
+        }
+        if let Some(value) = input.display.outgoing_folded {
+            fields.push(Field::OutgoingFolded);
+            for state in &mut after {
+                state.display.outgoing_folded = value;
+            }
+        }
         if let Some(value) = input.display.file_order {
             fields.push(Field::FileOrder);
             for state in &mut after {
@@ -406,18 +502,16 @@ impl Plan {
             .zip(&self.after)
             .enumerate()
             .filter_map(move |(n, (a, b))| {
-                if n != 0
-                    && matches!(
-                        field,
-                        Field::FileOrder
-                            | Field::FollowFile
-                            | Field::SearchOrder
-                            | Field::Explain
-                            | Field::Collapse
-                            | Field::Context
-                    )
-                {
-                    return None;
+                if n != 0 {
+                    match field {
+                        Field::FileOrder if !a.explorer_local.0 => return None,
+                        Field::FollowFile if !a.explorer_local.1 => return None,
+                        Field::SearchOrder if a.search_local.order.is_none() => return None,
+                        Field::Explain if a.search_local.explain.is_none() => return None,
+                        Field::Collapse if a.search_local.collapsed.is_none() => return None,
+                        Field::Context if a.search_local.extended.is_none() => return None,
+                        _ => {}
+                    }
                 }
                 let scope = if field.window_only() {
                     if n != 0 {
@@ -436,6 +530,12 @@ impl Plan {
     pub(super) fn rows(&self) -> Vec<Value> {
         self.fields.iter().enumerate().map(|(i,&f)|{
             let (setting,id)=match f {
+                Field::BacklinkOrder=>("sortOrder",Some("backlinks")),
+                Field::BacklinkContext=>("extraContext",Some("backlinks")),
+                Field::BacklinkCollapse=>("collapseAll",Some("backlinks")),
+                Field::BacklinkFolded=>("backlinkCollapsed",Some("backlinks")),
+                Field::MentionsFolded=>("unlinkedCollapsed",Some("backlinks")),
+                Field::OutgoingFolded=>("linksCollapsed",Some("outgoing")),
                 Field::FileOrder=>("sortOrder",Some("files")),
                 Field::FollowFile=>("autoReveal",Some("files")),
                 Field::SearchOrder=>("sortOrder",Some("search")),
@@ -528,6 +628,9 @@ impl Plan {
         );
         next.navigation_inspectors.clone_from(&target.tabs.docked);
         next.swapped_sidebars = target.swapped;
+        let prior_search = d.search_presentation();
+        let prior_order = d.explorer_order();
+        let prior_follow = d.explorer_follows();
         let old = self.before[0].display;
         let display = target.display;
         if display.file_order != old.file_order {
@@ -545,6 +648,19 @@ impl Plan {
             d.workspace = next;
         }
         if let Some(layout) = states.get(1) {
+            let local = layout.search_local;
+            d.sidebar.saved.search_display = vault::LayoutSearch {
+                order: local.order.map(|_| layout.display.search_order),
+                explain: local.explain.map(|_| layout.display.explain),
+                collapsed: local.collapsed.map(|_| layout.display.collapse),
+                extended: local.extended.map(|_| layout.display.context),
+            };
+            if layout.explorer_local.0 {
+                d.sidebar.saved.file_order = Some(layout.display.file_order);
+            }
+            if layout.explorer_local.1 {
+                d.sidebar.saved.follow_file = Some(layout.display.follow_file);
+            }
             // Older layouts may override the side but inherit the tab groups.
             // Compare against the effective layout after saving vault defaults.
             if d.sidebar_tabs_snapshot() != layout.tabs {
@@ -554,10 +670,29 @@ impl Plan {
                 d.layout_swapped = Some(layout.swapped);
             }
         }
-        if old.follow_file != display.follow_file {
+        let link_changes = vault::sidebar_import::DisplayOptions {
+            backlink_order: (old.backlink_order != display.backlink_order)
+                .then_some(display.backlink_order),
+            backlink_context: (old.backlink_context != display.backlink_context)
+                .then_some(display.backlink_context),
+            backlink_collapse: (old.backlink_collapse != display.backlink_collapse)
+                .then_some(display.backlink_collapse),
+            backlink_folded: (old.backlink_folded != display.backlink_folded)
+                .then_some(display.backlink_folded),
+            mentions_folded: (old.mentions_folded != display.mentions_folded)
+                .then_some(display.mentions_folded),
+            outgoing_folded: (old.outgoing_folded != display.outgoing_folded)
+                .then_some(display.outgoing_folded),
+            ..Default::default()
+        };
+        if link_changes != Default::default() {
+            d.apply_sidebar_link_options(link_changes, cx);
+        }
+        if prior_follow != d.explorer_follows() {
             d.followed_file = None;
         }
-        if old.collapse != display.collapse {
+        let search = d.search_presentation();
+        if prior_search.collapsed != search.collapsed {
             d.fold_all_results(cx);
         }
         if old.tag_tree != display.tag_tree || old.tag_order != display.tag_order {
@@ -569,8 +704,8 @@ impl Plan {
                 .resort(display.property_order, &d.workspace, cx);
         }
         let search_changed = old.match_case != display.match_case
-            || old.context != display.context
-            || old.search_order != display.search_order;
+            || prior_search.extended != search.extended
+            || prior_search.order != search.order;
         if old.match_case != display.match_case {
             d.case_sensitive = display.match_case;
             d.offset = 0;
@@ -583,7 +718,8 @@ impl Plan {
             // import must not record it under the newly selected case mode.
             d.schedule_recent("");
         }
-        if old.file_order != display.file_order {
+        let order_changed = prior_order != d.explorer_order();
+        if order_changed {
             d.tree_cache = None;
         }
         let switching = !commands.is_empty();
@@ -597,7 +733,7 @@ impl Plan {
         }
         // FilesPane already refreshes the tree when it parks a query.
         if !opening_files {
-            if old.file_order != display.file_order && d.term.is_empty() {
+            if order_changed && d.term.is_empty() {
                 d.refresh_tree_order(cx);
             } else if search_changed && !d.term.is_empty() {
                 d.refresh(cx);
@@ -651,6 +787,26 @@ fn tab_name(id: &str, l: vault::UiLanguage) -> &'static str {
 impl Field {
     fn label(self, l: vault::UiLanguage) -> &'static str {
         match self {
+            Self::BacklinkOrder => l.text("Обратные ссылки · Сортировка", "Backlinks · Sort order"),
+            Self::BacklinkContext => l.text(
+                "Обратные ссылки · Дополнительный контекст",
+                "Backlinks · Extra context",
+            ),
+            Self::BacklinkCollapse => l.text(
+                "Обратные ссылки · Сворачивать результаты",
+                "Backlinks · Collapse results",
+            ),
+            Self::BacklinkFolded => l.text(
+                "Обратные ссылки · Свернуть раздел",
+                "Backlinks · Fold linked mentions",
+            ),
+            Self::MentionsFolded => {
+                l.text("Свернуть упоминания без ссылки", "Fold unlinked mentions")
+            }
+            Self::OutgoingFolded => l.text(
+                "Исходящие ссылки · Свернуть раздел",
+                "Outgoing links · Fold section",
+            ),
             Self::FileOrder => l.text("Проводник · Сортировка", "Files · Sort order"),
             Self::FollowFile => l.text(
                 "Проводник · Показывать активный файл",
@@ -689,19 +845,8 @@ impl Field {
                 .join(" → ")
         };
         match self {
-            Self::FileOrder => {
-                use vault::TreeOrder::*;
-                match s.display.file_order {
-                    Name => vault::SearchOrder::Name,
-                    Reverse => vault::SearchOrder::NameDescending,
-                    ModifiedNewest => vault::SearchOrder::ModifiedNewest,
-                    ModifiedOldest => vault::SearchOrder::ModifiedOldest,
-                    CreatedNewest => vault::SearchOrder::CreatedNewest,
-                    CreatedOldest => vault::SearchOrder::CreatedOldest,
-                }
-                .label_in(l)
-                .into()
-            }
+            Self::FileOrder => s.display.file_order.label_in(l).into(),
+            Self::BacklinkOrder => s.display.backlink_order.label_in(l).into(),
             Self::SearchOrder => s.display.search_order.label_in(l).into(),
             Self::TagOrder | Self::PropertyOrder => match if matches!(self, Self::TagOrder) {
                 s.display.tag_order
@@ -715,6 +860,11 @@ impl Field {
             }
             .into(),
             Self::FollowFile
+            | Self::BacklinkContext
+            | Self::BacklinkCollapse
+            | Self::BacklinkFolded
+            | Self::MentionsFolded
+            | Self::OutgoingFolded
             | Self::MatchCase
             | Self::Explain
             | Self::Collapse

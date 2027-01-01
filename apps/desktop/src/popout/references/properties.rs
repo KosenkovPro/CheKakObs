@@ -9,12 +9,12 @@ impl Desk {
         h: AnyWindowHandle,
         s: &Source,
         row: usize,
-        duplicate: bool,
+        opening: crate::search_panel::SearchOpen,
         cx: &mut Context<Self>,
     ) {
         let at = s.text.line_to_byte_idx(row, LineType::LF);
-        if duplicate {
-            self.rail_position(h, s.token.clone(), row as u32, at..at, true, cx);
+        if opening != crate::search_panel::SearchOpen::Current {
+            self.rail_occurrence(h, s.token.clone(), row as u32, at..at, opening, cx);
         } else {
             self.note_position(h, s.token.clone(), row as u32, at..at, true, cx);
         }
@@ -88,6 +88,9 @@ impl Desk {
                     }
                     Navigation::Web(url) => {
                         p.route_from(Cmd::Link(path, url), None, Some(token), w, cx);
+                    }
+                    Navigation::Below(link) => {
+                        p.route_from(Cmd::property_below(path, link), None, Some(token), w, cx);
                     }
                     Navigation::Link(link, modifiers) => {
                         p.route_from(
@@ -173,13 +176,13 @@ impl Desk {
                     Event::Edit(key, op, check) => {
                         d.edit_window_property(h, source.clone(), key, op, check, cx)
                     }
-                    Event::Source(row, duplicate) => {
+                    Event::Source(row, opening) => {
                         if let Some(s) = d
                             .window_mentions
                             .get(&h.window_id())
                             .and_then(|r| r.index[RightTab::Properties].source.as_ref())
                         {
-                            d.property_position(h, s, row, duplicate, cx);
+                            d.property_position(h, s, row, opening, cx);
                         }
                     }
                     Event::Page(i, to) => d.index_action(h, &token, cx, |index| {

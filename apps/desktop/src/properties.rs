@@ -47,7 +47,7 @@ pub(crate) fn bounded_yaml_prefix(text: &Rope, max_bytes: usize) -> Option<Strin
     Some(prefix)
 }
 pub(crate) fn parse_fields(text: &Rope) -> vault::Result<Vec<yaml::Field>> {
-    yaml::fields(&yaml_prefix(text))
+    yaml::panel_fields(&yaml_prefix(text))
 }
 
 // Copy the input verbatim, without formatting it as YAML or touching the note.
@@ -709,7 +709,7 @@ impl Desk {
             let change_type = field.conversion_target(&self.workspace).map(|kind| {
                 let src = snapshot.clone();
                 let cmd = command(Op::Convert(kind));
-                self.inline_type_button(field).on_click(
+                self.inline_type_button(field, index).on_click(
                     cx.listener(move |s, _, w, cx| s.edit_field(cmd.clone(), &src, owner, w, cx)),
                 )
             });
@@ -890,7 +890,7 @@ impl Desk {
                 let src = snapshot.clone();
                 values = values.child(
                     div()
-                        .id(("append-property", field.row))
+                        .id(("append-property", index))
                         .when(cfg!(all(test, windows)), |d| {
                             #[cfg(all(test, windows))]
                             let d = smoke::toolbar_point(d, 80112);
@@ -901,7 +901,11 @@ impl Desk {
                         .cursor_pointer()
                         .rounded_md()
                         .hover(|d| d.underline())
-                        .child(if empty { "+ Значение" } else { "+" })
+                        .child(if empty {
+                            self.appearance.language.text("+ Значение", "+ Value")
+                        } else {
+                            "+"
+                        })
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.edit_field(append.clone(), &src, owner, w, cx)
                         })),
@@ -916,7 +920,7 @@ impl Desk {
                     .child(
                         target.bind(
                             div()
-                                .id(("property-name", field.row))
+                                .id(("property-name", index))
                                 .role(Role::Button)
                                 .aria_label(format!(
                                     "{} «{}»",
@@ -1113,6 +1117,13 @@ impl Desk {
         }
         let revision = tab.n.rev.clone();
         let fields = parse_fields(tab.e.read(cx).committed_text())?;
+        if yaml::values_only(&fields)
+            && !fields
+                .iter()
+                .any(|f| f.key == key && f.allows_nested_edit(op))
+        {
+            return Err("Для изменения структуры вложенных свойств откройте YAML".into());
+        }
         let field = fields
             .iter()
             .find(|f| f.key == key)
@@ -1203,7 +1214,11 @@ impl Desk {
             initial_op: op,
             extra: None,
             confirm: false,
-            removal: removal_action(op, field.list),
+            removal: if op == Op::Rename && !yaml::can_delete_field(&fields, &field.key) {
+                None
+            } else {
+                removal_action(op, field.list)
+            },
             preview: if op.is_move() {
                 let prefix = yaml_prefix(&snapshot);
                 let (span, token) = yaml::change(&prefix, op, &field.key, "")?;
@@ -1699,7 +1714,7 @@ impl Desk {
                             .bg(bg)
                             .rounded_md()
                             .p_2()
-                            .font_family(crate::fonts::mono())
+                            .map(crate::fonts::code_style)
                             .text_sm()
                             .child(value.clone()),
                     );

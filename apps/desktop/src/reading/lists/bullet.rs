@@ -156,6 +156,19 @@ impl Bullet {
     }
 
     pub(crate) fn render(self, em: f32, normal: Rgba, hover: Rgba) -> Div {
+        self.render_scaled(em, normal, hover, 1.)
+    }
+
+    pub(crate) fn render_scaled(mut self, em: f32, normal: Rgba, hover: Rgba, scale: f32) -> Div {
+        let scaled = |v: Pixels| px(f32::from(v) * scale);
+        self.side = scaled(self.side);
+        self.pad = scaled(self.pad);
+        self.radius = scaled(self.radius);
+        self.border = scaled(self.border);
+        if let Some(matrix) = self.matrix.as_mut() {
+            matrix[4] *= scale;
+            matrix[5] *= scale;
+        }
         let side = self.side;
         div()
             .flex_none()
@@ -163,7 +176,7 @@ impl Bullet {
             .items_center()
             .justify_end()
             .h(px(em * 1.5))
-            .min_w(px(STEP).max(side + self.pad))
+            .min_w(px(STEP * scale).max(side + self.pad))
             .pr(self.pad)
             .child(
                 canvas(

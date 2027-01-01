@@ -33,6 +33,7 @@ pub(super) fn track_ranges(view: &mut View, before: &Rope, after: &Rope) {
 }
 
 pub(super) struct Pane {
+    pub pane_width: crate::fonts::PaneWidth,
     pub file: Option<pane_file::Preview>,
     pub page: Vec<vault::ReadingLine>,
     pub selection: reading::selection::Selection,
@@ -457,6 +458,7 @@ impl Desk {
             .map(|t| (t.e.entity_id(), t.e.read(cx).text().clone()))
             .collect();
         Pane {
+            pane_width: Default::default(),
             branch_strip: Default::default(),
             branch_links: Default::default(),
             hidden,
@@ -490,6 +492,15 @@ impl Desk {
             self.split_graph_tab(graph.query.entity_id(), down, w, cx);
             return;
         }
+        if let Some(path) = self.active_file_path()
+            && self.files_out.contains_key(&path)
+        {
+            if let Err(message) = self.quick_file_split(&path, down, w, cx) {
+                self.status = message;
+                cx.notify();
+            }
+            return;
+        }
         if self.split.is_some() {
             self.add_branch(down, w, cx);
             return;
@@ -498,11 +509,6 @@ impl Desk {
             && !self.shared_file(&path)
             && let Some(view) = vault::FileView::get(self, &path)
         {
-            if self.files_out.contains_key(&path) {
-                self.status = "Сначала верните вкладку из отдельного окна".into();
-                cx.notify();
-                return;
-            }
             self.file_slots = self.group_file_slots(false);
             let state = Split {
                 shared: vec![view],

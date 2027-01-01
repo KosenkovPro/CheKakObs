@@ -35,6 +35,7 @@ use crate::input::{
 pub(crate) struct FontSpan {
     pub(crate) range: Range<usize>,
     pub(crate) family: Option<gpui::SharedString>,
+    pub(crate) fallbacks: Option<gpui::FontFallbacks>,
     pub(crate) scale: u8,
     pub(crate) weight: Option<FontWeight>,
     pub(crate) style: Option<FontStyle>,
@@ -51,6 +52,7 @@ impl FontSpan {
     fn font(&self, base: &Font) -> Font {
         Font {
             family: self.family.clone().unwrap_or_else(|| base.family.clone()),
+            fallbacks: self.fallbacks.clone().or_else(|| base.fallbacks.clone()),
             weight: self.weight.unwrap_or(base.weight),
             style: self.style.unwrap_or(base.style),
             ..base.clone()
@@ -1875,6 +1877,7 @@ impl WrapDisplayPoint {
 
 /// The layout info of a line with soft wrapped lines.
 pub(crate) struct LineLayout {
+    pub(crate) row_height: Option<Pixels>,
     /// Total bytes length of this line.
     len: usize,
     /// The soft wrapped lines of this line (Include the first line).
@@ -1896,6 +1899,7 @@ pub(crate) struct LineLayout {
 impl LineLayout {
     pub(crate) fn new() -> Self {
         Self {
+            row_height: None,
             len: 0,
             longest_width: px(0.),
             align: TextAlign::Left,
@@ -2077,7 +2081,7 @@ impl LineLayout {
             // Always advance by actual line length. The last line gets +1 so the
             // cursor can be placed after the final character.
             acc_len += if is_last { line.len + 1 } else { line.len };
-            offset_y += last_layout.line_height;
+            offset_y += self.row_height.unwrap_or(last_layout.line_height);
         }
 
         None
@@ -2115,7 +2119,7 @@ impl LineLayout {
         let mut line_top = px(0.);
 
         for (i, line) in self.wrapped_lines.iter().enumerate() {
-            let line_bottom = line_top + last_layout.line_height;
+            let line_bottom = line_top + self.row_height.unwrap_or(last_layout.line_height);
             if pos.y >= line_top && pos.y < line_bottom {
                 return Some((i, offset, pos.x - self.row_x(i, last_layout.content_width)));
             }
@@ -2199,7 +2203,7 @@ impl LineLayout {
             .map(|(ix, line)| line.width + self.line_indent(ix))
             .max()
             .unwrap_or(self.longest_width);
-        size(width, self.wrapped_lines.len() * line_height)
+        size(width, self.wrapped_lines.len() * self.row_height.unwrap_or(line_height))
     }
 
     /// Paint only the glyph background quads of this line.
@@ -2696,6 +2700,7 @@ mod tests {
         let bold = |range: Range<usize>| FontSpan {
             range,
             family: None,
+            fallbacks: None,
             scale: 100,
             weight: Some(FontWeight::BOLD),
             style: None,
@@ -2869,6 +2874,7 @@ mod tests {
             wrapping_indent: WrappingIndent::default(),
             line_number_width: px(0.),
             gutter_gap: px(0.),
+            fold_width: px(18.),
             gutter_icon_width: px(0.),
             gutter_decorations_width: px(0.),
             ghost_lines: None,
@@ -3214,6 +3220,7 @@ mod tests {
             wrapping_indent: WrappingIndent::Same,
             line_number_width: px(0.),
             gutter_gap: px(0.),
+            fold_width: px(18.),
             gutter_icon_width: px(0.),
             gutter_decorations_width: px(0.),
             ghost_lines: None,

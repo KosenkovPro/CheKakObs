@@ -12,6 +12,8 @@ pub enum SectionAction {
     SelectBody,
     Promote,
     Demote,
+    /// Set the root level and shift every descendant by the same amount.
+    SetLevel(usize),
     MoveUp,
     MoveDown,
 }
@@ -20,7 +22,7 @@ impl SectionAction {
     pub fn changes_text(self) -> bool {
         matches!(
             self,
-            Self::Promote | Self::Demote | Self::MoveUp | Self::MoveDown
+            Self::Promote | Self::Demote | Self::SetLevel(_) | Self::MoveUp | Self::MoveDown
         )
     }
 }
@@ -113,6 +115,7 @@ pub fn edit_section_with_order(
     let mut destinations = Vec::new();
     let mut roots = vec![false; headings.len()];
     let mut anchors = Vec::new();
+    let mut shift = if action == Promote { -1isize } else { 1 };
     for (range, _) in selections {
         src.get(range.clone())
             .ok_or("Положение курсора изменилось")?;
@@ -170,7 +173,26 @@ pub fn edit_section_with_order(
                 }
                 continue;
             }
-            Promote | Demote => {
+            Promote | Demote | SetLevel(_) => {
+                if let SetLevel(target) = action {
+                    if !(1..=6).contains(&target)
+                        || selections.len() != 1
+                        || range.end > section.end
+                    {
+                        return Err("Выберите один раздел и уровень 1–6".into());
+                    }
+                    shift = target as isize - h.level as isize;
+                    if shift == 0 {
+                        return Ok((
+                            FormatEdit {
+                                range: 0..0,
+                                text: String::new(),
+                                selections: selections.to_vec(),
+                            },
+                            Vec::new(),
+                        ));
+                    }
+                }
                 mark_sections(&headings, &offset, i, range, &mut roots)?;
                 anchors.push((range.start == section.start && !range.is_empty()).then_some(h.row));
                 continue;
@@ -219,7 +241,7 @@ pub fn edit_section_with_order(
         *selected = heading.row < until;
     }
     let mut changes = Vec::new();
-    let level = |old: usize| if action == Promote { old - 1 } else { old + 1 };
+    let level = |old: usize| old.saturating_add_signed(shift);
     for (heading, _) in headings
         .iter()
         .zip(&roots)
@@ -281,4 +303,43 @@ pub fn edit_section_with_order(
         }
     }
     Ok((edit, Vec::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn change(src: &str, level: usize) -> Result<String> {
+        let start = src.find("Раздел").unwrap();
+        let (edit, order) = edit_section_with_order(
+            src,
+            &[(start..start, false)],
+            SectionAction::SetLevel(level),
+        )?;
+        assert!(order.is_empty());
+        let mut out = src.to_owned();
+        out.replace_range(edit.range, &edit.text);
+        Ok(out)
+    }
+
+    #[test]
+    fn set_section_level_shifts_only_the_original_subtree_once() {
+        let text = "---\nname: unchanged\n---\n# Начало\n## Раздел\nТекст\n#### Детали\n```\n# Код\n```\n## Сосед";
+        let expected = text
+            .replace("## Раздел", "#### Раздел")
+            .replace("#### Детали", "###### Детали");
+        assert_eq!(change(text, 4).unwrap(), expected);
+        assert_eq!(change(&expected, 2).unwrap(), text);
+        assert_eq!(change(text, 2).unwrap(), text);
+        for bad in [0, 5, 7, usize::MAX] {
+            assert!(change(text, bad).is_err());
+        }
+    }
+
+    #[test]
+    fn set_section_level_keeps_setext_row_boundaries() {
+        let text = "Раздел\n======\nТекст\n## Вложенный\n# Сосед\n";
+        let updated = change(text, 3).unwrap();
+        assert_eq!(updated, "### Раздел\n\nТекст\n#### Вложенный\n# Сосед\n");
+    }
 }

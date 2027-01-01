@@ -3,7 +3,7 @@ pub(crate) use history::{CopyText, Cursor as HistoryCursor, Loaded as HistoryPre
 mod pages;
 use super::*;
 use pages::{Start, fragments, text_page};
-use vault::comparison::{Comparison, compare};
+use vault::comparison::{BlockChoice, Comparison, compare};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Mode {
@@ -37,13 +37,14 @@ pub(super) enum Action {
     Close,
     Page(usize),
     Toggle(usize),
-    KeepLocal(usize),
+    Choose(usize, BlockChoice),
     NextConflict,
     PreviousConflict,
     NextBlock,
     PreviousBlock,
     ResetBlock(usize),
     ResetChoices,
+    ReplayChoice(bool),
     Preview,
     PreviewLinks,
     Back,
@@ -69,7 +70,8 @@ pub(super) struct Snapshot {
     links: Option<(std::sync::Weak<Vault>, vault::RecoveryLinks)>,
     pub diff: Comparison,
     identity: Option<[u8; 32]>,
-    decisions: std::collections::BTreeMap<usize, bool>,
+    decisions: std::collections::BTreeMap<usize, BlockChoice>,
+    trail: choices::Trail,
     pages: Vec<Start>,
     anchors: Vec<pages::Anchor>,
 }
@@ -245,27 +247,24 @@ impl Desk {
                         );
                         return;
                     }
-                    Action::Toggle(i) | Action::KeepLocal(i) | Action::ResetBlock(i) => {
+                    Action::ResetChoices | Action::ReplayChoice(_) => {
+                        r.replay_choices(action);
+                        return;
+                    }
+                    Action::Toggle(i) | Action::Choose(i, _) | Action::ResetBlock(i) => {
                         if matches!(r.mode, Mode::DiskLocal | Mode::ThreeWay)
                             && r.preview.is_none()
+                            && !r.written
+                            && r.picker.is_none()
                             && let Some(data) = &mut r.data
-                            && fragments(&data.diff, &data.pages, r.page)
-                                .any(|(line, _, _)| line.block == Some(i))
                         {
-                            r.selected_block = Some(i);
-                            r.preparing = false;
-                            r.request = Arc::new(());
-                            if matches!(action, Action::ResetBlock(_)) {
-                                data.diff.reset_block(i);
-                                data.decisions.remove(&i);
-                                return;
+                            let visible = fragments(&data.diff, &data.pages, r.page)
+                                .any(|(line, _, _)| line.block == Some(i));
+                            if visible && data.edit_choice(i, action) {
+                                r.selected_block = Some(i);
+                                r.preparing = false;
+                                r.request = Arc::new(());
                             }
-                            if matches!(action, Action::KeepLocal(_)) {
-                                data.diff.keep_local(i)
-                            } else {
-                                data.diff.toggle(i);
-                            }
-                            data.decisions.insert(i, data.diff.from_disk(i));
                         }
                         return;
                     }
@@ -428,7 +427,7 @@ impl Desk {
         let choices = self
             .review
             .as_mut()
-            .map(|r| r.take_choices(matches!(action, Action::ResetChoices)))
+            .map(Review::take_choices)
             .unwrap_or_default();
         self.review = Some(Review {
             choices,
@@ -502,6 +501,7 @@ impl Desk {
             };
             let data = Snapshot {
                 decisions: Default::default(),
+                trail: Default::default(),
                 identity,
                 candidates: Vec::new(),
                 candidate_start: 0,
@@ -803,7 +803,19 @@ impl Desk {
                         .child(button(155010 + i, label, Action::Compare(mode))),
                 )
             }
-            if !data.decisions.is_empty() {
+            for (redo, label) in [
+                (false, lang.text("Отменить выбор", "Undo choice")),
+                (true, lang.text("Повторить выбор", "Redo choice")),
+            ] {
+                if r.can_replay(redo) {
+                    modes = modes.child(button(
+                        155050 + usize::from(redo),
+                        label,
+                        Action::ReplayChoice(redo),
+                    ));
+                }
+            }
+            if !r.preparing && !data.decisions.is_empty() {
                 modes = modes.child(button(
                     155049,
                     self.appearance
@@ -862,7 +874,7 @@ impl Desk {
                     .overflow_scroll()
                     .flex_1()
                     .min_h_0()
-                    .font_family(crate::fonts::mono());
+                    .map(crate::fonts::code_style);
                 rows = text_page(rows, text, &r.preview_pages, r.page);
                 if text.is_empty() {
                     rows = rows.child(lang.text("Пустой файл", "Empty file"));
@@ -966,7 +978,7 @@ impl Desk {
                     .overflow_scroll()
                     .flex_1()
                     .min_h_0()
-                    .font_family(crate::fonts::mono())
+                    .map(crate::fonts::code_style)
                     .when(diff.lines.is_empty(), |d| {
                         d.child(lang.text(
                             "Текст совпадает. Проверьте формат файла и состояние записи.",
@@ -979,7 +991,16 @@ impl Desk {
                         && let Some(i) = line.block
                         && last != Some(i)
                     {
-                        let disk = diff.from_disk(i);
+                        let choice = diff.choice(i);
+                        let disk = choice == Some(BlockChoice::Disk);
+                        let combined = matches!(
+                            choice,
+                            Some(
+                                BlockChoice::DiskThenLocal
+                                    | BlockChoice::LocalThenDisk
+                                    | BlockChoice::Inline
+                            )
+                        );
                         let label = if disk {
                             lang.text("Взять из редактора", "Use editor")
                         } else {
@@ -988,50 +1009,88 @@ impl Desk {
                         let selected = r.selected_block == Some(i);
                         let status = if diff.pending(i) {
                             lang.text("Конфликт", "Unresolved")
+                        } else if choice == Some(BlockChoice::Inline) {
+                            lang.text("Правки объединены построчно", "Edits merged line by line")
+                        } else if choice == Some(BlockChoice::DiskThenLocal) {
+                            lang.text("Диск → редактор", "Disk → editor")
+                        } else if choice == Some(BlockChoice::LocalThenDisk) {
+                            lang.text("Редактор → диск", "Editor → disk")
                         } else if disk {
                             lang.text("Диск", "Disk")
                         } else {
                             lang.text("Редактор", "Editor")
                         };
-                        rows = rows.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .px_1()
-                                .py_1()
-                                .bg(self.panel())
-                                .when(selected, |d| {
-                                    d.bg(self.selected())
-                                        .border_l_2()
-                                        .border_color(self.accent())
-                                })
-                                .child(format!(
-                                    "{} {} · {status}",
-                                    lang.text("Блок", "Block"),
-                                    i + 1
-                                ))
-                                .when(diff.pending(i), |d| {
-                                    d.child(div().rounded_md().bg(self.selected()).child(button(
-                                        800000 + i,
-                                        lang.text("Оставить из редактора", "Keep editor"),
-                                        Action::KeepLocal(i),
-                                    )))
-                                })
-                                .child(div().rounded_md().bg(self.selected()).child(button(
-                                    500000 + i,
-                                    label,
-                                    Action::Toggle(i),
+                        let controls = div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .px_1()
+                            .py_1()
+                            .bg(self.panel())
+                            .when(selected, |d| {
+                                d.bg(self.selected())
+                                    .border_l_2()
+                                    .border_color(self.accent())
+                            })
+                            .child(format!(
+                                "{} {} · {status}",
+                                lang.text("Блок", "Block"),
+                                i + 1
+                            ))
+                            .when(diff.pending(i) || combined, |d| {
+                                d.child(div().rounded_md().bg(self.selected()).child(button(
+                                    800000 + i,
+                                    lang.text("Оставить из редактора", "Keep editor"),
+                                    Action::Choose(i, BlockChoice::Local),
                                 )))
-                                .when(data.decisions.contains_key(&i), |d| {
-                                    d.child(button(
-                                        1100000 + i,
-                                        lang.text("Сбросить выбор", "Reset choice"),
-                                        Action::ResetBlock(i),
-                                    ))
-                                }),
-                        );
+                            })
+                            .child(div().rounded_md().bg(self.selected()).child(button(
+                                500000 + i,
+                                label,
+                                if combined {
+                                    Action::Choose(i, BlockChoice::Disk)
+                                } else {
+                                    Action::Toggle(i)
+                                },
+                            )))
+                            .when(diff.can_merge_line(i), |d| {
+                                d.child(button(
+                                    430000000 + i,
+                                    lang.text("Объединить построчно", "Merge line by line"),
+                                    Action::Choose(i, BlockChoice::Inline),
+                                ))
+                            })
+                            .when(diff.can_combine(i), |d| {
+                                d.child(button(
+                                    210000000 + i,
+                                    lang.text("Обе · сначала редактор", "Both · editor first"),
+                                    Action::Choose(i, BlockChoice::LocalThenDisk),
+                                ))
+                                .child(button(
+                                    320000000 + i,
+                                    lang.text("Обе · сначала диск", "Both · disk first"),
+                                    Action::Choose(i, BlockChoice::DiskThenLocal),
+                                ))
+                            })
+                            .when(data.decisions.contains_key(&i), |d| {
+                                d.child(button(
+                                    1100000 + i,
+                                    lang.text("Сбросить выбор", "Reset choice"),
+                                    Action::ResetBlock(i),
+                                ))
+                            });
+                        // Keep one child per header for keyboard navigation and page anchors.
+                        let mut header = div().child(controls);
+                        if let Some(text) = diff.inline_preview(i) {
+                            header = header.child(self.inline_proposal(
+                                i,
+                                text,
+                                choice,
+                                "conflict-proposal",
+                            ));
+                        }
+                        rows = rows.child(header);
                         last = Some(i);
                     }
                     rows = rows.child(diff_fragment(line, from, to))
@@ -1172,6 +1231,51 @@ impl Desk {
             .p_4()
             .child(panel)
             .into_any_element()
+    }
+}
+
+impl Desk {
+    pub(super) fn inline_proposal(
+        &self,
+        block: usize,
+        text: &str,
+        choice: Option<BlockChoice>,
+        scope: &'static str,
+    ) -> Div {
+        let lang = self.appearance.language;
+        let picked = choice == Some(BlockChoice::Inline);
+        let title = if picked {
+            lang.text(
+                "Выбрано построчное объединение",
+                "Line-by-line merge selected",
+            )
+        } else {
+            lang.text(
+                "Вариант построчного объединения",
+                "Line-by-line merge suggestion",
+            )
+        };
+        let ending = if text.ends_with('\n') {
+            ""
+        } else {
+            lang.text(" · без перевода строки в конце", " · no final newline")
+        };
+        div()
+            .px_2()
+            .py_1()
+            .border_l_2()
+            .border_color(self.accent())
+            .when(picked, |d| d.bg(self.selected()))
+            .child(div().text_xs().child(format!("{title}{ending}")))
+            .child(
+                div()
+                    .id((scope, block))
+                    .max_h(px(144.))
+                    .overflow_scroll()
+                    .map(crate::fonts::code_style)
+                    .whitespace_nowrap()
+                    .child(text.strip_suffix('\n').unwrap_or(text).to_owned()),
+            )
     }
 }
 

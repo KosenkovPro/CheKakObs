@@ -70,17 +70,21 @@ impl Kind {
             }
         }
         let mut hosts = Vec::new();
-        for (path, link) in &d.files_out {
+        for (path, link) in d.files_out.iter() {
             if self.accepts(path) {
                 files.insert(path);
                 hosts.push((path, link.window.window_id()));
             }
         }
         let mut opening = Vec::new();
-        for (path, task) in &d.file_openings {
+        for (path, tasks) in d.file_openings.iter() {
             if self.accepts(path) {
                 files.insert(path);
-                opening.push((path, std::rc::Rc::as_ptr(task)));
+                opening.extend(
+                    tasks
+                        .iter()
+                        .map(|(_, task)| (path, std::rc::Rc::as_ptr(task))),
+                );
             }
         }
         Impact {

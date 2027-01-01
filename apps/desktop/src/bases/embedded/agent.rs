@@ -24,10 +24,24 @@ impl Slot {
         "viewIndex":v.index,"viewKind":doc.and_then(|d|d.view_kind(v.index)),"kindSupported":doc.map(|d|d.supported_view_kind(v.index)),"linkName":doc.and_then(|d| d.link_name()),"viewCount":doc.map(|d|d.views.len()),"source":v.source,"found":v.found,"hiddenRows":v.folds.hidden_rows,
         "page":v.offset/PAGE,"pageSize":PAGE,"sortColumn":v.sort.map(|x|x.0),"descending":v.sort.map(|x|x.1),"total":table.map(|t|t.rows.len())});
         item["viewIssue"] = json!(doc.and_then(|d| d.view_issue(v.index)));
+        if let Some(catalog) = &self.view.unresolved {
+            item["file"] = json!(catalog.path);
+            item["revision"] = json!(catalog.revision);
+            item["viewIndex"] = Value::Null;
+            item["highlightedView"] = json!(v.catalog_cursor);
+            item["viewCount"] = json!(catalog.views.len());
+            item["viewIssue"] = json!(catalog.issue);
+            item["snapshot"] = json!(v.mcp_token(&catalog.revision));
+        }
         item["rowsPending"] = json!(v.row_writes.pending());
         item
     }
-    fn details(&self, a: &Value, mut reply: Value) -> Reply {
+    fn details(&self, a: &Value, mut reply: Value, remote: &crate::bases::RemoteCovers) -> Reply {
+        if a["section"] == "views"
+            && let Some(catalog) = &self.view.unresolved
+        {
+            return View::mcp_catalog(&catalog.views, None, a, reply);
+        }
         let doc = self
             .view
             .data
@@ -43,14 +57,14 @@ impl Slot {
             }
             return crate::bases::mcp::formula_catalog(doc, a, reply);
         }
-        if matches!(section, "summaries" | "summaryDefinitions") {
+        if matches!(section, "summaries" | "summaryDefinitions" | "groupChoices") {
             return self.view.mcp_summaries(doc, a, reply);
         }
         if section == "views" {
             return self.view.mcp_views(doc, a, reply);
         }
         if section == "rows" {
-            return self.view.mcp_rows(doc, a, reply);
+            return self.view.mcp_rows(doc, a, reply, remote);
         }
         if a.get("snapshot").is_some() || a.get("filter").is_some() {
             return Err("Search options require section=rows or views");
@@ -103,6 +117,7 @@ impl Slot {
                     .map_err(|_| "Table unavailable. Inspect views or source")?;
                 reply["presentation"] = json!(match t.presentation {
                     Presentation::Table => "table",
+                    Presentation::Cards { .. } if t.kanban => "kanban",
                     Presentation::Cards { .. } => "cards",
                     Presentation::List { .. } => "list",
                 });
@@ -135,6 +150,7 @@ impl Slot {
                         .collect::<Vec<_>>()
                 );
                 reply["groupLabel"] = json!(t.group_label);
+                reply["emptyGroupCount"] = json!(t.empty_group_count());
                 reply["skipped"] = json!(t.skipped);
                 reply["incompleteYaml"] = json!(t.incomplete_yaml);
                 reply["incompleteBacklinks"] = json!(t.incomplete_backlinks);
@@ -142,9 +158,12 @@ impl Slot {
                     a,
                     offset,
                     t.rows.len(),
-                    t.rows.iter().enumerate().skip(offset).take(limit).map(
-                        |(i, r)| json!({"index":i,"path":r.path,"group":r.group,"groupState":self.view.group_state(t,i),"cells":r.cells,"displayOverrides":self.view.cell_overrides(t,r),"propertyPresent":(0..r.cells.len()).map(|i|r.property_present(i)).collect::<Vec<_>>(),"cellLinks":r.link_cells,"imageCells":r.image_cells,"iconCells":r.icon_cells,"groupIcons":r.group_icons,"htmlCells":r.html_cells,"groupHtml":r.group_html,"cover":super::super::cards::describe_cover(r)}),
-                    ),
+                    t.rows
+                        .iter()
+                        .enumerate()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|(i, r)| self.view.row_record(t, i, r, remote)),
                 )?
             }
             _ => return Err("Unknown section"),
@@ -435,7 +454,7 @@ impl Desk {
                 }
                 return self.csv_downloads.page(&s.view, &self.v, scope, a, cx);
             }
-            return s.details(a, reply);
+            return s.details(a, reply, &self.pictures.remote_covers);
         }
         let op = a["operation"].as_str().ok_or("Missing operation")?;
         if a.get("resultByteOffset").is_some()
@@ -448,9 +467,9 @@ impl Desk {
         }
         if a.get("paneType").is_some()
             && op != "openRow"
-            && !(op == "cellLink" && a["linkAction"] == "follow")
+            && !(op == "cellLink" && matches!(a["linkAction"].as_str(), Some("show" | "follow")))
         {
-            return Err("Use paneType only with openRow or cellLink follow");
+            return Err("Use paneType only with openRow or cellLink show/follow");
         }
         if !super::super::cell_links::valid_fields(a, op == "cellLink") {
             return Err("Check cellLink parameters");
@@ -468,11 +487,20 @@ impl Desk {
             ("filter", if searching { op } else { "searchRows" }),
             ("rowPath", "cellLink"),
             ("coverPath", "openCover"),
+            ("imageColumn", "imagePage"),
+            ("imageStart", "imagePage"),
+            ("lane", "moveFolderCard"),
+            ("laneJson", "moveFolderCard"),
             ("x", "scroll"),
             ("y", "scroll"),
             (
                 "index",
-                if picking_row || matches!(op, "openCover" | "revealRow" | "foldGroup") {
+                if picking_row
+                    || matches!(
+                        op,
+                        "openCover" | "revealRow" | "foldGroup" | "moveFolderCard" | "imagePage"
+                    )
+                {
                     op
                 } else {
                     "openRow"
@@ -480,7 +508,12 @@ impl Desk {
             ),
             (
                 "path",
-                if picking_row || matches!(op, "openCover" | "revealRow" | "foldGroup") {
+                if picking_row
+                    || matches!(
+                        op,
+                        "openCover" | "revealRow" | "foldGroup" | "moveFolderCard" | "imagePage"
+                    )
+                {
                     op
                 } else {
                     "openRow"
@@ -563,6 +596,28 @@ impl Desk {
         }
         if op == "refresh" {
             self.inline_reload(at, &weak, doc.map(|_| v.index), cx);
+            return Ok(done);
+        }
+        if let Some(catalog) = &s.view.unresolved
+            && matches!(op, "firstView" | "view")
+        {
+            let index = if op == "firstView" {
+                0
+            } else {
+                number("viewIndex")?
+            };
+            if !v.can_reload()
+                || !catalog
+                    .views
+                    .get(index)
+                    .is_some_and(|view| view.issue.is_none())
+            {
+                return Err("Choose an available view from section=views");
+            }
+            if self.v.base_changed(&catalog.path, &catalog.revision) {
+                return Err("Base changed. Refresh first");
+            }
+            self.inline_reload(at, &weak, Some(index), cx);
             return Ok(done);
         }
         if op == "firstView" && s.can_try_first() {
@@ -652,6 +707,28 @@ impl Desk {
         {
             return Err("Base busy or changed. Refresh first");
         }
+        if op == "moveFolderCard" {
+            let lane = crate::bases::kanban::expected_lane(doc, a, "lane")?;
+            let index = number("index")?;
+            let path = a["path"].as_str().ok_or("Missing row path")?;
+            let dest = self
+                .move_folder_card(Some(at), index, path, lane, w, cx)
+                .map_err(|_| "Cannot start move review")?;
+            return Ok(json!({"dispatched":true,"destination":dest,"saved":false}));
+        }
+        if op == "imagePage" {
+            let start = number("imageStart")?;
+            self.panel_mut(Some(at), &weak)
+                .ok_or("Block changed")?
+                .page_images(
+                    number("index")?,
+                    a["path"].as_str().ok_or("Missing row path")?,
+                    number("imageColumn")?,
+                    start,
+                )?;
+            cx.notify();
+            return Ok(json!({"dispatched":true,"imageStart":start}));
+        }
         if op == "openCover" {
             let path = a["coverPath"].as_str().ok_or("Missing coverPath")?;
             self.open_card_cover(
@@ -714,6 +791,9 @@ impl Desk {
                 .ok_or("Base changed")?
                 .set_csv_separator(separator, cx);
         }
+        if op == "exportSummariesCsv" {
+            return v.start_csv(self.v.clone(), CsvScope::Summaries, cx);
+        }
         if op == "exportCsv" {
             return v.start_csv(self.v.clone(), CsvScope::View, cx);
         }
@@ -758,13 +838,6 @@ impl Desk {
                         .filter(|r| (v.offset..v.offset + PAGE).contains(&i) && a["path"] == r.path)
                         .ok_or("Check current page, index and path")?
                         .path;
-                    if !self.v.contains_note(path)
-                        && !self.v.is_board(path)
-                        && !self.v.is_base(path)
-                        && self.v.local_media(path) != Some(vault::LocalMedia::Pdf)
-                    {
-                        return Err("Unsupported row target");
-                    }
                     (path.clone(), None)
                 };
                 if index.is_none() {
@@ -772,16 +845,30 @@ impl Desk {
                     if !self.place_base_target(Some(at), path, String::new(), opening, w, cx) {
                         return Err("Row destination unavailable");
                     }
-                } else {
+                } else if let Some(i) = index {
+                    let revision = doc
+                        .file_revision()
+                        .ok_or("No linked Base revision")?
+                        .to_owned();
                     match host {
-                        Host::Window(id) => {
-                            self.open_window_target(id, path, WindowAction::Base(index), w, cx)
-                        }
+                        Host::Window(id) => self.open_window_target(
+                            id,
+                            path,
+                            WindowAction::Base(i, revision),
+                            w,
+                            cx,
+                        ),
                         Host::Pane(pane) => {
                             if !self.focus_base_host(pane, w, cx) {
                                 return Err("Pane changed");
                             }
-                            self.show_base(path, index, w, cx)
+                            self.open_base_request(
+                                path,
+                                index,
+                                Some(TabRequest::Numbered(revision)),
+                                w,
+                                cx,
+                            )
                         }
                     }
                 }

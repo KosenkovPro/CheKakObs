@@ -51,24 +51,20 @@ fn names(value: &Value, properties: &mut BTreeSet<String>) -> Result<BTreeSet<St
                 }
             }
             Expr::Call(op, args) => {
-                // Only exact keys from parsed syntax, never a string that
-                // merely looks like an expression or a dynamic argument.
-                match (op.as_str(), args.as_slice()) {
-                    (
-                        "file.hasProperty" | "this.file.hasProperty",
-                        [Expr::Const(Value::String(name))],
-                    )
-                    | ("hasProperty", [_, Expr::Const(Value::String(name))]) => {
-                        record(properties, name)
-                    }
-                    ("field" | "index" | "contains", [owner, Expr::Const(Value::String(name))])
+                let selector = match (op.as_str(), args.as_slice()) {
+                    ("file.hasProperty" | "this.file.hasProperty", [key])
+                    | ("hasProperty", [_, key]) => Some(key),
+                    ("field" | "index" | "contains", [owner, key])
                         if matches!(owner, Expr::Key(k) if matches!(k.as_str(), "file.properties" | "this.file.properties"))
                             || matches!(owner, Expr::Call(op, args) if matches!(op.as_str(), "field" | "index")
                                 && matches!(args.as_slice(), [_, Expr::Const(Value::String(k))] if k == "properties")) =>
                     {
-                        record(properties, name);
+                        Some(key)
                     }
-                    _ => {}
+                    _ => None,
+                };
+                if let Some(key) = selector {
+                    key.property_keys(&mut |name| record(properties, name));
                 }
                 for a in args {
                     visit(a, result, properties)
@@ -299,6 +295,71 @@ mod tests {
         assert_eq!(catalog.matching("цЕНА").count(), 2);
         assert!(catalog.entries["literal"].dependencies.is_empty());
     }
+    #[test]
+    fn named_receivers_keep_url_file_and_list_methods_separate() {
+        let catalog = FormulaCatalog::read(&json!({
+            "formulas": {
+                "Сайт": "link(\"https://example.org\", \"Docs\")",
+                "Страница": "formula.Сайт",
+                "Local file": "file(\"A.md\")",
+                "refs": "formula[\"Local file\"].links",
+                "columns": "formula[\"Local file\"].properties",
+                "price": "note[\"Unit cost\"]"
+            },
+            "views": [{"order":["formula.Страница"]}]
+        }))
+        .unwrap();
+        let columns = crate::bases::Columns {
+            order: vec!["file.name".into(), "note.Unit cost".into()],
+            titles: Default::default(),
+            custom_titles: Default::default(),
+        };
+        for (prefix, yes, no) in [
+            ("formula.Страница.", "lower()", "asFile()"),
+            ("formula[\"Local file\"].", "hasLink()", "lower()"),
+            ("formula.refs.map(value.", "asFile()", "round()"),
+            ("formula.columns[\"Unit", "\"Unit cost\"]", "lower()"),
+        ] {
+            let items = catalog
+                .suggestions(&columns, prefix, prefix.len(), None)
+                .unwrap();
+            assert!(
+                items.iter().any(|s| s.insert == yes),
+                "{prefix} needs {yes}"
+            );
+            assert!(
+                items.iter().all(|s| s.insert != no),
+                "{prefix} excludes {no}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_pattern_completion_respects_dependencies() {
+        let catalog = FormulaCatalog::read(&json!({
+            "formulas": {"my digits": "/(?<num>[0-9]+)/g", "alias": "formula[\"my digits\"]"}
+        }))
+        .unwrap();
+        let columns = crate::bases::Columns {
+            order: vec![],
+            titles: Default::default(),
+            custom_titles: Default::default(),
+        };
+        for owner in ["formula.alias", r#"formula["my digits"]"#] {
+            let source = format!("file.name.replace({owner}, '$<n");
+            let choices = catalog
+                .suggestions(&columns, &source, source.len(), None)
+                .unwrap();
+            assert!(choices.iter().any(|s| s.insert == "$<num>"));
+            assert!(
+                catalog
+                    .suggestions(&columns, &source, source.len(), Some("my digits"))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
     #[test]
     fn property_suggestions_include_static_references_outside_columns() {
         let catalog = FormulaCatalog::read(&json!({

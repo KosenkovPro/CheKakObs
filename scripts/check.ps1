@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param([ValidateRange(1, 100)][int]$NativeRuns = 1, [ValidateRange(1,240)][int]$SessionPairs=1,
-      [ValidateRange(1,2000)][int]$EditCycles=1,
+      [ValidateRange(1,2000)][int]$EditCycles=1, [switch]$P1Copies,
       [ValidatePattern('^[a-fA-F0-9]{40}$')][string]$WindowsSigner,
       [ValidatePattern('^[A-Z0-9]{10}$')][string]$NotarizedTeam,
       [switch]$LocalWindows,
@@ -43,7 +43,9 @@ $nativeMarker = if ($windowsHost) { 'test smoke::native_editor ... ok' } else { 
 if ((Test-Path Env:CK_HIT_BENCH) -or (Test-Path Env:CK_TREE_BENCH) -or (Test-Path Env:CK_INPUT_BENCH)) {
     throw 'Для полной проверки отключите режимы замеров CK_HIT_BENCH, CK_TREE_BENCH и CK_INPUT_BENCH.'
 }
-if(($SessionPairs -gt 1 -or $EditCycles -gt 1) -and (!$windowsHost -or $env:CK_SEARCH_BENCH -or $env:CK_TEST_BOARD_STAGE -or $env:CK_BENCH -or $env:CK_TABS)){throw 'Use Windows without other benchmark flags'}
+if(($SessionPairs -gt 1 -or $EditCycles -gt 1) -and ($env:CK_SEARCH_BENCH -or $env:CK_TEST_BOARD_STAGE -or $env:CK_BENCH -or $env:CK_TABS)){throw 'Disable unrelated benchmark overrides'}
+$oldP1Run=$env:CK_P1_RUN
+$sessionPython=if ($windowsHost) { 'python' } else { 'python3' }
 $oldPairs=$env:CK_SESSION_PAIRS
 $oldCycles=$env:CK_EDIT_CYCLES
 $previousLocal = $env:LOCALAPPDATA
@@ -51,7 +53,7 @@ $previousDisplay = $env:CK_SECOND
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
     if ($SessionPairs -gt 1) {
-        Get-Command python -CommandType Application -ErrorAction Stop | Out-Null
+        Get-Command $sessionPython -CommandType Application -ErrorAction Stop | Out-Null
     }
     $logs = Join-Path $PWD ("target/checks/" + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $logs | Out-Null
@@ -67,8 +69,13 @@ try {
     function Invoke-CheKakCheck([string]$Name, [string]$Program, [string[]]$Arguments) {
         $file = Join-Path $logs "$Name.log"
         Write-Host $Name
+        $timer = [System.Diagnostics.Stopwatch]::StartNew()
         & $Program @Arguments *> $file
         $code = $LASTEXITCODE
+        $timer.Stop()
+        $elapsed = $timer.ElapsedMilliseconds
+        Write-Host "$Name · $elapsed ms"
+        "$Name`t$elapsed" | Add-Content -LiteralPath (Join-Path $logs 'timings-ms.tsv') -Encoding utf8
         if ($code -ne 0 -or (Select-String -LiteralPath $file -Quiet -Pattern 'panicked at|thread caused non-unwinding panic')) {
             Get-Content -LiteralPath $file -Tail 18
             throw "Ошибка $Name (код $code). Журнал $file"
@@ -103,9 +110,18 @@ try {
     Invoke-CheKakCheck 'format-desktop' 'rustfmt' @('--edition','2024','--check','apps/desktop/src/main.rs')
     $cargoPaths = @()
     $releaseDir = 'target/release'
-    if ($LocalWindows) {
-        # Reuse the native packager's artifacts. Never build into the extracted app.
-        $cache = Join-Path $PWD 'target/candidate-build'
+    # Match the native packaging flags on the same host. For a downloaded
+    # candidate keep a warm default target when no packager cache exists.
+    $cache = Join-Path $PWD 'target/candidate-build'
+    if ($env:CK_CANDIDATE_BUILD_DIR) {
+        $cache = $env:CK_CANDIDATE_BUILD_DIR
+        if (![IO.Path]::IsPathFullyQualified($cache)) {
+            throw 'CK_CANDIDATE_BUILD_DIR must be an absolute path'
+        }
+    }
+    $packagedDeps = Join-Path $cache "$expectedTarget/release/deps"
+    if ($env:CK_CANDIDATE_BUILD_DIR -or $LocalWindows -or ($Archive -and (Test-Path -LiteralPath $packagedDeps -PathType Container))) {
+        Write-Host "Cargo target directory: $cache ($expectedTarget)"
         $cargoPaths = @('--target', $expectedTarget, '--target-dir', $cache)
         $releaseDir = Join-Path $cache "$expectedTarget/release"
     }
@@ -129,6 +145,8 @@ try {
     # Cargo feature set. Restore the joint build before testing its workers.
     Invoke-CheKakCheck 'restore-build' 'cargo' $jointBuild
     for ($i = 1; $i -le $NativeRuns; $i++) {
+        $env:CK_P1_RUN=if ($i -eq 1 -and $P1Copies) { [guid]::NewGuid().ToString('N') } else { $null }
+        if ($env:CK_P1_RUN) { Write-Host "P1 copies $env:CK_P1_RUN" }
         $env:CK_EDIT_CYCLES=if($i -eq 1){"$EditCycles"}else{"1"}
         $env:CK_SESSION_PAIRS=if($i -eq 1){"$SessionPairs"}else{"1"}
         $native = if ($windowsHost) {
@@ -137,9 +155,12 @@ try {
             @('chekakobs-desktop','--test','native-ui','--','--run-native')
         }
         Invoke-CheKakCheck "native-$i" 'cargo' ($test + $native)
+        if ($env:CK_P1_RUN) {
+            Invoke-CheKakCheck 'p1-before' 'pwsh' @('-NoProfile','-File','scripts/c09.ps1','-P1Run',$env:CK_P1_RUN)
+        }
     }
     if ($SessionPairs -gt 1) {
-        Invoke-CheKakCheck 'session' 'python' @('scripts/report-session.py', (Split-Path -Leaf $logs), '--pairs', "$SessionPairs")
+        Invoke-CheKakCheck 'session' $sessionPython @('scripts/report-session.py', (Split-Path -Leaf $logs), '--pairs', "$SessionPairs")
         Get-Content -LiteralPath (Join-Path $logs 'session.log')
     }
     foreach ($binary in $built) {
@@ -181,6 +202,7 @@ try {
         } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $logs $resultName) -Encoding utf8
     }
 } finally {
+    $env:CK_P1_RUN=$oldP1Run
     $env:CK_EDIT_CYCLES=$oldCycles
     $env:CK_SESSION_PAIRS=$oldPairs
     $env:LOCALAPPDATA = $previousLocal

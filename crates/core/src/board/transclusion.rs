@@ -220,7 +220,7 @@ fn read_excerpt(
     if body.trim().is_empty() {
         return None;
     }
-    let mut preview = card::render_with(Some(v), path, &body, truncated);
+    let mut preview = card::render_sourced(v, path, &body, truncated, Some(&note.rev));
     if preview.text.is_empty() {
         return None;
     }
@@ -267,9 +267,21 @@ fn insert_after(
             style: CardStyle::Paragraph,
             parent: None,
             marker: 0,
+            quote_depth: 0,
+            list_depth: 0,
+            list_marker: None,
+            fold_end: 0,
+            range_folded: false,
         });
     }
     let count = inner.blocks.len();
+    // Inserted notes belong to every enclosing section and list, including a final
+    // child whose old exclusive end coincides with the insertion point.
+    for block in &mut card.blocks {
+        if block.fold_end >= first {
+            block.fold_end += count;
+        }
+    }
     for block in &mut card.blocks[first..] {
         shift_block(block, len);
         if let Some(p) = &mut block.parent
@@ -285,6 +297,9 @@ fn insert_after(
     }
     for block in &mut inner.blocks {
         shift_block(block, offset);
+        if block.fold_end != 0 {
+            block.fold_end += first;
+        }
         block.parent = block.parent.map(|p| p + first).or(parent);
         // Task lines in an editable source are one-based. Never let a task
         // inside a read-only excerpt resolve to an outer checkbox.
@@ -458,6 +473,36 @@ mod tests {
                 assert!(matches!(&row.objects[1], crate::board::CardObject::Base(_)));
             }
         }
+    }
+
+    #[test]
+    fn list_bounds_follow_inserted_excerpts() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("Inner.md"), "- Parent\n  - [[Child]]").unwrap();
+        let board: Board = serde_json::from_str(r#"{"nodes":[
+            {"id":"a","type":"text","text":"- A\n  - ![[Inner]]\n- [[Outside]]","x":0,"y":0,"width":200,"height":120}
+        ]}"#).unwrap();
+        let v = Vault::open(root.path()).unwrap();
+        let mut cards = v.board_card_layouts("Map.canvas", &board);
+        let card = cards.get_mut("a").unwrap();
+        assert_eq!(card.excerpts.len(), 1);
+        assert!(card.blocks[2].set_fold(true));
+        assert!(card.blocks[0].set_fold(true));
+        let labels = card
+            .visible_spans()
+            .map(|(r, _)| &card.text[r.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["Outside"]);
+        assert!(card.blocks[0].set_fold(false));
+        assert!(
+            card.visible_spans()
+                .all(|(r, _)| &card.text[r.clone()] != "Child")
+        );
+        assert!(card.blocks[2].set_fold(false));
+        assert!(
+            card.visible_spans()
+                .any(|(r, _)| &card.text[r.clone()] == "Child")
+        );
     }
 
     #[test]

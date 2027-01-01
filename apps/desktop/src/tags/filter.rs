@@ -103,11 +103,15 @@ impl Desk {
     }
 
     pub(crate) fn tag_filter_composing(&self, window: Option<WindowId>, cx: &App) -> bool {
-        self.tags
+        self.tag_edit
             .as_ref()
-            .and_then(|p| p.view(window))
-            .and_then(|v| v.filter.input.as_ref())
-            .is_some_and(|q| q.read(cx).is_composing())
+            .is_some_and(|e| e.window == window && e.input.read(cx).is_composing())
+            || self
+                .tags
+                .as_ref()
+                .and_then(|p| p.view(window))
+                .and_then(|v| v.filter.input.as_ref())
+                .is_some_and(|q| q.read(cx).is_composing())
     }
 
     pub(crate) fn tag_filter_focused(
@@ -116,16 +120,20 @@ impl Desk {
         w: &Window,
         cx: &App,
     ) -> bool {
-        self.tags
+        self.tag_edit
             .as_ref()
-            .and_then(|p| p.view(window))
-            .is_some_and(|p| {
-                self.tag_current(window, &p.stamp)
-                    && p.filter
-                        .input
-                        .as_ref()
-                        .is_some_and(|q| q.read(cx).focus_handle(cx).is_focused(w))
-            })
+            .is_some_and(|e| e.window == window && e.input.read(cx).focus_handle(cx).is_focused(w))
+            || self
+                .tags
+                .as_ref()
+                .and_then(|p| p.view(window))
+                .is_some_and(|p| {
+                    self.tag_current(window, &p.stamp)
+                        && p.filter
+                            .input
+                            .as_ref()
+                            .is_some_and(|q| q.read(cx).focus_handle(cx).is_focused(w))
+                })
     }
 
     pub(crate) fn tag_filter_key(
@@ -135,6 +143,28 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(edit) = self.tag_edit.as_ref().filter(|edit| {
+            edit.window == window && edit.input.read(cx).focus_handle(cx).is_focused(w)
+        }) {
+            if !edit.input.read(cx).is_composing() && !edit.writing {
+                match e.keystroke.key.as_str() {
+                    "escape" => {
+                        self.tag_edit = None;
+                        if window.is_some() {
+                            self.focus_window_note(w, cx)
+                        } else {
+                            self.focus_document(w, cx)
+                        }
+                        cx.notify();
+                    }
+                    "enter" => self.preview_tag_edit(cx),
+                    _ => return true,
+                }
+                w.prevent_default();
+                cx.stop_propagation();
+            }
+            return true;
+        }
         if !self.tag_filter_focused(window, w, cx) {
             return false;
         }

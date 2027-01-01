@@ -8,6 +8,7 @@ pub(super) fn list_patch(
     field: Option<&Field>,
     input: &str,
     append: bool,
+    values_only: bool,
 ) -> Result<Option<(std::ops::Range<usize>, String)>> {
     let trimmed = input.trim();
     let items = if append
@@ -44,6 +45,30 @@ pub(super) fn list_patch(
         src
     };
     let mut next = src.to_owned();
+    if values_only && existing && !append && items.len() == old.len() {
+        if old
+            .iter()
+            .zip(&items)
+            .all(|(value, item)| value.text == *item)
+        {
+            return Ok(None);
+        }
+        // Keep the journal entry inside this list, even for block sequences
+        // with comments between the tokens.
+        let start = old.first().ok_or("Пустой список")?.span.start;
+        let end = old.last().ok_or("Пустой список")?.span.end;
+        let suffix = src.len() - end;
+        properties::replace_leaf_list(&mut next, key, &items)?;
+        let stop = next
+            .len()
+            .checked_sub(suffix)
+            .ok_or("Неверная граница списка")?;
+        let token = next.get(start..stop).ok_or("Неверная граница списка")?;
+        if next[..start] != src[..start] || next[stop..] != src[end..] {
+            return Err("Изменения за границами списка".into());
+        }
+        return Ok(Some((start..end, token.to_owned())));
+    }
     let mut start = src.len();
     let mut tail = src.len();
     let mut apply = |s: &mut String, (span, value): (std::ops::Range<usize>, String)| {
@@ -83,7 +108,7 @@ pub(super) fn list_patch(
     if src == next {
         return Ok(None);
     }
-    let result = properties::fields(&next)?
+    let result = properties::panel_fields(&next)?
         .into_iter()
         .find(|f| f.key == key && f.list && !f.read_only)
         .ok_or("Список не распознан после правки")?;
@@ -134,7 +159,7 @@ impl Vault {
         for (i, &row) in rows.iter().enumerate() {
             let draft =
                 self.read_base_cell(doc.range_request(base, &revision, row, *columns.start())?)?;
-            let fields = properties::fields(&draft.note.text)?;
+            let fields = properties::panel_fields(&draft.note.text)?;
             if i != 0 {
                 output.push_str("\r\n")
             }

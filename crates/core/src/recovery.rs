@@ -1,6 +1,8 @@
 use super::*;
 use std::time::SystemTime;
 mod browser;
+mod interval;
+pub use interval::{SnapshotClock, SnapshotInterval};
 mod draft_status;
 pub use draft_status::{DraftComparison, DraftDiskState, DraftReport};
 mod replacements;
@@ -34,7 +36,30 @@ pub(super) fn publish_snapshot(
     }
     Ok(saved)
 }
-pub use browser::{RecoveryCatalog, RecoveryPreview, RecoveryVersion};
+pub use browser::{RecoveryCatalog, RecoveryChanges, RecoveryPreview, RecoveryVersion};
+
+/// Only generated names may be shortened. Preserve the folder, suffix and
+/// extension on filesystems counting UTF-8 bytes or UTF-16 code units.
+fn numbered_copy(stem: &str, suffix: &str) -> Result<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let split = stem.rfind('/').map_or(0, |i| i + 1);
+    let (parent, leaf) = stem.split_at(split);
+    let room = 255usize.min(4096usize.saturating_sub(parent.len()))
+        .saturating_sub(suffix.len());
+    let mut end = leaf.len();
+    if end > room {
+        end = leaf.grapheme_indices(true)
+            .map(|(i, cluster)| i + cluster.len())
+            .take_while(|&n| n <= room)
+            .last()
+            .unwrap_or(0);
+    }
+    let short = if end == leaf.len() { leaf } else { leaf[..end].trim_end_matches([' ', '.']) };
+    if short.is_empty() {
+        return Err("Для копии нужно более короткое имя или путь".into());
+    }
+    Ok(format!("{parent}{short}{suffix}"))
+}
 
 /// Only verified records can be selected. Skipped files stay untouched on disk.
 pub struct RecoveryListing<T> {
@@ -153,14 +178,21 @@ impl Snapshot {
 /// replacement. It may be the source itself or a private recovery record.
 #[must_use]
 pub struct ParkedNoteGuard {
-    _file: fs::File,
+    note: String,
+    pin: RecoveryPin,
+}
+
+impl ParkedNoteGuard {
+    /// Repeat at the session boundary after saving the layout or pinning other notes.
+    pub fn verify(&self) -> Result<()> {
+        self.pin
+            .verify()
+            .map_err(|reason| format!("{} · {reason}", self.note))
+    }
 }
 
 /// Verified on-disk recovery record held during an editor handoff.
-#[must_use]
-pub struct PinnedDraft {
-    _file: fs::File,
-}
+pub type PinnedDraft = RecoveryPin;
 
 // Only a live editor may replace or clear the draft it created.
 pub struct Draft {
@@ -195,34 +227,10 @@ impl Draft {
         if !meta.is_file() || meta.len() != self.record_size {
             return Ok(false);
         }
-        let mut options = fs::File::options();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            };
-            options
-                .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let file = options
-            .open(&self.source)
-            .map_err(|e| storage_error(DRAFT, e))?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-            if file.metadata().map_err(err)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                || !crate::reader::unique(&file)
-                || self.source.canonicalize().map_err(err)? != self.source
-            {
-                return Ok(false);
-            }
-            access::check_streams(&file)?;
-        }
-        self.matches_record(&file)
+        let guard = RecoveryPin::open(&self.source)?;
+        let matches = self.matches_record(&guard.file)?;
+        guard.verify()?;
+        Ok(matches)
     }
 
     fn matches_record(&self, file: &fs::File) -> Result<bool> {
@@ -248,11 +256,36 @@ impl Draft {
         });
         #[cfg(not(windows))]
         {
+            // Do not move an already displaced record even temporarily.
+            // Recheck the isolated bytes below to cover changes after this read.
             if !self.intact()? {
                 return Err(changed.into());
             }
-            check()?;
-            fs::remove_file(&self.source).map_err(|e| storage_error(DRAFT, e))
+            // Isolate under another discoverable draft name. If a replacement
+            // arrives during the final check it must not be unlinked.
+            let prefix = self
+                .source
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.split_once('-'))
+                .map(|(key, _)| key)
+                .ok_or("Недопустимое имя черновика")?;
+            let isolated = self
+                .source
+                .with_file_name(format!("{prefix}-saved-{:032x}.json", fastrand::u128(..)));
+            access::staged_remove(&self.source, &isolated, None, |file| {
+                #[cfg(unix)]
+                let stamp = access::change_stamp(file)?;
+                if !self.matches_record(file)? {
+                    return Err(changed.into());
+                }
+                check()?;
+                #[cfg(unix)]
+                if stamp != access::change_stamp(file)? {
+                    return Err(changed.into());
+                }
+                Ok(())
+            })
         }
     }
 }
@@ -292,6 +325,7 @@ impl Vault {
             .ok()
     }
 
+    #[cfg(any(windows, target_os = "macos", test))]
     fn read_draft(&self, source: &Path) -> Result<StoredDraft> {
         self.pinned_draft(source).map(|(draft, _)| draft)
     }
@@ -299,12 +333,17 @@ impl Vault {
         self.pinned_draft_limit(source, u64::MAX)
     }
     fn pinned_draft_limit(&self, source: &Path, limit: u64) -> Result<(StoredDraft, fs::File)> {
+        self.held_draft(source, limit)
+            .map(|(record, pin)| (record, pin.file))
+    }
+
+    fn held_draft(&self, source: &Path, limit: u64) -> Result<(StoredDraft, RecoveryPin)> {
         if source.parent() != Some(&self.draft_dir()?)
             || !source.symlink_metadata().map_err(err)?.is_file()
         {
             return Err("Недоступный черновик".into());
         }
-        let (bytes, file) = access::read_pinned(source, limit)?;
+        let (bytes, file) = access::read_held(source, limit)?;
         let record: StoredDraft = serde_json::from_slice(&bytes).map_err(err)?;
         if self.revision(&record.path, record.raw.as_bytes()) != record.rev {
             return Err("Повреждённый черновик".into());
@@ -332,45 +371,25 @@ impl Vault {
         copy: &str,
         revision: &str,
     ) -> Result<()> {
-        let verify = |file: &Path| -> Result<()> {
-            let saved = self.read_draft(file)?;
-            if saved.path != original
-                || blake3::hash(saved.raw.as_bytes()) != draft.digest
-                || self.revision(copy, saved.raw.as_bytes()) != revision
-                || self.changed(copy, revision)
-            {
-                return Err("Копия или черновик изменились".into());
-            }
-            Ok(())
-        };
-        #[cfg(windows)]
-        let _published = access::pinned_copy(&self.checked(copy)?)?;
-        verify(&draft.source)?;
-        #[cfg(windows)]
-        return draft.clear_if(|| {
+        self.check_draft_owner(original, &draft)?;
+        let published = RecoveryPin::open(&self.checked(copy)?)?;
+        let (saved, guard) = self.held_draft(&draft.source, draft.record_size)?;
+        if saved.path != original
+            || blake3::hash(saved.raw.as_bytes()) != draft.digest
+            || self.revision(copy, saved.raw.as_bytes()) != revision
+            || self.changed(copy, revision)
+        {
+            return Err("Копия или черновик изменились".into());
+        }
+        guard.verify()?;
+        drop(guard);
+        published.verify()?;
+        draft.clear_if(|| {
             if self.changed(copy, revision) {
                 return Err("Копия изменилась. Черновик сохранён".into());
             }
-            Ok(())
-        });
-        #[cfg(not(windows))]
-        {
-            let dir = self.draft_dir()?;
-            let (file, isolated) = tempfile::Builder::new()
-                .prefix(&format!("{}-saved-", hash(original.as_bytes())))
-                .suffix(".json")
-                .tempfile_in(dir)
-                .map_err(err)?
-                .keep()
-                .map_err(err)?;
-            drop(file);
-            if let Err(e) = fs::rename(&draft.source, &isolated) {
-                let _ = fs::remove_file(isolated);
-                return Err(err(e));
-            }
-            verify(&isolated)?;
-            fs::remove_file(isolated).map_err(err)
-        }
+            published.verify()
+        })
     }
 
     /// A successful write can become stale before the editor receives it.
@@ -386,17 +405,22 @@ impl Vault {
             return Ok(None);
         };
         self.check_draft_owner(&note.path, draft)?;
-        let file = access::pinned_copy(&self.checked(&note.path)?)?;
+        let published = RecoveryPin::open(&self.checked(&note.path)?)?;
         let limit = (note.text.len() as u64).saturating_mul(2).saturating_add(3);
         let mut digest = self.revision_hasher(&note.path);
         digest
-            .update_reader((&file).take(limit.saturating_add(1)))
+            .update_reader((&published.file).take(limit.saturating_add(1)))
             .map_err(err)?;
         if digest.finalize().to_hex().as_str() != note.rev {
             return Err(format!("Файл изменился извне · {}", note.path));
         }
-        let warning = slot.take().and_then(|draft| draft.clear().err());
-        drop(file);
+        published.verify()?;
+        let warning = draft.clear_if(|| published.verify()).err();
+        // Keep ownership if a late change prevented checkpoint retirement.
+        if warning.is_some() {
+            published.verify()?;
+        }
+        *slot = None;
         Ok(warning)
     }
 
@@ -528,7 +552,7 @@ impl Vault {
 
     /// The index can suggest a different spelling, never authorize a write.
     pub fn case_replacement_hint(&self, original: &str) -> Option<String> {
-        if !cfg!(windows) || !self.missing.contains(original) || self.paths.contains(original) {
+        if !self.missing.contains(original) || self.paths.contains(original) {
             return None;
         }
         self.paths.lookup(original)
@@ -538,37 +562,77 @@ impl Vault {
         if self.missing_original(original) {
             return true;
         }
-        #[cfg(windows)]
+        self.case_replacement_hint(original).as_deref() == Some(destination)
+            && self.validate_note_path(original).is_ok()
+            && self.validate_note_path(destination).is_ok()
+            && self.checked(destination).is_ok()
+            && self.same_entry_alias(original, destination)
+    }
+
+    /// A differently spelled path that still opens is only an alias if both
+    /// spellings identify the same regular file with exactly one directory
+    /// entry. A folded key alone cannot distinguish two files on Linux.
+    pub(crate) fn same_entry_alias(&self, original: &str, destination: &str) -> bool {
+        if original == destination
+            || crate::file_paths::key(original) != crate::file_paths::key(destination)
+            || self.validate_entry_path(original).is_err()
+            || self.validate_entry_path(destination).is_err()
+            || !matches!(access::plain_directory(&self.root), Ok(true))
         {
-            use std::os::windows::fs::MetadataExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-            if self.case_replacement_hint(original).as_deref() != Some(destination)
-                || self.validate_note_path(original).is_err()
-                || self.validate_note_path(destination).is_err()
-                || !matches!(access::plain_directory(&self.root), Ok(true))
-            {
-                return false;
-            }
-            // On a case-insensitive volume the old spelling still opens. Only
-            // accept that alias for the exact indexed target, never a redirect.
+            return false;
+        }
+        let plain = |relative: &str| {
             let mut path = self.root.clone();
-            for component in original.split('/') {
+            let mut parts = relative.split('/').peekable();
+            while let Some(component) = parts.next() {
                 path.push(component);
-                if !path
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                let m = path.symlink_metadata().ok()?;
+                let ordinary = if parts.peek().is_some() {
+                    m.is_dir()
+                } else {
+                    m.is_file()
+                };
+                if m.is_symlink() || !ordinary {
+                    return None;
+                }
+                #[cfg(windows)]
                 {
-                    return false;
+                    use std::os::windows::fs::MetadataExt;
+                    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                    if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return None;
+                    }
                 }
             }
-            self.checked(destination)
-                .is_ok_and(|target| path.canonicalize().is_ok_and(|actual| actual == target))
-        }
+            Some(path)
+        };
+        let (Some(old), Some(current)) = (plain(original), plain(destination)) else {
+            return false;
+        };
+        // The caller may already be holding the reviewed target open with
+        // write access. Request read access and allow that existing handle.
+        #[cfg(windows)]
+        let opened = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            if old.canonicalize().ok().as_ref() != Some(&current) {
+                return false;
+            }
+            fs::File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&current)
+        };
         #[cfg(not(windows))]
-        {
-            let _ = destination;
-            false
-        }
+        let opened = access::external_input(&current);
+        let Ok(file) = opened else {
+            return false;
+        };
+        crate::reader::unique(&file)
+            && same_file::Handle::from_file(file).is_ok_and(|handle| {
+                same_file::Handle::from_path(&old).is_ok_and(|alias| alias == handle)
+                    && same_file::Handle::from_path(&current).is_ok_and(|now| now == handle)
+            })
     }
 
     /// Compare the already loaded alternate revision, including BOM and line endings.
@@ -664,10 +728,14 @@ impl Vault {
     /// The watcher can lag behind a deletion or replacement. Never write the
     /// cached base back into the vault while leaving a read-only mirror.
     pub fn pin_parked_note(&self, n: &Note, slot: &mut Option<Draft>) -> Result<ParkedNoteGuard> {
-        if let Ok((revision, file)) = self.pinned_review_revision(&n.path)
-            && revision == n.rev
+        let parked = |pin| ParkedNoteGuard {
+            note: n.path.clone(),
+            pin,
+        };
+        if let Ok(path) = self.review_path(&n.path)
+            && let Ok(pin) = self.hold_note_at(n, &path)
         {
-            return Ok(ParkedNoteGuard { _file: file });
+            return Ok(parked(pin));
         }
         let raw = n.encoded(&n.text)?;
         if self.revision(&n.path, raw.as_bytes()) != n.rev {
@@ -679,17 +747,17 @@ impl Vault {
         if let Some(old) = slot.as_ref()
             && old.revision() == n.rev
             && self.check_draft_owner(&n.path, old).is_ok()
-            && let Ok((saved, file)) = self.pinned_draft_limit(&old.source, old.record_size)
+            && let Ok((saved, pin)) = self.held_draft(&old.source, old.record_size)
             && saved.path == n.path
             && saved.rev == n.rev
             && saved.raw == raw
         {
-            return Ok(ParkedNoteGuard { _file: file });
+            return Ok(parked(pin));
         }
         let mut fresh = None;
         let draft = self.pin_encoded_buffer(n, &raw, &mut fresh)?;
         *slot = fresh;
-        Ok(ParkedNoteGuard { _file: draft._file })
+        Ok(parked(draft))
     }
 
     /// Re-read even a cached checkpoint before detaching its editor.
@@ -712,11 +780,12 @@ impl Vault {
     ) -> Result<PinnedDraft> {
         self.checkpoint(&n.path, raw, slot)?;
         let d = slot.as_ref().ok_or("Нет черновика")?;
-        let (saved, file) = self.pinned_draft_limit(&d.source, d.record_size)?;
+        let (saved, guard) = self.held_draft(&d.source, d.record_size)?;
         if saved.path != n.path || saved.raw != raw || saved.rev != d.revision {
             return Err("Черновик изменился".into());
         }
-        Ok(PinnedDraft { _file: file })
+        guard.verify()?;
+        Ok(guard)
     }
     pub fn checkpoint(&self, path: &str, text: &str, slot: &mut Option<Draft>) -> Result<()> {
         self.history_dir(path)?;
@@ -798,7 +867,44 @@ impl Vault {
                 (published, None)
             }
         };
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+        let (source, warning) = {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            let published = publish_separately(tmp)?;
+            let current = RecoveryPin::open(&published)?;
+            if !access::matches_bytes(&current.file, &data)? {
+                return Err("Не удалось подтвердить опубликованный черновик".into());
+            }
+            current.verify()?;
+            if let Some(old) = slot.as_ref() {
+                let restored = old.clear_if(|| current.verify()).and_then(|()| {
+                    current.verify()?;
+                    renameat_with(
+                        CWD,
+                        published.as_path(),
+                        CWD,
+                        old.source.as_path(),
+                        RenameFlags::NOREPLACE,
+                    )
+                    .map_err(err)
+                });
+                match restored {
+                    Ok(()) => {
+                        access::unique_input(&old.source, &current.file)?;
+                        (old.source.clone(), None)
+                    }
+                    Err(reason) => (published, Some(reason)),
+                }
+            } else {
+                (published, None)
+            }
+        };
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "android"
+        )))]
         let (source, warning) = match slot.as_ref() {
             None => (publish_separately(tmp)?, None),
             Some(old) => match old.intact() {
@@ -872,7 +978,7 @@ impl Vault {
         let entries = self.list_drafts(Some(path), query, &cancelled)?;
         self.scan_archive(path, dir, query, cancelled, entries)
     }
-    fn scan_archive(
+    pub(super) fn scan_archive(
         &self,
         path: &str,
         dir: PathBuf,
@@ -1127,6 +1233,8 @@ impl Vault {
                     access::compatible(&original, tmp)?;
                     tmp.set_permissions(original.metadata().map_err(err)?.permissions())
                         .map_err(err)?;
+                    #[cfg(not(windows))]
+                    access::compatible_mode(&original, tmp)?;
                 }
                 Ok(())
             },
@@ -1148,15 +1256,36 @@ impl Vault {
         let parent = dest.parent().unwrap();
         #[cfg(windows)]
         let _parents = access::pin_parents(&self.root, &dest)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(err)?;
+        let copy_error = |e| storage_error("новый файл в хранилище", e);
+        let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(copy_error)?;
         prepare(tmp.as_file())?;
-        write_bytes(&mut tmp, text.as_bytes())?;
-        sync_file(tmp.as_file())?;
-        if fs::read(tmp.path()).map_err(err)? != text.as_bytes() {
+        write_data(tmp.as_file_mut(), text.as_bytes()).map_err(copy_error)?;
+        sync_data(tmp.as_file()).map_err(copy_error)?;
+        if !access::matches_bytes(&tmp.reopen().map_err(copy_error)?, text.as_bytes())? {
             return Err("Ошибка записи копии".into());
         }
+        #[cfg(unix)]
+        let before = access::change_stamp(tmp.as_file())?;
         let claim = guard(self, tmp.path())?;
-        tmp.persist_noclobber(dest).map_err(err)?;
+        // Directory creation, source and recovery checks may yield to another
+        // process. Publish only the same file that passed the byte comparison.
+        if self.entry_destination(path)? != dest {
+            return Err("Изменился путь назначения".into());
+        }
+        #[cfg(unix)]
+        {
+            access::unique_input(tmp.path(), tmp.as_file())?;
+            if before != access::change_stamp(tmp.as_file())? {
+                return Err("Подготовленная копия изменилась".into());
+            }
+        }
+        #[cfg(windows)]
+        if !crate::reader::unique(tmp.as_file())
+            || !access::matches_bytes(&tmp.reopen().map_err(copy_error)?, text.as_bytes())?
+        {
+            return Err("Подготовленная копия изменилась".into());
+        }
+        tmp.persist_noclobber(dest).map_err(|e| copy_error(e.error))?;
         self.index_folders(path);
         Ok(claim)
     }
@@ -1196,14 +1325,23 @@ impl Vault {
     /// Bind the live buffer to the exact bytes created, even if a watcher
     /// immediately replaces the new file before the next autosave.
     /// Keep a published rescue copy stable until the editor adopts it.
-    pub fn hold_conflict_copy(&self, copy: &Note) -> Result<impl Sized + use<>> {
-        let file = access::pinned_copy(&self.checked(&copy.path)?)?;
+    pub fn hold_conflict_copy(&self, copy: &Note) -> Result<RecoveryPin> {
+        self.hold_note_at(copy, &self.checked(&copy.path)?)
+    }
+
+    fn hold_note_at(&self, copy: &Note, path: &Path) -> Result<RecoveryPin> {
+        use std::io::Read;
+        let guard = RecoveryPin::open(path)?;
         let mut digest = self.revision_hasher(&copy.path);
-        digest.update_reader(&file).map_err(err)?;
+        let limit = (copy.text.len() as u64).saturating_mul(2).saturating_add(4);
+        digest
+            .update_reader((&guard.file).take(limit))
+            .map_err(err)?;
         if digest.finalize().to_hex().as_str() != copy.rev {
             return Err("Созданная копия изменилась".into());
         }
-        Ok(file)
+        guard.verify()?;
+        Ok(guard)
     }
 
     pub fn conflict_copy(&mut self, source: &Note, text: &str) -> Result<Note> {
@@ -1403,7 +1541,7 @@ impl Vault {
     pub(super) fn free_copy(&mut self, path: &str, text: &str) -> Result<String> {
         self.free_copy_checked(path, text, |_| Ok(()))
     }
-    fn free_copy_checked<T>(
+    pub(super) fn free_copy_checked<T>(
         &mut self,
         path: &str,
         text: &str,
@@ -1414,7 +1552,36 @@ impl Vault {
         Ok(name)
     }
 
+    pub fn duplicate_closed_note(&mut self, path: &str) -> Result<String> {
+        if !self.contains_note(path) {
+            return Err("Выберите заметку".into());
+        }
+        let lock = NoteLock::acquire(&self.checked(path)?)?;
+        self.duplicate_checked(path, |v, source, bytes| {
+            lock.verify_file(source)?;
+            let raw = std::str::from_utf8(bytes).map_err(err)?;
+            Self::decode_note(path, raw, v.revision(path, bytes))?;
+            Ok(())
+        })
+    }
+
     pub fn duplicate(&mut self, path: &str, rev: &str) -> Result<String> {
+        self.duplicate_checked(path, |v, _, bytes| {
+            if v.revision(path, bytes) != rev {
+                return Err("Заметка изменилась".into());
+            }
+            Ok(())
+        })
+    }
+
+    fn duplicate_checked(
+        &mut self,
+        path: &str,
+        check: impl FnOnce(&Self, &fs::File, &[u8]) -> Result<()>,
+    ) -> Result<String> {
+        if self.recovery_draft_exists(path)? {
+            return Err("Сначала проверьте черновик заметки".into());
+        }
         let input = self.checked(path)?;
         let limit = if self.restricted_inputs {
             crate::reader::LIMIT
@@ -1425,9 +1592,7 @@ impl Vault {
         if self.restricted_inputs && !crate::reader::unique(&source) {
             return Err("Не подтверждён файл заметки".into());
         }
-        if self.revision(path, &bytes) != rev {
-            return Err("Заметка изменилась".into());
-        }
+        check(self, &source, &bytes)?;
         let raw = std::str::from_utf8(&bytes).map_err(err)?;
         let name = self.free_copy_name(path)?;
         // Compare inherited Windows permissions before writing any note bytes.
@@ -1439,6 +1604,9 @@ impl Vault {
             |tmp| access::compatible(&source, tmp),
             |v, _| {
                 v.require_recovery_name(&name)?;
+                if v.recovery_draft_exists(path)? {
+                    return Err("Во время копирования появился черновик заметки".into());
+                }
                 let current = access::pinned_copy(&v.checked(path)?)?;
                 if NoteLock::file_key(&current)? != NoteLock::file_key(&source)? {
                     return Err("Исходный файл заменён".into());
@@ -1458,7 +1626,7 @@ impl Vault {
         self.validate_note_path(path)?;
         let stem = &path[..path.len() - 3];
         for i in 1..=10000 {
-            let name = format!("{stem} — копия {i}.md");
+            let name = numbered_copy(stem, &format!(" — копия {i}.md"))?;
             if self.paths.contains(&name) || !self.recovery_name_free(&name)? {
                 continue;
             }
@@ -1471,6 +1639,46 @@ impl Vault {
 #[cfg(test)]
 mod copy_tests {
     use super::*;
+    #[test]
+    fn generated_copy_names_preserve_folders_and_complete_graphemes() {
+        let leaf = "и\u{306}🧭".repeat(31);
+        for suffix in [" — копия 1.md", " (recovered 12).base", " (recovered 10000).canvas"] {
+            let path = numbered_copy(&format!("Планы/{leaf}"), suffix).unwrap();
+            let name = path.strip_prefix("Планы/").unwrap();
+            assert!(name.len() <= 255 && name.encode_utf16().count() <= 255);
+            let shortened = name.strip_suffix(suffix).unwrap();
+            assert!(leaf.starts_with(shortened));
+            assert!(shortened.ends_with('🧭') || shortened.ends_with("и\u{306}"));
+        }
+    }
+
+    #[test]
+    fn closed_note_copy_and_trash_preserve_source_and_reject_stale_reviews() {
+        let root = tempfile::tempdir().unwrap();
+        let name = "Книга.md";
+        let path = root.path().join(name);
+        let original = "\u{feff}---\r\nkey: '07'\r\n---\r\nПервая 🧭\r\n";
+        fs::write(&path, original).unwrap();
+        let mut v = Vault::open(root.path()).unwrap();
+        let copy = v.duplicate_closed_note(name).unwrap();
+        assert_ne!(name, copy);
+        assert_eq!(fs::read(root.path().join(&copy)).unwrap(), original.as_bytes());
+        let plan = crate::TreeTrashPlan::review_closed_note(&v, name, || false).unwrap();
+        assert!(!plan.is_folder());
+        fs::write(&path, "Изменено").unwrap();
+        assert!(plan.commit(&mut v).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Изменено");
+        let mut slot = None;
+        v.checkpoint(name, "Черновик", &mut slot).unwrap();
+        assert!(v.duplicate_closed_note(name).is_err());
+        assert!(crate::TreeTrashPlan::review_closed_note(&v, name, || false).is_err());
+        let plan = crate::TreeTrashPlan::review_closed_note(&v, &copy, || false).unwrap();
+        assert_eq!(plan.commit(&mut v).unwrap(), 1);
+        assert!(!root.path().join(&copy).exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "Изменено");
+        assert_eq!(v.deleted().unwrap().len(), 1);
+    }
+
     #[test]
     fn recovery_switch_preserves_locks_drafts_and_existing_versions() {
         let root = tempfile::tempdir().unwrap();
@@ -1768,6 +1976,69 @@ mod copy_tests {
         fs::remove_file(fresh).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn parked_session_rechecks_source_and_fallback_before_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A.md");
+        fs::write(&path, "original").unwrap();
+        let v = Vault::open(dir.path()).unwrap();
+        let note = v.read("A.md").unwrap();
+        let mut slot = None;
+        let guard = v.pin_parked_note(&note, &mut slot).unwrap();
+        guard.verify().unwrap();
+        fs::rename(&path, dir.path().join("moved.md")).unwrap();
+        fs::write(&path, "external").unwrap();
+        assert!(guard.verify().is_err());
+        let guard = v.pin_parked_note(&note, &mut slot).unwrap();
+        guard.verify().unwrap();
+        let saved = slot.as_ref().unwrap().source.clone();
+        fs::remove_file(&saved).unwrap();
+        assert!(guard.verify().is_err());
+        let guard = v.pin_parked_note(&note, &mut slot).unwrap();
+        guard.verify().unwrap();
+        assert_eq!(
+            v.read_draft(&slot.as_ref().unwrap().source).unwrap().raw,
+            "original"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"external");
+        drop(guard);
+        slot.unwrap().clear().unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn failed_retirement_with_occupied_name_keeps_both_drafts_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("A.md"), "disk").unwrap();
+        let v = Vault::open(dir.path()).unwrap();
+        let mut first = None;
+        let mut second = None;
+        v.checkpoint("A.md", "one", &mut first).unwrap();
+        v.checkpoint("A.md", "two", &mut second).unwrap();
+        let original = first.unwrap();
+        let incoming = second.unwrap();
+        assert!(
+            original
+                .clear_if(|| {
+                    fs::rename(&incoming.source, &original.source).unwrap();
+                    Err("Сеанс изменился".into())
+                })
+                .is_err()
+        );
+        assert_eq!(v.read_draft(&original.source).unwrap().raw, "two");
+        let records = v.drafts().unwrap();
+        let mut bodies = records
+            .iter()
+            .map(|s| v.read_draft(&s.source).unwrap().raw)
+            .collect::<Vec<_>>();
+        bodies.sort();
+        assert_eq!(bodies, ["one", "two"]);
+        for entry in records {
+            fs::remove_file(entry.source).unwrap();
+        }
+    }
+
     #[test]
     fn parked_note_handoff_keeps_the_exact_base_without_recreating_a_missing_note() {
         let dir = tempfile::tempdir().unwrap();
@@ -1902,6 +2173,46 @@ mod copy_tests {
         drop(held);
         fs::write(&destination, &note.text).unwrap();
         assert!(v.hold_conflict_copy(&copy).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn held_copy_detects_identical_replacement_before_adoption() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("A.md"), "old").unwrap();
+        let mut v = Vault::open(d.path()).unwrap();
+        let note = v.read("A.md").unwrap();
+        let copy = v.conflict_copy(&note, "edited").unwrap();
+        let pin = v.hold_conflict_copy(&copy).unwrap();
+        pin.verify().unwrap();
+        let path = d.path().join(&copy.path);
+        let moved = d.path().join("moved.md");
+        fs::rename(&path, &moved).unwrap();
+        fs::copy(moved, path).unwrap();
+        assert!(pin.verify().is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn retiring_a_draft_keeps_a_new_arrival_at_the_original_name() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("A.md"), "old").unwrap();
+        let v = Vault::open(d.path()).unwrap();
+        let note = v.read("A.md").unwrap();
+        let mut slot = None;
+        drop(
+            v.preserve_buffer_pinned(&note, "edited", &mut slot)
+                .unwrap(),
+        );
+        let draft = slot.unwrap();
+        draft
+            .clear_if(|| {
+                fs::write(&draft.source, b"replacement").unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fs::read(&draft.source).unwrap(), b"replacement");
+        fs::remove_file(draft.source).unwrap();
     }
 
     #[test]

@@ -349,7 +349,7 @@ if ($Markdown -or $Documents) {
         $types['.base'] = ''
         $types['.pdf'] = ''
         foreach ($extension in @('.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp', '.svg',
-                                  '.wav', '.mp3', '.flac', '.ogg', '.m4a', '.webm', '.3gp',
+                                  '.wav', '.mp3', '.flac', '.ogg', '.opus', '.m4a', '.webm', '.3gp',
                                   '.mp4', '.mov', '.mkv', '.ogv')) {
             $types[$extension] = ''
         }

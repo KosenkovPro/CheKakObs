@@ -58,8 +58,15 @@ impl Vault {
     pub(super) fn seal_history(&self, plan: &HistoryPlan, stage: &Path) -> Result<PathBuf> {
         let mut tmp = tempfile::NamedTempFile::new_in(stage).map_err(err)?;
         let mut hash = blake3::Hasher::new();
-        for s in &plan.entries {
-            let raw = fs::read_to_string(&s.source).map_err(err)?;
+        for (s, expected) in plan.entries.iter().zip(&plan.keys) {
+            let (bytes, file) = access::read_pinned(&s.source, s.bytes)?;
+            if NoteLock::file_key(&file)? != *expected
+                || file.metadata().and_then(|m| m.modified()).map_err(err)? != s.modified
+                || bytes.len() as u64 != s.bytes
+            {
+                return Err(CHANGED.into());
+            }
+            let raw = String::from_utf8(bytes).map_err(err)?;
             if self.revision(plan.path(), raw.as_bytes()) != revision_name(s).ok_or(CHANGED)? {
                 return Err(CHANGED.into());
             }
@@ -81,18 +88,61 @@ impl Vault {
         sync_file(tmp.as_file())?;
         let journal = stage.join(format!("{}.rollback", hash.finalize().to_hex()));
         tmp.persist_noclobber(&journal).map_err(err)?;
-        #[cfg(not(windows))]
-        self.read_backup(plan.path(), &journal, |_| Ok(()))?;
         Ok(journal)
     }
 
     // Read the sealed journal from the same handle that will commit the batch.
-    // No other writer can truncate it while snapshots are being retired.
-    #[cfg(windows)]
+    // Windows denies competing writers. Unix also rechecks the named file
+    // and change time before each removal and the full digest at commit.
     pub(super) fn guard_history_journal(&self, path: &str, file: &Path) -> Result<fs::File> {
+        #[cfg(windows)]
         let handle = access::draft_handle(file)?;
+        #[cfg(not(windows))]
+        let handle = access::pinned_copy(file)?;
+        #[cfg(unix)]
+        handle.try_lock_shared().map_err(err)?;
+        #[cfg(unix)]
+        let before = access::change_stamp(&handle)?;
         self.read_backup_handle(path, file, &handle, |_| Ok(()))?;
+        #[cfg(unix)]
+        if before != access::change_stamp(&handle)? {
+            return Err(BAD.into());
+        }
         Ok(handle)
+    }
+
+    // Keep an interrupted commit discoverable by the regular rollback scan.
+    #[cfg(not(windows))]
+    pub(super) fn retire_backup(
+        &self,
+        path: &str,
+        file: &Path,
+        expected: &fs::File,
+        restoring: bool,
+    ) -> Result<()> {
+        let dir = self.cleanup_dir(path)?;
+        if file.parent().and_then(Path::parent) != Some(dir.as_path()) {
+            return Err(BAD.into());
+        }
+        let stage = tempfile::Builder::new()
+            .prefix(".ck-expire-")
+            .tempdir_in(&dir)
+            .map_err(err)?
+            .keep();
+        let moved = stage.join(file.file_name().ok_or(BAD)?);
+        let result = access::staged_remove(file, &moved, None, |input| {
+            if NoteLock::file_key(input)? != NoteLock::file_key(expected)? {
+                return Err(BAD.into());
+            }
+            self.read_backup_handle(path, file, input, |row| {
+                if restoring && !already_present(&dir, &row)? {
+                    return Err(BAD.into());
+                }
+                Ok(())
+            })
+        });
+        let _ = fs::remove_dir(stage);
+        result
     }
 
     fn read_backup(
@@ -106,7 +156,7 @@ impl Vault {
         {
             return Err(BAD.into());
         }
-        self.read_backup_handle(path, file, &fs::File::open(file).map_err(err)?, visit)
+        self.read_backup_handle(path, file, &access::pinned_copy(file)?, visit)
     }
 
     fn read_backup_handle(
@@ -207,8 +257,9 @@ impl Vault {
             })?;
             #[cfg(not(windows))]
             {
-                self.read_backup(path, &file, restored)?;
-                fs::remove_file(&file).map_err(err)?;
+                let handle = access::pinned_copy(&file)?;
+                self.read_backup_handle(path, &file, &handle, restored)?;
+                self.retire_backup(path, &file, &handle, true)?;
             }
             if let Some(stage) = file.parent() {
                 let _ = fs::remove_dir(stage);
@@ -222,7 +273,12 @@ fn already_present(dir: &Path, row: &Record) -> Result<bool> {
     let target = dir.join(&row.name);
     match target.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Ok(m) if m.is_file() && fs::read(target).map_err(err)? == row.raw.as_bytes() => Ok(true),
+        Ok(m)
+            if m.is_file()
+                && access::matches_bytes(&access::pinned_copy(&target)?, row.raw.as_bytes())? =>
+        {
+            Ok(true)
+        }
         _ => Err(OCCUPIED.into()),
     }
 }

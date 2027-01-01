@@ -13,8 +13,12 @@ pub(crate) struct Candidate {
     pub label: String,
     pub selected: bool,
     pub revision: Option<String>,
+    pub(super) link_target: Option<Arc<vault::suggest::Choice>>,
     pub base_view: bool,
     pub tag_count: Option<usize>,
+    pub tag_draft_count: usize,
+    pub tag_canvas_count: usize,
+    pub tag_canvas_draft_count: usize,
     pub value_count: Option<usize>,
     pub excluded: bool,
 }
@@ -37,6 +41,8 @@ pub(crate) struct ValueInfo {
 }
 
 struct ValueCache {
+    source_path: String,
+    header_digest: String,
     key: String,
     excluded: String,
     catalog: Weak<yaml::Catalog>,
@@ -161,6 +167,7 @@ impl Completion {
         key: &str,
         name: Option<&Entity<InputState>>,
         tag_cache: Cache,
+        link_snapshots: impl FnOnce(&Query, &App) -> crate::wiki::LinkSnapshots,
         draft: &ListDraft,
         allow_values: bool,
         catalog: Option<Arc<yaml::Catalog>>,
@@ -249,6 +256,10 @@ impl Completion {
         } else {
             self.cache.borrow().clone()
         };
+        let mut targets = query
+            .as_ref()
+            .map(|q| link_snapshots(q, cx))
+            .unwrap_or_default();
         let out = result.clone();
         let alive = Arc::new(());
         let flag = Arc::downgrade(&alive);
@@ -266,21 +277,22 @@ impl Completion {
                         if stopped() {
                             return None;
                         }
+                        let header = yaml_prefix(&snapshot);
+                        let header_digest = crate::mcp_session::digest_hex(&header);
                         if !cache.as_ref().is_some_and(|c| {
-                            c.key == value_key
+                            c.source_path == from
+                                && c.header_digest == header_digest
+                                && c.key == value_key
                                 && c.excluded == rules_text
                                 && c.catalog.ptr_eq(&Arc::downgrade(&catalog))
                         }) {
                             let rules = vault::Exclusions::parse(&rules_text).unwrap_or_default();
                             let entries = catalog.value_suggestions(
-                                &v,
-                                &from,
-                                &value_key,
-                                &yaml_prefix(&snapshot),
-                                &rules,
-                                stopped,
+                                &v, &from, &value_key, &header, &rules, stopped,
                             )?;
                             *cache = Some(ValueCache {
+                                source_path: from.clone(),
+                                header_digest,
                                 key: value_key,
                                 excluded: rules_text,
                                 catalog: Arc::downgrade(&catalog),
@@ -296,10 +308,14 @@ impl Completion {
                                 text,
                                 path: from.clone(),
                                 revision: None,
+                                link_target: None,
                                 base_view: false,
                                 selected: false,
                                 excluded,
                                 tag_count: None,
+                                tag_draft_count: 0,
+                                tag_canvas_count: 0,
+                                tag_canvas_draft_count: 0,
                                 value_count: Some(count),
                             })
                             .collect();
@@ -341,6 +357,11 @@ impl Completion {
                     rules_text.clone(),
                     snapshot.clone(),
                 );
+                let overlays = if ready {
+                    std::mem::take(&mut targets)
+                } else {
+                    Default::default()
+                };
                 let rows = cx
                     .background_executor()
                     .spawn(async move {
@@ -354,6 +375,7 @@ impl Completion {
                             yaml_prefix(&snapshot)
                         };
                         let mut seen = std::collections::HashSet::new();
+                        let cache = overlays.apply(cache, &query, &flag);
                         cache
                             .property_choices(&v, &from, &draft, &query, &rules, cancelled)
                             .filter_map(|hit| {
@@ -384,8 +406,13 @@ impl Completion {
                                 }
                                 Some(Candidate {
                                     revision: hit.source_revision().map(str::to_owned),
+                                    link_target: (hit.is_alias() || hit.note_fragment())
+                                        .then(|| Arc::new(hit.clone())),
                                     base_view: hit.base_view().is_some(),
                                     tag_count: hit.tag_count,
+                                    tag_draft_count: hit.tag_draft_count,
+                                    tag_canvas_count: hit.tag_canvas_count,
+                                    tag_canvas_draft_count: hit.tag_canvas_draft_count,
                                     value_count: None,
                                     excluded: hit.excluded,
                                     selected: false,
@@ -565,7 +592,12 @@ impl Completion {
                 .as_ref()
                 .is_some_and(|rev| d.v.changed(&row.path, rev))
         };
-        if stale {
+        if stale
+            || row
+                .link_target
+                .as_ref()
+                .is_some_and(|hit| d.confirm_wiki_target(hit, cx).is_none())
+        {
             self.job.borrow_mut().take();
             self.cache.replace(Cache::default());
             return false;
@@ -622,8 +654,12 @@ impl Completion {
                 path,
                 text,
                 label: caption,
+                link_target,
                 base_view,
                 tag_count,
+                tag_draft_count,
+                tag_canvas_count,
+                tag_canvas_draft_count,
                 value_count,
                 excluded,
                 selected,
@@ -641,19 +677,30 @@ impl Completion {
                 } else {
                     ""
                 };
-                format!(
-                    "{caption} · {} {count}{suffix}",
-                    lang.text("Заметок", "Notes")
-                )
-            } else {
-                if base_view {
-                    format!(
-                        "{caption} · {} · {path}",
-                        lang.text("Представление базы", "Base view")
+                let detail = if tag_count.is_some() {
+                    crate::wiki::tag_detail(
+                        lang,
+                        count,
+                        tag_draft_count,
+                        tag_canvas_count,
+                        tag_canvas_draft_count,
                     )
                 } else {
-                    format!("{caption} · {path} · {text}")
-                }
+                    format!("{} {count}", lang.text("Заметок", "Notes"))
+                };
+                format!("{caption} · {detail}{suffix}")
+            } else if base_view {
+                format!(
+                    "{caption} · {} · {path}",
+                    lang.text("Представление базы", "Base view")
+                )
+            } else if link_target.is_some_and(|c| c.draft_alias() || c.draft_fragment()) {
+                format!(
+                    "{caption} · {} · {path} · {text}",
+                    lang.text("Черновик", "Draft")
+                )
+            } else {
+                format!("{caption} · {path} · {text}")
             };
             panel = panel.child(
                 div()
@@ -812,6 +859,7 @@ impl Desk {
                 &edit.key,
                 matches!(edit.op, Op::Add(_)).then_some(&p.input),
                 self.wiki.cache.clone(),
+                |query, cx| self.wiki_link_drafts(query, &edit.path, cx),
                 &edit.draft,
                 edit._names.is_some(),
                 self.sidebar.catalog.names(&self.v).cloned(),

@@ -138,7 +138,7 @@ fn movement(v: &View, options: Options) -> Value {
             .start
             .map(|p| [f32::from(p.x), f32::from(p.y) - 48.]);
         Some(
-            json!({"id":draft.id(),"kind":kind,"start":start,"affectedNodes":count,
+            json!({"id":draft.id(),"kind":kind,"handle":gesture.grip.map(|g|g.name()),"start":start,"affectedNodes":count,
             "compatible":v.compatible_preview(options),
             "x":g.x,"y":g.y,"width":g.width,"height":g.height,
             "dx":g.x-old.x,"dy":g.y-old.y,"dw":g.width as i64-old.width as i64,
@@ -159,7 +159,12 @@ fn movement(v: &View, options: Options) -> Value {
 
 fn option_snapshot(v: &View, o: Options) -> Value {
     let mut options = json!({"dots":o.dots,"snap":o.snap,"spacing":o.spacing,"objects":o.objects,
-        "verticalWheel":o.vertical_wheel,"ctrlDrag":o.ctrl_drag,"titles":o.titles,"open":v.options_open,"readOnly":v.read_only});
+        "verticalWheel":o.vertical_wheel,"ctrlDrag":o.ctrl_drag,"titles":o.titles,"open":v.options_open,"helpOpen":v.options_open && v.help_open,"readOnly":v.read_only});
+    if v.options_open
+        && let Some(s) = v.png_export
+    {
+        options["pngExport"] = s.snapshot(v);
+    }
     let token = mcp_session::digest_hex(
         &json!([
             v.path,
@@ -174,7 +179,7 @@ fn option_snapshot(v: &View, o: Options) -> Value {
 }
 
 impl Desk {
-    fn mcp_canvas_options(&mut self, a: &Value, cx: &mut Context<Self>) -> Reply {
+    fn mcp_canvas_options(&mut self, a: &Value, w: &Window, cx: &mut Context<Self>) -> Reply {
         if a["operation"] == "copySelection" {
             mcp_session::check_parameters(a, &[])?;
             let v = self.board.as_ref().ok_or("Focus the canvas")?;
@@ -193,7 +198,6 @@ impl Desk {
             return Ok(json!({"copied":true,"nodes":count,"fileChanged":false}));
         }
         if let Some((action, _, _)) = diagram::Diagram::choices(self.appearance.language)
-            .into_iter()
             .find(|(_, key, _)| a["operation"] == *key)
         {
             mcp_session::check_parameters(a, &[])?;
@@ -213,7 +217,7 @@ impl Desk {
             {
                 return Err("Selection changed. Refresh desktop_canvas");
             }
-            return self.copy_diagram(action, cx);
+            return self.render_diagram(action, w, cx);
         }
         if a["operation"]
             .as_str()
@@ -256,7 +260,12 @@ impl Desk {
             mcp_session::check_parameters(a, &[])?;
         }
         match op {
-            "open" | "close" => v.options_open = op == "open",
+            op if op.starts_with("png") => return self.canvas_export_action(op, w, cx),
+            "open" | "close" | "help" => {
+                v.help_open = op == "help";
+                v.png_export = None;
+                v.options_open = op != "close";
+            }
             "lock" | "unlock" => v.set_read_only(op == "lock"),
             "reset" => next = Options::default(),
             "set" => {
@@ -313,17 +322,26 @@ impl Desk {
         {
             return Err("Canvas disabled or workspace busy");
         }
+        if name == "desktop_canvas_base_view" {
+            return self.canvas_base_view(a, cx);
+        }
         if name == "desktop_canvas_draft" {
             return self.control_card_draft(a, w, cx);
         }
         if name == "desktop_canvas_options" {
             if a["operation"]
                 .as_str()
+                .is_some_and(|op| op.starts_with("group"))
+            {
+                return self.control_group_jump(a, w, cx);
+            }
+            if a["operation"]
+                .as_str()
                 .is_some_and(|op| op.starts_with("history"))
             {
                 return self.control_canvas_history(a, w, cx);
             }
-            return self.mcp_canvas_options(a, cx);
+            return self.mcp_canvas_options(a, w, cx);
         }
         let v = self
             .board
@@ -390,6 +408,11 @@ impl Desk {
             || (name == "desktop_canvas"
                 && (a.get("codeFor").is_some() || a.get("codeToken").is_some()))
         {
+            if !self.workspace.bases
+                && matches!(a["action"].as_str(), Some("basePreview" | "baseSource"))
+            {
+                return Err("Bases is disabled");
+            }
             return v.card_code_report(a, name == "desktop_canvas_code_control", &self.v, cx);
         }
         if name == "desktop_canvas"
@@ -644,7 +667,9 @@ impl Desk {
                     item["selectedBySteps"] = json!(groups.iter().chain(&connections)
                         .filter(|c| c.nodes.contains(&i)).map(|c| c.key).collect::<Vec<_>>());
                     item["viewportRect"]=pointer::rectangle(v,&v.data.nodes[i]);
-                    item["resizeHandle"]=pointer::resize_handle(v,&v.data.nodes[i]);
+                    let handles=pointer::resize_handles(v,&v.data.nodes[i]);
+                    item["resizeHandle"]=handles["bottomRight"].clone();
+                    item["resizeHandles"]=handles;
                     item["ports"]=cables::ports(v,i);
                     item["findMatch"]=json!(v.find_hit(false,i));
                     item["findEndpoint"]=json!(v.find_endpoint(i));
@@ -682,7 +707,6 @@ impl Desk {
             let source_card_range = source_range.as_ref().filter(|r| r["field"] == "text");
             let image_scope = diagram::ImageScope::new(v, &self.pictures);
             let diagrams = diagram::Diagram::choices(self.appearance.language)
-                .into_iter()
                 .filter(|(action, _, _)| {
                     v.viewport_ready()
                         && v.external.is_none()
@@ -692,8 +716,7 @@ impl Desk {
                 })
                 .map(|(_, key, _)| key)
                 .collect::<Vec<_>>();
-            return Ok(
-                json!({"path":v.path,"revision":revision,"sourceRange":source_range,"sourceCardRange":source_card_range,"nodes":v.data.nodes.len(),"edges":v.data.edges.len(),
+            let mut state = json!({"path":v.path,"revision":revision,"sourceRange":source_range,"sourceCardRange":source_card_range,"nodes":v.data.nodes.len(),"edges":v.data.edges.len(),
                 "checkingSources":v.source_check != SourceCheck::Idle,"cardsQueued":v.refresh_cards,"cardsPending":v.cards_pending(),"baseRowsPending":v.base_rows_pending(),
                 "historyDialog":v.live_history(self.workspace.recovery_enabled,cx),"historyEnabled":self.workspace.recovery_enabled,"undoSteps":v.steps.len(false),"redoSteps":v.steps.len(true),
                 "canCopySelection":v.mcp_idle() && !v.diagram_pending() && v.selected_node.is_some(),
@@ -705,12 +728,16 @@ impl Desk {
                 "selectedEdgeId":v.selected_edge.and_then(|i|v.data.edges.get(i)).map(|e|&e.id),
                 "selectedNodeCount":v.selection().len(),
                 "activeLayer":v.chosen_layer().map(|i|i+1),
-                "diagramActions":diagrams,"diagramImageToken":image_scope.token,"diagramJob":v.diagram_status(),"stepToken":traversal_token(v),"externalChange":v.external.is_some(),"zoomPercent":v.zoom*100.0,
+                "help":(v.options_open && v.help_open).then(||help::help_rows(self.appearance.language,self.workspace.canvas_options,v.read_only)),"diagramActions":diagrams,"diagramImageToken":image_scope.token,"diagramJob":v.diagram_status(),"stepToken":traversal_token(v),"externalChange":v.external.is_some(),"zoomPercent":v.zoom*100.0,
                 "actualPercent":v.scale()*100.0,"center":[f32::from(center.x),f32::from(center.y)],
                 "viewport":[f32::from(bounds.width),f32::from(bounds.height-px(48.)).max(0.)],
-                "find":v.find_state(w, cx),"movement":movement(v,self.workspace.canvas_options),"options":option_snapshot(v,self.workspace.canvas_options),"pan":[f32::from(v.pan.x),f32::from(v.pan.y)],
-                "collection":if edges {"edges"} else {"nodes"},"items":items,"nextOffset":next}),
-            );
+                "pan":[f32::from(v.pan.x),f32::from(v.pan.y)],
+                "collection":if edges {"edges"} else {"nodes"},"items":items,"nextOffset":next});
+            state["groupJump"] = v.group_jump_snapshot(cx);
+            state["find"] = v.find_state(w, cx);
+            state["movement"] = movement(v, self.workspace.canvas_options);
+            state["options"] = option_snapshot(v, self.workspace.canvas_options);
+            return Ok(state);
         }
         if !v.mcp_idle() || !matches!(self.v.board_if_changed(&v.path, revision), Ok(None)) {
             return Err("Canvas busy or changed on disk");
@@ -772,6 +799,8 @@ impl Desk {
                     | "neighbors"
                     | "incoming"
                     | "outgoing"
+                    | "upstream"
+                    | "downstream"
                     | "component"
                     | "groupContents"
                     | "withContents"
@@ -1497,12 +1526,17 @@ use super::open::Destination;
 impl View {
     fn card_folds(
         line: &vault::board::CardPreview,
-    ) -> impl Iterator<Item = (usize, &vault::board::CardBlock, &str, bool)> {
+    ) -> impl Iterator<
+        Item = (
+            usize,
+            &vault::board::CardBlock,
+            vault::board::CardFold,
+            bool,
+        ),
+    > {
         line.blocks.iter().enumerate().filter_map(|(i, b)| {
-            let vault::board::CardStyle::Callout(c) = &b.style else {
-                return None;
-            };
-            Some((i, b, c.identifier.as_ref(), c.fold?))
+            let (kind, closed) = b.fold_control()?;
+            Some((i, b, kind, closed))
         })
     }
 
@@ -1551,9 +1585,8 @@ impl View {
             })
         });
         let folds = preview.into_iter().flat_map(move |line| {
-            Self::card_folds(line).map(move |(i, b, identifier, collapsed)| {
-                let target =
-                    Destination::Fold(node.id.clone(), i, identifier.to_owned(), collapsed);
+            Self::card_folds(line).map(move |(i, b, kind, collapsed)| {
+                let target = Destination::Fold(node.id.clone(), i, kind, collapsed);
                 (target, Some((&b.text, &line.text[b.text.clone()])))
             })
         });
@@ -1615,7 +1648,7 @@ impl View {
                     _ => true,
                 });
                 if places.split {
-                    modes.push("split");
+                    modes.extend(["split", "below"]);
                 }
                 item["modes"] = json!(modes);
                 item["index"] = json!(index);
@@ -1713,7 +1746,9 @@ impl Desk {
             .filter(|(_, item)| item["token"] == a["token"])
             .ok_or("Action changed. Refresh actionsFor")?;
         if item["display"]["hiddenByBlock"].is_number() {
-            return Err("Expand the enclosing callout and refresh actionsFor");
+            return Err(
+                "Expand the enclosing section, list item or callout and refresh actionsFor",
+            );
         }
         if !item["primary"].as_bool().unwrap_or_default() && v.stale_card(node, &self.v) {
             return Err("File preview changed. Refresh Canvas before opening this link");
@@ -1736,6 +1771,7 @@ impl Desk {
         let mode = match mode {
             "beside" => open::OpenMode::Beside,
             "split" => open::OpenMode::Split,
+            "below" => open::OpenMode::Below,
             "window" => open::OpenMode::Window,
             "toggle" => open::OpenMode::Toggle,
             _ => open::OpenMode::Default,

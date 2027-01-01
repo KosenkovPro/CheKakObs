@@ -1,5 +1,5 @@
 //! Same editor and undo history throughout, independent selection in the second group.
-use super::{Desk, EntityInputHandler, Window, scripted_key};
+use super::{Desk, EntityInputHandler, Window, session::route_key};
 use gpui::Context;
 use std::{fs, path::Path};
 
@@ -93,7 +93,7 @@ impl Check {
                 }
                 1 | 2 => {
                     let key = if phase == 1 { "ctrl-z" } else { "ctrl-y" };
-                    w.on_next_frame(move |w, cx| scripted_key(key, w, cx));
+                    w.on_next_frame(move |w, cx| route_key(key, w, cx));
                 }
                 _ => {
                     let cursor = editor.read(cx).selections();

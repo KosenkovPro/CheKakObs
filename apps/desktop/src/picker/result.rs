@@ -48,7 +48,7 @@ impl QuickLabel {
             if !details.is_empty() {
                 details.push_str("  ·  ");
             }
-            details.push_str(lang.text("Показать расположение", "Show in file manager"));
+            details.push_str(crate::hotkeys::reveal_title(lang));
         }
         if !dir.is_empty() && !details.is_empty() {
             details.push_str("  ·  ");

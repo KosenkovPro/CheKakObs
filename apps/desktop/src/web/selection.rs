@@ -14,6 +14,9 @@ pub(super) struct Selection {
 enum Action {
     All,
     Copy,
+    Markdown,
+    Save,
+    Clip,
     Clear,
     Start,
     End,
@@ -26,6 +29,20 @@ enum Pointer {
     Cancel,
 }
 
+impl Selection {
+    fn source<'a>(&self, text: &'a str, require_selection: bool) -> Option<&'a str> {
+        if self.dragging || !text.is_char_boundary(self.head) {
+            return None;
+        }
+        let source = match self.anchor {
+            Some(a) if a != self.head => text.get(a.min(self.head)..a.max(self.head))?,
+            _ if require_selection => return None,
+            _ => text,
+        };
+        (source.len() <= 2_000_000 && !source.trim().is_empty()).then_some(source)
+    }
+}
+
 impl Page {
     pub(super) fn selected(&self) -> Option<Range<usize>> {
         let s = &self.selection;
@@ -36,11 +53,15 @@ impl Page {
     }
 
     pub(super) fn copy_source(&self) -> Option<&str> {
-        let text = self.text.as_deref()?;
-        match self.selected() {
-            Some(r) => text.get(r),
-            None => Some(text),
+        #[cfg(unix)]
+        if self.visual.extracting {
+            return None;
         }
+        if self.suspended || self.reader_pending || !self.reader_visible() || self.video.is_some() {
+            return None;
+        }
+        self.selection
+            .source(self.text.as_deref()?, self.selection_required)
     }
 
     pub(super) fn select(&mut self, anchor: usize, head: usize) -> Result<(), &'static str> {
@@ -65,6 +86,18 @@ impl Page {
             .and_then(|s| s.get(range))
             .ok_or("Selection changed")?;
         cx.write_to_clipboard(ClipboardItem::new_string(selected.to_owned()));
+        Ok(())
+    }
+
+    pub(super) fn copy_markdown(&self, cx: &mut App) -> Result<(), &'static str> {
+        let range = self.selected().ok_or("Select reader text first")?;
+        let source = self.copy_source().ok_or("Reader unavailable")?;
+        let clip = vault::web::Clip::from_reader(&self.url, &self.title, source)
+            .map_err(|_| "Select nonempty text up to 2 MB")?;
+        let (markdown, _) = clip
+            .reader_markdown(range.start, &self.nav.links, &self.filter.borrow())
+            .ok_or("Cannot prepare Markdown within 2 MB")?;
+        cx.write_to_clipboard(ClipboardItem::new_string(markdown));
         Ok(())
     }
 
@@ -177,9 +210,13 @@ impl Page {
         let key = Rc::downgrade(&self.life);
         let generation = self.generation;
         let selection = self.selected();
+        let target = self.reader_target();
         body.id(("reader-selection", self.player_id))
             .context_menu(move |mut menu, _, cx| {
-                let Ok(lang) = desk.read_with(cx, |d, _| d.appearance.language) else {
+                let Ok(Some((lang, save, clip))) = desk.read_with(cx, |d, cx| {
+                    let i = d.web.locate(&key)?;
+                    Some((d.appearance.language, d.can_save_reader(i, cx), d.can_clip_reader(i, cx)))
+                }) else {
                     return menu;
                 };
                 let active = selection.is_some();
@@ -189,6 +226,9 @@ impl Page {
                         lang.text("Копировать выделение", "Copy selection"),
                         active,
                     ),
+                    (Action::Markdown, lang.text("Копировать как Markdown", "Copy as Markdown"), active && save),
+                    (Action::Save, lang.text("Сохранить выделение", "Save selection"), active && save),
+                    (Action::Clip, lang.text("Вырезка выделения…", "Clip selection…"), active && clip),
                     (Action::All, lang.text("Выделить всё", "Select all"), true),
                     (
                         Action::Start,
@@ -220,7 +260,10 @@ impl Page {
                                 return;
                             }
                             let p = &mut d.web.items[i];
-                            if !p.presented.get()
+                            if p.poll(&d.v, cx) {
+                                cx.notify();
+                            }
+                            if !p.reader_visible() || !p.presented.get()
                                 || generation != p.generation
                                 || p.selected() != selection
                             {
@@ -228,6 +271,20 @@ impl Page {
                             }
                             let Some(text) = p.text.as_ref() else { return };
                             match action {
+                                Action::Save | Action::Clip => {
+                                    let op = if matches!(action, Action::Save) {
+                                        Op::Save(target)
+                                    } else {
+                                        Op::Clip(target)
+                                    };
+                                    d.page_op(i, op, w, cx);
+                                    return;
+                                }
+                                Action::Markdown => {
+                                    if p.copy_markdown(cx).is_err() {
+                                        p.message = "Не удалось скопировать Markdown. Выберите меньший непустой фрагмент.".into();
+                                    }
+                                }
                                 Action::Copy => {
                                     let _ = p.copy_selection(cx);
                                 }
@@ -354,5 +411,103 @@ impl Page {
             .on_mouse_up_out(MouseButton::Left, move |e, _, cx| {
                 handle(Pointer::Cancel, e.position, cx)
             })
+    }
+}
+
+// HTML whitespace, table separators and line breaks differ between WebKit
+// and the tokenizer. Map a unique match back to the original UTF-8 bytes.
+pub(super) fn reader_range(
+    text: &str,
+    selected: &str,
+    before: &str,
+    after: &str,
+) -> Option<std::ops::Range<usize>> {
+    fn collapse(s: &str) -> String {
+        let mut out = String::new();
+        for word in s.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+        out
+    }
+    fn unique(text: &str, pattern: &str) -> Option<usize> {
+        let first = text.find(pattern)?;
+        let after = first + pattern.chars().next()?.len_utf8();
+        (!text[after..].contains(pattern)).then_some(first)
+    }
+    let needle = collapse(selected);
+    if needle.is_empty() {
+        return None;
+    }
+    let haystack = collapse(text);
+    let start = unique(&haystack, &needle).or_else(|| {
+        let mut prefix = collapse(before);
+        let mut suffix = collapse(after);
+        if !prefix.is_empty()
+            && (before.ends_with(char::is_whitespace) || selected.starts_with(char::is_whitespace))
+        {
+            prefix.push(' ');
+        }
+        if !suffix.is_empty()
+            && (after.starts_with(char::is_whitespace) || selected.ends_with(char::is_whitespace))
+        {
+            suffix.insert(0, ' ');
+        }
+        let left = (!prefix.is_empty())
+            .then(|| unique(&haystack, &format!("{prefix}{needle}")).map(|pos| pos + prefix.len()))
+            .flatten();
+        let right = (!suffix.is_empty())
+            .then(|| unique(&haystack, &format!("{needle}{suffix}")))
+            .flatten();
+        match (left, right) {
+            (Some(a), Some(b)) if a != b => None,
+            (Some(pos), _) | (_, Some(pos)) => Some(pos),
+            (None, None) if !prefix.is_empty() && !suffix.is_empty() => {
+                unique(&haystack, &format!("{prefix}{needle}{suffix}"))
+                    .map(|pos| pos + prefix.len())
+            }
+            _ => None,
+        }
+    })?;
+    let end = start + needle.len();
+    let mut flat = 0;
+    let mut left = None;
+    for word in text.split_whitespace() {
+        let raw = word.as_ptr() as usize - text.as_ptr() as usize;
+        if (flat..flat + word.len()).contains(&start) {
+            left = Some(raw + start - flat);
+        }
+        if (flat + 1..=flat + word.len()).contains(&end) {
+            return Some(left?..raw + end - flat);
+        }
+        flat += word.len() + 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod reader_copy_tests {
+    use super::Selection;
+
+    #[test]
+    fn stale_or_pending_selection_cannot_expand_to_document() {
+        let text = "a🌊я";
+        let mut s = Selection::default();
+        assert_eq!(s.source(text, false), Some(text));
+        assert_eq!(s.source(text, true), None);
+        s.anchor = Some(5);
+        s.head = 1;
+        assert_eq!(s.source("a    b", false), None);
+        assert_eq!(s.source(text, true), Some("🌊"));
+        s.dragging = true;
+        assert_eq!(s.source(text, false), None);
+        s.dragging = false;
+        s.head = 2;
+        assert_eq!(s.source(text, false), None);
+        s.head = 1;
+        s.anchor = Some(8);
+        assert_eq!(s.source(text, false), None);
     }
 }

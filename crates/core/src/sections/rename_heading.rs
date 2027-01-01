@@ -4,7 +4,7 @@ type HeadingEdits = (Vec<(Range<usize>, String)>, Vec<String>);
 use super::*;
 use crate::{defined_links::Defined, link_format::encode_trail};
 
-fn links(src: &str) -> Vec<crate::defined_links::Link<'_>> {
+pub(super) fn links(src: &str) -> Vec<crate::defined_links::Link<'_>> {
     let visible = references::mask_code(src);
     let base = src.len() - properties::body(src).len();
     Defined::parse(src)
@@ -14,7 +14,7 @@ fn links(src: &str) -> Vec<crate::defined_links::Link<'_>> {
         .collect()
 }
 
-fn trail(headings: &[Heading], row: usize) -> Vec<&Heading> {
+pub(super) fn trail(headings: &[NavigationHeading], row: usize) -> Vec<&NavigationHeading> {
     let mut branch = Vec::new();
     for h in headings.iter().take_while(|h| h.row <= row) {
         branch.truncate(h.depth);
@@ -27,7 +27,7 @@ impl Vault {
     fn rename_target(
         src: &str,
         selections: &[(Range<usize>, bool)],
-    ) -> Result<(Vec<Heading>, usize, Range<usize>)> {
+    ) -> Result<(Vec<NavigationHeading>, usize, Range<usize>)> {
         let [(range, _)] = selections else {
             return Err("Оставьте один курсор в заголовке".into());
         };
@@ -37,11 +37,14 @@ impl Vault {
             return Err("Выделите только одну строку заголовка".into());
         }
         let row = src[..range.start].bytes().filter(|&b| b == b'\n').count();
-        let before = references::outline(src);
+        let before = references::navigation_outline(src);
         let index = before
             .binary_search_by_key(&row, |h| h.row)
             .map_err(|_| "Поставьте курсор на строку заголовка")?;
         let heading = &before[index];
+        if heading.nested {
+            return Err("Для переименования выберите заголовок вне цитаты или списка".into());
+        }
         let old = &heading.title;
         if old.is_empty()
             || heading.source_title != *old
@@ -116,10 +119,13 @@ impl Vault {
         }
         let mut renamed = src.to_owned();
         renamed.replace_range(title_range.clone(), name);
-        let after = references::outline(&renamed);
+        let after = references::navigation_outline(&renamed);
         if after.len() != before.len()
             || before.iter().zip(&after).enumerate().any(|(i, (a, b))| {
                 a.row != b.row
+                    || a.nested != b.nested
+                    || a.depth != b.depth
+                    || a.end != b.end
                     || a.level != b.level
                     || a.underline != b.underline
                     || if i == index {
@@ -175,14 +181,8 @@ impl Vault {
         }
         let mut final_text = src.to_owned();
         final_text.replace_range(edit.range.clone(), &edit.text);
-        let check = references::outline(&final_text);
-        if check.len() != after.len()
-            || check.iter().zip(&after).any(|(a, b)| {
-                a.row != b.row
-                    || a.title != b.title
-                    || a.source_title != b.source_title
-                    || a.level != b.level
-            })
+        let check = references::navigation_outline(&final_text);
+        if check != after
             || !links(&final_text)
                 .iter()
                 .map(|(_, _, raw)| *raw)
@@ -198,8 +198,8 @@ impl Vault {
         path: &str,
         target_path: &str,
         src: &str,
-        before: &[Heading],
-        after: &[Heading],
+        before: &[NavigationHeading],
+        after: &[NavigationHeading],
         index: usize,
     ) -> Result<HeadingEdits> {
         let row = before[index].row;
@@ -207,8 +207,8 @@ impl Vault {
         let name = after[index].title.as_str();
         let mut changes = Vec::new();
         let mut expected = Vec::new();
-        let old_key = old.to_lowercase();
-        let new_key = name.to_lowercase();
+        let old_key = references::heading_key(old);
+        let new_key = references::heading_key(name);
         let mut work = 0usize;
         for (span, at, raw) in links(src) {
             expected.push(raw.to_string());
@@ -225,10 +225,11 @@ impl Vault {
             let Some(parts) = references::heading_fragment_parts(fragment) else {
                 continue;
             };
-            let decoded = percent_encoding::percent_decode_str(fragment)
-                .decode_utf8_lossy()
-                .trim()
-                .to_lowercase();
+            let decoded = references::heading_key(
+                percent_encoding::percent_decode_str(fragment)
+                    .decode_utf8_lossy()
+                    .trim(),
+            );
             if !parts
                 .iter()
                 .chain([&decoded])
@@ -252,8 +253,8 @@ impl Vault {
             if work > 2_000_000 {
                 return Err("Слишком много ссылок для переименования в редакторе".into());
             }
-            let target = references::heading_range(before, fragment);
-            let unchanged = references::heading_range(after, fragment);
+            let target = references::navigation_range(before, fragment);
+            let unchanged = references::navigation_range(after, fragment);
             let Some(target) = target else {
                 if unchanged.is_some() {
                     return Err("Название перехватывает ранее неразрешённую ссылку".into());
@@ -261,9 +262,11 @@ impl Vault {
                 continue;
             };
             let branch = trail(before, target.start);
-            let direct = parts.len() <= branch.len()
+            let direct = parts.len() <= 64
+                && parts.len() <= branch.len()
                 && branch.iter().rev().zip(parts.iter().rev()).all(|(h, p)| {
-                    h.title.to_lowercase() == *p || h.source_title.to_lowercase() == *p
+                    references::heading_key(&h.title) == *p
+                        || references::heading_key(&h.source_title) == *p
                 });
             let used = if direct { parts.len() } else { 1 };
             let Some(component) = branch[branch.len() - used..]
@@ -284,7 +287,7 @@ impl Vault {
             };
             pieces[component] = &replacement;
             let fragment = pieces.join("#");
-            if references::heading_range(after, &fragment) != Some(target) {
+            if references::navigation_range(after, &fragment) != Some(target) {
                 return Err("Ссылка с новым названием ведёт к другому разделу".into());
             }
             let pos = at + file.len() + 1;
@@ -301,8 +304,8 @@ impl Vault {
         &self,
         note: &Note,
         target_path: &str,
-        before: &[Heading],
-        after: &[Heading],
+        before: &[NavigationHeading],
+        after: &[NavigationHeading],
         index: usize,
     ) -> Result<Option<(String, Vec<String>)>> {
         let src = &note.text;
@@ -334,15 +337,19 @@ impl Vault {
             cursor = span.end;
         }
         output.push_str(&src[cursor..]);
-        let old = references::outline(src);
-        let new = references::outline(&output);
+        let old = references::navigation_outline(src);
+        let new = references::navigation_outline(&output);
         if properties::body(&output).len() + (src.len() - properties::body(src).len())
             != output.len()
             || old.len() != new.len()
-            || old
-                .iter()
-                .zip(&new)
-                .any(|(a, b)| a.row != b.row || a.level != b.level || a.title != b.title)
+            || old.iter().zip(&new).any(|(a, b)| {
+                a.row != b.row
+                    || a.nested != b.nested
+                    || a.depth != b.depth
+                    || a.end != b.end
+                    || a.level != b.level
+                    || a.title != b.title
+            })
             || !links(&output)
                 .iter()
                 .map(|(_, _, raw)| *raw)

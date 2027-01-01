@@ -195,6 +195,52 @@ impl OverviewRulerDecoration {
     }
 }
 
+/// Extra underline shapes for application-supplied editor decorations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnderlinePattern {
+    Dotted,
+    Dashed,
+    Double,
+}
+
+impl UnderlinePattern {
+    /// Paint a patterned line inside the supplied strip.
+    pub fn paint(self, bounds: gpui::Bounds<Pixels>, color: Hsla, window: &mut gpui::Window) {
+        use gpui::{Bounds, fill, point, px, size};
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        if width <= 0. || height <= 0. || color.a == 0. {
+            return;
+        }
+        let scale = window.scale_factor().max(0.1);
+        if self == Self::Double {
+            if height * scale < 3. {
+                window.paint_quad(fill(bounds, color));
+                return;
+            }
+            let third = (height * scale / 3.).round() / scale;
+            for dy in [0., height - third] {
+                let origin = bounds.origin + point(px(0.), px(dy));
+                window.paint_quad(fill(Bounds::new(origin, size(px(width), px(third))), color));
+            }
+            return;
+        }
+        let dot = self == Self::Dotted;
+        let unit = height.max(1. / scale);
+        let mark = width.min(if dot { unit } else { unit * 3. });
+        let pitch = if dot { unit * 2. } else { unit * 5. };
+        let gaps = ((width - mark) / pitch).round().clamp(0., 8192.) as usize;
+        let step = (width - mark) / gaps.max(1) as f32;
+        for i in 0..=gaps {
+            let x = if gaps == 0 { (width - mark) / 2. } else { i as f32 * step };
+            let origin = bounds.origin + point(px(x), px(0.));
+            let rect = Bounds::new(origin, size(px(mark), bounds.size.height));
+            let radius = if dot { height.min(mark) / 2. } else { 0. };
+            window.paint_quad(fill(rect, color).corner_radii(px(radius)));
+        }
+    }
+}
+
 /// A presentation style applied to a UTF-8 byte range in an input.
 ///
 /// This is the GPUI [`HighlightStyle`] counterpart of Monaco's
@@ -205,15 +251,20 @@ pub struct TextDecoration {
     pub style: HighlightStyle,
     /// Optional family used for both wrapping and painting this text.
     pub font_family: Option<gpui::SharedString>,
+    /// Overrides the inherited list together with font_family. An explicitly
+    /// empty list clears the surrounding text's custom fallback families.
+    pub font_fallbacks: Option<gpui::FontFallbacks>,
     /// Percentage for the entire logical line, including soft continuations.
     /// The caller must allow sufficient vertical space in the row.
     pub line_scale: Option<u8>,
+    /// Draw on each measured visual row, independently of glyph shaping.
+    pub underline_pattern: Option<(UnderlinePattern, Pixels, Hsla)>,
 }
 
 impl TextDecoration {
     /// Create a text decoration from a UTF-8 byte range and a GPUI style.
     pub fn new(range: Range<usize>, style: HighlightStyle) -> Self {
-        Self { range, style, font_family: None, line_scale: None }
+        Self { range, style, font_family: None, font_fallbacks: None, line_scale: None, underline_pattern: None }
     }
 }
 

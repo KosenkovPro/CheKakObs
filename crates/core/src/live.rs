@@ -7,6 +7,7 @@ use std::ops::Range;
 pub enum LiveStyle {
     Comment,
     Marker,
+    HeadingMarker,
     Heading(usize),
     TableHeader,
     SetextUnderline {
@@ -225,9 +226,16 @@ pub struct InlineIndex {
     links: Vec<Range<usize>>,
     tags: Vec<Range<usize>>,
     nested_links: bool,
+    continued: Vec<Range<usize>>,
+    // Half-open byte ranges of blank lines between adjacent root paragraphs.
+    paragraph_breaks: Vec<Range<usize>>,
 }
 
 impl InlineIndex {
+    pub fn paragraph_breaks(&self) -> &[Range<usize>] {
+        &self.paragraph_breaks
+    }
+
     fn push(&mut self, source: &str, mut span: Range<usize>, style: &LiveStyle) {
         match style {
             LiveStyle::Tag(_) => self.tags.push(span),
@@ -239,10 +247,22 @@ impl InlineIndex {
                     span.start -= 1;
                 }
                 self.nested_links |= self.links.last().is_some_and(|last| last.end > span.end);
+                if source[span.clone()].contains('\n') {
+                    self.continued.push(span.clone());
+                }
                 self.links.push(span);
             }
             _ => {}
         }
+    }
+
+    /// Include a link begun on a preceding row when scanning pointer targets.
+    pub fn hit_scan_start(&self, line: usize) -> usize {
+        let i = self.continued.partition_point(|r| r.start <= line);
+        i.checked_sub(1)
+            .and_then(|j| self.continued.get(j))
+            .filter(|r| r.end > line)
+            .map_or(line, |r| r.start)
     }
 
     /// The caller must bind the selections to the same buffer as this index.
@@ -423,15 +443,91 @@ fn parse_model(
             spans.push((base + r.start..base + r.end, style));
         }
     };
+    // Inline content events arrive in source order. The outermost end per
+    // style also covers nested instances of that same style. Use leaf ranges
+    // for multiline phrases so list indentation and quote prefixes stay out.
+    let mut multiline = [
+        (Format::Strong, 0usize),
+        (Format::Emphasis, 0),
+        (Format::Strike, 0),
+    ];
     let mut syntax = markup::TextSyntax::default();
     let mut counters = Vec::new();
     let mut bullets = Vec::new();
+    let mut depth = 0usize;
+    let mut previous_prose: Option<usize> = None;
     for (event, range) in
         Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_MATH)
             .into_offset_iter()
     {
         if let Some(code) = code.as_deref_mut() {
             code.event(source, base, &event, &range);
+        }
+        if let Some(index) = index.as_deref_mut() {
+            if depth == 0 {
+                let prior = previous_prose.take();
+                if matches!(&event, Event::Start(Tag::Paragraph)) {
+                    let bytes = &body[range.clone()];
+                    let prose = bytes.trim();
+                    if !prose.is_empty() && !prose.starts_with("![") && !prose.starts_with('|') {
+                        let start = base + range.start;
+                        if let Some(end) = prior
+                            && let Some(space) = source.get(end..start)
+                            && space.trim().is_empty()
+                            && let Some(first) = space.find('\n')
+                            && let Some(last) = space.rfind('\n')
+                            && first < last
+                        {
+                            index.paragraph_breaks.push(end + first + 1..end + last + 1);
+                        }
+                        previous_prose = Some(start + bytes.trim_end_matches(['\r', '\n']).len());
+                    }
+                }
+            }
+            match &event {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        let inline = |r: Range<usize>, add: &mut dyn FnMut(Range<usize>, LiveStyle)| {
+            for &(style, end) in &multiline {
+                if r.start < end && r.end <= end {
+                    add(r.clone(), LiveStyle::Inline(style));
+                }
+            }
+        };
+        match &event {
+            Event::Text(_) | Event::InlineMath(_) | Event::InlineHtml(_) => {
+                if multiline.iter().any(|&(_, end)| range.start < end)
+                    && !body[range.clone()].contains('\n')
+                {
+                    inline(range.clone(), &mut add);
+                }
+            }
+            Event::Code(code) => {
+                let raw = &body[range.clone()];
+                if raw.contains('\n') {
+                    markup::multiline_code(raw, range.start, code, |whole, content, join| {
+                        if whole.start == range.start {
+                            add(whole.start..content.start, LiveStyle::Marker);
+                        }
+                        inline(content.clone(), &mut add);
+                        add(content.clone(), LiveStyle::Inline(Format::Code));
+                        if join.is_none() {
+                            add(content.end..whole.end, LiveStyle::Marker);
+                        }
+                    });
+                } else if let Some(n) = markup::code_delimiter(raw, code) {
+                    let content = range.start + n..range.end - n;
+                    add(range.start..content.start, LiveStyle::Marker);
+                    inline(content.clone(), &mut add);
+                    add(content.clone(), LiveStyle::Inline(Format::Code));
+                    add(content.end..range.end, LiveStyle::Marker);
+                }
+                continue;
+            }
+            _ => {}
         }
         if let Some(at) = syntax.escape(body, &event, &range) {
             add(at..at + 1, LiveStyle::Marker);
@@ -534,13 +630,13 @@ fn parse_model(
                     let content = crate::references::atx_title(title);
                     let end = range.start + block.trim_end().len();
                     let title_start = range.start + block.len() - block[level..].trim_start().len();
-                    add(range.start..range.start + level, LiveStyle::Marker);
+                    add(range.start..range.start + level, LiveStyle::HeadingMarker);
                     add(
                         title_start..title_start + content.len(),
                         LiveStyle::Heading(level),
                     );
                     if content.len() < title.len() {
-                        add(title_start + content.len()..end, LiveStyle::Marker);
+                        add(title_start + content.len()..end, LiveStyle::HeadingMarker);
                     }
                 }
                 continue;
@@ -550,18 +646,19 @@ fn parse_model(
             Event::Start(Tag::Strikethrough) if s.starts_with("~~") && s.ends_with("~~") => {
                 (Format::Strike, 2)
             }
-            Event::Code(_) => (Format::Code, s.bytes().take_while(|c| *c == b'`').count()),
             _ => continue,
         };
-        if n == 0 || s.len() <= 2 * n || (kind != Format::Code && s.contains('\n')) {
+        if n == 0 || s.len() <= 2 * n {
             continue;
         }
         add(range.start..range.start + n, LiveStyle::Marker);
-        let mut at = range.start + n;
-        for line in body[at..range.end - n].split_inclusive('\n') {
-            let end = at + line.trim_end_matches(['\r', '\n']).len();
-            add(at..end, LiveStyle::Inline(kind));
-            at += line.len();
+        let content = range.start + n..range.end - n;
+        if s.contains('\n') {
+            if let Some((_, end)) = multiline.iter_mut().find(|(style, _)| *style == kind) {
+                *end = (*end).max(content.end);
+            }
+        } else {
+            add(content, LiveStyle::Inline(kind));
         }
         add(range.end - n..range.end, LiveStyle::Marker);
     }
@@ -755,6 +852,120 @@ fn parse_model(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn paragraph_breaks_preserve_physical_lines_and_skip_other_blocks() {
+        let src = "---\ntitle: T\n---\n\nТекст\nпродолжение\n\n \nещё\n\n- list\n\nend\n\n~~~\na\n\nb\n~~~\n\nlast";
+        for preview in [false, true] {
+            let (_, _, _, _, index) = indexed_editor_model(src, preview);
+            let start = src.find("\n\n \n").unwrap() + 1;
+            assert_eq!(index.paragraph_breaks(), &[start..start + 3]);
+        }
+    }
+
+    #[test]
+    fn continued_caption_has_one_destination_and_two_editable_edges() {
+        let src = "---\r\nkey: yes\r\n---\r\n[первая\r\nвторая 🧭](Note.md#Topic) хвост\n#отдельно";
+        let (spans, _, _, _, index) = indexed_editor_model(src, true);
+        let start = src.find('[').unwrap();
+        let second = src.find("вторая").unwrap();
+        let end = src.find(" хвост").unwrap();
+        let range = start..end;
+        assert!(spans.contains(&(range.clone(), LiveStyle::Link("Note.md#Topic".into()))));
+        assert_eq!(index.hit_scan_start(second), start);
+        assert_eq!(index.hit_scan_start(end), end);
+        let jump = index
+            .destination(InlineJump::NextLink, &[(0..0, false)])
+            .unwrap();
+        assert_eq!(jump.total, 1);
+        assert_eq!(jump.range, range);
+        assert_eq!(
+            InlineJump::PreviousLink
+                .destination(src, &[(end..end, false)])
+                .unwrap()
+                .range,
+            range
+        );
+        let projected = live_projection(src, &spans);
+        assert!(projected.contains(&(start..start + 1, None)));
+        assert!(projected.contains(&(src.find("](").unwrap()..end, None)));
+        assert!(
+            projected
+                .iter()
+                .all(|(r, _)| !src[r.clone()].contains(['\r', '\n']))
+        );
+    }
+
+    #[test]
+    fn pointer_selects_the_visible_side_of_adjacent_links() {
+        let src = "---\nkey: yes\n---\n[A](one)[B](two)";
+        let at = src.find("[B]").unwrap();
+        let caret = [(at..at, false)];
+        assert_eq!(
+            crate::cursor_link_where(src, &caret, |r| r.end == at).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            crate::cursor_link_where(src, &caret, |r| r.start == at).unwrap(),
+            "two"
+        );
+        assert!(crate::cursor_link_where(src, &caret, |_| false).is_err());
+        assert_eq!(crate::cursor_link(src, &caret).unwrap(), "two");
+    }
+
+    #[test]
+    fn multiline_styles_keep_source_offsets_and_container_prefixes() {
+        let src = "---\r\nkey: '**skip**'\r\n---\r\n> **Жирный\r\n> _курсив_ 🧭** хвост\r\n\r\n- ~~один  \r\n  два~~\r\n\r\n*раз\nдва*\n";
+        for spans in [live_spans(src), source_editor_model(src).0] {
+            let slices = |style| {
+                spans
+                    .iter()
+                    .filter_map(|(r, k)| {
+                        (*k == LiveStyle::Inline(style)).then_some(&src[r.clone()])
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let strong = slices(Format::Strong);
+            assert_eq!(strong.concat(), "Жирныйкурсив 🧭");
+            assert_eq!(slices(Format::Emphasis).concat(), "курсивраздва");
+            assert_eq!(slices(Format::Strike).concat(), "одиндва");
+            for (r, style) in &spans {
+                if matches!(style, LiveStyle::Marker | LiveStyle::Inline(_)) {
+                    assert!(!src[r.clone()].contains(['\r', '\n', '>']));
+                }
+            }
+        }
+        let hidden = live_projection(src, &live_spans(src));
+        for marker in ["**", "~~"] {
+            let pairs: Vec<_> = hidden
+                .iter()
+                .filter(|(r, c)| c.is_none() && &src[r.clone()] == marker)
+                .collect();
+            assert_eq!(pairs.len(), 2);
+        }
+    }
+
+    #[test]
+    fn inline_code_padding_and_quote_continuations_are_not_content() {
+        let src = "> `first\r\n> второй` end\r\n\r\n`` `inner` `` and `   `";
+        let spans = live_spans(src);
+        let parts: Vec<_> = spans
+            .iter()
+            .filter_map(|(r, k)| (*k == LiveStyle::Inline(Format::Code)).then_some(&src[r.clone()]))
+            .collect();
+        assert_eq!(parts, ["first", "второй", "`inner`", "   "]);
+        let hidden = live_projection(src, &spans);
+        assert!(
+            hidden
+                .iter()
+                .any(|(r, c)| c.is_none() && &src[r.clone()] == "`` ")
+        );
+        assert!(
+            hidden
+                .iter()
+                .any(|(r, c)| c.is_none() && &src[r.clone()] == " ``")
+        );
+    }
+
+    #[test]
     fn inline_tag_ranges_exclude_yaml_code_links_and_comments() {
         let text = r#"---
 tags: [ignored]
@@ -821,12 +1032,30 @@ tags: [ignored]
         );
     }
     #[test]
+    fn heading_markers_are_distinct_from_inline_syntax() {
+        let src = "## **Север** ##\n";
+        let spans = live_spans(src);
+        let markers = spans
+            .iter()
+            .filter(|(_, style)| matches!(style, LiveStyle::HeadingMarker))
+            .map(|(range, _)| src[range.clone()].trim())
+            .collect::<Vec<_>>();
+        assert_eq!(markers, ["##", "##"]);
+        let projection = live_projection(src, &spans);
+        assert!(
+            projection
+                .iter()
+                .any(|(range, glyph)| glyph.is_none() && &src[range.clone()] == "## ")
+        );
+    }
+
+    #[test]
     fn preview_coordinates_exclude_properties_and_fences() {
         let src = "---\nx: '**test**'\n---\n# Журнал\n🌱 ***лист*** ==цвет== ~~старое~~ ``a`b``\n~~~\n**нет**\n~~~";
         let spans = live_spans(src);
         let markers: Vec<_> = spans
             .iter()
-            .filter(|(_, s)| *s == LiveStyle::Marker)
+            .filter(|(_, s)| matches!(s, LiveStyle::Marker | LiveStyle::HeadingMarker))
             .map(|(r, _)| &src[r.clone()])
             .collect();
         assert_eq!(
@@ -891,7 +1120,7 @@ pub fn live_projection(
             LiveStyle::Bullet(c) | LiveStyle::TableRule(c) => parts.push((r.clone(), Some(*c))),
             // Keep a shaped position for the inline painter and pointer hits.
             LiveStyle::HorizontalRule => parts.push((r.clone(), Some(' '))),
-            LiveStyle::Marker => {
+            LiveStyle::Marker | LiveStyle::HeadingMarker => {
                 let space = usize::from(raw.starts_with('#') && source[r.end..].starts_with(' '));
                 parts.push((r.start..r.end + space, None));
             }

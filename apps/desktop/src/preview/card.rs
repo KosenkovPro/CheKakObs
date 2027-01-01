@@ -61,13 +61,27 @@ pub(super) enum Destination {
     Web { url: String, agent: bool },
 }
 
-pub(super) fn preview_place(mods: Modifiers) -> Option<crate::search_panel::SearchPlace> {
-    use crate::search_panel::SearchPlace;
-    (mods.alt && (mods.control || mods.platform)).then_some(if mods.shift {
-        SearchPlace::Window
+fn preview_place(mods: Modifiers) -> Option<crate::search_panel::SearchOpen> {
+    use crate::search_panel::SearchOpen;
+    crate::hotkeys::primary(mods).then_some(if !mods.alt {
+        SearchOpen::Duplicate
+    } else if mods.shift {
+        SearchOpen::WINDOW
     } else {
-        SearchPlace::Split { down: false }
+        SearchOpen::split(false)
     })
+}
+
+impl Destination {
+    pub(super) fn gesture(&self, mods: Modifiers) -> Option<crate::search_panel::SearchOpen> {
+        if !mods.alt
+            && (matches!(self, Self::Tag(_))
+                || matches!(self, Self::Target(PreviewTarget::Link(_, link)) if !crate::sidebar::link_menu::internal_target(link)))
+        {
+            return None;
+        }
+        preview_place(mods)
+    }
 }
 
 impl Navigation {
@@ -105,6 +119,18 @@ impl Navigation {
     }
 
     pub(super) fn visit(&self, dest: Destination, mods: Modifiers, w: &mut Window, cx: &mut App) {
+        let place = dest.gesture(mods);
+        self.visit_at(dest, mods, place, w, cx);
+    }
+
+    pub(super) fn visit_at(
+        &self,
+        dest: Destination,
+        mods: Modifiers,
+        place: Option<crate::search_panel::SearchOpen>,
+        w: &mut Window,
+        cx: &mut App,
+    ) {
         let desk = self.desk.clone();
         let token = self.generation.clone();
         let visit = move |w: &mut Window, cx: &mut App| {
@@ -117,7 +143,6 @@ impl Navigation {
                 {
                     return;
                 }
-                let place = preview_place(mods);
                 if let Some(place) = place
                     && (s.jump_busy(cx)
                         || s.mcp_dialog_open()
@@ -188,7 +213,7 @@ impl Navigation {
                                 target,
                                 overview.revision.clone(),
                                 None,
-                                place,
+                                place.unwrap_or(crate::search_panel::SearchOpen::Current),
                                 w,
                                 cx,
                             );
@@ -210,14 +235,18 @@ impl Navigation {
                             cx,
                         );
                     }
-                    Destination::Resolved(path, fragment) => {
+                    Destination::Resolved(path, fragment)
+                    | Destination::Target(PreviewTarget::Fragment(path, fragment)) => {
                         s.dispatch_base_target(None, path, fragment, w, cx);
                     }
                     Destination::Tag(name) => {
-                        s.select_tag(&name, mods.control || mods.platform, w, cx)
+                        s.select_tag(&name, crate::hotkeys::primary(mods), w, cx)
                     }
                     Destination::Target(PreviewTarget::Link(from, link)) => {
                         s.action(Cmd::clicked_link(from, link, mods, false), w, cx)
+                    }
+                    Destination::Target(PreviewTarget::Media(path, time)) => {
+                        s.action(Cmd::OpenFragment(path, time.fragment()), w, cx);
                     }
                     Destination::Target(PreviewTarget::PdfPage(path, page)) => {
                         s.action(Cmd::OpenFragment(path, format!("#page={page}")), w, cx);
@@ -300,6 +329,7 @@ impl Navigation {
         kind: &'static str,
         closed: bool,
         descendants: bool,
+        width: f32,
     ) -> impl IntoElement {
         let nav = self.clone();
         let label = if closed {
@@ -312,7 +342,7 @@ impl Navigation {
             .role(Role::Button)
             .aria_label(label)
             .flex_none()
-            .w(px(17.))
+            .w(px(width))
             .text_center()
             .cursor_pointer()
             .rounded_sm()
@@ -518,7 +548,7 @@ impl Navigation {
 #[cfg(test)]
 mod placement_tests {
     use super::*;
-    use crate::search_panel::SearchPlace;
+    use crate::search_panel::{SearchOpen, SearchPlace};
 
     #[test]
     fn preview_open_gestures_keep_peek_separate() {
@@ -533,18 +563,25 @@ mod placement_tests {
                 platform,
                 ..alt
             };
+            if platform && !cfg!(target_os = "macos") {
+                assert!(preview_place(mods).is_none());
+                continue;
+            }
             assert!(matches!(
                 preview_place(mods),
-                Some(SearchPlace::Split { down: false })
+                Some(SearchOpen::Place(SearchPlace::Split { down: false }))
             ));
             assert!(matches!(
                 preview_place(Modifiers {
                     shift: true,
                     ..mods
                 }),
-                Some(SearchPlace::Window)
+                Some(SearchOpen::WINDOW)
             ));
-            assert!(preview_place(Modifiers { alt: false, ..mods }).is_none());
+            assert!(matches!(
+                preview_place(Modifiers { alt: false, ..mods }),
+                Some(SearchOpen::Duplicate)
+            ));
         }
     }
 }

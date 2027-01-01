@@ -33,11 +33,24 @@ pub(crate) fn snapshot_search(
             && !p.visible
             && query.is_empty()
             && p.width.is_none()
+            && p.display.inherited()
+            && window.files.overrides == (None, None)
+            && window.last_left.is_none()
+            && !p.case
         {
             return None;
         }
         let current = query.trim() == p.last_query && !p.last_query.is_empty();
         let mut state = vault::WindowSearch {
+            search_display: p.display,
+            file_order: window.files.overrides.0,
+            follow_file: window.files.overrides.1,
+            last_navigation: window
+                .left_key()
+                .is_none()
+                .then_some(window.last_left)
+                .flatten()
+                .map(str::to_owned),
             width: p.width,
             bookmarks_visible: window.marks,
             bookmark_position,
@@ -70,6 +83,7 @@ pub(crate) fn snapshot_search(
     .flatten()
 }
 struct Scope {
+    display: vault::LayoutSearch,
     query: Weak<vault::PanelQuery>,
     vault: Weak<Vault>,
     epoch: Weak<()>,
@@ -77,15 +91,17 @@ struct Scope {
 }
 impl Scope {
     fn current(&self, d: &Desk) -> bool {
+        let view = d.search_view_for(Some(self.display));
         self.query.upgrade().is_some_and(|q| !q.cancelled())
             && self.vault.ptr_eq(&Arc::downgrade(&d.v))
             && self.epoch.ptr_eq(&Arc::downgrade(&d.window_search_epoch))
-            && self.settings.order == d.workspace.search.order
+            && self.settings.order == view.order
             && self.settings.excluded == d.workspace.search.excluded
-            && self.settings.extended == d.workspace.search.extended
+            && self.settings.extended == view.extended
     }
 }
 pub(super) struct Panel {
+    display: vault::LayoutSearch,
     pub(super) input: Entity<InputState>,
     pub(super) visible: bool,
     pub(super) width: Option<u16>,
@@ -152,6 +168,7 @@ impl Panel {
             groups.exceptions = state.exceptions.clone();
         }
         Self {
+            display: saved.as_ref().map(|s| s.search_display).unwrap_or_default(),
             input,
             generation: 0,
             visible: saved.as_ref().is_some_and(|s| s.visible),
@@ -492,8 +509,9 @@ impl Popout {
             return;
         }
         let d = parent.read(cx);
-        if self.search.groups.collapsed != d.workspace.search.collapsed {
-            self.search.groups.collapsed = d.workspace.search.collapsed;
+        let view = d.search_view_for(Some(self.search.display));
+        if self.search.groups.collapsed != view.collapsed {
+            self.search.groups.collapsed = view.collapsed;
             self.search.groups.exceptions.clear();
             self.search.regroup();
         }
@@ -570,7 +588,10 @@ impl Popout {
             (
                 d.v.clone(),
                 d.search_index.clone(),
-                d.workspace.search.clone(),
+                self.search
+                    .display
+                    .over(d.sidebar.saved.search_display)
+                    .preferences(&d.workspace.search),
                 Arc::downgrade(&d.window_search_epoch),
             )
         }) else {
@@ -582,6 +603,7 @@ impl Popout {
         }
         let cancel = self.search.cancel.clone();
         self.search.scope = Some(Scope {
+            display: self.search.display,
             query: Arc::downgrade(&cancel),
             vault: Arc::downgrade(&v),
             settings: settings.clone(),
@@ -705,7 +727,15 @@ impl Popout {
                     .as_ref()
                     .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
             if let Ok(Some(key)) = self.desk.read_with(cx, |d, _| {
-                d.search_menu_key(e, &term, s.case, s.menu, complete, &s.menu_cursor)
+                d.search_menu_key(
+                    Some(s.display),
+                    e,
+                    &term,
+                    s.case,
+                    s.menu,
+                    complete,
+                    &s.menu_cursor,
+                )
             }) {
                 w.prevent_default();
                 cx.stop_propagation();
@@ -774,7 +804,11 @@ impl Popout {
                     self.turn_excerpts(row.group, key == "pagedown", cx);
                 }
             }
-            "pageup" | "pagedown" if ctrl => self.search_page_by(key == "pagedown", cx),
+            "pageup" | "pagedown" if ctrl => {
+                if !e.is_held {
+                    self.search_page_by(key == "pagedown", cx);
+                }
+            }
             "up" | "down" | "pageup" | "pagedown" if n > 0 => {
                 let panel = &self.search;
                 if panel.input.read(cx).value().trim() != panel.last_query {
@@ -831,6 +865,20 @@ impl Popout {
         true
     }
     fn search_page_by(&mut self, next: bool, cx: &mut Context<Self>) {
+        if !self.search.visible || self.search.input.read(cx).is_composing() {
+            return;
+        }
+        // Never carry an offset over to a different query or index.
+        if self.search.input.read(cx).value().trim() != self.search.last_query
+            || self.search.case != self.search.last_case
+            || !self.accepts_search_page(&self.search.cancel, cx)
+        {
+            self.start_search(0, true, cx);
+            return;
+        }
+        if self.search.pending || self.search.turning_group().is_some() {
+            return;
+        }
         let offset = self.search.page;
         if next
             && self
@@ -906,7 +954,8 @@ impl Popout {
                 .as_ref()
                 .filter(|_| d.v.contains_note(&path))
                 .map(|hit| WindowHit::start(d, path.clone(), hit.clone(), cx));
-            let group = matches!(opening, search_panel::SearchOpen::Place(_))
+            let group = opening
+                .file_placement(&d.v, &path)
                 .then(|| Arc::downgrade(&d.main_links[0].group));
             Some((target, serial, task, group))
         }) else {
@@ -1321,7 +1370,7 @@ impl Popout {
         if panel.input.read(cx).value().trim().is_empty() && panel.menu.is_none() {
             body = body.child(self.search_suggestions(d, cx));
         }
-        if d.workspace.search.explain
+        if d.search_view_for(Some(panel.display)).explain
             && let Some(r) = r
         {
             body = body.child(

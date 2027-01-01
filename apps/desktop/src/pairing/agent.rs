@@ -3,7 +3,28 @@ use crate::mcp_session::record_page;
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 
-const FILTERS: [&str; 10] = [
+fn pending_info(
+    m: &vault::pair::Merge,
+    data: &mut Value,
+    actions: &mut Vec<&'static str>,
+) -> usize {
+    let summary = m.pending_summary();
+    data["pending"] = json!({
+        "hasAncestor":m.has_ancestor(), "localOnly":summary.local_only,
+        "peerOnly":summary.peer_only, "uncertain":summary.uncertain,
+        "omissions":summary.omissions, "total":summary.total()
+    });
+    if summary.total() > 0 {
+        actions.push("nextPending");
+        actions.extend(
+            pending_navigation(&summary, m.has_ancestor(), vault::UiLanguage::En)
+                .map(|(_, op, _)| op),
+        );
+    }
+    summary.total()
+}
+
+const FILTERS: [&str; 11] = [
     "all",
     "conflicts",
     "attachments",
@@ -14,6 +35,7 @@ const FILTERS: [&str; 10] = [
     "manual",
     "paused",
     "moves",
+    "undecided",
 ];
 const CHUNK: usize = 16384;
 fn chunk(s: &str, page: usize) -> &str {
@@ -21,6 +43,9 @@ fn chunk(s: &str, page: usize) -> &str {
 }
 fn row_actions(r: &vault::pair::Row, review: bool) -> Vec<&'static str> {
     let mut ops = vec![];
+    if r.selected_pending_merge() {
+        ops.push("reviewPending");
+    }
     if r.movement().is_some() {
         ops.push("moveLinks");
     }
@@ -29,6 +54,9 @@ fn row_actions(r: &vault::pair::Row, review: bool) -> Vec<&'static str> {
     }
     if !review && r.issue().is_none() {
         ops.extend(["compare", "skip"]);
+        if r.can_retry_row() {
+            ops.push("retryRow");
+        }
         if r.movement().is_some() {
             ops.push("stageMove");
         }
@@ -54,17 +82,27 @@ fn row_actions(r: &vault::pair::Row, review: bool) -> Vec<&'static str> {
 }
 impl Panel {
     // Scan contents are immutable within a generation. Include choices outside the displayed page.
-    fn agent_token(&self, query: &str, composing: bool, changes: u8, background: bool) -> String {
+    fn agent_token(
+        &self,
+        query: &str,
+        history_root: Option<&str>,
+        composing: bool,
+        changes: u8,
+        background: bool,
+        sync: Option<vault::pair::SyncState>,
+    ) -> String {
         use sha2::{Digest, Sha256};
         let mut state = Sha256::new();
         state.update(
             json!([
                 std::process::id(),
                 self.generation.0,
+                sync,
                 background,
                 self.monitor.is_some(),
                 changes,
                 query,
+                history_root,
                 composing,
                 self.peer.as_ref().map(|p| p.to_string_lossy()),
                 self.busy,
@@ -121,7 +159,7 @@ impl Panel {
             state.update(m.layout());
             state.update(m.revision().to_le_bytes());
             for i in 0..m.sections() {
-                state.update([m.chosen(i) as u8, m.reviewed(i) as u8])
+                state.update([m.choice_code(i)])
             }
         }
         use std::fmt::Write;
@@ -156,7 +194,16 @@ impl Desk {
             || p.remote.as_ref().is_some_and(|r| r.composing(cx));
         let changes = p.changes();
         let background = self.pairing.is_none();
-        let token = p.agent_token(&raw, composing, changes, background);
+        let sync = self.v.sync_state().ok();
+        let history_root = p.remote.as_ref().and_then(|r| r.history_root(cx));
+        let token = p.agent_token(
+            &raw,
+            history_root.as_deref(),
+            composing,
+            changes,
+            background,
+            sync,
+        );
         if (write || a.get("token").is_some() || offset > 0 || a.get("itemOffset").is_some())
             && a["token"] != token
         {
@@ -171,7 +218,9 @@ impl Desk {
         let mut actions = vec![];
         let mut records = vec![];
         let mut data = json!({"token":token,"busy":p.busy,"writing":p.writing,"message":p.message,"warning":p.log_warning,"attachments":p.attachments,"folder":p.peer.as_ref().and_then(|v|v.file_name()).and_then(|v|v.to_str())});
+        data["transferState"] = json!(sync);
         data["transport"] = json!("localFolders");
+        data["gitInstalled"] = json!(vault::pair::webdav::Git::installed());
         data["monitoring"] = json!(p.monitor.is_some() && !p.writing);
         data["refreshRequired"] = json!(changes != 0 && !p.writing);
         data["changedSides"] = json!({
@@ -193,6 +242,7 @@ impl Desk {
         let mut page = 0;
         let mut pages = 1;
         let mut target = None;
+        let mut remote_row = false;
         if p.path_input().is_some() {
             data["query"] = json!(raw);
             data["composing"] = json!(composing);
@@ -220,6 +270,13 @@ impl Desk {
             }
             data["readOnly"] = json!(true);
             data["marked"] = json!(remote.marked.len());
+            let bytes = remote.marked_bytes();
+            data["markedBytes"] = json!(bytes);
+            data["queueCapacity"] = json!({
+                "remainingFiles": vault::pair::webdav::MAX_BATCH.saturating_sub(remote.marked.len()),
+                "remainingBytes": vault::pair::webdav::MAX_BYTES.saturating_sub(bytes)
+            });
+            data["manualNetworkConfirmation"] = json!(true);
             if p.busy || remote.inventory.is_some() {
                 data["contentEncrypted"] = json!(remote.key_id.is_some());
             }
@@ -256,6 +313,7 @@ impl Desk {
                 {
                     data["from"] = json!(old.path);
                     data["to"] = json!(new.path);
+                    data["moveCopyVerified"] = json!(new.verified_copy());
                     data["requiresPreview"] = json!(remote.move_report().is_none());
                     if let Some(report) = remote.move_report() {
                         page = p.page;
@@ -289,14 +347,98 @@ impl Desk {
                         );
                     }
                 }
+                if remote.move_report().is_none() {
+                    records.extend(t.iter().map(|item| {
+                        let file = remote
+                            .inventory
+                            .as_ref()
+                            .and_then(|inv| inv.files.get(&item.path));
+                        let action = match item.resolution() {
+                            Some(Resolution::Restore) => "restore",
+                            Some(Resolution::Remove) => "remove",
+                            None if item.verified_copy() => "verifiedCopy",
+                            None if file.is_some_and(|f| f.preserve_as.is_some()) => "preserve",
+                            None => "transfer",
+                        };
+                        json!({"path":item.path,"action":action,"bytes":item.bytes(),
+                            "direction":file.and_then(|f| f.direction()),
+                            "restoreDirection":file.and_then(|f| f.restore_direction()),
+                            "preserveAs":file.and_then(|f| f.preserve_as.as_deref())})
+                    }));
+                }
                 "confirmation"
             } else if let Some(inv) = &remote.inventory {
                 page = p.offset / 60;
                 pages = inv.files.len().div_ceil(60).max(1);
                 data["inventory"] = json!({"compared":inv.compared,"deletedBoth":inv.deleted_both,"rows":inv.files.len(),"folders":inv.folders,"skipped":inv.skipped});
-                records.extend(inv.files.iter().skip(p.offset).take(60).map(|(path,file)| {
-                    json!({"path":path,"size":file.size,"localSize":file.local_size,"comparison":file.comparison,"pending":file.interrupted,"marked":remote.marked.contains(path),"preserveAs":file.preserve_as,"moveTo":inv.moves.get(path),"restoreDirection":file.restore_direction(),"canRestore":inv.resolve_missing(path,vault::pair::webdav::Resolution::Restore).is_some(),"canRemove":inv.resolve_missing(path,vault::pair::webdav::Resolution::Remove).is_some(),"manualTransfer":file.direction(),"strongValidator":file.etag.is_some()})
-                }));
+                if history_root.is_some() && !p.busy && !composing {
+                    actions.push("remoteDeleted");
+                }
+                let ready = inv.compared && !p.busy && !composing;
+                data["queueEditable"] = json!(ready);
+                if ready {
+                    if inv
+                        .files
+                        .values()
+                        .any(|f| f.interrupted && f.direction().is_some())
+                    {
+                        actions.push("remotePending");
+                    }
+                    if !remote.marked.is_empty() {
+                        actions.extend(["remoteClear", "remoteReview"]);
+                    }
+                }
+                let mut can_mark = false;
+                for (path, file) in inv.files.iter().skip(p.offset).take(60) {
+                    use vault::pair::webdav::Resolution;
+                    let restore = inv.resolve_missing(path, Resolution::Restore).is_some();
+                    let remove = inv.resolve_missing(path, Resolution::Remove).is_some();
+                    let marked = remote.marked.contains(path);
+                    let mut ops = Vec::new();
+                    if history_root.is_some()
+                        && !p.busy
+                        && !composing
+                        && path.to_ascii_lowercase().ends_with(".md")
+                    {
+                        ops.push("remoteHistory");
+                    }
+                    if ready {
+                        if file.direction().is_some() {
+                            ops.push("remoteTransfer");
+                            can_mark |= !marked;
+                            ops.push(if marked { "remoteUnmark" } else { "remoteMark" });
+                        }
+                        if inv.moves.contains_key(path) {
+                            ops.push("remoteMove");
+                        }
+                        if file.preserve_as.is_some() {
+                            ops.push("remotePreserve");
+                        }
+                        if restore {
+                            ops.push("remoteRestore");
+                        }
+                        if remove {
+                            ops.push("remoteRemove");
+                        }
+                    }
+                    if write {
+                        if a["path"] == path.as_str() && ops.iter().any(|op| a["operation"] == *op)
+                        {
+                            remote_row = true;
+                        }
+                    } else {
+                        records.push(json!({"path":path,"size":file.size,"localSize":file.local_size,
+                            "comparison":file.comparison,"pending":file.interrupted,"marked":marked,
+                            "preserveAs":file.preserve_as,"moveTo":inv.moves.get(path),
+                            "moveRemovalBlocked":inv.move_removal_blocked(path),
+                            "moveCopyVerified":inv.move_copied(path),"restoreDirection":file.restore_direction(),
+                            "canRestore":restore,"canRemove":remove,"manualTransfer":file.direction(),
+                            "strongValidator":file.etag.is_some(),"actions":ops}));
+                    }
+                }
+                if can_mark {
+                    actions.push("remotePage");
+                }
                 "inventory"
             } else if p.busy {
                 "scanning"
@@ -383,15 +525,17 @@ impl Desk {
                 pages = text.len().div_ceil(CHUNK).max(1);
                 records.push(json!({"text":chunk(text,page)}));
                 if let Some(m) = &p.merge {
-                    data["defaultLocal"] = json!(m.remaining());
+                    let remaining = pending_info(m, &mut data, &mut actions);
+                    data["defaultLocal"] = json!(remaining);
                     actions.push("stage")
                 }
                 "result"
             } else if let Some(m) = &p.merge {
                 let lines = m.section_lines(p.section);
                 pages = lines.len().div_ceil(80).max(1);
+                let remaining = pending_info(m, &mut data, &mut actions);
                 data["merge"] = json!({"blocks":m.sections(),"section":p.section,"fromPeer":m.chosen_count(),
-                        "remaining":m.remaining(),"reviewed":p.section.map(|i|m.reviewed(i)),
+                        "remaining":remaining,"reviewed":p.section.map(|i|m.reviewed(i)),
                         "hasAncestor":m.has_ancestor(),"autoCount":m.auto_count(),
                         "restored":m.restored(),"differsFromPlan":m.differs_from_plan()});
                 if m.auto_count() > 0 {
@@ -401,10 +545,16 @@ impl Desk {
                     actions.push("restorePlan");
                 }
                 if m.sections() > 0 {
-                    actions.extend(["section", "blockLocal", "blockPeer", "resetBlock"])
+                    actions.extend(["section", "blockLocal", "blockPeer", "resetBlock"]);
+                    if (0..m.sections()).any(|i| m.can_merge_line(i)) {
+                        actions.push("blockMergeLine");
+                    }
+                    if (0..m.sections()).any(|i| m.can_combine(i)) {
+                        actions.extend(["blockLocalThenPeer", "blockPeerThenLocal"]);
+                    }
                 }
-                if m.remaining() > 0 {
-                    actions.extend(["nextPending", "remainingLocal", "remainingPeer"]);
+                if remaining > 0 {
+                    actions.extend(["remainingLocal", "remainingPeer"]);
                 }
                 if m.can_undo() {
                     actions.push("undoChoice");
@@ -417,10 +567,22 @@ impl Desk {
                 }
                 actions.push("preview");
                 if !write {
+                    let mut previous = None;
                     records.extend(lines.iter().skip(page * 80).take(80).map(|l| {
+                        let proposal = l.block.filter(|_| l.block != previous).and_then(|i|m.inline_preview(i));
+                        previous = l.block;
                         json!({
                             "text":l.text, "local":l.right, "peer":l.left, "block":l.block,
                             "fromPeer":l.block.map(|i|m.chosen(i)),
+                            "canMergeLine":l.block.map(|i|m.can_merge_line(i)), "mergeLineText":proposal,
+                            "canCombine":l.block.map(|i|m.can_combine(i)),
+                            "choice":l.block.and_then(|i|m.choice(i)).map(|choice| match choice {
+                                BlockChoice::Local => "local",
+                                BlockChoice::Disk => "peer",
+                                BlockChoice::LocalThenDisk => "localThenPeer",
+                                BlockChoice::DiskThenLocal => "peerThenLocal",
+                                BlockChoice::Inline => "mergeLine",
+                            }),
                             "suggestedPeer":l.block.and_then(|i|m.suggested_peer(i)),
                             "reviewed":l.block.map(|i|m.reviewed(i)),
                             "emptyLocal":l.block.map(|i|m.empty_side(i,false)),
@@ -454,10 +616,7 @@ impl Desk {
             if !p.review {
                 actions.extend(["chooseFolder", "attachments"]);
                 if p.peer.is_none() && !p.choosing {
-                    actions.extend(["webdav", "s3", "hosted"]);
-                    if cfg!(windows) {
-                        actions.push("git");
-                    }
+                    actions.extend(["webdav", "s3", "hosted", "git"]);
                 }
                 if p.peer.is_some() {
                     actions.push("refresh")
@@ -478,7 +637,10 @@ impl Desk {
                 if p.review && changes != 0 {
                     actions.push("refresh");
                 }
-                if plan.can_apply() && changes == 0 {
+                if plan.can_apply()
+                    && changes == 0
+                    && (!p.review || sync.is_some_and(|s| !s.paused))
+                {
                     actions.push(if p.review { "apply" } else { "review" })
                 }
                 if !p.review {
@@ -496,8 +658,12 @@ impl Desk {
                         actions.push("retryMatches")
                     }
                 }
-                data["plan"] = json!({"retries":rows.iter().filter(|r|r.retry_candidate()).count(),
-                    "moveCandidates":rows.iter().filter(|r|r.movement().is_some()).count()/2,
+                let pending = plan.selected_pending();
+                if pending.total() > 0 {
+                    actions.push("showUndecided");
+                }
+                data["plan"] = json!({"selectedPending":pending,"retries":rows.iter().filter(|r|r.retry_candidate()).count(),
+                    "moveCandidates":plan.move_candidates(),
                     "moveBlocked":plan.move_blocked(),
                     "matchingRetries":visible.iter().filter(|(_,r)|r.retry_candidate()).count(),
                     "paused":rows.iter().filter(|r| r.paused()).count(),
@@ -513,7 +679,7 @@ impl Desk {
                         }
                     } else {
                         records.push(json!({"path":r.path(),"manual":r.manual(),"retained":r.retained(),
-                            "recheck":r.needs_recheck(),"attachment":r.attachment(),"sizes":r.sizes(),"conflict":r.conflict(),"issue":r.issue(),"interrupted":r.interrupted(),"resumeFrom":r.resume_from(),"retryCandidate":r.retry_candidate(),"selected":r.selected(),"moveHint":r.movement(),"stagedMove":r.staged_move(),"paused":r.paused(),"pausedDeletion":r.paused() && r.would_delete(),"source":r.source(),"deleting":r.deleting(),"kept":r.kept(),"merged":r.merged().is_some(),"stagedMerge":r.staged_counts().map(|(blocks,remaining)|json!({"blocks":blocks,"remaining":remaining})),"action":r.action(),"actions":row_actions(r,p.review)}))
+                            "recheck":r.needs_recheck(),"attachment":r.attachment(),"sizes":r.sizes(),"conflict":r.conflict(),"issue":r.issue(),"interrupted":r.interrupted(),"interruptedMerge":r.interrupted_merge(),"resumeFrom":r.resume_from(),"canRetryRow":r.can_retry_row(),"retryCandidate":r.retry_candidate(),"selected":r.selected(),"moveHint":r.movement(),"moveRemovalBlocked":r.move_removal_blocked(),"stagedMove":r.staged_move(),"paused":r.paused(),"pausedDeletion":r.paused() && r.would_delete(),"source":r.source(),"deleting":r.deleting(),"kept":r.kept(),"merged":r.merged().is_some(),"stagedMerge":r.staged_counts().map(|(blocks,remaining)|json!({"blocks":blocks,"remaining":remaining,"pending":r.staged_pending()})),"action":r.action(),"actions":row_actions(r,p.review)}))
                     }
                 }
             }
@@ -526,6 +692,13 @@ impl Desk {
             if page + 1 < pages {
                 actions.push("nextPage")
             }
+        }
+        if let Some(state) = sync {
+            actions.push(if state.paused {
+                "resumeTransfers"
+            } else {
+                "pauseTransfers"
+            });
         }
         if !write {
             let total = records.len();
@@ -540,16 +713,17 @@ impl Desk {
         }
         let op = a["operation"].as_str().ok_or("Missing operation")?;
         let row = target.filter(|&i| row_actions(&rows[i], p.review).contains(&op));
-        if !actions.contains(&op) && row.is_none() {
+        if !actions.contains(&op) && row.is_none() && !remote_row {
             return Err("Use an available action and exact displayed path for row actions");
         }
         let required: &[&str] = match op {
             "apply" => &["selected", "deletions"],
-            "section" | "blockLocal" | "blockPeer" | "resetBlock" => &["block"],
+            "section" | "blockLocal" | "blockPeer" | "blockLocalThenPeer"
+            | "blockPeerThenLocal" | "blockMergeLine" | "resetBlock" => &["block"],
             "attachments" => &["enabled"],
             "filter" => &["filter"],
             "search" => &["query"],
-            _ if row.is_some() => &["path"],
+            _ if row.is_some() || remote_row => &["path"],
             _ => &[],
         };
         for field in [
@@ -567,6 +741,13 @@ impl Desk {
         }
         let p = self.pairing.as_mut().unwrap();
         match op {
+            "pauseTransfers" | "resumeTransfers" => {
+                let state = sync
+                    .filter(|s| s.paused == (op == "resumeTransfers"))
+                    .ok_or("Refresh transfer state")?;
+                self.set_pair_pause(state, cx)
+                    .map_err(|_| "Refresh transfer state")?;
+            }
             "minimize" => self.minimize_pair(w, cx),
             "back" => self.close_pair(w, cx),
             "stop" => p.progress.as_ref().unwrap().stop(),
@@ -581,6 +762,22 @@ impl Desk {
                 if p.history_page.is_some() {
                     p.history_page = Some(0);
                 }
+            }
+            "remoteDeleted" => {
+                let root = history_root.ok_or("Refresh CheKak Sync inventory")?;
+                self.launch_sync_history(root, String::new(), w, cx)
+                    .map_err(|_| "Cannot open CheKak Sync deleted notes")?;
+            }
+            "remoteHistory" => {
+                let path = a["path"].as_str().ok_or("Missing path")?;
+                let root = history_root.ok_or("Refresh CheKak Sync inventory")?;
+                self.launch_sync_history(root, path.to_owned(), w, cx)
+                    .map_err(|_| "Cannot open CheKak Sync history")?;
+            }
+            "remotePage" | "remotePending" | "remoteClear" | "remoteReview" | "remoteMark"
+            | "remoteUnmark" | "remoteMove" | "remoteRestore" | "remotePreserve"
+            | "remoteRemove" | "remoteTransfer" => {
+                self.prepare_remote_review(op, a["path"].as_str(), w, cx)?;
             }
             "webdav" => self.open_webdav(w, cx),
             "git" => self.open_git(w, cx),
@@ -625,7 +822,10 @@ impl Desk {
             }
             "moveLinks" => self.inspect_pair_move(row, cx),
             "planLinks" => self.inspect_pair_move(None, cx),
+            "retryRow" => self.pick_pair(row.unwrap(), Pick::Retry, cx),
             "stageMove" => self.pick_pair(row.unwrap(), Pick::Move, cx),
+            "showUndecided" => p.show_undecided(w, cx),
+            "reviewPending" => self.open_pair_comparison(row.unwrap(), true, cx),
             "compare" => self.compare_pair(row.unwrap(), cx),
             "skip" | "local" | "peer" | "deleteLocal" | "deletePeer" | "both" => {
                 let pick = match op {
@@ -655,11 +855,12 @@ impl Desk {
                     .section_start(p.section.take().unwrap())
                     / 80;
             }
-            "autoMerge" | "nextPending" | "remainingLocal" | "remainingPeer" | "undoChoice"
-            | "redoChoice" | "restorePlan" => {
+            "autoMerge" | "nextPending" | "nextPeerEdit" | "nextUncertain" | "nextOmission"
+            | "remainingLocal" | "remainingPeer" | "undoChoice" | "redoChoice" | "restorePlan" => {
                 p.merge_action(op);
             }
-            "section" | "blockLocal" | "blockPeer" | "resetBlock" => {
+            "section" | "blockLocal" | "blockPeer" | "blockLocalThenPeer"
+            | "blockPeerThenLocal" | "blockMergeLine" | "resetBlock" => {
                 let m = p.merge.as_mut().unwrap();
                 let block = a["block"].as_u64().ok_or("Expected block")? as usize;
                 if block >= m.sections() {
@@ -669,7 +870,18 @@ impl Desk {
                     p.section = Some(block);
                     p.page = 0
                 } else {
-                    m.choose(block, (op != "resetBlock").then_some(op == "blockPeer"));
+                    let choice = match op {
+                        "blockLocal" => Some(BlockChoice::Local),
+                        "blockPeer" => Some(BlockChoice::Disk),
+                        "blockLocalThenPeer" => Some(BlockChoice::LocalThenDisk),
+                        "blockPeerThenLocal" => Some(BlockChoice::DiskThenLocal),
+                        "blockMergeLine" => Some(BlockChoice::Inline),
+                        "resetBlock" => None,
+                        _ => return Err("Unknown block operation"),
+                    };
+                    if !m.select(block, choice) {
+                        return Err("This merge choice is unavailable for the selected block");
+                    }
                 }
                 p.message.clear();
             }

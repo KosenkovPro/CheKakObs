@@ -1,6 +1,8 @@
 //! Explicit CLI server, independent of the desktop vault and MCP listener.
 mod dav;
+pub(super) mod named;
 mod db;
+pub(crate) use db::SyncHistory;
 mod site;
 
 use base64::Engine;
@@ -42,6 +44,15 @@ fn positive(v: &OsString) -> Result<i64, String> {
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|n| *n > 0)
         .ok_or_else(|| "Нужен положительный номер версии".into())
+}
+
+pub(crate) fn archive_key() -> Result<vault::pair::webdav::ArchiveKey, String> {
+    use std::io::IsTerminal;
+    let input = std::io::stdin();
+    if input.is_terminal() {
+        return Err("Передайте ключ из менеджера секретов через стандартный ввод".into());
+    }
+    vault::pair::webdav::ArchiveKey::from_reader(input.lock())
 }
 
 pub fn run(cmd: &str, args: Vec<OsString>) -> Result<(), String> {
@@ -180,10 +191,48 @@ pub fn run(cmd: &str, args: Vec<OsString>) -> Result<(), String> {
                 }
             })
         }
+        ("sync:status", [_]) => {
+            let state = db::status(&db::snapshot(root)?)
+                .map_err(|_| "Не удалось прочитать состояние базы")?;
+            println!("{state}");
+            Ok(())
+        }
+        ("sync:deleted", [_, flags @ ..]) => {
+            let total = match flags {
+                [] => false,
+                [flag] if flag == "total" => true,
+                _ => return Err("Для sync:deleted доступен только флаг total".into()),
+            };
+            let db = db::snapshot(root)?;
+            db::deleted(&db, total, std::io::stdout().lock())
+                .map_err(|_| "Не удалось вывести список удалённых файлов".into())
+        }
+        ("sync:history", [_, name, flag]) if flag == "total" => {
+            let path = name.to_str().ok_or("Некорректное имя")?;
+            let count = db::history_total(&db::snapshot(root)?, path)
+                .map_err(|_| "Не удалось прочитать историю")?;
+            println!("{count}");
+            Ok(())
+        }
+        ("sync:read", [_, name, version, flags @ ..]) => {
+            use std::io::Write;
+            let name = name.to_str().ok_or("Некорректное имя")?;
+            let id = positive(version)?;
+            let key = match flags {
+                [] => None,
+                [flag] if flag == "key-stdin" => Some(archive_key()?),
+                _ => return Err("Ожидается только флаг key-stdin".into()),
+            };
+            let text = SyncHistory::open(root, name, key)?.read(id)?;
+            std::io::stdout()
+                .lock()
+                .write_all(text.as_bytes())
+                .map_err(|e| e.to_string())
+        }
         ("sync:history", [_, name, ..]) if args.len() <= 3 => {
             let name = name.to_str().ok_or("Некорректное имя")?;
             let before = args.get(2).map(positive).transpose()?.unwrap_or(i64::MAX);
-            db::history(&db::open(root, false)?, name, before)
+            db::history(&db::snapshot(root)?, name, before)
                 .map_err(|_| "Не удалось прочитать историю".into())
         }
         ("sync:restore", [_, name, old, current]) => {

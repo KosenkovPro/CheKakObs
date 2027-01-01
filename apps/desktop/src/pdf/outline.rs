@@ -385,6 +385,8 @@ impl Desk {
                             )
                         }
                         if let Some(page) = item.page {
+                            let view = item.view;
+                            let stamp = o.stamp;
                             let path = t.path.clone();
                             let owner = cx.weak_entity();
                             return Some(
@@ -392,7 +394,7 @@ impl Desk {
                                     .child(div().text_xs().child(page.to_string()))
                                     .on_click(cx.listener(move |s, _, w, cx| {
                                         if s.pdf.sidebar_epoch == epoch {
-                                            s.goto_pdf_page(page, w, cx)
+                                            s.goto_pdf_destination(page, view, stamp, w, cx)
                                         }
                                     }))
                                     .context_menu(move |menu, _, _| {
@@ -428,6 +430,7 @@ mod tests {
                 .map(|(depth, page)| PdfSection {
                     depth,
                     page: Some(page),
+                    view: None,
                     title: page.to_string(),
                 })
                 .collect(),

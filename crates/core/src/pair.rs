@@ -4,6 +4,13 @@ mod activity;
 pub(crate) mod media;
 pub mod webdav;
 pub use activity::{Batch, Entry, History};
+
+pub fn local_version_time(seconds: u64) -> String {
+    i64::try_from(seconds).ok()
+        .and_then(|s| jiff::Timestamp::from_second(s).ok())
+        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| "—".into())
+}
 mod markdown;
 mod merge;
 mod moves;
@@ -12,8 +19,8 @@ mod move_links;
 pub use move_links::{MoveLinkEntry, MoveLinks};
 mod progress;
 pub use media::{AttachmentPlan, supported as attachment_path};
-pub use merge::Merge;
-pub use progress::{Phase, Progress, Status};
+pub use merge::{Merge, PendingMerge};
+pub use progress::{Phase, Progress, Status, SyncState};
 use std::collections::BTreeMap;
 
 #[derive(Default, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -29,18 +36,38 @@ struct Base {
 #[derive(Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 struct Transfer {
     expected: String,
+    // Removal after a confirmed move is never an ordinary retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    move_to: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    merge: bool,
     // Root order is canonical, independent of which vault opens the pair.
     before: [Option<String>; 2],
 }
 impl Transfer {
-    fn new(expected: String, copies: &[Option<Stamp>; 2], reversed: bool) -> Self {
+    fn new(expected: String, copies: &[Option<Stamp>; 2], reversed: bool, merge: bool) -> Self {
         let mut before = copies.each_ref().map(|s| s.as_ref().map(|v| v.rev.clone()));
         if reversed {
             before.swap(0, 1);
         }
-        Self { expected, before }
+        Self {
+            expected,
+            move_to: None,
+            before,
+            merge,
+        }
     }
+    fn unchanged(&self, copies: &[Option<Stamp>; 2], reversed: bool) -> bool {
+        copies.iter().enumerate().all(|(side, stamp)| {
+            let canonical = if reversed { 1 - side } else { side };
+            stamp.as_ref().map(|s| &s.rev) == self.before[canonical].as_ref()
+        })
+    }
+
     fn source(&self, copies: &[Option<Stamp>; 2], reversed: bool) -> Option<usize> {
+        if self.move_to.is_some() {
+            return None;
+        }
         (0..2).find(|&i| {
             let other = 1 - i;
             digest(&copies[i]) == Some(&self.expected)
@@ -69,6 +96,8 @@ pub struct Row {
     known: bool,
     interrupted: bool,
     resume_from: Option<usize>,
+    interrupted_merge: bool,
+    pending_removal: bool,
     choice: Option<usize>,
     keep: Option<String>,
     merged: Option<String>,
@@ -149,8 +178,22 @@ impl Row {
     pub fn interrupted(&self) -> bool {
         self.interrupted
     }
+    pub fn interrupted_merge(&self) -> bool {
+        self.interrupted_merge
+    }
+    // A single, explicit retry may revisit a skipped row, but must never
+    // replace a staged merge, paused operation, or another selected direction.
+    pub fn can_retry_row(&self) -> bool {
+        self.interrupted
+            && self.issue.is_none()
+            && !self.selected()
+            && !self.paused
+            && self.staged.is_none()
+            && self.keep.is_none()
+            && self.resume_from.is_some()
+    }
     pub fn retry_candidate(&self) -> bool {
-        self.decision == Decision::Automatic && !self.selected() && self.resume_from.is_some()
+        self.decision == Decision::Automatic && self.can_retry_row()
     }
     pub fn resume_from(&self) -> Option<usize> {
         self.resume_from
@@ -161,10 +204,14 @@ impl Row {
     pub fn issue(&self) -> Option<&str> {
         self.issue.as_deref()
     }
+    pub fn move_removal_blocked(&self) -> bool {
+        self.pending_removal && self.movement.is_none() && self.copies.iter().any(Option::is_none)
+    }
     pub fn available(&self, i: usize) -> bool {
         i < 2
             && self.issue.is_none()
-            && (self.copies[i].is_some() || (self.known && self.copies[1 - i].is_some()))
+            && (self.copies[i].is_some()
+                || (self.known && !self.move_removal_blocked() && self.copies[1 - i].is_some()))
     }
     pub fn source(&self) -> Option<usize> {
         self.choice
@@ -423,10 +470,9 @@ impl WatchScope {
         if relative.as_os_str().is_empty() {
             return true;
         }
-        let Some(name) = relative.to_str() else {
+        let Some(path) = crate::file_paths::disk_relative(relative) else {
             return false;
         };
-        let path = name.replace('\\', "/");
         if path.split('/').any(|p| p.starts_with('.') || p.is_empty()) {
             return false;
         }
@@ -454,7 +500,7 @@ pub struct Pair {
     attachments: bool,
 }
 
-fn drafts(v: &Vault) -> Result<BTreeSet<String>> {
+pub(crate) fn drafts(v: &Vault) -> Result<BTreeSet<String>> {
     let mut keys = BTreeSet::new();
     visit_drafts(v, |key| {
         keys.insert(key.to_owned());
@@ -616,6 +662,13 @@ impl Vault {
                 ambiguous.insert(key);
             }
         }
+        // An old common entry may belong to a now-excluded path. Require
+        // fresh equality from this scan, including draft and collision checks.
+        let mut destinations: BTreeMap<_, _> = old
+            .transfers
+            .values()
+            .filter_map(|t| t.move_to.as_deref().map(|name| (name, false)))
+            .collect();
         let total = all.len();
         for (i, path) in all.into_iter().enumerate() {
             progress.check()?;
@@ -631,6 +684,10 @@ impl Vault {
                 known: old.common.contains_key(path),
                 interrupted: old.pending.contains(path),
                 resume_from: None,
+                pending_removal: old.pending.contains(path)
+                    && old.transfers.get(path).is_some_and(|t| t.move_to.is_some()),
+                interrupted_merge: old.pending.contains(path)
+                    && old.transfers.get(path).is_some_and(|t| t.merge),
                 choice: None,
                 keep: None,
                 merged: None,
@@ -653,9 +710,7 @@ impl Vault {
                             .get(&key)
                             .is_some_and(|spelling| *spelling != Some(parent))
                     {
-                        return Err(format!(
-                            "Различия в написании или типе папки Windows · {parent}"
-                        ));
+                        return Err(format!("Различия в написании или типе папки · {parent}"));
                     }
                 }
                 if !blocked.is_empty() && blocked.contains(&hash(path.as_bytes())) {
@@ -682,6 +737,9 @@ impl Vault {
             let b = digest(&copies[1]);
             if a == b {
                 if let Some(d) = a {
+                    if let Some(verified) = destinations.get_mut(path.as_str()) {
+                        *verified = true;
+                    }
                     next.common.insert(path.clone(), d.clone());
                     equal += 1
                 } else {
@@ -721,7 +779,8 @@ impl Vault {
                 r.choice.is_some(),
             )
         });
-        moves::detect(&mut rows, &old, &next, progress)?;
+        moves::detect(&mut rows, &old, &next, reversed, progress)?;
+        moves::recover(&mut rows, &old, &next, reversed, &destinations, progress)?;
         Ok(Pair {
             reversed,
             scope,
@@ -793,6 +852,13 @@ impl Pair {
         // Files now equal or outside the active scope are absent from this scan.
         decisions.len()
     }
+    pub fn retry_row(&mut self, index: usize) -> bool {
+        let Some(row) = self.rows.get(index).filter(|r| r.can_retry_row()) else {
+            return false;
+        };
+        self.choose(index, row.resume_from);
+        true
+    }
     pub fn select_retries(&mut self) -> usize {
         let mut count = 0;
         for row in &mut self.rows {
@@ -846,7 +912,11 @@ impl Pair {
             row.merged = None;
             row.staged = None;
             row.paused = false;
-            row.staged_move = false;
+            // A recorded removal cannot be detached from its copy by
+            // picking a direction manually instead of using stage_move.
+            row.staged_move = row.movement().is_some_and(|h| {
+                row.interrupted && row.path == h.old_path && source == Some(h.source)
+            });
             row.choice = source;
             row.decision = Decision::Manual;
             row.keep = None
@@ -964,6 +1034,7 @@ impl Pair {
         }
         let _guard = Vault::writer(&self.dir.join("operation"))?;
         let mut trees = self.checked_trees(progress)?;
+        let transfer = progress.transfer_guard(&trees[0])?;
         // Both vaults can be open in other processes or paired with a third
         // directory. Re-read the union after acquiring both nonblocking locks.
         let _policy = [trees[0].pair_lock()?, trees[1].pair_lock()?];
@@ -977,13 +1048,20 @@ impl Pair {
             progress.check()?;
             journal.pending.insert(row.path.clone());
             journal.transfers.remove(&row.path);
-            if let Some(name) = row.kept() {
+            if row.staged_move {
+                let hint = row.movement().ok_or("Обновите сравнение")?;
+                let expected = digest(&row.copies[1 - hint.source]).ok_or("Нет исходной версии")?;
+                let mut transfer =
+                    Transfer::new(expected.clone(), &row.copies, self.reversed, false);
+                transfer.move_to = Some(hint.new_path.clone());
+                journal.transfers.insert(row.path.clone(), transfer);
+            } else if let Some(name) = row.kept() {
                 // Both copies of the alternate version must exist before
                 // replacing the primary. Never offer a blind primary retry.
                 let expected = digest(&row.copies[1]).ok_or("Нет второй версии")?.clone();
                 journal.transfers.insert(
                     name.to_owned(),
-                    Transfer::new(expected, &[None, None], self.reversed),
+                    Transfer::new(expected, &[None, None], self.reversed, false),
                 );
             } else {
                 let target = row
@@ -993,7 +1071,15 @@ impl Pair {
                 if let Some(expected) = target {
                     journal.transfers.insert(
                         row.path.clone(),
-                        Transfer::new(expected, &row.copies, self.reversed),
+                        Transfer::new(
+                            expected,
+                            &row.copies,
+                            self.reversed,
+                            row.merged().is_some()
+                                || (row.interrupted_merge
+                                    && row.choice.is_some()
+                                    && row.choice == row.resume_from),
+                        ),
                     );
                 }
             }
@@ -1012,7 +1098,7 @@ impl Pair {
             }
             journal.pending.insert(name.into());
         }
-        progress.check()?;
+        transfer.check()?;
         if journal != self.old {
             preferences::store(&self.dir, &self.old, &journal)?
         }
@@ -1020,7 +1106,7 @@ impl Pair {
         // Unprocessed actions retain their recovery records on a controlled stop.
         let mut next = journal.clone();
         for row in self.rows.iter().filter(|row| row.selected()) {
-            if progress.stopping() {
+            if transfer.stopping() {
                 break;
             }
             progress.update(Phase::Writing, completed, total, &row.path);
@@ -1067,19 +1153,42 @@ impl Pair {
                 };
                 Self::verified(&trees[to], row, to)?;
                 let raw = Self::verified(&trees[from], row, from)?;
-                let dest = &mut trees[to];
                 match (raw, &row.copies[to]) {
-                    (Some(data), Some(old)) => {
-                        dest.save_checked(path, &old.rev, |_| Ok(data))?;
-                    }
-                    (Some(data), None) => {
-                        for (n, _) in path.match_indices('/') {
-                            let folder = &path[..n];
-                            if !dest.folders.contains(&path[..=n]) {
-                                dest.create_folder(folder)?
+                    (Some(data), old) => {
+                        let [left, right] = &mut trees;
+                        let (dest, source) = if to == 0 {
+                            (left, right)
+                        } else {
+                            (right, left)
+                        };
+                        let prior = row.copies[from].as_ref().ok_or("Нет исходной версии")?;
+                        let lock = NoteLock::acquire(&source.checked(path)?)?;
+                        let guard = markdown::Counterpart::open(
+                            source,
+                            path,
+                            &lock,
+                            &prior.digest,
+                            prior.length,
+                            false,
+                        )?;
+                        if let Some(old) = old {
+                            dest.write_document_guarded(
+                                path,
+                                &old.rev,
+                                None,
+                                DocumentKind::Note,
+                                |_| Ok(data),
+                                |_| guard.verify(dest),
+                            )?;
+                        } else {
+                            for (n, _) in path.match_indices('/') {
+                                let folder = &path[..n];
+                                if !dest.folders.contains(&path[..=n]) {
+                                    dest.create_folder(folder)?
+                                }
                             }
+                            dest.create_recovery_checked(path, &data, |v| guard.verify(v))?;
                         }
-                        dest.create(path, &data)?;
                     }
                     (None, Some(old)) => {
                         let _copies = Self::hold_move_destination(row, &trees)?;
@@ -1134,6 +1243,35 @@ mod tests {
         fs::create_dir(&b).unwrap();
         (temp, Vault::open(&a).unwrap(), b)
     }
+    #[test]
+    fn pause_survives_reopen_and_invalidates_inflight_batch() {
+        let (_temp, local, peer) = sample();
+        fs::write(local.root.join("A.md"), "A").unwrap();
+        fs::write(local.root.join("B.md"), "B").unwrap();
+        let initial = local.sync_state().unwrap();
+        let paused = local.set_sync_paused(initial, true).unwrap();
+        assert!(Vault::open(&local.root).unwrap().sync_state().unwrap().paused);
+        assert!(local.set_sync_paused(initial, false).is_err());
+        assert!(!Vault::open(&peer).unwrap().sync_state().unwrap().paused);
+        let plan = local.pair(&peer).unwrap();
+        assert!(plan.can_apply());
+        assert!(plan.apply().is_err());
+        assert_eq!(fs::read_dir(&peer).unwrap().count(), 0);
+        let running = local.set_sync_paused(paused, false).unwrap();
+        let progress = local.sync_transfer().unwrap();
+        let result = plan.execute(&progress, |count| {
+            assert_eq!(count, 1);
+            let stop = local.set_sync_paused(running, true)?;
+            local.set_sync_paused(stop, false)?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(progress.status().stopped);
+        assert_eq!(progress.status().done, 1);
+        assert_eq!(peer.join("A.md").exists() as u8 + peer.join("B.md").exists() as u8, 1);
+        assert!(!local.sync_state().unwrap().paused);
+    }
+
     #[test]
     fn late_peer_change_restores_staged_note_verbatim() {
         let (_temp, mut a, _) = sample();
@@ -1394,6 +1532,141 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_batch_recovers_uncopied_move_and_never_retries_deletion() {
+        for reverse in [false, true] {
+            let (_t, a, b) = sample();
+            for name in ["A", "B"] {
+                fs::write(a.root.join(format!("{name}.md")), name).unwrap();
+            }
+            a.pair(&b).unwrap().apply().unwrap();
+            for name in ["A", "B"] {
+                fs::rename(
+                    a.root.join(format!("{name}.md")),
+                    a.root.join(format!("{name}2.md")),
+                )
+                .unwrap();
+            }
+            let mut plan = a.pair(&b).unwrap();
+            for name in ["A.md", "B.md"] {
+                let i = plan.rows().iter().position(|r| r.path() == name).unwrap();
+                plan.stage_move(i).unwrap();
+            }
+            assert!(plan.run(|_| Err("stop after first copy".into())).is_err());
+            let reopen = || {
+                if reverse {
+                    Vault::open(&b).unwrap().pair(&a.root).unwrap()
+                } else {
+                    a.pair(&b).unwrap()
+                }
+            };
+            let mut fresh = reopen();
+            assert_eq!(fresh.move_candidates(), 2);
+            let new = fresh.rows().iter().position(Row::can_retry_row).unwrap();
+            let hint = fresh.rows()[new].movement().unwrap().clone();
+            assert!(!hint.copied);
+            assert_eq!(hint.source, usize::from(reverse));
+            let old = fresh
+                .rows()
+                .iter()
+                .position(|r| r.path() == hint.old_path)
+                .unwrap();
+            assert!(new < old);
+            fresh.choose(old, Some(hint.source));
+            assert!(fresh.move_blocked());
+            assert!(fresh.apply().is_err());
+            fresh.stage_move(new).unwrap();
+            assert!(!fresh.move_blocked());
+            assert!(fresh.set_paused(new, true));
+            assert!(fresh.move_blocked());
+            let mut retry = reopen();
+            assert_eq!(retry.select_retries(), 1);
+            assert!(!retry.rows().iter().any(Row::deleting));
+            assert_eq!(retry.apply(), Ok(1));
+            assert!(b.join("A.md").exists() && b.join("B.md").exists());
+            let mut finish = reopen();
+            assert_eq!(finish.rows().len(), 2);
+            for i in 0..2 {
+                assert!(finish.rows()[i].movement().unwrap().copied);
+                finish.stage_move(i).unwrap();
+            }
+            assert_eq!(finish.apply(), Ok(2));
+            assert!(!b.join("A.md").exists() && !b.join("B.md").exists());
+            assert_eq!(fs::read(b.join("A2.md")).unwrap(), b"A");
+            assert_eq!(fs::read(b.join("B2.md")).unwrap(), b"B");
+        }
+    }
+
+    #[test]
+    fn interrupted_move_reopens_from_either_root_without_retrying_removal() {
+        for ext in ["md", "png"] {
+            for reverse in [false, true] {
+                let (_t, a, b) = sample();
+                let old = format!("Old.{ext}");
+                let new = format!("New.{ext}");
+                fs::write(a.root.join(&old), "original").unwrap();
+                a.pair_with_attachments(&b, true).unwrap().apply().unwrap();
+                fs::rename(a.root.join(&old), a.root.join(&new)).unwrap();
+                let mut plan = a.pair_with_attachments(&b, true).unwrap();
+                plan.stage_move(0).unwrap();
+                assert!(plan.run(|_| Err("stop after copy".into())).is_err());
+                assert!(b.join(&old).exists());
+                let mut fresh = if reverse {
+                    Vault::open(&b)
+                        .unwrap()
+                        .pair_with_attachments(&a.root, true)
+                        .unwrap()
+                } else {
+                    a.pair_with_attachments(&b, true).unwrap()
+                };
+                assert_eq!(fresh.rows().len(), 1);
+                assert_eq!(fresh.move_candidates(), 1);
+                let hint = fresh.rows()[0].movement().unwrap();
+                assert!(hint.copied);
+                assert_eq!(hint.source, usize::from(reverse));
+                assert_eq!(fresh.select_retries(), 0);
+                assert!(!fresh.rows()[0].selected());
+                fresh.stage_move(0).unwrap();
+                assert!(!fresh.move_blocked());
+                assert!(fresh.rows()[0].deleting());
+                assert_eq!(fresh.apply(), Ok(1));
+                assert!(!b.join(&old).exists());
+                for path in [&a.root, &b] {
+                    assert_eq!(fs::read(path.join(&new)).unwrap(), b"original");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_move_requires_both_destinations_in_the_current_scope() {
+        let (_t, a, b) = sample();
+        fs::write(a.root.join("Old.md"), "original").unwrap();
+        a.pair(&b).unwrap().apply().unwrap();
+        fs::rename(a.root.join("Old.md"), a.root.join("New.md")).unwrap();
+        let mut plan = a.pair(&b).unwrap();
+        plan.stage_move(0).unwrap();
+        assert!(plan.run(|_| Err("stop after copy".into())).is_err());
+        let mut fresh = a.pair(&b).unwrap();
+        fresh.stage_move(0).unwrap();
+        let old = a.workspace().unwrap();
+        let mut excluded = old.clone();
+        excluded.pair_selection.excluded_files = "New.md".into();
+        a.save_workspace(&old, &excluded).unwrap();
+        assert!(fresh.apply().is_err());
+        let mut restricted = a.pair(&b).unwrap();
+        assert_eq!(restricted.move_candidates(), 0);
+        assert!(restricted.rows()[0].move_removal_blocked());
+        assert!(restricted.rows()[0].available(1));
+        restricted.choose(0, Some(0));
+        assert!(!restricted.rows()[0].selected());
+        a.save_workspace(&excluded, &old).unwrap();
+        fs::write(b.join("New.md"), "other").unwrap();
+        assert_eq!(a.pair(&b).unwrap().move_candidates(), 0);
+        assert!(fresh.apply().is_err());
+        assert_eq!(fs::read(b.join("Old.md")).unwrap(), b"original");
+    }
+
+    #[test]
     fn move_ignores_duplicate_destinations_and_preserves_old_on_race() {
         let (_t, a, b) = sample();
         fs::write(a.root.join("Old.md"), "one").unwrap();
@@ -1440,6 +1713,101 @@ mod tests {
     }
 
     #[test]
+    fn pair_line_merge_requires_review_and_survives_staging() {
+        use crate::comparison::BlockChoice::Inline;
+        let (_temp, a, b) = sample();
+        let path = "Notes.md";
+        let encode = |body: &str| format!("\u{feff}---\r\nid: 007\r\n---\r\n{body}\r\n");
+        fs::write(a.root.join(path), encode("red and green")).unwrap();
+        assert_eq!(a.pair(&b).unwrap().apply(), Ok(1));
+        let local = Vault::open(&a.root).unwrap();
+        let note = local.read(path).unwrap();
+        local
+            .save(path, &note.rev, &note.text.replace("red", "blue"))
+            .unwrap();
+        fs::write(b.join(path), encode("red and gold")).unwrap();
+        let mut plan = local.pair(&b).unwrap();
+        let mut m = plan.merge(0, &plan.compare(0).unwrap()).unwrap();
+        m.choose_independent();
+        assert_eq!(m.remaining(), 1);
+        assert!(m.can_merge_line(0));
+        assert!(m.select(0, Some(Inline)));
+        assert_eq!(m.undo_choice(false), Some(0));
+        assert_eq!(m.remaining(), 1);
+        assert_eq!(m.undo_choice(true), Some(0));
+        let text = encode("blue and gold");
+        assert_eq!(m.preview().unwrap(), text);
+        plan.stage_merge(0, &m).unwrap();
+        let staged = plan.merge(0, &plan.compare(0).unwrap()).unwrap();
+        assert_eq!(staged.choice(0), Some(Inline));
+        assert_eq!(staged.preview().unwrap(), text);
+        assert_eq!(
+            fs::read_to_string(b.join(path)).unwrap(),
+            encode("red and gold")
+        );
+        assert_eq!(
+            fs::read_to_string(a.root.join(path)).unwrap(),
+            encode("blue and green")
+        );
+    }
+
+    #[test]
+    fn simultaneous_pair_insertions_preserve_order_through_review_and_apply() {
+        use crate::comparison::BlockChoice::{DiskThenLocal, LocalThenDisk};
+        let (_temp, a, b) = sample();
+        let path = "Notes.md";
+        let encode = |middle: &str| format!("\u{feff}---\r\nid: 007\r\n---\r\nA\r\n{middle}B\r\n");
+        fs::write(a.root.join(path), encode("")).unwrap();
+        assert_eq!(a.pair(&b).unwrap().apply(), Ok(1));
+        let local = Vault::open(&a.root).unwrap();
+        let note = local.read(path).unwrap();
+        local
+            .save(path, &note.rev, &note.text.replace("A\n", "A\nодин\n"))
+            .unwrap();
+        fs::write(b.join(path), encode("два\r\n")).unwrap();
+        let mut plan = local.pair(&b).unwrap();
+        let mut m = plan.merge(0, &plan.compare(0).unwrap()).unwrap();
+        assert!(m.can_combine(0));
+        m.choose_independent();
+        assert_eq!(m.remaining(), 1);
+        assert!(m.select(0, Some(LocalThenDisk)));
+        assert_eq!(m.preview().unwrap(), encode("один\r\nдва\r\n"));
+        assert!(m.select(0, Some(DiskThenLocal)));
+        assert_eq!(m.undo_choice(false), Some(0));
+        assert_eq!(m.choice(0), Some(LocalThenDisk));
+        assert_eq!(m.undo_choice(true), Some(0));
+        let expected = encode("два\r\nодин\r\n");
+        assert_eq!(m.preview().unwrap(), expected);
+        plan.stage_merge(0, &m).unwrap();
+        let staged = *plan.rows()[0].staged_token().unwrap();
+        let mut refreshed = local.pair(&b).unwrap();
+        assert_eq!(refreshed.retain_choices(plan), 0);
+        let plan = refreshed;
+        assert_eq!(plan.rows()[0].staged_token(), Some(&staged));
+        let mut restored = plan.merge(0, &plan.compare(0).unwrap()).unwrap();
+        assert_eq!(restored.choice(0), Some(DiskThenLocal));
+        restored.select(0, Some(LocalThenDisk));
+        assert!(restored.differs_from_plan());
+        restored.restore_plan();
+        assert!(!restored.differs_from_plan());
+        assert_eq!(restored.preview().unwrap(), expected);
+        {
+            let trees = plan.checked_trees(&Progress::default()).unwrap();
+            let _busy = NoteLock::acquire(&trees[1].checked(path).unwrap()).unwrap();
+            assert!(Pair::write_merge(&trees, &plan.rows()[0], &expected).is_err());
+            assert_eq!(
+                fs::read_to_string(local.root.join(path)).unwrap(),
+                encode("один\r\n")
+            );
+            assert_eq!(fs::read_to_string(b.join(path)).unwrap(), encode("два\r\n"));
+        }
+        assert_eq!(plan.apply(), Ok(1));
+        for root in [&local.root, &b] {
+            assert_eq!(fs::read_to_string(root.join(path)).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn archived_ancestor_suggests_only_independent_pair_changes() {
         let (_temp, a, b) = sample();
         let path = "Notes.md";
@@ -1470,7 +1838,18 @@ mod tests {
         assert_eq!(m.suggested_peer(0), Some(false));
         assert_eq!(m.suggested_peer(1), Some(true));
         assert_eq!(m.suggested_peer(2), None);
+        let pending = m.pending_summary();
+        assert_eq!(
+            (pending.local_only, pending.peer_only, pending.uncertain),
+            (1, 1, 1)
+        );
+        assert_eq!(pending.total(), m.remaining());
+        assert_eq!(m.next_peer_edit(2), Some(1));
+        assert_eq!(m.next_uncertain(0), Some(2));
+        assert_eq!(m.next_omission(0), None);
         m.choose_independent();
+        assert_eq!(m.next_peer_edit(0), None);
+        assert_eq!(m.pending_summary().total(), 1);
         assert_eq!(m.next_pending(0), Some(2));
         assert_eq!(
             m.preview().unwrap(),
@@ -1521,8 +1900,19 @@ mod tests {
         fs::write(b.join("Merge.md"), "right\nshared\npeer\n").unwrap();
         let mut p = a.pair(&b).unwrap();
         let mut m = p.merge(0, &p.compare(0).unwrap()).unwrap();
+        p.stage_merge(0, &m).unwrap();
+        assert_eq!(p.selected_pending().uncertain, 2);
+        assert!(p.rows()[0].selected_pending_merge());
+        let pending = p.merge(0, &p.compare(0).unwrap()).unwrap();
+        assert!(pending.restored());
+        assert_eq!(pending.next_pending(0), Some(0));
+        assert!(p.set_paused(0, true));
+        assert!(!p.rows()[0].selected_pending_merge());
+        assert_eq!(p.selected_pending().total(), 0);
+        assert!(p.set_paused(0, false));
         m.choose_remaining(true);
         p.stage_merge(0, &m).unwrap();
+        assert_eq!(p.selected_pending().total(), 0);
         let saved = *p.rows()[0].staged_token().unwrap();
         assert!(p.set_paused(0, true));
         let mut next = a.pair(&b).unwrap();
@@ -1885,6 +2275,53 @@ mod tests {
         a.save_workspace(&before, &changed).unwrap();
         assert!(a.transfer_scope(&before.pair_selection).is_err());
         assert!(a.transfer_scope(&changed.pair_selection).is_ok());
+    }
+
+    #[test]
+    fn interrupted_merge_retry_requires_intact_destination_in_either_order() {
+        let (_temp, a, b) = sample();
+        let path = "Merge.md";
+        let original = "right\nshared\npeer\n";
+        let result = "right\nshared\nlocal\n";
+        fs::write(a.root.join(path), "left\nshared\nlocal\n").unwrap();
+        fs::write(b.join(path), original).unwrap();
+        let mut plan = a.pair(&b).unwrap();
+        let mut m = plan.merge(0, &plan.compare(0).unwrap()).unwrap();
+        m.choose(0, Some(true));
+        m.choose(1, Some(false));
+        plan.stage_merge(0, &m).unwrap();
+        assert_eq!(plan.rows()[0].merged(), Some(result));
+        // Stop after the actual transfer journal has been written.
+        {
+            let _busy = NoteLock::acquire(&b.join(path)).unwrap();
+            assert!(plan.apply().is_err());
+        }
+        let interrupted = a.pair(&b).unwrap();
+        assert!(interrupted.rows()[0].interrupted_merge());
+        assert!(!interrupted.rows()[0].can_retry_row());
+        // Simulate just the first successful publication, then reopen in reverse.
+        fs::write(a.root.join(path), result).unwrap();
+        let mut forward = a.pair(&b).unwrap();
+        assert_eq!(forward.rows()[0].resume_from(), Some(0));
+        forward.choose(0, None);
+        assert_eq!(forward.select_retries(), 0);
+        assert!(forward.retry_row(0));
+        assert!(!forward.retry_row(0));
+        let peer = Vault::open(&b).unwrap();
+        let mut reverse = peer.pair(&a.root).unwrap();
+        assert_eq!(reverse.rows()[0].resume_from(), Some(1));
+        assert!(reverse.retry_row(0));
+        fs::write(b.join(path), "external\n").unwrap();
+        assert!(reverse.apply().is_err());
+        let mut changed = peer.pair(&a.root).unwrap();
+        assert!(!changed.retry_row(0));
+        assert_eq!(fs::read_to_string(b.join(path)).unwrap(), "external\n");
+        fs::write(b.join(path), original).unwrap();
+        let mut current = peer.pair(&a.root).unwrap();
+        assert!(current.retry_row(0));
+        assert_eq!(current.apply(), Ok(1));
+        assert_eq!(fs::read_to_string(b.join(path)).unwrap(), result);
+        assert!(!a.pair(&b).unwrap().can_apply());
     }
 
     #[test]

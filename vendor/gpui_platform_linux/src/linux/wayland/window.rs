@@ -1444,47 +1444,13 @@ impl WaylandWindowStatePtr {
                 };
 
                 state.outputs.insert(id, output.clone());
-
-                let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
-                let scale = state.primary_output_scale();
-                let display_changed =
-                    state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
-                state.update_subpixel_layout();
-
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
-                    drop(state);
-                    self.rescale(scale as f32);
-                } else {
-                    drop(state);
-                }
-                if display_changed {
-                    self.report_display_changed();
-                }
-                self.request_redraw();
+                drop(state);
+                self.refresh_outputs(None);
             }
             wl_surface::Event::Leave { output } => {
                 state.outputs.remove(&output.id());
-
-                let previous_display = state.display.as_ref().map(|(id, _)| id.clone());
-                let scale = state.primary_output_scale();
-                let display_changed =
-                    state.display.as_ref().map(|(id, _)| id) != previous_display.as_ref();
-                state.update_subpixel_layout();
-
-                // We use `PreferredBufferScale` instead to set the scale if it's available
-                if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
-                    state.surface.set_buffer_scale(scale);
-                    drop(state);
-                    self.rescale(scale as f32);
-                } else {
-                    drop(state);
-                }
-                if display_changed {
-                    self.report_display_changed();
-                }
-                self.request_redraw();
+                drop(state);
+                self.refresh_outputs(None);
             }
             wl_surface::Event::PreferredBufferScale { factor } => {
                 // We use `WpFractionalScale` instead to set the scale if it's available
@@ -1508,7 +1474,13 @@ impl WaylandWindowStatePtr {
             drop(state);
             match ime {
                 ImeInput::InsertText(text) => {
-                    input_handler.replace_text_in_range(None, &text);
+                    if text.is_empty() {
+                        if let Some(marked) = input_handler.marked_text_range() {
+                            input_handler.replace_and_mark_text_in_range(Some(marked), "", None);
+                        }
+                    } else {
+                        input_handler.replace_text_in_range(None, &text);
+                    }
                 }
                 ImeInput::SetMarkedText(text, new_selected_range) => {
                     input_handler.replace_and_mark_text_in_range(None, &text, new_selected_range);
@@ -1518,7 +1490,7 @@ impl WaylandWindowStatePtr {
                 }
                 ImeInput::DeleteText => {
                     if let Some(marked) = input_handler.marked_text_range() {
-                        input_handler.replace_text_in_range(Some(marked), "");
+                        input_handler.replace_and_mark_text_in_range(Some(marked), "", None);
                     }
                 }
             }
@@ -1669,19 +1641,60 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    /// Updates the window's copy of an output it is on after the compositor
-    /// changes the output's properties, such as its mode.
+    // A surface may overlap outputs. Re-evaluate the highest scale even
+    // when the compositor changed the mode without a leave/enter pair.
+    fn refresh_outputs(&self, removed: Option<&ObjectId>) {
+        let mut state = self.state.borrow_mut();
+        let previous = state.display.clone();
+        if let Some((id, _)) = &previous {
+            if Some(id) == removed {
+                state.display = None;
+            } else if let Some(output) = state.outputs.get(id).cloned() {
+                state.display = Some((id.clone(), output));
+            }
+        }
+        let scale = state.primary_output_scale();
+        let changed = state.display != previous;
+        state.update_subpixel_layout();
+        // Prefer surface-level scale events over output-level integers.
+        let legacy = state.globals.fractional_scale_manager.is_none()
+            && state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE
+            && !state.outputs.is_empty();
+        if legacy {
+            state.surface.set_buffer_scale(scale);
+        }
+        drop(state);
+        if legacy {
+            self.rescale(scale as f32);
+        }
+        if changed {
+            self.report_display_changed();
+        }
+        self.request_redraw();
+    }
+
     pub fn handle_output_changed(&self, id: &ObjectId, output: &Output) {
         let mut state = self.state.borrow_mut();
         let Some(entered) = state.outputs.get_mut(id) else {
             return;
         };
         *entered = output.clone();
-        if let Some((display_id, display)) = &mut state.display
-            && display_id == id
+        drop(state);
+        self.refresh_outputs(None);
+    }
+
+    pub fn handle_output_removed(&self, id: &ObjectId) {
+        let mut state = self.state.borrow_mut();
+        if state.outputs.remove(id).is_none()
+            && !state
+                .display
+                .as_ref()
+                .is_some_and(|(current, _)| current == id)
         {
-            *display = output.clone();
+            return;
         }
+        drop(state);
+        self.refresh_outputs(Some(id));
     }
 
     fn report_visibility(&self, visibility: WindowVisibility) {
@@ -1788,7 +1801,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn content_size(&self) -> Size<Pixels> {
-        self.borrow().bounds.size
+        crate::zoom::logical_size(self.borrow().bounds.size)
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
@@ -1850,7 +1863,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn scale_factor(&self) -> f32 {
-        self.borrow().scale
+        self.borrow().scale * crate::zoom::factor()
     }
 
     fn appearance(&self) -> WindowAppearance {
@@ -1868,18 +1881,20 @@ impl PlatformWindow for WaylandWindow {
         Some(Rc::new(WaylandDisplay {
             id,
             name: display.name.clone(),
-            bounds: display.bounds.to_pixels(state.scale),
+            bounds: display.logical_bounds(),
             refresh_interval: display.refresh_interval,
         }))
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        self.borrow()
-            .client
-            .get_client()
-            .borrow()
-            .mouse_location
-            .unwrap_or_default()
+        crate::zoom::logical(
+            self.borrow()
+                .client
+                .get_client()
+                .borrow()
+                .mouse_location
+                .unwrap_or_default(),
+        )
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -2019,7 +2034,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
-        self.0.callbacks.borrow_mut().input = Some(callback);
+        self.0.callbacks.borrow_mut().input = Some(crate::zoom::input(callback));
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
@@ -2035,6 +2050,9 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
+        let size = self.borrow().bounds.size;
+        let scale = self.borrow().scale;
+        let callback = crate::zoom::resize(size, scale, callback);
         self.0.callbacks.borrow_mut().resize = Some(callback);
     }
 
@@ -2274,6 +2292,7 @@ impl PlatformWindow for WaylandWindow {
     }
 
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        let bounds = crate::zoom::native(bounds);
         let state = self.borrow();
         if !state.active {
             return;

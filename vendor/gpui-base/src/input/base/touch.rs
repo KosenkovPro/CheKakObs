@@ -49,7 +49,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         // even be laid out; it then stands just outside the viewport on its
         // side, which is all the other end's drag needs to know about it.
         let caret_box = |offset: usize, stand_in_y: Pixels| {
-            let (_, _, position) = self.line_and_position_for_offset(offset);
+            let (ix, _, position) = self.line_and_position_for_offset(offset);
+            let line_height = layout.lines.get(ix).and_then(|line| line.row_height).unwrap_or(line_height);
             match position.filter(|_| laid_out.contains(&offset) || laid_out.end == offset) {
                 Some(position) => caret_line_box(origin + position, line_height),
                 None => caret_line_box(point(viewport.left(), stand_in_y), line_height),

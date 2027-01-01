@@ -23,8 +23,27 @@ pub(crate) enum Action {
     Reveal,
     Link,
     Uri,
+    ObsidianUri,
     Embed,
     Bookmark,
+    HeadingLink,
+    HeadingEmbed,
+    HeadingUri,
+    HeadingObsidianUri,
+    BookmarkHeading,
+}
+
+impl Action {
+    pub(crate) fn heading_command(self) -> Option<Self> {
+        match self {
+            Self::HeadingLink => Some(Self::Link),
+            Self::HeadingEmbed => Some(Self::Embed),
+            Self::HeadingUri => Some(Self::Uri),
+            Self::HeadingObsidianUri => Some(Self::ObsidianUri),
+            Self::BookmarkHeading => Some(Self::Bookmark),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn formulas(line: &vault::ReadingLine) -> impl Iterator<Item = &vault::Figure> {
@@ -66,6 +85,7 @@ pub(crate) fn commands(
     lang: vault::UiLanguage,
     code: Option<bool>,
     callout: bool,
+    heading: bool,
     bookmarks: bool,
     files: bool,
 ) -> impl Iterator<Item = (&'static str, &'static str, Action)> {
@@ -120,6 +140,14 @@ pub(crate) fn commands(
             Action::Uri,
         ),
         (
+            "obsidianUri",
+            lang.text(
+                "Копировать URI блока или раздела Obsidian",
+                "Copy Obsidian block or section URI",
+            ),
+            Action::ObsidianUri,
+        ),
+        (
             "embed",
             lang.text(
                 "Копировать вложение блока или раздела",
@@ -131,6 +159,34 @@ pub(crate) fn commands(
             "bookmark",
             lang.text("В закладки · блок или раздел", "Bookmark block or section"),
             Action::Bookmark,
+        ),
+        (
+            "bookmarkHeading",
+            lang.text("Добавить заголовок в закладки", "Bookmark this heading"),
+            Action::BookmarkHeading,
+        ),
+        (
+            "headingLink",
+            lang.text("Копировать ссылку на заголовок", "Copy heading link"),
+            Action::HeadingLink,
+        ),
+        (
+            "headingEmbed",
+            lang.text("Копировать вложение раздела", "Copy section embed"),
+            Action::HeadingEmbed,
+        ),
+        (
+            "headingUri",
+            lang.text("Копировать URI заголовка", "Copy heading URI"),
+            Action::HeadingUri,
+        ),
+        (
+            "headingObsidianUri",
+            lang.text(
+                "Копировать URI заголовка Obsidian",
+                "Copy Obsidian heading URI",
+            ),
+            Action::HeadingObsidianUri,
         ),
         (
             "reveal",
@@ -147,6 +203,8 @@ pub(crate) fn commands(
         Action::CopyCode => code.is_some(),
         Action::CalloutType => callout,
         Action::Bookmark => bookmarks,
+        Action::BookmarkHeading => heading && bookmarks,
+        action if action.heading_command().is_some() => heading,
         Action::Reveal => files,
         _ => true,
     })
@@ -334,6 +392,7 @@ impl Desk {
         };
         let code = line.code.as_ref().map(|c| c.info.editable_language);
         let callout = line.callout.is_some() || line.parent_callout.is_some();
+        let heading = line.heading;
         let bookmarks = self.workspace.bookmarks_enabled;
         let files = self.workspace.files_enabled;
         let complete = line.table.as_ref().is_some_and(|t| t.original.complete());
@@ -551,7 +610,29 @@ impl Desk {
                     });
                 }
             }
-            for (_, title, action) in commands(lang, code, callout, bookmarks, files) {
+            let entries = || commands(lang, code, callout, heading, bookmarks, files);
+            if heading {
+                let run = run.clone();
+                let items: Vec<_> = entries()
+                    .filter(|(_, _, a)| a.heading_command().is_some())
+                    .collect();
+                menu = menu.submenu(
+                    lang.text("Заголовок", "Heading"),
+                    w,
+                    cx,
+                    move |mut sub, _, _| {
+                        for &(_, title, action) in &items {
+                            let run = run.clone();
+                            sub = sub.item(
+                                PopupMenuItem::new(title)
+                                    .on_click(move |_, w, cx| run(action, w, cx)),
+                            );
+                        }
+                        sub
+                    },
+                );
+            }
+            for (_, title, action) in entries().filter(|(_, _, a)| a.heading_command().is_none()) {
                 let run = run.clone();
                 menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
                     run(action, w, cx);
@@ -760,7 +841,7 @@ impl Desk {
                 let rev = self.v.buffer_revision(&t.n, &text)?;
                 (text, rev, t.popout.map(|h| (h, t.e.entity_id())))
             } else {
-                let note = self.v.read(path)?;
+                let note = self.read_note_for_tab(path)?;
                 let text = note.text.clone();
                 let rev = note.rev.clone();
                 prepared = Some(note);
@@ -781,13 +862,23 @@ impl Desk {
             cx.notify();
             return Ok(());
         }
+        let heading = action.heading_command();
+        let action = heading.unwrap_or(action);
         if matches!(
             action,
-            Action::Link | Action::Embed | Action::Uri | Action::Bookmark
+            Action::Link | Action::Embed | Action::Uri | Action::ObsidianUri | Action::Bookmark
         ) {
-            let mark = vault::Bookmark::reading_target(path, &text, source_row)?;
-            if matches!(action, Action::Uri) {
-                let uri = self.v.saved_fragment_uri(&mark, &text)?;
+            let mark = if heading.is_some() {
+                vault::Bookmark::exact_heading(path, &text, source_row as usize)?
+            } else {
+                vault::Bookmark::reading_target(path, &text, source_row)?
+            };
+            if matches!(action, Action::Uri | Action::ObsidianUri) {
+                let uri = self.v.saved_fragment_uri_for(
+                    &mark,
+                    &text,
+                    matches!(action, Action::ObsidianUri),
+                )?;
                 cx.write_to_clipboard(ClipboardItem::new_string(uri));
                 self.status = self
                     .appearance
@@ -811,8 +902,8 @@ impl Desk {
                     "Ссылка на раздел скопирована"
                 }
                 .into();
-            } else if self.workspace.bookmarks_enabled {
-                self.place_marks(vec![vault::MarkItem::Target(mark)], w, cx)
+            } else {
+                self.place_reading_mark(mark, origin, w, cx)?;
             }
             return Ok(());
         }
@@ -997,5 +1088,33 @@ impl Desk {
             self.finish_jump(path.clone(), row, Some(selection), prepared, w, cx)
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heading_menu_respects_source_kind_and_bookmark_switch() {
+        for lang in [vault::UiLanguage::Ru, vault::UiLanguage::En] {
+            for heading in [false, true] {
+                for bookmarks in [false, true] {
+                    let keys = commands(lang, None, false, heading, bookmarks, true)
+                        .map(|(key, _, _)| key)
+                        .collect::<Vec<_>>();
+                    assert_eq!(keys.contains(&"bookmarkHeading"), heading && bookmarks);
+                    assert_eq!(keys.contains(&"bookmark"), bookmarks);
+                    for key in [
+                        "headingLink",
+                        "headingEmbed",
+                        "headingUri",
+                        "headingObsidianUri",
+                    ] {
+                        assert_eq!(keys.contains(&key), heading);
+                    }
+                }
+            }
+        }
     }
 }

@@ -140,6 +140,38 @@ impl Draft {
     }
 }
 impl View {
+    pub(crate) fn tag_input(&self, cx: &App) -> Option<crate::wiki::CanvasInput> {
+        let edit = self.edit.as_ref()?;
+        if self.external.is_some() || self.read_only || edit.geometry.is_some() {
+            return None;
+        }
+        let target = match edit.draft.as_ref() {
+            Draft::Card(card) => Some(vault::CanvasMatch::Node(card.id().to_owned())),
+            Draft::Edge(edge) => Some(vault::CanvasMatch::Edge(edge.id().to_owned())),
+            Draft::Object(object)
+                if !object.removing()
+                    && !object.files()
+                    && matches!(edit.kind, NewCard::Text | NewCard::Group) =>
+            {
+                None
+            }
+            _ => return None,
+        };
+        let text = edit.input.as_ref()?.read(cx).committed_text();
+        let original = edit.draft.text();
+        if text == original
+            || (original.contains("\r\n") && text == original.replace("\r\n", "\n").as_str())
+        {
+            return None;
+        }
+        Some(crate::wiki::CanvasInput {
+            path: self.path.clone(),
+            revision: self.data.file_revision().to_owned(),
+            target,
+            text: text.clone(),
+        })
+    }
+
     pub(super) fn file_drop_geometry(&self, p: Point<Pixels>, opts: Options) -> Geometry {
         let world = self.center + (p - middle(self) - self.pan) * (1. / self.scale());
         Geometry {
@@ -1600,7 +1632,10 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.canvas_find_key(e, w, cx) {
+        if self.group_jump_key(e, w, cx)
+            || self.canvas_space_down(e, w, cx)
+            || self.canvas_find_key(e, w, cx)
+        {
             return true;
         }
         if let Some(index) = self
@@ -2195,7 +2230,7 @@ impl Desk {
                 .min_h_0()
                 .overflow_scroll()
                 .p_3()
-                .font_family(crate::fonts::mono())
+                .map(crate::fonts::code_style)
                 .when(!matches!(edit.draft.as_ref(),Draft::ExtractNote(..)|Draft::ReplaceMatches{..}|Draft::Cut(_)|Draft::Paste{..}|Draft::Object(_)|Draft::Duplicate(_)|Draft::Arrange(_,_)),|d|d.child("Было"))
                 .child(div().child(
                     if let (Draft::Card(c), Some(_)) = (edit.draft.as_ref(), edit.geometry) {

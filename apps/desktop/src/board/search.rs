@@ -207,10 +207,24 @@ impl Desk {
     pub(super) fn reveal_canvas_match(
         &mut self,
         view: View,
+        separate: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let path = view.path.clone();
+        if !separate
+            && self.files_out.contains_key(&path)
+            && !self.active_file_parked(&path)
+            && self.board.as_ref().is_some_and(|b| b.path == path)
+        {
+            if self.board.as_ref().is_some_and(|b| b.can_reveal_match()) {
+                self.show_prepared_board(path, Some(view), w, cx);
+            } else {
+                self.status = "Завершите действие на холсте и повторите переход".into();
+                cx.notify();
+            }
+            return;
+        }
         if let Some(link) = self.files_out.get(&path) {
             let child = link.view.clone();
             let opened = link

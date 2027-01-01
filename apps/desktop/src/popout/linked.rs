@@ -187,9 +187,13 @@ impl Linked {
             }
         });
         Some(MirrorInput {
-            styles: t
-                .live
-                .linked_source(&source, d.appearance.light, d.appearance.font),
+            styles: t.live.linked_source(
+                &source,
+                &d.v,
+                &t.n.path,
+                d.appearance.light,
+                d.appearance.note_font(),
+            ),
             source,
             restore,
             display: settings::EditorDisplay::from(&d.workspace),
@@ -729,7 +733,7 @@ impl Desk {
         {
             t.e.entity_id()
         } else {
-            let note = self.v.read(path)?;
+            let note = self.read_note_for_tab(path)?;
             let mut tab = self.tab(note, main, cx);
             tab.live_override = saved.as_ref().and_then(|v| v.live_override);
             let id = tab.e.entity_id();
@@ -1169,6 +1173,7 @@ impl Popout {
 
     pub(super) fn linked_body(
         &self,
+        note_width: gpui::Length,
         link: &Rc<Linked>,
         editor: Option<&Entity<EditorState>>,
         h: AnyWindowHandle,
@@ -1219,7 +1224,8 @@ impl Popout {
                 .h(px(36.))
                 .mb_2()
                 .when(d.workspace.header, |row| {
-                    row.child(self.travel_button(true, d, cx))
+                    d.file_bar(row)
+                        .child(self.travel_button(true, d, cx))
                         .child(self.travel_button(false, d, cx))
                         .when_some(breadcrumb, |row, path| row.child(path.trail()))
                 })
@@ -1275,12 +1281,8 @@ impl Popout {
         }
         let mirror = editor.clone();
         body.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .px_3()
-                .flex()
-                .justify_center()
+            self.pane_width
+                .measure(crate::note_path::linked_body(&d.appearance), d)
                 .child(
                     link.editor_container(
                         self.desk.clone(),
@@ -1463,9 +1465,7 @@ impl Popout {
                         cx.stop_propagation();
                         p.follow_mirror(crate::navigation::LinkOpen::Current, Some(click), w, cx);
                     }))
-                    .when(d.workspace.readable, |b| {
-                        b.max_w(px(d.workspace.readable_width() as f32))
-                    })
+                    .when(d.workspace.readable, |b| b.max_w(note_width))
                     .when(d.appearance.font_wheel, |b| {
                         b.relative().child(crate::font_wheel::capture(
                             self.desk.clone(),
@@ -1484,8 +1484,8 @@ impl Popout {
                             .size_full()
                             .appearance(false)
                             .bordered(false)
-                            .font_family(crate::fonts::note(d.appearance.mono))
-                            .text_size(px(d.appearance.font as f32))
+                            .map(crate::fonts::note_style(d.appearance.mono))
+                            .text_size(px(d.appearance.note_font() as f32))
                             .when_some(d.appearance.note_line_height(), |d, h| {
                                 d.line_height(relative(h))
                             })

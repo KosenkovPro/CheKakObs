@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 struct Initial {
     request: Option<vault::launch::Request>,
-    #[cfg(windows)]
-    guard: launch::relay::Startup,
+    guard: Option<launch::relay::Startup>,
+    event_done: Option<async_channel::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -45,6 +45,7 @@ impl Drop for Opening {
 
 enum Source {
     Picked(PathBuf),
+    System(PathBuf, Vec<String>),
     Recent(PathBuf),
     Selected(vault::VaultFolder),
 }
@@ -52,7 +53,7 @@ enum Source {
 impl Source {
     fn path(&self) -> &std::path::Path {
         match self {
-            Self::Picked(path) | Self::Recent(path) => path,
+            Self::Picked(path) | Self::Recent(path) | Self::System(path, _) => path,
             Self::Selected(folder) => folder.path(),
         }
     }
@@ -63,8 +64,7 @@ struct PreparedVault {
     workspace: vault::Result<vault::Workspace>,
     layouts: vault::Result<vault::Layouts>,
     folder: vault::VaultFolder,
-    #[cfg(windows)]
-    _reservation: Option<launch::relay::Startup>,
+    reservation: Option<launch::relay::Startup>,
 }
 
 fn prepare_vault(
@@ -72,14 +72,22 @@ fn prepare_vault(
     current: Arc<Vault>,
     cancel: &AtomicBool,
     visited: &LoadProgress,
-    document: Option<&str>,
-    #[cfg(windows)] route: bool,
+    documents: &[String],
+    route: bool,
 ) -> Result<Option<PreparedVault>, String> {
     let cancelled = || cancel.load(Ordering::Acquire);
     if cancelled() {
         return Ok(None);
     }
+    let mut system = None;
     let folder = match source {
+        Source::System(path, args) => {
+            let folder = vault::VaultFolder::select(&path)?;
+            let req = launch::system_event_request(&args)?;
+            req.check_selected_folder(&folder)?;
+            system = Some((req, args));
+            folder
+        }
         Source::Picked(path) => vault::VaultFolder::select(&path)?,
         Source::Recent(path) => {
             let selected = vault::VaultFolder::select(&path)?;
@@ -95,9 +103,13 @@ fn prepare_vault(
     }
     drop(current);
     folder.check()?;
-    #[cfg(windows)]
-    let _reservation = if route {
-        match launch::relay::switch(folder.path(), cancelled)? {
+    let reservation = if route {
+        let result = if let Some((req, args)) = system {
+            launch::relay::switch_request(folder.path(), &req, &args, cancelled)?
+        } else {
+            launch::relay::switch(folder.path(), cancelled)?
+        };
+        match result {
             launch::relay::Switch::Focused => return Ok(None),
             launch::relay::Switch::Local(guard) => guard,
         }
@@ -109,7 +121,10 @@ fn prepare_vault(
     if cancelled() {
         return Ok(None);
     }
-    if let Some(file) = document {
+    for file in documents {
+        if cancelled() {
+            return Ok(None);
+        }
         vault.resolve_desktop_launch(file, true, true)?;
     }
     visited.reading_settings.store(true, Ordering::Relaxed);
@@ -123,8 +138,7 @@ fn prepare_vault(
         workspace,
         layouts,
         folder,
-        #[cfg(windows)]
-        _reservation,
+        reservation,
     }))
 }
 
@@ -291,7 +305,6 @@ impl Desk {
         );
     }
 
-    #[cfg(windows)]
     pub(super) fn begin_startup(
         &mut self,
         folder: vault::VaultFolder,
@@ -302,7 +315,32 @@ impl Desk {
     ) {
         self.load_vault(
             Source::Selected(folder),
-            Some(Initial { request, guard }),
+            Some(Initial {
+                request,
+                guard: Some(guard),
+                event_done: None,
+            }),
+            w,
+            cx,
+        );
+    }
+
+    pub(super) fn begin_system_launch(
+        &mut self,
+        path: PathBuf,
+        request: vault::launch::Request,
+        args: Vec<String>,
+        done: async_channel::Sender<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_vault(
+            Source::System(path, args),
+            Some(Initial {
+                request: Some(request),
+                guard: None,
+                event_done: Some(done),
+            }),
             w,
             cx,
         );
@@ -322,15 +360,14 @@ impl Desk {
         let lang = self.appearance.language;
         let from_menu = matches!(source, Source::Recent(_));
         let created = initial.is_none() && matches!(source, Source::Selected(_));
-        let document = initial
+        let documents = initial
             .as_ref()
             .and_then(|i| i.request.as_ref())
-            .and_then(vault::launch::Request::explorer_document)
-            .map(str::to_owned);
-        let explicit_document = document.is_some();
+            .map(|r| r.explorer_documents().to_vec())
+            .unwrap_or_default();
+        let explicit_document = !documents.is_empty();
         let visited = Arc::new(LoadProgress::default());
-        #[cfg(windows)]
-        let route = self.route_vaults && initial.is_none();
+        let route = self.route_vaults && initial.as_ref().is_none_or(|i| i.guard.is_none());
         let cancelled = Arc::new(AtomicBool::new(false));
         self.opening_vault = Some(Opening {
             cancelled: cancelled.clone(),
@@ -369,15 +406,7 @@ impl Desk {
         })
         .detach();
         let task = cx.background_executor().spawn(async move {
-            prepare_vault(
-                source,
-                current,
-                &stop,
-                &visited,
-                document.as_deref(),
-                #[cfg(windows)]
-                route,
-            )
+            prepare_vault(source, current, &stop, &visited, &documents, route)
         });
         let main = w.window_handle();
         cx.spawn_in(w, async move |this, cx| {
@@ -392,14 +421,14 @@ impl Desk {
                     {
                         return;
                     }
-                    let initial = s
+                    let mut initial = s
                         .opening_vault
                         .take()
                         .and_then(|mut opening| opening.initial.take());
                     cx.notify();
                     let prepared = match result {
                         Err(e) => {
-                            s.status = e;
+                            s.status = launch::relay::message(e, lang);
                             s.focus_document(w, cx);
                             return;
                         }
@@ -453,11 +482,10 @@ impl Desk {
                         s.focus_document(w, cx);
                         return;
                     }
-                    let remembered = if initial.is_none() {
-                        prepared.vault.remember_vault()
-                    } else {
-                        Ok(())
-                    };
+                    if s.verify_parked_notes(&parked, cx).is_err() {
+                        s.focus_document(w, cx);
+                        return;
+                    }
                     s.enter_prepared_vault(
                         prepared.vault,
                         prepared.workspace,
@@ -467,6 +495,21 @@ impl Desk {
                         cx,
                     );
                     drop(parked);
+                    // Do not release the outgoing vault until the replacement
+                    // has passed every check and is installed in this window.
+                    let reservation = initial
+                        .as_mut()
+                        .and_then(|i| i.guard.take())
+                        .or(prepared.reservation);
+                    let gate = reservation.map(|r| {
+                        s.vault_lease = Some(r.lease);
+                        r.gate
+                    });
+                    let remembered = if initial.is_none() {
+                        s.v.remember_vault()
+                    } else {
+                        Ok(())
+                    };
                     if let Some(initial) = initial {
                         if initial.request.is_some() {
                             s.daily_pending = false;
@@ -474,8 +517,8 @@ impl Desk {
                         let target = cx.weak_entity();
                         let current = s.vault_session.clone();
                         w.on_next_frame(move |w, cx| {
-                            #[cfg(windows)]
-                            drop(initial.guard);
+                            let _event_done = initial.event_done;
+                            let _guard = gate;
                             if let Some(req) = initial.request {
                                 let _ = target.update(cx, |s, cx| {
                                     if Arc::ptr_eq(&current, &s.vault_session)
@@ -504,6 +547,9 @@ impl Desk {
 
     pub(super) fn cancel_vault_open(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(opening) = self.opening_vault.take() {
+            if let Some(done) = opening.initial.as_ref().and_then(|i| i.event_done.as_ref()) {
+                let _ = done.try_send(());
+            }
             let lang = self.appearance.language;
             self.status = if opening.created {
                 lang.text(
@@ -693,7 +739,6 @@ impl Desk {
         list
     }
 
-    #[cfg(windows)]
     fn folder_in_new_window(&mut self, cx: &mut Context<Self>) {
         if !self.route_vaults || self.mcp_dialog_open() {
             return;
@@ -776,7 +821,6 @@ impl Desk {
                         },
                     ),
                 );
-                #[cfg(windows)]
                 if s.route_vaults && s.v.name().is_some() {
                     let owner = desk.clone();
                     let session = s.vault_session.clone();

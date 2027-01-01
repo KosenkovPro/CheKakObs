@@ -5,7 +5,22 @@ use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path, time::Duration};
 use vault::Result;
 
+mod contents;
+mod notices;
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").expect("writing to a String");
+    }
+    hex
+}
+
 #[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod installation;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "updates/unix_installation.rs"]
 pub(crate) mod installation;
 
 // Keep the selected object stable during hashing on Windows and never
@@ -13,6 +28,11 @@ pub(crate) mod installation;
 pub(crate) fn open_verification_file(path: &Path) -> std::io::Result<File> {
     let mut options = File::options();
     options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -34,6 +54,29 @@ pub(crate) fn open_verification_file(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+pub(crate) const GUI_ID: &str = concat!(
+    "CheKakObs/desktop/",
+    env!("CARGO_PKG_VERSION"),
+    "/",
+    env!("CK_BUILD_TARGET")
+);
+
+// Distinguish the desktop from a renamed CLI or server. This is a package
+// consistency check, not publisher authentication. Read only the sections
+// needed for identification, including when launching from a debug build.
+pub(crate) fn check_desktop_role(file: &mut File) -> std::result::Result<(), &'static str> {
+    use object::{Object, ObjectSection};
+    let cache = object::read::ReadCache::new(file);
+    let binary = object::File::parse(&cache).map_err(|_| "imageFormat")?;
+    let section = binary.section_by_name(".ckgui").ok_or("desktopRole")?;
+    if section.size() != GUI_ID.len() as u64
+        || section.data().map_err(|_| "desktopRole")? != GUI_ID.as_bytes()
+    {
+        return Err("desktopVersionOrTarget");
+    }
+    Ok(())
+}
+
 pub const TARGET: &str = env!("CK_BUILD_TARGET");
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES: &str = "https://github.com/KosenkovPro/CheKakObs/releases";
@@ -46,6 +89,7 @@ pub struct Asset {
     pub size: u64,
     pub digest: String,
     pub target: Option<String>,
+    compatible: Option<bool>,
 }
 pub struct Release {
     pub tag: String,
@@ -62,7 +106,8 @@ pub struct Report {
 // Match whole package names, including the release version. A substring
 // such as "win" is also present in "darwin" and cannot identify the OS.
 fn package_target(name: &str, version: &Version, digest: &str) -> Option<String> {
-    if name == format!("chekakobs-{version}-1-x86_64.pkg.tar.zst") {
+    let arch_version = version.to_string().replace("-rc.", "rc");
+    if name == format!("chekakobs-{arch_version}-1-x86_64.pkg.tar.zst") {
         return Some("x86_64-unknown-linux-gnu".into());
     }
     let stem = name.strip_prefix("CheKakObs-")?;
@@ -114,38 +159,89 @@ fn package_target(name: &str, version: &Version, digest: &str) -> Option<String>
     valid.then(|| target.to_owned())
 }
 
-impl Asset {
-    pub fn compatible(&self) -> Option<bool> {
+// Read the distribution once per check. The UI, CLI and MCP then make
+// decisions from the same immutable snapshot, including during verification.
+#[derive(Clone, Copy, Default)]
+struct LinuxHost {
+    is_ubuntu: bool,
+    arch: Option<bool>,
+    ubuntu: Option<bool>,
+}
+
+impl LinuxHost {
+    fn current() -> Self {
         #[cfg(target_os = "linux")]
-        if self.target.as_deref() == Some(TARGET) {
-            let distro = if self.name.ends_with(".pkg.tar.zst") {
-                Some("arch")
-            } else if self.name.ends_with("-ubuntu-x64.deb") {
-                Some("ubuntu")
-            } else {
-                None
-            };
-            if let Some(expected) = distro {
-                let info = std::fs::read_to_string("/etc/os-release").ok()?;
-                let id = info.lines().find_map(|line| line.strip_prefix("ID="))?;
-                if id.trim_matches('"') != expected {
-                    return Some(false);
-                }
-                if expected == "ubuntu" {
-                    let version = info
-                        .lines()
-                        .find_map(|line| line.strip_prefix("VERSION_ID="))?;
-                    let (year, month) = version.trim_matches('"').split_once('.')?;
-                    return Some(
-                        (year.parse::<u32>().ok()?, month.parse::<u32>().ok()?) >= (24, 4),
-                    );
-                }
-            }
+        {
+            let info = std::fs::read_to_string("/etc/os-release")
+                .or_else(|_| std::fs::read_to_string("/usr/lib/os-release"));
+            info.as_deref().map(Self::parse).unwrap_or_default()
         }
-        self.target.as_deref().map(|target| target == TARGET)
+        #[cfg(not(target_os = "linux"))]
+        Self::default()
     }
 
-    fn parse(value: &Value, version: &Version) -> Option<Self> {
+    #[cfg(any(target_os = "linux", test))]
+    fn parse(info: &str) -> Self {
+        let field = |key: &str| {
+            let value = info
+                .lines()
+                .rev()
+                .find_map(|line| line.trim().strip_prefix(key))?;
+            value
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                .or(Some(value))
+        };
+        let Some(id) = field("ID=").filter(|id| !id.is_empty()) else {
+            return Self::default();
+        };
+        let ubuntu = if id == "ubuntu" {
+            field("VERSION_ID=").and_then(|v| {
+                let (year, month) = v.split_once('.')?;
+                let month = month.parse::<u32>().ok()?;
+                if !(1..=12).contains(&month) {
+                    return None;
+                }
+                Some((year.parse::<u32>().ok()?, month) >= (24, 4))
+            })
+        } else {
+            Some(false)
+        };
+        Self {
+            is_ubuntu: id == "ubuntu",
+            arch: Some(id == "arch"),
+            ubuntu,
+        }
+    }
+
+    fn accepts(self, name: &str, target: Option<&str>, current: &str) -> Option<bool> {
+        if target? != current {
+            return Some(false);
+        }
+        if name.ends_with(".pkg.tar.zst") {
+            return self.arch;
+        }
+        // The official portable archive is the input to the DEB build.
+        // Switching containers cannot lower its Ubuntu runtime requirements.
+        if name.ends_with("-ubuntu-x64.deb")
+            || (self.is_ubuntu && name.ends_with("-linux-x64.tar.gz"))
+        {
+            return self.ubuntu;
+        }
+        if name.ends_with(".deb") && self.arch == Some(true) {
+            return Some(false);
+        }
+        Some(true)
+    }
+}
+
+impl Asset {
+    pub fn compatible(&self) -> Option<bool> {
+        self.compatible
+    }
+
+    fn parse(value: &Value, version: &Version, host: LinuxHost) -> Option<Self> {
         let name = value["name"].as_str()?;
         if value["state"] != "uploaded"
             || name.len() > 240
@@ -175,11 +271,13 @@ impl Asset {
         if size == 0 || size > 2 << 30 {
             return None;
         }
+        let target = package_target(name, version, digest);
         Some(Self {
             name: name.into(),
             size,
             digest: digest.to_ascii_lowercase(),
-            target: package_target(name, version, digest),
+            compatible: host.accepts(name, target.as_deref(), TARGET),
+            target,
         })
     }
     pub fn verify(&self, path: &Path) -> Result<()> {
@@ -210,11 +308,16 @@ impl Asset {
         {
             return Err(modified.into());
         }
-        let digest = hash.finalize();
-        let actual = digest
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // A replacement may have the same size and preserved mtime.
+            let identity = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec());
+            if identity(&info) != identity(&opened) || identity(&after) != identity(&opened) {
+                return Err(modified.into());
+            }
+        }
+        let actual = hex_digest(&hash.finalize());
         if actual != self.digest {
             return Err("SHA-256 не совпадает. Не устанавливайте этот файл.".into());
         }
@@ -226,15 +329,26 @@ impl Release {
         self.assets.iter().filter(|a| a.compatible() == Some(true))
     }
     pub fn recommended(&self) -> Option<&Asset> {
-        #[cfg(target_os = "linux")]
-        if let Some(native) = self.matching().find(|asset| {
+        let mut native = self.matching().filter(|asset| {
             asset.name.ends_with("-ubuntu-x64.deb") || asset.name.ends_with(".pkg.tar.zst")
-        }) {
-            return Some(native);
+        });
+        if let Some(first) = native.next() {
+            return native.next().is_none().then_some(first);
         }
         let mut matches = self.matching();
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
+    }
+
+    pub fn recommended_url(&self) -> Option<String> {
+        // Both components are validated during parsing. Do not follow a
+        // download host supplied in a release record.
+        let asset = self.recommended()?;
+        Some(format!(
+            "{RELEASES}/download/{}/{}",
+            self.tag.replace('+', "%2B"),
+            asset.name.replace('+', "%2B")
+        ))
     }
 
     pub fn url(&self) -> String {
@@ -275,6 +389,7 @@ impl Report {
     fn parse(data: &[u8], preview: bool) -> Result<Self> {
         let value: Value = serde_json::from_slice(data).map_err(|_| INVALID)?;
         let rows = value.as_array().ok_or(INVALID)?;
+        let host = LinuxHost::current();
         let mut releases = Vec::new();
         for row in rows {
             if row["draft"].as_bool().ok_or(INVALID)? {
@@ -295,7 +410,7 @@ impl Report {
                 .as_array()
                 .ok_or(INVALID)?
                 .iter()
-                .filter_map(|asset| Asset::parse(asset, &version))
+                .filter_map(|asset| Asset::parse(asset, &version, host))
                 .collect::<Vec<_>>();
             assets.sort_by_key(|a| match a.compatible() {
                 Some(true) => 0,
@@ -342,6 +457,34 @@ impl Report {
             fallback,
             limited: rows.len() >= 100,
         })
+    }
+    pub fn status_in(&self, lang: vault::UiLanguage) -> String {
+        if lang == vault::UiLanguage::Ru {
+            return self.status();
+        }
+        let mut msg = match &self.latest {
+            None => "No matching releases found".to_owned(),
+            Some(r) => {
+                let channel = if r.preview { "pre-release" } else { "stable" };
+                let state = if r.newer() {
+                    "Update available"
+                } else {
+                    "No updates"
+                };
+                format!(
+                    "{state} · {} · {channel} · {TARGET} · {} matching files with SHA-256",
+                    r.tag,
+                    r.matching().count()
+                )
+            }
+        };
+        if let Some(r) = &self.fallback {
+            msg.push_str(&format!(" · Update for this platform · {}", r.tag));
+        }
+        if self.limited {
+            msg.push_str(" · First 100 releases checked");
+        }
+        msg
     }
     pub fn status(&self) -> String {
         let mut msg = match &self.latest {
@@ -403,6 +546,42 @@ pub(crate) fn http_agent(https_only: bool) -> ureq::Agent {
         .tls_config(tls)
         .build()
         .new_agent()
+}
+
+pub(crate) fn localized_error(message: String, lang: vault::UiLanguage) -> String {
+    if lang == vault::UiLanguage::Ru {
+        return message;
+    }
+    match message.as_str() {
+        INVALID => "Could not read the GitHub release list",
+        "Файл изменился во время проверки" => {
+            "The file changed during verification"
+        }
+        "Размер файла не совпадает с выпуском" => {
+            "File size differs from the release"
+        }
+        "SHA-256 не совпадает. Не устанавливайте этот файл." => {
+            "SHA-256 mismatch. Do not install this file."
+        }
+        "Нет контрольной суммы для этого имени файла. Проверьте выпуск и исходное имя." => {
+            "No checksum for this file name. Check the release and the original file name."
+        }
+        "Найдено несколько файлов с одним именем. Сверка отменена." => {
+            "Multiple files have this name. Verification cancelled."
+        }
+        "GitHub ограничил запросы. Повторите позже." => {
+            "GitHub rate limit reached. Try again later."
+        }
+        "GitHub недоступен. Проверьте соединение и настройки HTTPS." => {
+            "GitHub unavailable. Check your connection and HTTPS settings."
+        }
+        "Неожиданный ответ GitHub" => "Unexpected GitHub response",
+        "Не удалось получить ответ GitHub в пределах 4 МиБ" => {
+            "Could not read the GitHub response within the 4 MiB limit"
+        }
+        _ => return message.replace("GitHub вернул HTTP ", "GitHub returned HTTP "),
+    }
+    .into()
 }
 
 pub fn check(preview: bool) -> Result<Report> {
@@ -493,6 +672,10 @@ mod tests {
             assert_eq!(platform.tag, expected);
             let name = &platform.recommended().unwrap().name;
             assert_eq!(report.asset_for(Path::new(name)).unwrap().0.tag, expected);
+            assert_eq!(
+                platform.recommended_url().unwrap(),
+                format!("{RELEASES}/download/{expected}/{name}")
+            );
         }
         let data = json!([
             row("902.0.0", false),
@@ -505,6 +688,76 @@ mod tests {
                 .platform_update()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn recommendations_select_the_native_package_on_each_supported_host() {
+        let version = Version::parse("1.0.1").unwrap();
+        let names = [
+            "CheKakObs-v1.0.1-windows-x64.zip",
+            "CheKakObs-v1.0.1-linux-x64.tar.gz",
+            "CheKakObs-v1.0.1-ubuntu-x64.deb",
+            "chekakobs-1.0.1-1-x86_64.pkg.tar.zst",
+            "CheKakObs-v1.0.1-macos-x64.tar.gz",
+            "CheKakObs-v1.0.1-macos-arm64.tar.gz",
+        ];
+        for (target, info, index) in [
+            ("x86_64-pc-windows-msvc", "", 0),
+            (
+                "x86_64-unknown-linux-gnu",
+                "ID='ubuntu'\nVERSION_ID=\"24.04\"",
+                2,
+            ),
+            ("x86_64-unknown-linux-gnu", "ID=arch\n", 3),
+            ("x86_64-unknown-linux-gnu", "ID=other", 1),
+            ("x86_64-apple-darwin", "", 4),
+            ("aarch64-apple-darwin", "", 5),
+        ] {
+            let host = LinuxHost::parse(info);
+            let assets = names
+                .iter()
+                .map(|name| {
+                    let digest = "a".repeat(64);
+                    let platform = package_target(name, &version, &digest);
+                    Asset {
+                        name: name.to_string(),
+                        digest,
+                        size: 1,
+                        compatible: host.accepts(name, platform.as_deref(), target),
+                        target: platform,
+                    }
+                })
+                .collect();
+            let mut release = Release {
+                tag: "v1.0.1".into(),
+                version: version.clone(),
+                preview: false,
+                assets,
+            };
+            assert_eq!(release.recommended().unwrap().name, names[index]);
+            assert_eq!(
+                release.recommended_url().unwrap(),
+                format!("{RELEASES}/download/v1.0.1/{}", names[index])
+            );
+            release.assets.push(release.assets[index].clone());
+            assert!(release.recommended_url().is_none());
+        }
+        assert_eq!(
+            LinuxHost::parse("ID=ubuntu\nVERSION_ID=22.04").ubuntu,
+            Some(false)
+        );
+        assert_eq!(LinuxHost::parse("ID=ubuntu\nVERSION_ID=24.99").ubuntu, None);
+        assert_eq!(LinuxHost::parse("ID=ubuntu").ubuntu, None);
+        let target = "x86_64-unknown-linux-gnu";
+        for (info, expected) in [
+            ("ID=ubuntu\nVERSION_ID=22.04", Some(false)),
+            ("ID=ubuntu", None),
+            ("ID=ubuntu\nVERSION_ID=24.04", Some(true)),
+            ("ID=arch", Some(true)),
+        ] {
+            let host = LinuxHost::parse(info);
+            assert_eq!(host.accepts(names[1], Some(target), target), expected);
+        }
     }
 
     #[test]

@@ -617,7 +617,7 @@ impl Desk {
                     .overflow_scroll()
                     .flex_1()
                     .min_h_0()
-                    .font_family(crate::fonts::mono());
+                    .map(crate::fonts::code_style);
                 let pages = if h.cursor.mode == HistoryPage::Blocks {
                     if data.blocks.is_empty() {
                         rows = rows.child(lang.text("Текст совпадает", "Identical text"));

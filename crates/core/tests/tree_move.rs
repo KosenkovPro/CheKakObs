@@ -274,6 +274,10 @@ fn historical_documents_follow_moves_but_cannot_restore_from_a_reused_name() {
     assert_eq!(snapshots[0].origin(), "A/Map.canvas");
     let restore = v.plan_canvas_restore(&snapshots[0]).unwrap();
     let path = "Z/C/List.base";
+    let catalog = v.recovery_catalog(|| false).unwrap();
+    assert!(catalog.paths().iter().any(|p| p == "A/List.base"));
+    assert!(catalog.matches_current_path("A/List.base", path));
+    assert!(catalog.matches_path("A/List.base", "z/c/list"));
     let doc = v.base(path, 0, || false).unwrap();
     let rev = doc.file_revision().unwrap();
     let versions = v.base_history(path, rev, || false).unwrap();
@@ -291,6 +295,9 @@ fn historical_documents_follow_moves_but_cannot_restore_from_a_reused_name() {
     fs::write(r.join("A/List.base"), base).unwrap();
     assert!(v.canvas_history(&key).unwrap().is_empty());
     assert!(v.base_history(path, rev, || false).unwrap().is_empty());
+    let catalog = v.recovery_catalog(|| false).unwrap();
+    assert!(!catalog.matches_current_path("A/List.base", path));
+    assert!(!catalog.matches_current_path("A/Map.canvas", "Z/C/Map.canvas"));
     assert!(v.restore_canvas(&restore, true).is_err());
     assert!(v.apply_base_rename(&restore_base, true).is_err());
     assert_eq!(fs::read_to_string(r.join(path)).unwrap(), current);

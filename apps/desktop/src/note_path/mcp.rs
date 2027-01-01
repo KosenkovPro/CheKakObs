@@ -193,7 +193,7 @@ impl Desk {
                 "linked":visit.is_some(),"readable":self.workspace.readable,"livePreview":live_override.unwrap_or(self.workspace.live),"liveOverride":live_override,"editorDefault":if self.workspace.live{"live"}else{"source"},
                 "folders":path.split('/').take(path.matches('/').count()).collect::<Vec<_>>(),
                 "actions":actions,"menu":menu,"linkPreview":links,"style":self.appearance.theme_colors
-                    .tasks(self.appearance.light).inline_title(self.appearance.font)}),
+                    .tasks(self.appearance.light).inline_title(self.appearance.note_font())}),
             );
         }
         if args["token"] != token || busy || self.v.changed(path, &tab.n.rev) {

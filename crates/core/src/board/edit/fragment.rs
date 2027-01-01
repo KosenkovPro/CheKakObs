@@ -17,7 +17,7 @@ pub(super) fn note_bytes(v: &Vault, path: &str) -> Result<Vec<u8>> {
     if !v.paths.contains(path) {
         return Err("Исходная заметка недоступна".into());
     }
-    read_note_bytes(&v.open_indexed_input(path)?)
+    v.structured_bytes(path, 4 << 20, "Заметка больше 4 МиБ")
 }
 
 pub(super) fn read_note_bytes(file: &fs::File) -> Result<Vec<u8>> {

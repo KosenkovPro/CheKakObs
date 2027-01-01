@@ -147,14 +147,24 @@ impl Preferences {
         ));
         for (i, row) in rows.iter().enumerate().take(stop).skip(start) {
             let reason = match row.issue {
-                Some("empty") => l.text("Пустая группа", "Empty group"),
+                Some("empty") => l.text("Нет доступных закладок", "No available bookmarks"),
                 Some("limit") => l.text("Превышен лимит", "Limit exceeded"),
                 Some("duplicate") => l.text("Повтор", "Duplicate"),
                 Some("invalid") => l.text("Некорректная запись", "Invalid entry"),
                 Some("missing") => l.text("Нет в хранилище", "Missing"),
+                Some("graph") => l.text(
+                    "Не удалось перенести настройки графа",
+                    "Cannot import graph settings",
+                ),
                 Some("fragment") => l.text("Фрагмент не определён", "Unresolved fragment"),
                 Some(_) => l.text("Тип не поддерживается", "Unsupported type"),
                 None => match &row.item {
+                    Some(vault::MarkItem::Target(vault::Bookmark::Graph(_))) => {
+                        l.text("Глобальный граф", "Global graph")
+                    }
+                    Some(vault::MarkItem::Group(_)) if row.empty_group => {
+                        l.text("Пустая группа", "Empty group")
+                    }
                     Some(vault::MarkItem::Group(_)) => l.text("Группа", "Group"),
                     Some(vault::MarkItem::Target(vault::Bookmark::Search {
                         case_sensitive: true,
@@ -171,7 +181,27 @@ impl Preferences {
             } else {
                 row.destination.as_str()
             };
-            let text = [reason, row.title.as_str(), dest]
+            let graph_summary = match &row.item {
+                Some(vault::MarkItem::Target(vault::Bookmark::Graph(graph))) => {
+                    let state = graph.state();
+                    let mut summary = format!(
+                        "{} · {}% · {} {}",
+                        l.text("Масштаб", "Zoom"),
+                        (state.zoom * 100.).round() as u32,
+                        l.text("Цветовых групп", "Color groups"),
+                        state.groups.len()
+                    );
+                    if let Some(ignored) = row.ignored_graph_fields.filter(|n| *n > 0) {
+                        summary.push_str(&format!(
+                            " · {} {ignored}",
+                            l.text("Пропущено полей", "Ignored fields")
+                        ));
+                    }
+                    summary
+                }
+                _ => String::new(),
+            };
+            let text = [reason, row.title.as_str(), dest, graph_summary.as_str()]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()

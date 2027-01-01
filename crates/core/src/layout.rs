@@ -2,6 +2,7 @@ use super::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 mod relocate;
+pub(crate) use relocate::Moves;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -375,12 +376,54 @@ impl BaseState {
                 .view_name
                 .as_deref()
                 .is_none_or(bases::valid_saved_name)
+            && self.view_revision.as_ref().is_none_or(|rev| {
+                self.view_name.is_none()
+                    && rev.len() == 64
+                    && rev.bytes().all(|c| c.is_ascii_hexdigit())
+            })
             && self.position.as_ref().is_none_or(bases::Position::valid)
             && self.display.as_ref().is_none_or(bases::SavedDisplay::valid)
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PdfSpread {
+    #[default]
+    Single,
+    Odd,
+    Even,
+}
+
+impl PdfSpread {
+    fn single(&self) -> bool {
+        *self == Self::Single
+    }
+
+    pub fn partner(self, page: u32, count: u32) -> Option<u32> {
+        if self.single() || page == 0 || page > count || (page == 1 && self == Self::Even) {
+            return None;
+        }
+        if (page % 2 == 1) == (self == Self::Odd) {
+            page.checked_add(1).filter(|n| *n <= count)
+        } else {
+            Some(page - 1)
+        }
+    }
+
+    pub fn turn(self, page: u32, count: u32, back: bool) -> Option<u32> {
+        let other = self.partner(page, count).unwrap_or(page);
+        if back {
+            let prev = page.min(other).checked_sub(1).filter(|n| *n > 0)?;
+            Some(prev.min(self.partner(prev, count).unwrap_or(prev)))
+        } else {
+            page.max(other).checked_add(1).filter(|n| *n <= count)
+        }
+    }
+}
+
 impl PdfState {
     pub const FIT_WIDTH: i32 = 10;
+    pub const FIT_HEIGHT: i32 = 11;
 
     // Keep legacy preset codes in existing layouts. Other zoom values store
     // integer raster percentages, disjoint from the preset range.
@@ -411,9 +454,17 @@ impl PdfState {
                 .is_none_or(crate::PdfTextSelection::valid)
             && !(self.region.is_some() && self.text_selection.is_some())
             && self.page > 0
+            && (!self.continuous || self.spread.single())
             && match self.zoom {
                 Self::FIT_WIDTH => self.scroll[0] == 0,
-                0 => self.width_top.is_none() && self.scroll == [0, 0],
+                Self::FIT_HEIGHT => {
+                    self.width_top.is_none() && (self.continuous || self.scroll[1] == 0)
+                }
+                0 => {
+                    self.width_top.is_none()
+                        && self.scroll[0] == 0
+                        && (self.continuous || self.scroll[1] == 0)
+                }
                 code => {
                     self.width_top.is_none()
                         && Self::zoom_percent(code).is_some()
@@ -620,6 +671,10 @@ pub struct BaseState {
     pub display: Option<bases::SavedDisplay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_name: Option<String>,
+    /// For a numbered selection with no unique name, a slot is meaningful
+    /// only within the exact file revision from which it was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<bases::Position>,
     pub path: String,
@@ -640,6 +695,10 @@ pub struct BoardState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PdfState {
+    #[serde(default, skip_serializing_if = "PdfSpread::single")]
+    pub spread: PdfSpread,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continuous: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar: Option<crate::PdfSidebarState>,
     pub path: String,
@@ -731,6 +790,45 @@ impl WindowTags {
             })
     }
 }
+/// Paths identify the first source on each page, even after reordering.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FooterPosition {
+    #[serde(default, skip_serializing_if = "FooterPosition::no_excerpts")]
+    pub excerpts: [Option<crate::mentions::ExcerptPosition>; 2],
+    pub anchors: [Option<String>; 2],
+    pub exceptions: [BTreeSet<String>; 2],
+    pub scroll: u32,
+}
+
+impl FooterPosition {
+    fn no_excerpts(pages: &[Option<crate::mentions::ExcerptPosition>; 2]) -> bool {
+        pages.iter().all(Option::is_none)
+    }
+    pub const MAX_FOLDS: usize = 512;
+    pub const MAX_SCROLL: u32 = 16_777_216;
+    pub fn valid_source(path: &str) -> bool {
+        SearchPosition::valid_path(path)
+            && path.rsplit_once('.').is_some_and(|(_, ext)| {
+                ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("canvas")
+            })
+    }
+    fn valid(&self) -> bool {
+        self.scroll <= Self::MAX_SCROLL
+            && self.excerpts.iter().flatten().all(|pos| pos.valid())
+            && self
+                .exceptions
+                .iter()
+                .all(|paths| paths.len() <= Self::MAX_FOLDS)
+            && self
+                .anchors
+                .iter()
+                .flatten()
+                .chain(self.exceptions.iter().flatten())
+                .all(|path| Self::valid_source(path))
+    }
+}
+
 /// Display preferences only. A restored document never carries pending edits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -740,6 +838,8 @@ pub struct DocumentFooter {
     pub options: WindowBacklinks,
     pub show_filter: bool,
     pub filter: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<FooterPosition>,
 }
 
 impl DocumentFooter {
@@ -754,11 +854,14 @@ impl DocumentFooter {
             options: WindowBacklinks::default(),
             show_filter: false,
             filter: String::new(),
+            position: None,
         }
     }
 
     fn valid(&self) -> bool {
-        (Self::MIN..=Self::MAX).contains(&self.height) && WindowPanel::filter_valid(&self.filter)
+        (Self::MIN..=Self::MAX).contains(&self.height)
+            && WindowPanel::filter_valid(&self.filter)
+            && self.position.as_ref().is_none_or(FooterPosition::valid)
     }
 }
 
@@ -809,7 +912,10 @@ pub struct WindowPanel {
     pub show_mention_filter: bool,
     pub kind: RightTab,
     pub visible: bool,
+    /// Legacy snapshots have a single binding for every note inspector.
     pub pin: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pins: BTreeMap<RightTab, String>,
     /// Outline, outgoing links, footnotes and properties have independent searches.
     pub filters: [String; 4],
     pub backlinks: String,
@@ -847,13 +953,15 @@ pub struct OutgoingPosition {
     pub selected: Option<(usize, Option<usize>)>,
     pub scroll_y: u32,
 }
-/// Only fingerprints of the saved source and one candidate. A restore always
+/// Only fingerprints of the source, candidate and diagnostic. A restore always
 /// rebuilds suggestions and never opens a target or writes a replacement.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SuggestionPosition {
     pub binding: String,
     pub choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
     pub selected: bool,
     pub folded: bool,
 }
@@ -862,6 +970,7 @@ impl SuggestionPosition {
         let digest = |s: &String| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
         digest(&self.binding)
             && self.choice.as_ref().is_none_or(digest)
+            && self.issue.as_ref().is_none_or(digest)
             && (!self.selected || (self.choice.is_some() && !self.folded))
     }
 }
@@ -881,6 +990,10 @@ impl OutgoingPosition {
     }
 }
 impl WindowPanel {
+    pub fn target(&self, kind: RightTab) -> Option<&String> {
+        self.pins.get(&kind.pin_group()?).or(self.pin.as_ref())
+    }
+
     pub fn filter_valid(query: &str) -> bool {
         query.len() <= 4096 && !query.chars().any(char::is_control)
     }
@@ -918,13 +1031,17 @@ impl WindowPanel {
                 .pin
                 .as_ref()
                 .is_none_or(|p| sources.contains_key(p.as_str()))
+            && (self.pin.is_none() || self.pins.is_empty())
+            && self.pins.iter().all(|(kind, path)| {
+                kind.pin_group() == Some(*kind) && sources.contains_key(path.as_str())
+            })
             && Self::filter_valid(&self.catalog_filter)
             && self.filters.iter().all(|q| Self::filter_valid(q))
             && Self::filter_valid(&self.backlinks)
             && Self::filter_valid(&self.mention_filter)
             && self.outline.as_ref().is_none_or(|o| {
                 sources.get(o.path.as_str()).copied() == Some(o.revision.as_str())
-                    && self.pin.as_ref().is_none_or(|p| p == &o.path)
+                    && self.target(RightTab::Outline).is_none_or(|p| p == &o.path)
                     && (1..=OutlineState::MAX_ROWS).contains(&o.limit)
                     && o.start < u32::MAX as usize
                     && o.scroll_y <= OutlineState::MAX_SCROLL
@@ -934,9 +1051,18 @@ impl WindowPanel {
             })
     }
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowSearch {
+    #[serde(default, skip_serializing_if = "LayoutSearch::inherited")]
+    pub search_display: LayoutSearch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_order: Option<crate::TreeOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_file: Option<bool>,
+    /// Remember the last navigation tab while its side is collapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_navigation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bookmark_position: Option<BookmarkPosition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1060,6 +1186,21 @@ impl BookmarkPosition {
 }
 
 impl WindowSearch {
+    pub fn navigation_key(&self) -> Option<&'static str> {
+        if self.files_visible {
+            Some("files")
+        } else if self.bookmarks_visible {
+            Some("bookmarks")
+        } else if self.visible {
+            Some("search")
+        } else {
+            SidebarTabs::NAVIGATION
+                .iter()
+                .copied()
+                .find(|&k| self.last_navigation.as_deref() == Some(k))
+        }
+    }
+
     pub const PAGE: usize = 200;
     pub const MAX_FOLDS: usize = 4096;
     pub const MAX_FOLD_BYTES: usize = 65536;
@@ -1069,6 +1210,10 @@ impl WindowSearch {
     }
     pub fn valid(&self) -> bool {
         WindowPanel::filter_valid(&self.query)
+            && self
+                .last_navigation
+                .as_deref()
+                .is_none_or(|key| self.navigation_key() == Some(key))
             && self
                 .viewport
                 .as_ref()
@@ -1107,6 +1252,13 @@ impl WindowSearch {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MainPanel {
+    #[serde(default, skip_serializing_if = "LayoutSearch::inherited")]
+    pub search_display: LayoutSearch,
+    /// Absent values keep following the vault's file explorer preferences.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_order: Option<crate::TreeOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_file: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bookmark_position: Option<BookmarkPosition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1143,6 +1295,62 @@ pub struct MainPanel {
     pub show_mention_filter: bool,
     pub tags: Option<WindowTags>,
 }
+/// Only presentation fields are layout-local. History and exclusions are
+/// always taken from the current vault, including in detached editors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LayoutSearch {
+    pub order: Option<SearchOrder>,
+    pub explain: Option<bool>,
+    pub collapsed: Option<bool>,
+    pub extended: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct SearchView {
+    pub order: SearchOrder,
+    pub explain: bool,
+    pub collapsed: bool,
+    pub extended: bool,
+}
+
+impl LayoutSearch {
+    /// Resolve only explicit presentation overrides. Keep the two stored
+    /// layers separate so later changes to the parent can still propagate.
+    pub fn over(self, parent: Self) -> Self {
+        Self {
+            order: self.order.or(parent.order),
+            explain: self.explain.or(parent.explain),
+            collapsed: self.collapsed.or(parent.collapsed),
+            extended: self.extended.or(parent.extended),
+        }
+    }
+
+    pub fn inherited(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn resolve(&self, base: &crate::SearchPreferences) -> SearchView {
+        SearchView {
+            order: self.order.unwrap_or(base.order),
+            explain: self.explain.unwrap_or(base.explain),
+            collapsed: self.collapsed.unwrap_or(base.collapsed),
+            extended: self.extended.unwrap_or(base.extended),
+        }
+    }
+
+    pub fn preferences(&self, base: &crate::SearchPreferences) -> crate::SearchPreferences {
+        let view = self.resolve(base);
+        crate::SearchPreferences {
+            order: view.order,
+            explain: view.explain,
+            collapsed: view.collapsed,
+            extended: view.extended,
+            ..base.clone()
+        }
+    }
+}
+
 impl MainPanel {
     fn valid(&self) -> bool {
         if !self
@@ -1268,7 +1476,10 @@ pub struct BlankWindow {
 #[serde(deny_unknown_fields)]
 pub struct MediaWindowState {
     pub window: Placement,
-    /// Explicit segment only. Never persist player position or start playback.
+    /// Restore the window without starting the shared player.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_position: Option<AudioPosition>,
+    /// Original segment remains independent of the resume point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_segment: Option<String>,
     /// None means fit to the viewport. 1000 means native size.
@@ -1295,6 +1506,11 @@ impl MediaWindowState {
             return false;
         }
         let picture = pictures::is_image(path);
+        if self.audio_position.is_some_and(|p| {
+            !playback::supported(path) || !p.valid(self.segment().unwrap_or_default())
+        }) {
+            return false;
+        }
         if self.audio_segment.is_some() && (!playback::supported(path) || self.segment().is_none())
         {
             return false;
@@ -1346,34 +1562,89 @@ impl ReadingSearch {
     }
 }
 
+/// A paused playback position, independent of the original media fragment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VideoPlayback {
+    pub position_ms: u64,
+    pub volume_percent: u32,
+    pub speed_percent: u32,
+    pub muted: bool,
+}
+impl VideoPlayback {
+    pub fn valid(self, time: MediaTime) -> bool {
+        let (start, end) = time.milliseconds();
+        self.position_ms >= start
+            && self.position_ms <= 9_007_199_254_740_991
+            && end.is_none_or(|stop| self.position_ms < stop)
+            && self.volume_percent <= 100
+            && matches!(self.speed_percent, 50 | 75 | 100 | 125 | 150 | 175 | 200)
+    }
+}
+
 /// Only explicitly remembered page destinations. Restoring a layout never loads them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageState {
+    /// Restore the destination in this window only after explicit loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<Placement>,
     pub group: usize,
     pub selected: bool,
     pub pinned: bool,
     pub target: String,
-    /// None for HTTP(S), Some (including the empty fragment) for local video.
+    /// Legacy field name. None for HTTP(S), Some for local media, empty for images.
     pub video_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback: Option<VideoPlayback>,
 }
 
 impl PageState {
+    /// Mixed containers in existing sessions are video until the worker probes them.
+    pub fn local_kind(path: &str) -> Option<LocalMedia> {
+        if crate::mixed_container(path) {
+            return Some(LocalMedia::Video);
+        }
+        Vault::media_extension(path).filter(|kind| *kind != LocalMedia::Pdf)
+    }
+
+    pub fn kind(&self) -> &'static str {
+        if self.video_time.is_some() && crate::mixed_container(&self.target) {
+            return "media";
+        }
+        match self
+            .video_time
+            .as_ref()
+            .and_then(|_| Self::local_kind(&self.target))
+        {
+            Some(LocalMedia::Picture) => "image",
+            Some(LocalMedia::Audio) => "audio",
+            Some(LocalMedia::Video) => "video",
+            _ => "web",
+        }
+    }
+
     pub fn valid(&self, groups: usize) -> bool {
-        if !(1..=groups).contains(&self.group) {
+        if !(1..=groups).contains(&self.group) || self.window.as_ref().is_some_and(|p| !p.valid()) {
             return false;
         }
         match &self.video_time {
-            None => crate::web::address(&self.target).is_ok_and(|url| url == self.target),
+            None => {
+                self.playback.is_none()
+                    && crate::web::address(&self.target).is_ok_and(|url| url == self.target)
+            }
             Some(fragment) => {
                 SearchPosition::valid_path(&self.target)
-                    && matches!(
-                        Vault::media_extension(&self.target),
-                        Some(LocalMedia::Video)
-                    )
+                    && Self::local_kind(&self.target)
+                        .is_some_and(|kind| kind != LocalMedia::Picture || fragment.is_empty())
                     && fragment.len() <= 64
-                    && MediaTime::parse(&format!("video{fragment}"))
-                        .is_ok_and(|t| t.fragment() == *fragment)
+                    && MediaTime::parse(&format!("video{fragment}")).is_ok_and(|t| {
+                        t.fragment() == *fragment
+                            && self.playback.is_none_or(|state| {
+                                Self::local_kind(&self.target) == Some(LocalMedia::Video)
+                                    && state.valid(t)
+                            })
+                    })
             }
         }
     }
@@ -1537,6 +1808,13 @@ pub struct Layout {
     pub grid: Option<GroupGrid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub file_windows: BTreeMap<String, Placement>,
+    /// Strip slot, in the same order as group file pins. Only needed for
+    /// repeated Canvas, Bases and PDF views. Keep the original serialized field name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub canvas_window_groups: BTreeMap<String, usize>,
+    /// Further detached strips for a path whose first window is in file_windows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_file_windows: BTreeMap<String, Vec<(usize, Placement)>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub media_windows: BTreeMap<String, MediaWindowState>,
     /// File paths in strip order, paired with the number of preceding Markdown and pathless tabs.
@@ -1588,6 +1866,11 @@ pub struct Layout {
     pub right_tab: Option<RightTab>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_pin: Option<String>,
+    /// Older snapshots used link_pin for both panels, including when unpinned.
+    #[serde(default)]
+    pub separate_outgoing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outgoing_pin: Option<String>,
     /// One in-document panel shared by all main-window views of the same note.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub document_footers: BTreeMap<String, DocumentFooter>,
@@ -1673,7 +1956,7 @@ pub struct Layout {
     pub back: Vec<Visit>,
     pub ahead: Vec<Visit>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RightTab {
     Properties,
@@ -1686,10 +1969,58 @@ pub enum RightTab {
     History,
 }
 
+impl RightTab {
+    pub fn pin_group(self) -> Option<Self> {
+        match self {
+            Self::Tags => None,
+            Self::Mentions => Some(Self::Backlinks),
+            other => Some(other),
+        }
+    }
+}
+
 impl Layout {
+    pub fn outgoing_target(&self) -> Option<&String> {
+        if self.separate_outgoing {
+            self.outgoing_pin.as_ref()
+        } else {
+            self.link_pin.as_ref()
+        }
+    }
+
+    pub fn file_window_slots(&self) -> impl Iterator<Item = (&String, Option<usize>, &Placement)> {
+        self.file_windows.iter().flat_map(|(path, pos)| {
+            std::iter::once((path, self.canvas_window_groups.get(path).copied(), pos)).chain(
+                self.extra_file_windows
+                    .get(path)
+                    .into_iter()
+                    .flatten()
+                    .map(move |(slot, pos)| (path, Some(*slot), pos)),
+            )
+        })
+    }
+
+    pub fn detached_file_slot(&self, path: &str, slot: usize) -> bool {
+        self.file_windows.contains_key(path)
+            && (self.canvas_window_groups.get(path).copied().unwrap_or(0) == slot
+                || self
+                    .extra_file_windows
+                    .get(path)
+                    .is_some_and(|views| views.iter().any(|(i, _)| *i == slot)))
+    }
+
     /// One-based visual number, shared by graph tabs and saved web pages.
     pub fn active_group(&self) -> usize {
-        let role = usize::from(self.split.as_ref().is_some_and(|s| s.second_active));
+        self.visual_group(0)
+    }
+
+    /// Convert a stored strip index (focused, secondary, branches) to a one-based pane number.
+    pub fn visual_group(&self, slot: usize) -> usize {
+        let role = if slot < 2 && self.split.as_ref().is_some_and(|s| s.second_active) {
+            1 - slot
+        } else {
+            slot
+        };
         self.grid
             .as_ref()
             .and_then(|grid| {
@@ -1721,6 +2052,8 @@ impl Default for Layout {
             window: None,
             right_tab: None,
             link_pin: None,
+            separate_outgoing: true,
+            outgoing_pin: None,
             linked_backlinks: Vec::new(),
             linked_sizes: BTreeMap::new(),
             document_footers: BTreeMap::new(),
@@ -1745,6 +2078,8 @@ impl Default for Layout {
             empty_slots: Default::default(),
             file_slots: Vec::new(),
             file_windows: BTreeMap::new(),
+            canvas_window_groups: BTreeMap::new(),
+            extra_file_windows: BTreeMap::new(),
             media_windows: BTreeMap::new(),
             blank_windows: Vec::new(),
             window_blanks: Default::default(),
@@ -2100,6 +2435,54 @@ impl Layouts {
                 .any(|(path, pos)| !boards.contains(path) || !pos.valid())
             {
                 return Err("Недопустимое окно вложения".into());
+            }
+            for (path, views) in &layout.extra_file_windows {
+                let Some(&first) = layout.canvas_window_groups.get(path) else {
+                    return Err("Нет первого окна документа".into());
+                };
+                let mut used = BTreeSet::from([first]);
+                if views.is_empty()
+                    || views.len() > 1 + layout.grid.as_ref().map_or(0, |g| g.branches.len())
+                    || views
+                        .iter()
+                        .any(|(slot, window)| !used.insert(*slot) || !window.valid())
+                {
+                    return Err(
+                        "Повторная группа или недопустимое размещение окна документа".into(),
+                    );
+                }
+            }
+            for (path, group) in layout
+                .canvas_window_groups
+                .iter()
+                .map(|(p, g)| (p, *g))
+                .chain(
+                    layout
+                        .extra_file_windows
+                        .iter()
+                        .flat_map(|(path, views)| views.iter().map(move |(i, _)| (path, *i))),
+                )
+            {
+                let present = match group {
+                    0 => layout.file_slots.iter().any(|(p, _)| p == path),
+                    1 => layout
+                        .split
+                        .as_ref()
+                        .is_some_and(|s| s.file_slots.iter().any(|(p, _)| p == path)),
+                    i => layout
+                        .grid
+                        .as_ref()
+                        .and_then(|g| g.branches.get(i - 2))
+                        .is_some_and(|(_, s)| s.file_slots.iter().any(|(p, _)| p == path)),
+                };
+                if !present
+                    || !layout.file_windows.contains_key(path)
+                    || !(layout.boards.iter().any(|v| v.path == *path)
+                        || layout.bases.iter().any(|v| v.path == *path)
+                        || layout.pdfs.iter().any(|v| v.path == *path))
+                {
+                    return Err("Недопустимая группа окна документа".into());
+                }
             }
             if layout
                 .media_windows
@@ -2555,6 +2938,7 @@ impl Layouts {
                     .is_some_and(|s| layout.query.trim().is_empty() || !s.valid())
                 || [
                     &layout.link_pin,
+                    &layout.outgoing_pin,
                     &layout.outline_pin,
                     &layout.footnote_pin,
                     &layout.property_pin,
@@ -2644,6 +3028,34 @@ impl Vault {
 mod tests {
     use super::*;
     #[test]
+    fn editor_window_pins_are_independent_with_legacy_fallback() {
+        let sources = BTreeMap::from([("A.md", "one"), ("B.md", "two")]);
+        let mut panel: WindowPanel = serde_json::from_value(serde_json::json!({
+            "kind":"outgoing", "visible":true, "pin":"A.md",
+            "filters":["","","",""], "backlinks":"", "show_filter":false
+        }))
+        .unwrap();
+        assert!(panel.valid(&sources));
+        assert_eq!(panel.target(RightTab::History).unwrap(), "A.md");
+        assert!(panel.target(RightTab::Tags).is_none());
+        panel.pins.insert(RightTab::Backlinks, "A.md".into());
+        panel.pins.insert(RightTab::Outgoing, "B.md".into());
+        assert!(!panel.valid(&sources));
+        panel.pin = None;
+        let mut saved: WindowPanel =
+            serde_json::from_str(&serde_json::to_string(&panel).unwrap()).unwrap();
+        assert!(saved.valid(&sources));
+        assert_eq!(saved.target(RightTab::Outgoing).unwrap(), "B.md");
+        assert_eq!(saved.target(RightTab::Mentions).unwrap(), "A.md");
+        assert!(saved.target(RightTab::History).is_none());
+        saved.pins.insert(RightTab::Mentions, "B.md".into());
+        assert!(!saved.valid(&sources));
+        saved.pins.remove(&RightTab::Mentions);
+        saved.pins.insert(RightTab::History, "missing.md".into());
+        assert!(!saved.valid(&sources));
+    }
+
+    #[test]
     fn audio_window_segments_are_optional_canonical_and_audio_only() {
         let mut state = MediaWindowState {
             window: Placement {
@@ -2655,6 +3067,7 @@ mod tests {
             zoom_milli: None,
             scroll: [0; 2],
             audio_segment: None,
+            audio_position: None,
         };
         let legacy = serde_json::to_value(&state).unwrap();
         assert!(legacy.get("audio_segment").is_none());
@@ -2662,7 +3075,7 @@ mod tests {
             serde_json::from_value::<MediaWindowState>(legacy).unwrap(),
             state
         );
-        for fragment in ["", "#t=1.234", "#t=0.000,60.125"] {
+        for fragment in ["", "#t=0.000", "#t=1.234", "#t=0.000,60.125"] {
             state.audio_segment = Some(fragment.to_owned());
             assert!(state.valid("Clips/Audio.wav"));
             assert!(!state.valid("Clips/Photo.png"));
@@ -3035,6 +3448,7 @@ mod tests {
         let mut files = layout.clone();
         files.bases.push(BaseState {
             display: None,
+            view_revision: None,
             view_name: None,
             position: None,
             path: "A.base".into(),
@@ -3053,6 +3467,17 @@ mod tests {
         files.split.as_mut().unwrap().empty_tabs.fill(false);
         state.last = Some(files.clone());
         state.validate().unwrap();
+        let mut numbered = files.clone();
+        numbered.bases[0].view_revision = Some("1".repeat(64));
+        state.last = Some(numbered.clone());
+        state.validate().unwrap();
+        numbered.bases[0].view_name = Some("duplicate".into());
+        state.last = Some(numbered.clone());
+        assert!(state.validate().is_err());
+        numbered.bases[0].view_name = None;
+        numbered.bases[0].view_revision = Some("not a revision".into());
+        state.last = Some(numbered);
+        assert!(state.validate().is_err());
         let mut dual = files.clone();
         dual.file_slots.push(("A.base".into(), 0));
         dual.split
@@ -3107,6 +3532,7 @@ mod tests {
         pair.bases = vec![
             BaseState {
                 display: None,
+                view_revision: None,
                 view_name: None,
                 position: None,
                 path: "A.base".into(),
@@ -3115,6 +3541,7 @@ mod tests {
             },
             BaseState {
                 display: None,
+                view_revision: None,
                 view_name: None,
                 position: None,
                 path: "B.base".into(),
@@ -3143,6 +3570,15 @@ mod tests {
         state.last = Some(layout.clone());
         assert!(state.validate().is_err());
         layout.link_pin = Some("А.md".into());
+        assert!(layout.outgoing_target().is_none());
+        let mut legacy = serde_json::to_value(&layout).unwrap();
+        legacy.as_object_mut().unwrap().remove("separate_outgoing");
+        let legacy: Layout = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.outgoing_target(), legacy.link_pin.as_ref());
+        layout.outgoing_pin = Some("unknown.md".into());
+        state.last = Some(layout.clone());
+        assert!(state.validate().is_err());
+        layout.outgoing_pin = None;
         for paths in [vec!["unknown.md"], vec!["А.md", "А.md"]] {
             layout.linked_backlinks = paths.into_iter().map(String::from).collect();
             state.last = Some(layout.clone());
@@ -3154,6 +3590,21 @@ mod tests {
         footer.options.folded = [true, false];
         footer.show_filter = true;
         footer.filter = "tag:#план".into();
+        let legacy = serde_json::to_value(&footer).unwrap();
+        assert!(legacy.get("position").is_none());
+        assert_eq!(
+            serde_json::from_value::<DocumentFooter>(legacy).unwrap(),
+            footer
+        );
+        footer.position = Some(FooterPosition {
+            excerpts: Default::default(),
+            anchors: [
+                Some("Источники/Доска.canvas".into()),
+                Some("Текст.md".into()),
+            ],
+            exceptions: [BTreeSet::from(["Источники/А.md".into()]), BTreeSet::new()],
+            scroll: 231,
+        });
         layout
             .document_footers
             .insert("А.md".into(), footer.clone());
@@ -3162,6 +3613,26 @@ mod tests {
         let round_trip: Layout =
             serde_json::from_slice(&serde_json::to_vec(&layout).unwrap()).unwrap();
         assert_eq!(round_trip.document_footers, layout.document_footers);
+        let moved = state
+            .relocated_paths(&[("Источники/".into(), "Архив/".into())])
+            .unwrap()
+            .unwrap();
+        let saved = moved.last.as_ref().unwrap().document_footers["А.md"]
+            .position
+            .as_ref()
+            .unwrap();
+        assert_eq!(saved.anchors[0].as_deref(), Some("Архив/Доска.canvas"));
+        assert!(saved.exceptions[0].contains("Архив/А.md"));
+        for invalid in ["../A.md", "A.txt", "/A.md", "A\n.md"] {
+            let mut bad = footer.clone();
+            bad.position.as_mut().unwrap().anchors[1] = Some(invalid.into());
+            assert!(!bad.valid());
+        }
+        let mut bad = footer.clone();
+        bad.position.as_mut().unwrap().exceptions[1] = (0..=FooterPosition::MAX_FOLDS)
+            .map(|i| format!("{i}.md"))
+            .collect();
+        assert!(!bad.valid());
         for (path, height, filter) in [
             ("А.md", 127, ""),
             ("А.md", 961, ""),
@@ -3228,6 +3699,8 @@ mod tests {
         assert!(old.get("pdfs").is_none());
         let mut layout: Layout = serde_json::from_value(old).unwrap();
         let a = PdfState {
+            continuous: false,
+            spread: Default::default(),
             width_top: None,
             sidebar: None,
             text_selection: None,
@@ -3240,6 +3713,8 @@ mod tests {
             active: true,
         };
         let b = PdfState {
+            continuous: false,
+            spread: Default::default(),
             width_top: None,
             sidebar: None,
             text_selection: None,
@@ -3260,6 +3735,21 @@ mod tests {
         let restored: PdfState =
             serde_json::from_slice(&serde_json::to_vec(&width).unwrap()).unwrap();
         assert_eq!(restored, width);
+        let mut height = width.clone();
+        height.zoom = PdfState::FIT_HEIGHT;
+        height.scroll = [9000, 0];
+        assert!(!height.valid_view());
+        height.width_top = None;
+        height.continuous = false;
+        assert!(height.valid_view());
+        height.scroll[1] = 15;
+        assert!(!height.valid_view());
+        height.continuous = true;
+        assert!(height.valid_view());
+        assert_eq!(
+            serde_json::from_slice::<PdfState>(&serde_json::to_vec(&height).unwrap()).unwrap(),
+            height
+        );
         width.zoom = 137;
         width.scroll = [0, 800];
         assert!(!width.valid_view());

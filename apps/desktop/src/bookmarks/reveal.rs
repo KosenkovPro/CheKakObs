@@ -85,6 +85,7 @@ mod tests {
         let heading = MarkItem::Target(Bookmark::Heading {
             path: "Планы/Июнь.md".into(),
             trail: vec!["Дни".into()],
+            nested: false,
             occurrence: 2,
         });
         let block = MarkItem::Target(Bookmark::Block {

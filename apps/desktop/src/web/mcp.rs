@@ -7,12 +7,17 @@ use std::sync::mpsc::SyncSender;
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Inspect,
+    #[cfg(windows)]
+    Control(super::controls::Op),
     CopyTime,
     Play,
     Pause,
     Restart,
     Seek(u64),
-    Jump { forward: bool },
+    Percent(u8),
+    Jump {
+        forward: bool,
+    },
     Volume(u32),
     Speed(u32),
     Mute(bool),
@@ -27,14 +32,22 @@ impl Action {
         for (key, op) in [
             ("positionMs", "seek"),
             ("muted", "mute"),
-            ("percent", "volume"),
             ("speedPercent", "speed"),
         ] {
             if a.get(key).is_some() != (operation == op) {
                 return Err("Wrong arguments for video operation");
             }
         }
+        if a.get("percent").is_some() != matches!(operation, "volume" | "seekPercent") {
+            return Err("Wrong arguments for video operation");
+        }
         Ok(match operation {
+            "seekPercent" => Self::Percent(
+                a["percent"]
+                    .as_u64()
+                    .filter(|n| *n <= 100)
+                    .ok_or("Invalid video percentage")? as u8,
+            ),
             "copyTime" | "copyTimeUri" => Self::CopyTime,
             "play" => Self::Play,
             "pause" => Self::Pause,
@@ -66,6 +79,46 @@ impl Action {
         })
     }
 }
+// Attach the same identity and source interval to asynchronous WebView2
+// replies and immediate portable replies. Capture before dispatch.
+#[derive(Clone, Copy)]
+struct VideoContext {
+    player: u64,
+    location: &'static str,
+    visible: bool,
+    engine_failed: bool,
+    time: vault::MediaTime,
+}
+
+impl VideoContext {
+    fn new(page: &Page, location: &'static str, visible: bool) -> Self {
+        Self {
+            player: page.player_id,
+            location,
+            visible,
+            engine_failed: page.engine_failed,
+            time: page.time,
+        }
+    }
+
+    fn attach(self, mut state: Value) -> Value {
+        if state.is_object() {
+            let (start, end) = self.time.milliseconds();
+            state["player"] = json!(self.player.to_string());
+            state["location"] = json!(self.location);
+            state["visible"] = json!(self.visible);
+            state["engineFailed"] = json!(self.engine_failed);
+            state["explicitTime"] = json!(self.time.is_explicit());
+            state["startMs"] = json!(start);
+            state["endMs"] = json!(end);
+            if state.get("webViewError").is_none() {
+                state["webViewError"] = Value::Null;
+            }
+        }
+        state
+    }
+}
+
 impl Desk {
     fn video_sources(&self) -> impl Iterator<Item = (&Page, &'static str, bool)> {
         self.web
@@ -74,10 +127,8 @@ impl Desk {
             .enumerate()
             .map(|(i, page)| {
                 let detached = page.host.is_some();
-                let shown = detached
-                    || (!self.web_obscured()
-                        && self.graph.is_none()
-                        && (self.web.active == Some(i) || self.parked_pages().any(|j| j == i)));
+                let shown =
+                    detached || (!self.web_obscured() && self.displayed_pages().any(|j| j == i));
                 (
                     page,
                     if detached { "window" } else { "tab" },
@@ -96,7 +147,24 @@ impl Desk {
                     .values()
                     .map(|p| (&p.page, "windowEmbed", p.shown.get())),
             )
-            .filter(|(p, _, _)| p.video.is_some())
+            .filter(|(p, _, _)| p.is_video())
+    }
+
+    fn video_source(
+        &self,
+        path: &str,
+        player: &Value,
+    ) -> Result<(&Page, &'static str, bool), &'static str> {
+        // IDs travel as canonical decimal strings, including in embed records.
+        // Never fall back to another copy of the same file.
+        let id = player
+            .as_str()
+            .filter(|s| !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or("Invalid video player ID")?;
+        self.video_sources()
+            .find(|(page, _, _)| page.player_id == id && page.video.as_deref() == Some(path))
+            .ok_or("Video player changed. Refresh desktop_videos.")
     }
 
     pub(crate) fn mcp_videos(&self, a: &Value, offset: usize, limit: usize) -> Reply {
@@ -109,11 +177,27 @@ impl Desk {
             .collect::<Vec<_>>();
         rows.sort_by_key(|(p, _, _)| p.player_id);
         let total = rows.len();
-        let items=rows.into_iter().skip(offset).take(limit).map(|(page,location,visible)|{
+        let items = rows.into_iter().skip(offset).take(limit).map(|(page,location,visible)|{
             let (start,end)=page.time.milliseconds();
+            let state = VideoContext::new(page, location, visible).attach(page.video_snapshot());
+            let duration = state["durationMs"].as_u64();
+            let timeline_end = super::controls::timeline_end((start, end), duration);
+            let failed = page.failed || !state["error"].is_null();
+            let message = if page.failed || state.is_null() {
+                page.message.as_str()
+            } else {
+                state["message"].as_str().unwrap_or_default()
+            };
             json!({"player":page.player_id.to_string(),"path":page.video,"location":location,"visible":visible,"fullscreen":page.host.is_some() && page.fullscreen.get(),
-                "backend":if page.portable.is_some(){"ffmpeg"}else{"webview2"},
-                "startMs":start,"endMs":end,"message":page.message,"failed":page.failed})
+                "backend":page.portable.as_ref().map_or(if page.suspended{"suspended"}else{"webview2"},|p|p.backend()),
+                "audioBackend":state["audioBackend"],
+                "audioOutputActive":state["audioOutputActive"],
+                "audioStatus":state["audioStatus"],
+                "hasAudioTrack":state["hasAudioTrack"],
+                "sourceFps":state["sourceFps"],"lastSeekMs":state["lastSeekMs"],
+                "webViewError":state["webViewError"],"engineFailed":page.engine_failed,
+                "explicitTime":page.time.is_explicit(),"startMs":start,"endMs":end,"durationMs":duration,"timelineEndMs":timeline_end,
+                "message":message,"failed":failed,"state":state})
         }).collect::<Vec<_>>();
         Ok(
             json!({"items":items,"total":total,"nextOffset":(offset+limit<total).then_some(offset+limit)}),
@@ -129,10 +213,8 @@ impl Desk {
         cx: &mut Context<Desk>,
     ) -> Result<(), &'static str> {
         let path = a["path"].as_str().ok_or("Missing video path")?;
-        let (page, _, visible) = self
-            .video_sources()
-            .find(|(p, _, _)| p.video.as_deref() == Some(path) && a["player"] == p.player_id)
-            .ok_or("Video player changed. Refresh desktop_videos.")?;
+        let (page, location, visible) = self.video_source(path, &a["player"])?;
+        let context = VideoContext::new(page, location, visible);
         let action = Action::parse(name, a, page.time)?;
         if !visible && !matches!(action, Action::Inspect | Action::Pause) {
             return Err("Reveal this video before controlling playback");
@@ -160,14 +242,14 @@ impl Desk {
             if !matches!(action, Action::Inspect) {
                 cx.notify();
             }
-            let _ = reply.try_send(Ok(response));
+            let _ = reply.try_send(Ok(context.attach(response)));
             return Ok(());
         }
         #[cfg(windows)]
         if let Some(browser) = &page.browser {
             browser
                 .local_video(action, page.time, move |result| {
-                    let _ = reply.try_send(result);
+                    let _ = reply.try_send(result.map(|state| context.attach(state)));
                 })
                 .map_err(|_| "Local playback unavailable")?;
             return Ok(());
@@ -185,15 +267,15 @@ impl Desk {
         cx: &mut Context<Desk>,
     ) -> Reply {
         let path = a["path"].as_str().ok_or("Missing video path")?;
-        let (page, location, _) = self
-            .video_sources()
-            .find(|(p, _, _)| p.video.as_deref() == Some(path) && a["player"] == p.player_id)
-            .ok_or("Video player changed. Refresh desktop_videos.")?;
+        let (page, location, _) = self.video_source(path, &a["player"])?;
         if name == "desktop_video_link" {
             let position = a["positionMs"].as_u64().ok_or("Missing positionMs")?;
-            let (start, end) = page.time.milliseconds();
-            if position < start || end.is_some_and(|limit| position >= limit) {
-                return Err("Outside video segment");
+            if !super::controls::contains_position(
+                page.time.milliseconds(),
+                page.video_duration(),
+                position,
+            ) {
+                return Err("Outside video duration or segment");
             }
             let link = self
                 .v
@@ -262,9 +344,9 @@ impl Desk {
             .find(|(p, _, shown)| p.player_id == id && *shown)
             .ok_or("Video closed or hidden")?;
         let path = page.video.as_deref().ok_or("Video closed")?;
-        let (start, end) = page.time.milliseconds();
-        if at < start || end.is_some_and(|stop| at >= stop) {
-            return Err("Outside video segment");
+        if !super::controls::contains_position(page.time.milliseconds(), page.video_duration(), at)
+        {
+            return Err("Outside video duration or segment");
         }
         let link = if uri {
             self.v.media_time_uri(path, at)
@@ -351,7 +433,7 @@ impl Page {
         desk: WeakEntity<Desk>,
         lang: vault::UiLanguage,
     ) -> Option<impl IntoElement + use<>> {
-        if self.video.is_none() || self.browser.is_none() {
+        if self.video.is_none() || (self.browser.is_none() && self.portable.is_none()) {
             return None;
         }
         let player = self.player_id;
@@ -383,7 +465,9 @@ impl Page {
                         )
                         .is_err()
                         {
-                            s.status = "Дождитесь загрузки кадра".into();
+                            s.status = lang
+                                .text("Дождитесь загрузки кадра", "Wait for the requested frame")
+                                .into();
                             cx.notify();
                         }
                     });

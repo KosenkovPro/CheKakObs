@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CheKakObs Web Clipper",
-  "version": "0.10.0",
+  "version": "0.12.1",
   "description": "Сохраните статью, выделение или ссылку в CheKakObs через буфер обмена.",
   "permissions": [
     "activeTab",

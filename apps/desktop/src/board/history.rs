@@ -163,35 +163,83 @@ impl Desk {
         self.canvas_cache.keep(local);
     }
 
-    // Only the window that owns editing can undo. Move both stacks after a
-    // successful detach or return, never into layouts or read-only previews.
-    pub(crate) fn hand_off_canvas_history(&mut self, path: &str, target: &mut Desk, cx: &App) {
-        let source = Arc::downgrade(&self.detached_file_row(path).group);
+    // Card positions and find state follow one view. Undo steps are bound
+    // to exact revisions and may be reused by another view of that revision.
+    pub(crate) fn hand_off_canvas_history(
+        &mut self,
+        path: &str,
+        target: &mut Desk,
+        group: Option<&std::sync::Weak<()>>,
+        cx: &App,
+    ) {
+        let returning = self.file_host.is_some();
+        let source = group
+            .filter(|_| !returning)
+            .cloned()
+            .unwrap_or_else(|| Arc::downgrade(&self.detached_file_row(path).group));
+        let destination = group
+            .filter(|_| returning)
+            .cloned()
+            .unwrap_or_else(|| Arc::downgrade(&target.detached_file_row(path).group));
         let mut local = self.canvas_cache.take_local(path, &source);
-        if let Some(view) = self.board.as_mut().filter(|v| v.path == path) {
+        if let Some(view) = self
+            .board
+            .as_mut()
+            .filter(|v| v.path == path && v.view_group.ptr_eq(&source))
+        {
             if view.pending.is_none() && (view.find.is_some() || view.deferred_find.is_some()) {
                 local.find = view.park_find(Some(cx));
             }
             local.cards = view.park_cards();
         }
-        local.group = Arc::downgrade(&target.detached_file_row(path).group);
+        local.group = destination.clone();
         target.canvas_cache.keep(local);
-        let parked = self.canvas_cache.take(path);
-        let steps = if let Some(view) = self.board.as_mut().filter(|v| v.path == path) {
-            std::mem::take(&mut view.steps)
+        let mut steps = if let Some(view) = self.board.as_mut().filter(|v| v.path == path) {
+            if view.view_group.ptr_eq(&source) {
+                std::mem::take(&mut view.steps)
+            } else {
+                view.steps.clone()
+            }
         } else {
-            parked.unwrap_or_default()
+            self.canvas_cache.take(path).unwrap_or_default()
         };
-        target.canvas_cache.store(path, steps);
+        if let Some(view) = target
+            .board
+            .as_mut()
+            .filter(|v| v.path == path && !v.view_group.ptr_eq(&destination))
+        {
+            // A sibling may have its own newer history. Never resume the
+            // returning view's camera, cards or search in this sibling.
+            if view.edit.is_none()
+                && view.history.is_none()
+                && view.external.is_none()
+                && view.error.is_none()
+            {
+                // A pending sibling has placeholder data. As in Cache::resume,
+                // let the loader validate both stacks against the loaded revision.
+                if view.pending.is_none() {
+                    view.steps.check(path, &view.data);
+                    steps.check(path, &view.data);
+                }
+                if (steps.available(false) || steps.available(true))
+                    && !view.steps.available(false)
+                    && !view.steps.available(true)
+                {
+                    view.steps = steps;
+                }
+            }
+            return;
+        }
+        if group.is_none() || steps.available(false) || steps.available(true) {
+            target.canvas_cache.store(path, steps);
+        }
         if let Some(view) = target.board.as_mut().filter(|v| v.path == path) {
-            // A prepared view already has bytes. A loading view validates the
-            // stacks against the incoming revision in its completion handler.
             target.canvas_cache.resume(view);
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Steps {
     undo: VecDeque<CanvasStep>,
     redo: VecDeque<CanvasStep>,
@@ -608,18 +656,11 @@ impl Desk {
             return false;
         };
         if view.history.is_none() {
-            let m = e.keystroke.modifiers;
-            if view.edit.is_some()
-                || !self.view_focus.is_focused(w)
-                || !(m.control || m.platform)
-                || m.alt
-            {
+            if view.edit.is_some() || !self.view_focus.is_focused(w) {
                 return false;
             }
-            let redo = match e.keystroke.key.as_str() {
-                "z" => m.shift,
-                "y" if !m.shift => true,
-                _ => return false,
+            let Some(redo) = crate::hotkeys::history_redo(&e.keystroke) else {
+                return false;
             };
             cx.stop_propagation();
             w.prevent_default();
@@ -639,7 +680,7 @@ impl Desk {
             if focused && input.read(cx).is_composing() {
                 return true;
             }
-            if (k.modifiers.control || k.modifiers.platform) && !k.modifiers.alt && k.key == "f" {
+            if crate::hotkeys::chord(k).as_deref() == Some("Ctrl+F") {
                 cx.stop_propagation();
                 w.prevent_default();
                 input.update(cx, |field, cx| field.focus(w, cx));
@@ -838,9 +879,7 @@ impl Desk {
                 lang.text("Вы замените весь холст. Текущая версия останется в истории. Проверьте изменения и дополнительные поля.", "Restoring replaces the entire canvas. The current version stays in history. Review changes and extra fields.")
             });
             area = area.child(plan.impact().to_owned());
-            content = content
-                .font_family(crate::fonts::mono())
-                .child(page.to_owned());
+            content = content.map(crate::fonts::code_style).child(page.to_owned());
             if h.direction.is_none() {
                 footer = footer.child(button(
                     145032,

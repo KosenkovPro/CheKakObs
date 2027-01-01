@@ -487,6 +487,7 @@ pub(crate) fn render(
     let rgba = RgbaImage::from_raw(WIDTH, HEIGHT, pixels).ok_or("Invalid Canvas thumbnail")?;
     let picture = Arc::new(RenderImage::new([Frame::new(rgba)]));
     Ok(preview::Content {
+        media: None,
         path,
         canvas: Some(Arc::new(Overview {
             nodes,

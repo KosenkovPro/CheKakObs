@@ -188,7 +188,7 @@ fn scan(text: &str, visible: &str, start: usize, include_missing: bool) -> Vec<F
 mod convert;
 pub use convert::{convert_footnote, define_footnote, footnote_labels};
 
-fn fresh_label(text: &str) -> String {
+fn free_labels(text: &str) -> impl Iterator<Item = String> + use<> {
     // Reserve even unresolved mentions so a new definition never binds them.
     let used = text
         .match_indices("[^")
@@ -204,8 +204,11 @@ fn fresh_label(text: &str) -> String {
                 .flatten()
         })
         .collect::<std::collections::BTreeSet<_>>();
-    let number = (1..).find(|n| !used.contains(n)).unwrap();
-    format!("[^{number}]")
+    (1..).filter(move |n| !used.contains(n)).map(|n| format!("[^{n}]"))
+}
+
+fn fresh_label(text: &str) -> String {
+    free_labels(text).next().unwrap()
 }
 mod reading;
 pub(super) use reading::Explanation;
@@ -217,86 +220,106 @@ pub fn insert_footnote(
     selections: &[(Range<usize>, bool)],
     inline: bool,
 ) -> crate::Result<crate::FormatEdit> {
-    let [(selection, reversed)] = selections else {
-        return Err("Выберите одно место для сноски".into());
-    };
-    let selected = text.get(selection.clone()).ok_or("Выделение изменилось")?;
+    let mut ordered = selections.to_vec();
+    ordered.sort_by_key(|(r, _)| (r.start, r.end));
+    let invalid = "Здесь нельзя вставить сноску";
     let body = properties::body(text);
-    if selection.start < text.len() - body.len()
-        || (text.starts_with("---\n") && body.len() == text.len())
+    if ordered.is_empty()
+        || ordered.windows(2).any(|w| {
+            w[0].0.end > w[1].0.start
+                || w[0].0.start == w[1].0.start
+                || w[0].0.end == w[1].0.end
+        })
+    {
+        return Err("Выберите непересекающиеся места для сносок".into());
+    }
+    if ordered[0].0.start < text.len() - body.len()
+        || ((text.starts_with("---\n") || text.starts_with("---\r\n")) && body.len() == text.len())
     {
         return Err("Вставьте сноску в текст заметки после свойств".into());
     }
-    let at = if inline {
-        selection.start
-    } else {
-        selection.end
-    };
-    let invalid = "Здесь нельзя вставить сноску";
     let (projected, _) = crate::delimiters::project(text);
     let visible = references::mask_code(&projected);
-    if parse(&projected, &visible).iter().any(|note| {
-        (!note.inline && (note.body.start..=note.body.end).contains(&at))
-            || note.uses.iter().any(|(_, r)| {
-                (r.start < at && at < r.end)
-                    || (inline && selection.start < r.end && selection.end > r.start)
-            })
-    }) {
-        return Err("Вложенные сноски не поддерживаются".into());
-    }
-    if crate::graph::visible_links(text, &visible).any(|(link, _, _)| {
-        (link.start < at && at < link.end)
-            || (link.start < selection.end && selection.end < link.end)
-    }) {
-        return Err(invalid.into());
-    }
-    let (replace, insert, marker, focus) = if inline {
-        if selected.contains(['\n', '\r']) {
-            return Err("Встроенная сноска занимает одну строку".into());
+    let notes = parse(&projected, &visible);
+    let links: Vec<_> = crate::graph::visible_links(text, &visible).map(|(r, _, _)| r).collect();
+    let mut labels = (!inline).then(|| free_labels(text));
+    let mut candidate = String::new();
+    let mut markers = Vec::with_capacity(ordered.len());
+    let mut focus = Vec::with_capacity(ordered.len());
+    let mut last = 0;
+    for (selection, reversed) in &ordered {
+        let selected = text.get(selection.clone()).ok_or("Выделение изменилось")?;
+        let at = if inline { selection.start } else { selection.end };
+        if notes.iter().any(|note| {
+            (!note.inline && (note.body.start..=note.body.end).contains(&at))
+                || note.uses.iter().any(|(_, r)| {
+                    (r.start < at && at < r.end)
+                        || (inline && selection.start < r.end && selection.end > r.start)
+                })
+        }) {
+            return Err("Вложенные сноски не поддерживаются".into());
         }
-        let insert = format!("^[{selected}]");
-        let marker = at..at + insert.len();
-        (
-            selection.clone(),
-            insert,
-            marker,
-            at + 2..at + 2 + selected.len(),
-        )
-    } else {
-        let label = fresh_label(text);
-        let marker = at..at + label.len();
-        let mut insert = label.clone();
-        insert.push_str(&text[at..]);
+        if links.iter().any(|link| {
+            (link.start < at && at < link.end)
+                || (link.start < selection.end && selection.end < link.end)
+        }) {
+            return Err(invalid.into());
+        }
+        candidate.push_str(&text[last..at]);
+        let start = candidate.len();
+        if let Some(labels) = &mut labels {
+            candidate.push_str(&labels.next().unwrap());
+        } else {
+            if selected.contains(['\n', '\r']) {
+                return Err("Встроенная сноска занимает одну строку".into());
+            }
+            candidate.push_str("^[");
+            candidate.push_str(selected);
+            candidate.push(']');
+            focus.push((start + 2..start + 2 + selected.len(), *reversed));
+        }
+        markers.push(start..candidate.len());
+        last = selection.end;
+    }
+    let from = markers[0].start;
+    let to = if inline { last } else { text.len() };
+    candidate.push_str(&text[last..to]);
+    if !inline {
         let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        if !insert.ends_with('\n') {
-            insert.push_str(newline);
+        if !candidate.ends_with('\n') {
+            candidate.push_str(newline);
         }
-        if !insert.ends_with(&format!("{newline}{newline}")) {
-            insert.push_str(newline);
+        if !candidate.ends_with(&format!("{newline}{newline}")) {
+            candidate.push_str(newline);
         }
-        insert.push_str(&label);
-        insert.push_str(": ");
-        let caret = at + insert.len();
-        if text.ends_with('\n') {
-            insert.push_str(newline);
+        for (i, marker) in markers.iter().enumerate() {
+            candidate.extend_from_within(marker.clone());
+            candidate.push_str(": ");
+            let at = candidate.len();
+            focus.push((at..at, false));
+            if i + 1 < markers.len() || text.ends_with('\n') {
+                candidate.push_str(newline);
+            }
         }
-        (at..text.len(), insert, marker, caret..caret)
-    };
-    let mut candidate = text.to_owned();
-    candidate.replace_range(replace.clone(), &insert);
-    // Catch escapes, fenced code, comments and unbalanced inline brackets.
-    if !footnotes(&candidate).iter().any(|note| {
-        note.inline == inline
-            && note.body == focus
-            && note.uses.len() == 1
-            && note.uses[0].1 == marker
-    }) {
-        return Err(invalid.into());
+    }
+    let end = candidate.len();
+    candidate.push_str(&text[to..]);
+    // Validate the final projection once. A single hidden or escaped marker
+    // invalidates the entire change before it reaches any editor.
+    let actual: BTreeMap<_, _> = footnotes(&candidate)
+        .into_iter()
+        .filter(|note| note.inline == inline && !note.duplicate_definition && note.uses.len() == 1)
+        .map(|note| (note.uses[0].1.start, (note.uses[0].1.end, note.body)))
+        .collect();
+    for (marker, (body, _)) in markers.iter().zip(&focus) {
+        if actual.get(&marker.start) != Some(&(marker.end, body.clone())) {
+            return Err(invalid.into());
+        }
     }
     Ok(crate::FormatEdit {
-        range: replace,
-        text: insert,
-        selections: vec![(focus, inline && *reversed)],
+        range: from..to,
+        text: candidate[from..end].to_owned(),
+        selections: focus,
     })
 }
 

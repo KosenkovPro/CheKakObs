@@ -69,6 +69,10 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_protocols::xdg::system_bell::v1::client::xdg_system_bell_v1;
+use wayland_protocols::xdg::xdg_output::zv1::client::{
+    zxdg_output_manager_v1::ZxdgOutputManagerV1,
+    zxdg_output_v1::{self, ZxdgOutputV1},
+};
 use wayland_protocols::{
     wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1},
     xdg::dialog::v1::client::xdg_wm_dialog_v1::{self, XdgWmDialogV1},
@@ -91,7 +95,7 @@ use crate::linux::{
     DOUBLE_CLICK_INTERVAL, LinuxCommon, LinuxKeyboardLayout, PIPE_READ_TIMEOUT, SCROLL_LINES,
     capslock_from_xkb, cursor_style_to_icon_names, get_xkb_compose_state, is_within_click_distance,
     keystroke_from_xkb, keystroke_underlying_dead_key, modifiers_from_xkb, new_xkb_context,
-    open_uri_internal, read_fd_with_limit, reveal_path_internal,
+    open_file_internal, open_uri_internal, read_fd_with_limit, reveal_path_internal,
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, SelectionSource, TEXT_MIME_TYPES},
         cursor::Cursor,
@@ -326,19 +330,33 @@ pub struct InProgressOutput {
     name: Option<String>,
     scale: Option<i32>,
     position: Option<Point<DevicePixels>>,
+    rotated: bool,
+    logical_origin: Option<(i32, i32)>,
+    logical_size: Option<(i32, i32)>,
+    logical: Option<[i32; 4]>,
     size: Option<Size<DevicePixels>>,
     subpixel: Option<wl_output::Subpixel>,
     refresh_interval: Option<Duration>,
 }
 
 impl InProgressOutput {
+    fn commit_logical(&mut self) {
+        if let (Some((x, y)), Some((w, h))) = (self.logical_origin, self.logical_size) {
+            self.logical = (w > 0 && h > 0).then_some([x, y, w, h]);
+        }
+    }
+
     fn complete(&self) -> Option<Output> {
-        if let Some((position, size)) = self.position.zip(self.size) {
-            let scale = self.scale.unwrap_or(1);
+        if let Some((position, mut size)) = self.position.zip(self.size) {
+            let scale = self.scale.unwrap_or(1).max(1);
+            if self.rotated {
+                std::mem::swap(&mut size.width, &mut size.height);
+            }
             Some(Output {
                 name: self.name.clone(),
                 scale,
                 bounds: Bounds::new(position, size),
+                logical: self.logical,
                 subpixel: self.subpixel,
                 refresh_interval: self.refresh_interval,
             })
@@ -353,8 +371,23 @@ pub struct Output {
     pub name: Option<String>,
     pub scale: i32,
     pub bounds: Bounds<DevicePixels>,
+    logical: Option<[i32; 4]>,
     pub subpixel: Option<wl_output::Subpixel>,
     pub refresh_interval: Option<Duration>,
+}
+
+impl Output {
+    // xdg-output already accounts for fractional scale and rotation. A
+    // surface's preferred buffer scale can refer to a different output.
+    pub(super) fn logical_bounds(&self) -> Bounds<Pixels> {
+        if let Some([x, y, w, h]) = self.logical {
+            return Bounds::new(
+                point(px(x as f32), px(y as f32)),
+                size(px(w as f32), px(h as f32)),
+            );
+        }
+        self.bounds.to_pixels(self.scale as f32)
+    }
 }
 
 pub(crate) struct WaylandClientState {
@@ -384,6 +417,8 @@ pub(crate) struct WaylandClientState {
     // changed before the next one.
     in_progress_outputs: FxHashMap<ObjectId, InProgressOutput>,
     wl_outputs: FxHashMap<ObjectId, wl_output::WlOutput>,
+    output_manager: Option<ZxdgOutputManagerV1>,
+    logical_outputs: FxHashMap<ObjectId, ZxdgOutputV1>,
     // Registry global names of the outputs, for `global_remove`.
     output_globals: FxHashMap<u32, ObjectId>,
     keyboard_layout: LinuxKeyboardLayout,
@@ -557,6 +592,8 @@ pub(crate) struct KeyRepeat {
 pub(crate) enum PendingActivation {
     /// URI to open in the web browser.
     Uri(String),
+    /// Local document for the associated application.
+    OpenFile(PathBuf),
     /// Path to open in the file explorer.
     Path(PathBuf),
     /// A window from ourselves to raise.
@@ -1008,6 +1045,9 @@ impl WaylandConnection {
         let mut in_progress_outputs = FxHashMap::default();
         #[allow(clippy::mutable_key_type)]
         let mut wl_outputs: FxHashMap<ObjectId, wl_output::WlOutput> = FxHashMap::default();
+        let output_manager: Option<ZxdgOutputManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
+        #[allow(clippy::mutable_key_type)]
+        let mut logical_outputs = FxHashMap::default();
         let mut output_globals: FxHashMap<u32, ObjectId> = FxHashMap::default();
         globals.contents().with_list(|list| -> anyhow::Result<()> {
             for global in list {
@@ -1028,6 +1068,12 @@ impl WaylandConnection {
                             (),
                         );
                         in_progress_outputs.insert(output.id(), InProgressOutput::default());
+                        if let Some(manager) = &output_manager {
+                            logical_outputs.insert(
+                                output.id(),
+                                manager.get_xdg_output(&output, &qh, output.id()),
+                            );
+                        }
                         output_globals.insert(global.name, output.id());
                         wl_outputs.insert(output.id(), output);
                     }
@@ -1089,6 +1135,8 @@ impl WaylandConnection {
             in_progress_outputs,
             output_globals,
             wl_outputs,
+            output_manager,
+            logical_outputs,
             windows: FxHashMap::default(),
             common,
             keyboard_layout: LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME),
@@ -1271,15 +1319,24 @@ impl WaylandConnection {
     }
 
     pub(crate) fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
-        self.0
-            .borrow()
-            .outputs
-            .iter()
+        let state = self.0.borrow();
+        let mut outputs = state.outputs.iter().collect::<Vec<_>>();
+        outputs.sort_by_key(|(id, output)| {
+            let origin = output.logical_bounds().origin;
+            (
+                f32::from(origin.x) as i32,
+                f32::from(origin.y) as i32,
+                output.name.as_deref(),
+                id.protocol_id(),
+            )
+        });
+        outputs
+            .into_iter()
             .map(|(id, output)| {
                 Rc::new(WaylandDisplay {
                     id: id.clone(),
                     name: output.name.clone(),
-                    bounds: output.bounds.to_pixels(output.scale as f32),
+                    bounds: output.logical_bounds(),
                     refresh_interval: output.refresh_interval,
                 }) as Rc<dyn PlatformDisplay>
             })
@@ -1440,6 +1497,23 @@ impl WaylandConnection {
         } else {
             let executor = state.common.borrow().background_executor.clone();
             open_uri_internal(executor, uri, None, state.graphical_environment.clone());
+        }
+    }
+
+    pub(crate) fn open_file(&self, path: PathBuf) {
+        let state = self.0.borrow();
+        if let (Some(activation), Some(context)) = (
+            state.globals.activation.clone(),
+            state.serial_tracker.activation_context(),
+        ) {
+            let token = activation
+                .get_activation_token(&state.globals.qh, PendingActivation::OpenFile(path));
+            token.set_serial(context.serial.as_raw(), &state.wl_seat);
+            token.set_surface(&context.requesting_surface);
+            token.commit();
+        } else {
+            let executor = state.common.borrow().background_executor.clone();
+            open_file_internal(executor, path, None, state.graphical_environment.clone());
         }
     }
 
@@ -1660,6 +1734,10 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     state
                         .in_progress_outputs
                         .insert(output.id(), InProgressOutput::default());
+                    if let Some(manager) = &state.output_manager {
+                        let logical = manager.get_xdg_output(&output, qh, output.id());
+                        state.logical_outputs.insert(output.id(), logical);
+                    }
                     state.output_globals.insert(name, output.id());
                     state.wl_outputs.insert(output.id(), output);
                 }
@@ -1671,13 +1749,20 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 };
                 let was_complete = state.outputs.remove(&id).is_some();
                 state.in_progress_outputs.remove(&id);
+                if let Some(logical) = state.logical_outputs.remove(&id) {
+                    logical.destroy();
+                }
                 if let Some(output) = state.wl_outputs.remove(&id)
                     && output.version() >= wl_output::REQ_RELEASE_SINCE
                 {
                     output.release();
                 }
                 if was_complete {
+                    let windows = state.windows.values().cloned().collect::<Vec<_>>();
                     drop(state);
+                    for window in windows {
+                        window.handle_output_removed(&id);
+                    }
                     this.report_displays_changed();
                 }
             }
@@ -1763,6 +1848,67 @@ impl Dispatch<wl_surface::WlSurface, ()> for WaylandClientStatePtr {
     }
 }
 
+delegate_noop!(WaylandClientStatePtr: ignore ZxdgOutputManagerV1);
+
+impl WaylandClientStatePtr {
+    fn publish_output(&self, id: &ObjectId, commit_logical: bool) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        let Some(pending) = state.in_progress_outputs.get_mut(id) else {
+            return;
+        };
+        if commit_logical {
+            pending.commit_logical();
+        }
+        let Some(complete) = pending.complete() else {
+            return;
+        };
+        if state.outputs.get(id) == Some(&complete) {
+            return;
+        }
+        state.outputs.insert(id.clone(), complete.clone());
+        let windows = state.windows.values().cloned().collect::<Vec<_>>();
+        drop(state);
+        for window in windows {
+            window.handle_output_changed(id, &complete);
+        }
+        self.report_displays_changed();
+    }
+}
+
+impl Dispatch<ZxdgOutputV1, ObjectId> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        logical: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        id: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let Some(pending) = state.in_progress_outputs.get_mut(id) else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                pending.logical_origin = Some((x, y))
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                pending.logical_size = Some((width, height))
+            }
+            zxdg_output_v1::Event::Name { name } if pending.name.is_none() => {
+                pending.name = Some(name)
+            }
+            zxdg_output_v1::Event::Done if logical.version() < 3 => {
+                drop(state);
+                this.publish_output(id, true);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<wl_output::WlOutput, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -1786,7 +1932,23 @@ impl Dispatch<wl_output::WlOutput, ()> for WaylandClientStatePtr {
             wl_output::Event::Scale { factor } => {
                 in_progress_output.scale = Some(factor);
             }
-            wl_output::Event::Geometry { x, y, subpixel, .. } => {
+            wl_output::Event::Geometry {
+                x,
+                y,
+                subpixel,
+                transform,
+                ..
+            } => {
+                use wl_output::Transform;
+                in_progress_output.rotated = matches!(
+                    transform,
+                    WEnum::Value(
+                        Transform::_90
+                            | Transform::_270
+                            | Transform::Flipped90
+                            | Transform::Flipped270
+                    )
+                );
                 in_progress_output.position = Some(point(DevicePixels(x), DevicePixels(y)));
                 if let WEnum::Value(subpixel) = subpixel {
                     in_progress_output.subpixel = Some(subpixel);
@@ -1808,17 +1970,13 @@ impl Dispatch<wl_output::WlOutput, ()> for WaylandClientStatePtr {
                 }
             }
             wl_output::Event::Done => {
-                let Some(complete) = in_progress_output.complete() else {
-                    return;
-                };
                 let id = output.id();
-                state.outputs.insert(id.clone(), complete.clone());
-                let windows = state.windows.values().cloned().collect::<Vec<_>>();
+                let combined = state
+                    .logical_outputs
+                    .get(&id)
+                    .is_some_and(|o| o.version() >= 3);
                 drop(state);
-                for window in windows {
-                    window.handle_output_changed(&id, &complete);
-                }
-                this.report_displays_changed();
+                this.publish_output(&id, combined);
             }
             _ => {}
         }
@@ -1954,6 +2112,9 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
             match pending_activation {
                 PendingActivation::Uri(uri) => {
                     open_uri_internal(executor, uri, Some(token), environment)
+                }
+                PendingActivation::OpenFile(path) => {
+                    open_file_internal(executor, path.clone(), Some(token), environment)
                 }
                 PendingActivation::Path(path) => {
                     reveal_path_internal(executor, path.clone(), Some(token), environment)
@@ -3264,6 +3425,33 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn logical_output_handles_rotation_and_fractional_scale() {
+        let mut output = InProgressOutput {
+            scale: Some(2),
+            rotated: true,
+            size: Some(size(DevicePixels(1920), DevicePixels(1080))),
+            position: Some(point(DevicePixels(0), DevicePixels(0))),
+            logical_origin: Some((-864, 0)),
+            logical_size: Some((864, 1536)),
+            ..Default::default()
+        };
+        assert_eq!(
+            output.complete().unwrap().logical_bounds().size,
+            size(px(540.), px(960.))
+        );
+        output.commit_logical();
+        let expected = Bounds::new(point(px(-864.), px(0.)), size(px(864.), px(1536.)));
+        assert_eq!(output.complete().unwrap().logical_bounds(), expected);
+        output.logical_size = Some((720, 1280));
+        assert_eq!(output.complete().unwrap().logical_bounds(), expected);
+        output.commit_logical();
+        assert_eq!(
+            output.complete().unwrap().logical_bounds().size,
+            size(px(720.), px(1280.))
+        );
+    }
 
     #[test]
     fn ascii_ranges_map_one_to_one() {

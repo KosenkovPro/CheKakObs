@@ -1,6 +1,80 @@
 use super::*;
 
-use vault::DocumentFooter;
+use vault::{DocumentFooter, FooterPosition};
+
+impl Panel {
+    pub(super) fn footer_position(&self) -> Option<FooterPosition> {
+        if let Some(position) = &self.restore_footer {
+            return Some((**position).clone());
+        }
+        let report = self.result.as_ref().and_then(|r| r.as_ref().ok());
+        let scroll = (-f32::from(self.scroll.offset().y)).round() as u32;
+        let mut position = FooterPosition {
+            scroll: scroll.min(FooterPosition::MAX_SCROLL),
+            ..Default::default()
+        };
+        for i in 0..2 {
+            if let Some((index, page)) = &self.detail[i]
+                && (self.page[i]..self.page[i] + PAGE).contains(index)
+            {
+                position.excerpts[i] = page.excerpt_position(&self.target_rev);
+            }
+            position.exceptions[i] = self.exceptions[i]
+                .iter()
+                .filter(|p| FooterPosition::valid_source(p))
+                .take(FooterPosition::MAX_FOLDS)
+                .cloned()
+                .collect();
+            if (self.page[i] != 0 || scroll != 0 || position.excerpts[i].is_some())
+                && let Some(r) = report
+            {
+                let groups = if i == 0 { &r.linked } else { &r.plain };
+                position.anchors[i] = groups
+                    .get(self.page[i])
+                    .filter(|g| FooterPosition::valid_source(&g.path))
+                    .map(|g| g.path.clone());
+            }
+        }
+        (position != FooterPosition::default()).then_some(position)
+    }
+
+    pub(super) fn apply_footer_position(&mut self, report: &Report) {
+        let Some(mut saved) = self.restore_footer.take() else {
+            return;
+        };
+        let mut same_top = true;
+        for (i, groups) in [&report.linked, &report.plain].into_iter().enumerate() {
+            if let Some(anchor) = &saved.anchors[i] {
+                let index = groups.iter().position(|g| &g.path == anchor);
+                self.page[i] = index.unwrap_or_default() / PAGE * PAGE;
+                same_top &= index == Some(self.page[i]);
+            } else if saved.scroll != 0 && !groups.is_empty() {
+                same_top = false;
+            }
+            if saved.excerpts[i].is_some() {
+                let restored = self.detail[i]
+                    .as_ref()
+                    .is_some_and(|(index, _)| (self.page[i]..self.page[i] + PAGE).contains(index));
+                if !restored {
+                    self.detail[i] = None;
+                    same_top = false;
+                }
+            }
+            if !saved.exceptions[i].is_empty() {
+                for group in groups {
+                    if saved.exceptions[i].remove(&group.path) {
+                        self.exceptions[i].insert(group.path.clone());
+                        if saved.exceptions[i].is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let y = if same_top { saved.scroll } else { 0 };
+        self.scroll.set_offset(point(px(0.), px(-(y as f32))));
+    }
+}
 
 pub(super) const DEFAULT: u16 = DocumentFooter::DEFAULT;
 pub(super) const MIN: u16 = DocumentFooter::MIN;
@@ -28,6 +102,13 @@ impl Tab {
             height: p.footer_height,
             options: p.window_options(),
             show_filter: p.show_filter,
+            position: if vault::WindowPanel::filter_valid(&filter)
+                && (!p.show_filter || filter == p.query)
+            {
+                p.footer_position()
+            } else {
+                None
+            },
             filter: if vault::WindowPanel::filter_valid(&filter) {
                 filter
             } else {
@@ -50,6 +131,10 @@ impl Tab {
             p.footer_height = saved.height.clamp(MIN, MAX);
             p.restore_options(saved.options);
             p.show_filter = saved.show_filter;
+            p.restore_footer = saved.position.map(Box::new);
+            if p.show_filter {
+                p.query = saved.filter.clone();
+            }
             if !saved.filter.is_empty() {
                 p.filter
                     .update(cx, |q, cx| q.set_value(saved.filter, w, cx));

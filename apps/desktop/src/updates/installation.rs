@@ -2,7 +2,7 @@
 //! build metadata and the bounded license inventory without executing them.
 mod associations;
 mod inventory;
-use super::{Digest, File, Path, Read, Sha256, Value, open_verification_file};
+use super::{Digest, File, Path, Read, Sha256, Value, hex_digest, open_verification_file};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -86,7 +86,12 @@ impl Installation {
             "resources":{"files":inventory::RESOURCES.lines().count(),"matched":self.resources}, "required":FILES, "matched":self.matched,
             "licenses":self.notices.state(),"candidate":self.candidate,"localBuild":self.local_build,
             "contents":self.contents.state(),
-            "consistent":self.problems.is_empty(), "windowsX64Images":self.images,
+            "target":super::TARGET,"version":super::CURRENT,"nativeImages":self.images,
+            "checkedFiles":self.contents.files,
+            "publisherVerified":false,
+            "problems":self.problems.iter().map(|(_,code)|code).collect::<Vec<_>>(),
+            "missing":self.missing,
+            "consistent":self.problems.is_empty() && self.missing.is_empty(), "windowsX64Images":self.images,
             "issues":self.problems.iter().map(|(name,code)|json!({"file":name,"code":code})).collect::<Vec<_>>(),
             "webView2":{"version":self.browser.value,"previewChannel":self.browser.preview,"error":self.browser.error},
             "systemDllCount":self.libraries, "notFoundInSystem32":self.missing,
@@ -205,7 +210,7 @@ impl Installation {
                 "inventory" => lang.text("перечень лицензий расходится с манифестом","notice list differs from manifest"),
                 "candidate" => lang.text("не совпадает версия, платформа или ревизия","version, platform or revision mismatch"),
                 "upstream" => lang.text("не совпадает источник или текст внешнего уведомления", "upstream notice or source differs"),
-                "pinned" => lang.text("не совпадает обязательный текст лицензии TLS","required TLS license differs"),
+                "pinned" => lang.text("не совпадает обязательный текст лицензии","required license text differs"),
                 _ => lang.text("чтение недоступно", "cannot read file"),
             };
             let file = if name == inventory::INDEX {
@@ -253,10 +258,6 @@ impl Installation {
         lines.push(browser);
         lines.join("\n")
     }
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn open(path: &Path, max: u64) -> Check<File> {
@@ -339,6 +340,9 @@ pub(crate) fn check_image(file: &mut File, gui: bool) -> Check<()> {
     }
     if word(92) != (if gui { 2 } else { 3 }) {
         return Err("subsystem");
+    }
+    if gui {
+        super::check_desktop_role(file)?;
     }
     Ok(())
 }

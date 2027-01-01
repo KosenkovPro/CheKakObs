@@ -6,12 +6,21 @@ mod follow;
 mod keyboard;
 mod labels;
 pub(crate) use keyboard::{direction, outline_direction};
+pub(crate) use labels::heading_ranges;
 mod history;
 pub(crate) use history::Transition;
 mod live;
 pub(crate) mod mcp;
 pub(crate) use self::live::Live;
 pub(crate) use follow::reveal_row;
+
+pub(super) fn drop_options(w: &Window) -> vault::SectionDrop {
+    let m = w.modifiers();
+    vault::SectionDrop {
+        match_level: m.alt,
+        update_local_links: m.shift,
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct DragHeading {
@@ -21,6 +30,8 @@ pub(super) struct DragHeading {
     pub(super) revision: String,
     pub(super) title: String,
     pub(super) level: usize,
+    pub(super) end: usize,
+    pub(super) max_level: usize,
     pub(super) row: usize,
     pub(super) window: Option<(WindowId, Arc<()>, bool)>,
 }
@@ -51,20 +62,27 @@ impl DragHeading {
         cx.set_global(Session(w.window_handle(), preview.downgrade()));
         preview
     }
-    pub(super) fn accepts_window(&self, dest: &Self) -> bool {
+    pub(super) fn accepts_window(&self, dest: &Self, match_level: bool) -> bool {
         self.buffer == dest.buffer
             && self.owner == dest.owner
             && self.revision == dest.revision
-            && self.row != dest.row
-            && self.level == dest.level
+            && !(self.row..self.end).contains(&dest.row)
+            && (self.level == dest.level || (match_level && dest.level <= self.max_level))
             && matches!((&self.window,&dest.window),(Some((a,x,m)),Some((b,y,n))) if a==b && m==n && Arc::ptr_eq(x,y))
     }
-    fn accepts(&self, owner: EntityId, revision: &str, row: usize, level: usize) -> bool {
+    fn accepts(
+        &self,
+        owner: EntityId,
+        revision: &str,
+        row: usize,
+        level: usize,
+        match_level: bool,
+    ) -> bool {
         self.window.is_none()
             && self.owner == owner
             && self.revision == revision
-            && self.row != row
-            && self.level == level
+            && !(self.row..self.end).contains(&row)
+            && (self.level == level || (match_level && level <= self.max_level))
     }
 }
 impl Render for DragHeading {
@@ -407,6 +425,7 @@ impl Tree {
         query: &'a str,
         start: usize,
     ) -> impl Iterator<Item = (usize, &'a vault::Heading)> {
+        let query = vault::heading_key(query);
         let direct = if self.folded.is_empty() && query.is_empty() {
             start
         } else {
@@ -419,7 +438,7 @@ impl Tree {
             .skip(direct)
             .filter(move |(i, h)| {
                 if !query.is_empty() {
-                    return h.title.to_lowercase().contains(query);
+                    return vault::heading_key(&h.title).contains(&query);
                 }
                 if h.row < hidden_until {
                     return false;
@@ -560,6 +579,7 @@ impl Desk {
         source: &DragHeading,
         owner: EntityId,
         row: usize,
+        options: vault::SectionDrop,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -582,7 +602,9 @@ impl Desk {
                 .headings
                 .iter()
                 .find(|h| h.row == row)
-                .is_some_and(|h| source.accepts(owner, &t.n.rev, row, h.level))
+                .is_some_and(|h| {
+                    source.accepts(owner, &t.n.rev, row, h.level, options.match_level)
+                })
             && source.buffer == (t.e.read(cx).value().as_ref() != t.n.text)
             && !self.v.changed(&t.n.path, &source.revision);
         if !valid {
@@ -602,7 +624,7 @@ impl Desk {
                 cx.notify();
                 return false;
             }
-            return match self.move_draft_section(source, row, w, cx) {
+            return match self.move_draft_section(source, row, options, w, cx) {
                 Ok(_) => true,
                 Err(message) => {
                     self.status = message;
@@ -612,7 +634,7 @@ impl Desk {
             };
         }
         if self.focus_sidebar_note(RightTab::Outline, owner, w, cx) {
-            self.drop_heading(&source.revision, source.row, row, w, cx)
+            self.drop_heading(&source.revision, source.row, row, options, w, cx)
         } else {
             false
         }
@@ -635,6 +657,7 @@ impl Desk {
         &mut self,
         source: &DragHeading,
         onto: usize,
+        options: vault::SectionDrop,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<vault::SectionOrder> {
@@ -665,7 +688,9 @@ impl Desk {
             edit,
             headings,
             ..
-        } = vault::plan_section_move(&text, source.row, onto)?;
+        } = self
+            .v
+            .plan_outline_drop(&tab.n.path, &text, source.row, onto, options)?;
         if text.get(edit.range.clone()) == Some(edit.text.as_str()) {
             return Err("Порядок разделов не изменился".into());
         }
@@ -713,6 +738,7 @@ impl Desk {
         revision: &str,
         from: usize,
         onto: usize,
+        options: vault::SectionDrop,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -722,7 +748,7 @@ impl Desk {
         let Some(id) = self.tabs.get(self.active).map(|t| t.e.entity_id()) else {
             return false;
         };
-        let result = match self.move_section_for(id, revision, from, onto, w, cx) {
+        let result = match self.move_section_for(id, revision, (from, onto), options, w, cx) {
             Ok(step) => {
                 let row = step.destination;
                 let t = &mut self.tabs[self.active];
@@ -784,8 +810,8 @@ impl Desk {
         &mut self,
         id: EntityId,
         revision: &str,
-        from: usize,
-        onto: usize,
+        (from, onto): (usize, usize),
+        options: vault::SectionDrop,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<Restore> {
@@ -795,12 +821,14 @@ impl Desk {
         let index = self.section_tab(id, revision, cx)?;
         let t = &self.tabs[index];
         let (next, row, order) = self.in_note_window(t, w, cx, |w, cx| {
-            let change = self.v.move_section(&t.n.path, revision, from, onto)?;
+            let change = self
+                .v
+                .drop_section(&t.n.path, revision, from, onto, options)?;
             let next = change.note;
             let range = change.range;
             t.e.update(cx, |e, cx| {
                 // Keep a section move separate from the user's previous typing.
-                let replacement = next.text[range.clone()].to_owned();
+                let replacement = next.text[change.inserted].to_owned();
                 if !e.replace_exact_edit(range, replacement, w, cx)
                     || e.value().as_ref() != next.text
                 {
@@ -1118,6 +1146,18 @@ impl Desk {
                             .text_color(self.accent())
                             .child(lang.text("СТРУКТУРА", "OUTLINE")),
                     )
+                    .when(
+                        self.visible_note()
+                            .is_some_and(|active| active.e.entity_id() == owner),
+                        |d| {
+                            d.child(self.btn(
+                                188803,
+                                lang.text("Все заголовки", "All headings").into(),
+                                Cmd::GoToHeading,
+                                cx,
+                            ))
+                        },
+                    )
                     .when_some(
                         stamp.clone().filter(|_| !tree.headings.is_empty()),
                         |d, token| d.child(self.outline_copy_menu(owner, token, None, input, cx)),
@@ -1289,8 +1329,8 @@ impl Desk {
                     lang.text("строка", "line"),
                     row + 1,
                     lang.text(
-                        "перетащите на заголовок того же уровня",
-                        "drag onto a heading of the same level"
+                        "перетащите на заголовок того же уровня · Alt/Option для смены уровня · Shift для обновления ссылок в заметке",
+                        "drag onto a heading of the same level · hold Alt/Option to match its level · Shift to update links in this note"
                     )
                 )
             };
@@ -1307,6 +1347,8 @@ impl Desk {
                 owner,
                 revision: t.n.rev.clone(),
                 row,
+                end: h.end,
+                max_level: tree.max_section_level(i),
                 title: title.clone(),
                 level,
             };
@@ -1350,7 +1392,7 @@ impl Desk {
                             })
                             .when(query.is_empty() && movable, |d| {
                                 d.on_drag(drag, |drag, _, w, cx| drag.preview(w, cx))
-                                    .drag_over::<DragHeading>(move |d, source, _, _| {
+                                    .drag_over::<DragHeading>(move |d, source, w, _| {
                                         if source.row == row {
                                             d
                                         } else if source.buffer != buffer
@@ -1358,7 +1400,13 @@ impl Desk {
                                                 .main
                                                 .as_ref()
                                                 .is_some_and(|s| Arc::ptr_eq(s, &hover_token))
-                                            || !source.accepts(owner, &hover_revision, row, level)
+                                            || !source.accepts(
+                                                owner,
+                                                &hover_revision,
+                                                row,
+                                                level,
+                                                w.modifiers().alt,
+                                            )
                                         {
                                             d.text_color(rgb(0xe07080))
                                         } else if source.row < row {
@@ -1368,7 +1416,14 @@ impl Desk {
                                         }
                                     })
                                     .on_drop(cx.listener(move |s, source: &DragHeading, w, cx| {
-                                        let _ = s.drop_outline_row(source, owner, row, w, cx);
+                                        let _ = s.drop_outline_row(
+                                            source,
+                                            owner,
+                                            row,
+                                            drop_options(w),
+                                            w,
+                                            cx,
+                                        );
                                     }))
                             })
                             .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {

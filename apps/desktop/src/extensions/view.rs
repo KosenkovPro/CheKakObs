@@ -106,10 +106,65 @@ impl NoteState {
     }
 }
 
+// Do not retain source CSS, font lists, snippet names or filesystem paths.
+// The revision also distinguishes palettes with identical visible metrics.
+#[derive(PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppearanceInfo {
+    revision: u64,
+    theme: &'static str,
+    system_theme: bool,
+    accent: String,
+    font_size_px: u8,
+    line_height: Option<f32>,
+    interface_zoom_percent: u16,
+    custom_css: bool,
+}
+
+impl AppearanceInfo {
+    fn capture(d: &Desk) -> Self {
+        let a = &d.appearance;
+        Self {
+            revision: d.appearance_revision,
+            theme: if a.light { "light" } else { "dark" },
+            system_theme: a.system_theme,
+            accent: crate::tree_style::hex(d.accent()),
+            font_size_px: a.note_font(),
+            line_height: a.note_line_height(),
+            interface_zoom_percent: a.interface_zoom(),
+            custom_css: !a.theme_colors.is_empty(),
+        }
+    }
+
+    fn label(&self, lang: vault::UiLanguage) -> String {
+        let theme = if self.theme == "light" {
+            lang.text("Светлая тема", "Light theme")
+        } else {
+            lang.text("Тёмная тема", "Dark theme")
+        };
+        format!(
+            "{theme} · {} · {} px · {}%{}",
+            self.accent,
+            self.font_size_px,
+            self.interface_zoom_percent,
+            if self.custom_css { " · CSS" } else { "" }
+        )
+    }
+}
+
+fn module_states(d: &Desk) -> Vec<(&'static str, bool)> {
+    d.workspace
+        .module_switches()
+        .map(|(setting, _, enabled)| (setting, enabled))
+        .collect()
+}
+
 struct Snapshot {
+    modules: Option<Vec<(&'static str, bool)>>,
     note: Option<NoteState>,
     active: Option<active::Active>,
     workspace: Option<active::Workspace>,
+    appearance: Option<AppearanceInfo>,
     light: bool,
     tabs: usize,
 }
@@ -128,6 +183,10 @@ impl Snapshot {
             || widgets.iter().any(|w| matches!(w, Widget::SaveState {}));
         let active = subscribed(Signal::ActiveViewChanged)
             || widgets.iter().any(|w| matches!(w, Widget::ActiveView {}));
+        let modules = subscribed(Signal::ModulesChanged)
+            || widgets.iter().any(|w| matches!(w, Widget::Modules {}));
+        let appearance = subscribed(Signal::AppearanceChanged)
+            || widgets.iter().any(|w| matches!(w, Widget::Appearance {}));
         let workspace = subscribed(Signal::LayoutChanged)
             || widgets.iter().any(|w| matches!(w, Widget::Workspace {}));
         let link = d.selected_link(false);
@@ -180,6 +239,8 @@ impl Snapshot {
             note,
             active: active.then(|| active::Active::read(d)),
             workspace: workspace.then(|| active::Workspace::read(d)),
+            appearance: appearance.then(|| AppearanceInfo::capture(d)),
+            modules: modules.then(|| module_states(d)),
             light: d.appearance.light,
             tabs: d.tabs.len(),
         }
@@ -216,6 +277,12 @@ impl Snapshot {
         }
         if self.workspace != next.workspace {
             send(Signal::LayoutChanged);
+        }
+        if self.modules != next.modules {
+            send(Signal::ModulesChanged);
+        }
+        if self.appearance != next.appearance {
+            send(Signal::AppearanceChanged);
         }
         if self.light != next.light {
             send(Signal::ThemeChanged);
@@ -329,6 +396,8 @@ impl Desk {
                         .and_then(|a| a.path.as_deref()),
                     next.active.as_ref().map(|a| a.kind),
                 )
+            } else if matches!(event, Signal::AppearanceChanged | Signal::ModulesChanged) {
+                (None, None, None)
             } else {
                 (next.note.as_ref().map(|n| n.path.as_str()), None, None)
             };
@@ -496,6 +565,38 @@ impl Desk {
                         .map(|v| v.label(lang))
                         .unwrap_or_default(),
                 ),
+                Widget::Modules {} => {
+                    use crate::command_modules::Owner;
+                    let mut list = div().flex().flex_col().gap_1();
+                    let owners = vault::editor_import::Module::all()
+                        .map(Owner::Builtin)
+                        .chain([Owner::Publish, Owner::Pair]);
+                    for (owner, (_, enabled)) in owners.zip(view.snapshot.modules.iter().flatten())
+                    {
+                        let state = if *enabled {
+                            lang.text("Вкл.", "On")
+                        } else {
+                            lang.text("Выкл.", "Off")
+                        };
+                        list = list.child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .child(owner.title(lang))
+                                .child(state),
+                        );
+                    }
+                    section.child(list)
+                }
+                Widget::Appearance {} => section.child(
+                    view.snapshot
+                        .appearance
+                        .as_ref()
+                        .map(|a| a.label(lang))
+                        .unwrap_or_default(),
+                ),
                 Widget::Workspace {} => section.child(
                     view.snapshot
                         .workspace
@@ -655,6 +756,9 @@ impl Desk {
             items.push(match widget{
                 Widget::ActiveView{}=>json!({"type":"activeView","kind":view.snapshot.active.as_ref().map(|a|a.kind),
                     "path":view.snapshot.active.as_ref().and_then(|a|a.path.as_deref())}),
+                Widget::Modules{}=>json!({"type":"modules","items":view.snapshot.modules.iter().flatten()
+                    .map(|(setting, enabled)|json!({"setting":setting,"enabled":enabled})).collect::<Vec<_>>()}),
+                Widget::Appearance{}=>json!({"type":"appearance","appearance":view.snapshot.appearance.as_ref()}),
                 Widget::Workspace{}=>json!({"type":"workspace","layout":view.snapshot.workspace.as_ref().map(|l|json!({
                     "groups":l.groups,"activeGroup":l.active,"leftVisible":l.left,"rightVisible":l.right,"stacked":l.stacked
                 }))}),

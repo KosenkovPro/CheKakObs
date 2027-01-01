@@ -1,5 +1,6 @@
 README.md
 README.ru.md
+CONTRIBUTING.md
 docs/DISTRIBUTION.md
 docs/upstream/index.json
 docs/EXTENSIONS.md

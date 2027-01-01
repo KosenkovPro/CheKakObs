@@ -14,7 +14,7 @@ if [r[1] for r in rows] != [f"{i:02}" for i in range(1, 30)]:
     raise SystemExit("Expected the 29 ordered baseline modules")
 
 settings = (src / "settings.rs").read_text(encoding="utf-8")
-hotkeys = (src / "hotkeys.rs").read_text(encoding="utf-8")
+hotkeys = (src / "command_catalog.rs").read_text(encoding="utf-8")
 smoke = (src / "smoke/core_modules.rs").read_text(encoding="utf-8")
 controls = re.findall(r"on\(p\.([\w.]+)\)\.into\(\),\s*Some\((\w+)\)", settings)
 commands = set(re.findall(r'^\s*"([\w-]+)"\s*,', hotkeys, re.M))

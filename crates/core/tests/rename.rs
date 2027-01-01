@@ -220,6 +220,150 @@ fn move_parenthesized_media_with_titles() {
 }
 
 #[test]
+fn continued_caption_uses_one_address_for_graph_reading_and_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Source.md");
+    let raw = concat!(
+        "\u{feff}---\r\nid: 007 # keep\r\n---\r\n",
+        "[Old.md **первая**\r\nвторая 🧭](<Old.md#Part> \"Old.md\") tail\r\n",
+        "\r\n~~~md\r\n[example\r\ntext](Old.md)\r\n~~~\r\n"
+    );
+    fs::write(&file, raw).unwrap();
+    fs::write(dir.path().join("Old.md"), "# Part\n").unwrap();
+    let mut v = Vault::open(dir.path()).unwrap();
+    let index = v.link_index().unwrap();
+    let note = v.read("Source.md").unwrap();
+    assert_eq!(index.links.len(), 1);
+    let edge = &index.links[0];
+    assert_eq!(index.nodes[edge.to].path, "Old.md");
+    assert_eq!(edge.offset, note.text.find("Old.md#Part"));
+    let caption = |lines: &[vault::ReadingLine]| {
+        let mut pieces = Vec::new();
+        for row in lines {
+            for (r, span) in &row.spans {
+                if let vault::Inline::Link { from, target } = span {
+                    assert_eq!(from, "Source.md");
+                    assert_eq!(target, "Old.md#Part");
+                    pieces.push(row.text[r.clone()].to_owned());
+                }
+            }
+        }
+        pieces
+    };
+    assert_eq!(
+        caption(&v.reading("Source.md").unwrap()),
+        ["Old.md первая", "вторая 🧭"]
+    );
+    let text = note.text.clone();
+    let joined = v
+        .reading_with_buffers(
+            note,
+            text,
+            None,
+            &vault::ReadingBuffers::default().with_strict_line_breaks(true),
+        )
+        .unwrap();
+    assert_eq!(caption(&joined.lines), ["Old.md первая вторая 🧭"]);
+    let plan = v.plan_rename("Old.md", "New.md").unwrap();
+    assert_eq!(plan.count(), 1);
+    v.apply_rename(plan, Once).unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        raw.replace("<Old.md#Part>", "<New.md#Part>")
+    );
+    v.undo_rename().unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+}
+
+#[test]
+fn continued_reference_uses_share_one_rewrite_and_keep_their_own_captions() {
+    use vault::{InlineJump, LinkEdit, edit_link};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Source.md");
+    let raw = concat!(
+        "\u{feff}---\r\nid: 007\r\n---\r\n",
+        "[Old.md **один**\r\nдва 🧭][ref] и [три][REF]\r\n\r\n",
+        "[ref]: <Old.md#Part> \"Old.md\"\r\n"
+    );
+    fs::write(&file, raw).unwrap();
+    fs::write(dir.path().join("Old.md"), "# Part\n").unwrap();
+    let mut v = Vault::open(dir.path()).unwrap();
+    let text = v.read("Source.md").unwrap().text;
+    let pos = text.find("Old.md#Part").unwrap();
+    let address = pos..pos + "Old.md#Part".len();
+    assert_eq!(vault::definition_use_count(&text, &address), Some(2));
+    let first = InlineJump::NextLink
+        .destination(&text, &[(0..0, false)])
+        .unwrap();
+    assert_eq!(first.total, 2);
+    assert_eq!(&text[first.range.clone()], "[Old.md **один**\nдва 🧭][ref]");
+    let selection = [(first.range.clone(), true)];
+    assert_eq!(
+        edit_link(&text, &selection, LinkEdit::Edit)
+            .unwrap()
+            .selections[0]
+            .0,
+        address
+    );
+    let caption = edit_link(&text, &selection, LinkEdit::Caption).unwrap();
+    assert_eq!(
+        &text[caption.selections[0].0.clone()],
+        "Old.md **один**\nдва 🧭"
+    );
+    assert!(caption.selections[0].1);
+    let index = v.link_index().unwrap();
+    assert_eq!(index.links.len(), 2);
+    assert!(
+        index
+            .links
+            .iter()
+            .all(|edge| index.nodes[edge.to].path == "Old.md")
+    );
+    let rows = v.reading("Source.md").unwrap();
+    let mut pieces = Vec::new();
+    for row in &rows {
+        for (r, span) in &row.spans {
+            if let vault::Inline::Link { target, .. } = span {
+                assert_eq!(target, "Old.md#Part");
+                pieces.push(&row.text[r.clone()]);
+            }
+        }
+    }
+    assert_eq!(pieces, ["Old.md один", "два 🧭", "три"]);
+    let plan = v.plan_rename("Old.md", "New.md").unwrap();
+    assert_eq!(plan.count(), 1);
+    v.apply_rename(plan, Once).unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        raw.replace("<Old.md#Part>", "<New.md#Part>")
+    );
+    v.undo_rename().unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), raw);
+}
+
+#[test]
+fn continued_shortcuts_keep_the_original_definition_when_caption_changes() {
+    for suffix in ["", "[]"] {
+        let text = format!("[first\nsecond]{suffix}\n\n[First Second]: Target.md\n");
+        let at = text.find("second").unwrap();
+        let selection = [(at..at, false)];
+        let edit = vault::edit_link(&text, &selection, vault::LinkEdit::Caption).unwrap();
+        let mut out = text.clone();
+        out.replace_range(edit.range, &edit.text);
+        out.replace_range(edit.selections[0].0.clone(), "updated");
+        assert_eq!(
+            out,
+            "[updated][First Second]\n\n[First Second]: Target.md\n"
+        );
+        assert_eq!(
+            vault::cursor_link(&out, &[(2..2, false)]).unwrap(),
+            "Target.md"
+        );
+        assert!(vault::edit_link(&text, &selection, vault::LinkEdit::ToggleEmbed).is_err());
+    }
+}
+
+#[test]
 fn graph_reading_and_rename_share_media_destinations() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

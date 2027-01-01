@@ -43,7 +43,7 @@ struct Snapshot {
     text: Rope,
     token: Arc<()>,
     fields: Option<Fields>,
-    enter: Option<sidebar::Enter<bool>>,
+    enter: Option<sidebar::Enter<crate::search_panel::SearchOpen>>,
     pending: Option<Task<()>>,
     _watch: Subscription,
     start: usize,
@@ -286,6 +286,9 @@ impl Desk {
                         exact,
                     } => self.select_panel_tag(&name, toggle, exact, w, cx),
                     rows::Navigation::Web(url) => self.action(Cmd::Link(path, url), w, cx),
+                    rows::Navigation::Below(link) => {
+                        self.action(Cmd::property_below(path, link), w, cx)
+                    }
                     rows::Navigation::Link(link, modifiers) => {
                         self.action(Cmd::property_link(path, link, modifiers), w, cx)
                     }
@@ -338,9 +341,16 @@ impl Desk {
                     self.action(cmd, w, cx);
                 }
             }
-            Event::Source(row, duplicate) => {
+            Event::Source(row, opening) => {
+                use crate::search_panel::SearchOpen;
                 let at = text.line_to_byte_idx(row, ropey::LineType::LF);
-                if duplicate {
+                if let SearchOpen::Place(place) = opening {
+                    if let Err(message) = self.place_source_range(owner, text, at..at, place, w, cx)
+                    {
+                        self.status = message;
+                        cx.notify();
+                    }
+                } else if opening == SearchOpen::Duplicate {
                     self.duplicate_range(owner, text, at..at, w, cx);
                 } else if editor.entity_id() != owner {
                     self.reveal_link_range(owner, at..at, w, cx);
@@ -358,7 +368,7 @@ impl Desk {
     fn first_property(
         &mut self,
         q: &Entity<InputState>,
-        duplicate: bool,
+        opening: crate::search_panel::SearchOpen,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -371,7 +381,7 @@ impl Desk {
                 &s.cursor,
                 s.start,
                 s.limit,
-                duplicate,
+                opening,
                 self.property_source().is_some_and(|(t, e)| {
                     s.owner == s.editor && t.conflict.is_none() && e.read(cx).is_editable()
                 }),
@@ -445,7 +455,7 @@ impl Desk {
             }
             "enter" if !e.is_held => {
                 self.sync_properties(w, cx);
-                let action = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
+                let action = crate::sidebar::link_menu::source_open(e.keystroke.modifiers);
                 let queued = {
                     if let Some(panel) = self
                         .sidebar
@@ -644,6 +654,18 @@ impl Desk {
         let effect = session.dispatch(panel, self, name, a, w, cx)?;
         if matches!(effect, Effect::Property(Event::Navigate(_))) && t.conflict.is_some() {
             return Err("Resolve the property source conflict before navigating");
+        }
+        if let Effect::Property(Event::Source(row, crate::search_panel::SearchOpen::Place(place))) =
+            effect
+        {
+            if self.sidebar.catalog.active || t.conflict.is_some() {
+                return Err(WAIT);
+            }
+            let at = s.text.line_to_byte_idx(row, ropey::LineType::LF);
+            self.place_source_range(s.owner, s.text.clone(), at..at, place, w, cx)
+                .map_err(|_| WAIT)?;
+            cx.notify();
+            return Ok(refs::dispatched());
         }
         if let Effect::Property(Event::Inspect(request)) = effect {
             let intent = request.resolve(fields);

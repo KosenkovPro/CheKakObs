@@ -14,6 +14,12 @@ impl Popout {
         };
         if reader.loading
             || reader.after_task.is_some()
+            || replay.is_some_and(|redo| {
+                !reader
+                    .history
+                    .next(id, redo)
+                    .is_some_and(|next| next.same_snapshot(&task))
+            })
             || reader.error.is_some()
             || self.blank.active.is_some()
             || !reader.rows.iter().any(|r| {

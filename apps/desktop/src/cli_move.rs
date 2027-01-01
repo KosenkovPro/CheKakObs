@@ -23,6 +23,29 @@ fn rename_target(from: &str, name: &str) -> Result<String> {
     Ok(target)
 }
 
+fn batch_paths(a: &Args) -> Result<Vec<String>> {
+    use std::io::Read;
+    const MAX_BYTES: usize = 1024 * 1024;
+    let mut buffer = String::new();
+    let raw = match (a.get("paths"), a.has("stdin")) {
+        (Some(paths), false) => paths,
+        (None, true) => {
+            io::stdin()
+                .lock()
+                .take((MAX_BYTES + 1) as u64)
+                .read_to_string(&mut buffer)
+                .map_err(|e| e.to_string())?;
+            &buffer
+        }
+        _ => return Err("Укажите один источник списка путей, paths или stdin".into()),
+    };
+    if raw.len() > MAX_BYTES {
+        return Err("Список путей превышает 1 МиБ".into());
+    }
+    serde_json::from_str(raw.strip_prefix('\u{feff}').unwrap_or(raw))
+        .map_err(|_| "Ожидается JSON-массив строк с путями".into())
+}
+
 fn preview(root: &Path, a: &Args, reader: &mut VaultReader) -> Result<FileMove> {
     if a.cmd == "move:undo" {
         return FileMove::undo(root, reader);
@@ -32,19 +55,22 @@ fn preview(root: &Path, a: &Args, reader: &mut VaultReader) -> Result<FileMove> 
         "skip" => false,
         _ => return Err("Укажите links=update или links=skip".into()),
     };
-    let from = if a.has("file") {
-        a.note_path(reader)?
+    if a.cmd == "move:batch" {
+        let folder = match a.get("folder") {
+            Some("/") => "",
+            Some(path) if path.ends_with('/') => path,
+            _ => return Err("Укажите folder=папка/ или folder=/ для корня".into()),
+        };
+        return FileMove::preview_batch(root, reader, batch_paths(a)?, folder, update);
+    }
+    let from = cli_files::target(a, reader)?;
+    if a.cmd == "rename" {
+        let to = rename_target(&from, a.get("name").ok_or("Укажите name")?)?;
+        FileMove::preview(root, reader, &from, &to, update)
     } else {
-        a.get("path").ok_or("Укажите file или path")?.to_owned()
-    };
-    let to = if a.cmd == "rename" {
-        rename_target(&from, a.get("name").ok_or("Укажите name")?)?
-    } else {
-        a.get("to")
-            .ok_or("Укажите полный относительный путь to")?
-            .to_owned()
-    };
-    FileMove::preview(root, reader, &from, &to, update)
+        let to = a.get("to").ok_or("Укажите папку или путь назначения to")?;
+        FileMove::preview_move(root, reader, &from, to, update)
+    }
 }
 
 pub(super) fn run(
@@ -59,8 +85,30 @@ pub(super) fn run(
     let mut text = String::new();
     if confirm.is_none() {
         report["token"] = json!(action.token());
-        text.push_str("Предпросмотр. Сохраните изменения и закройте хранилище в других окнах.\nЗакладки и раскладки окон через CLI не обновляются.\n");
+        text.push_str("Предпросмотр. Сохраните изменения и закройте хранилище в других окнах.\n");
         report["notice"] = json!(text.trim());
+    }
+    let profile = action.profile();
+    report["profile"] = json!(profile);
+    for (changed, label) in [
+        (profile.bookmarks, "закладки"),
+        (profile.journal, "дневник и шаблоны"),
+        (profile.destinations, "папки назначения"),
+        (profile.last, "последняя раскладка"),
+        (profile.recent, "недавние файлы"),
+    ] {
+        if changed {
+            text.push_str(&format!("  Изменение путей · {label}\n"));
+        }
+    }
+    if profile.named != 0 || profile.clip_rules != 0 {
+        text.push_str(&format!(
+            "  Именованных раскладок · {} · правил Web Clipper · {}\n",
+            profile.named, profile.clip_rules
+        ));
+    }
+    for line in &profile.warnings {
+        text.push_str(&format!("  {line}\n"));
     }
     let (moves, warnings, details) = match action.review() {
         MoveReview::Forward {
@@ -148,8 +196,12 @@ pub(super) fn run(
         text.push_str(&format!("  {line:?}\n"));
     }
     if let Some(token) = confirm {
-        action.commit(token)?;
+        let notices = action.commit(token)?;
+        report["profileWarnings"] = json!(notices);
         text.push_str("Выполнено.\n");
+        for line in notices {
+            text.push_str(&format!("  {line}\n"));
+        }
     } else {
         text.push_str(&format!(
             "Для выполнения повторите команду с confirm={}\n",
@@ -161,4 +213,72 @@ pub(super) fn run(
     } else {
         out.write(&text)
     }
+}
+
+pub(super) fn policy(a: &Args, reader: &VaultReader, out: &mut Output<'_>) -> Result<()> {
+    use std::io::Read;
+    let desired = match (a.get("mode"), a.has("stdin")) {
+        (None, false) if !a.has("confirm") => None,
+        (Some("ask"), false) => Some(false),
+        (Some("always"), false) => Some(true),
+        (None, true) => {
+            let mut raw = String::new();
+            io::stdin()
+                .lock()
+                .take(65537)
+                .read_to_string(&mut raw)
+                .map_err(|e| e.to_string())?;
+            if raw.len() > 65536 {
+                return Err("app.json превышает 64 КиБ".into());
+            }
+            let vault::shortcut_import::UniqueEntries(fields) =
+                serde_json::from_str::<vault::shortcut_import::UniqueEntries<Value>>(
+                    raw.trim_start_matches('\u{feff}'),
+                )
+                .map_err(|_| "Ожидается app.json без повторяющихся ключей")?;
+            Some(
+                fields
+                    .get("alwaysUpdateLinks")
+                    .and_then(Value::as_bool)
+                    .ok_or("Укажите логическое значение alwaysUpdateLinks в app.json")?,
+            )
+        }
+        _ => return Err("Укажите mode=ask, mode=always или stdin".into()),
+    };
+    let mode = |value| if value { "always" } else { "ask" };
+    let mut report = json!({"command":"links:policy","scope":"vault","written":false});
+    let text = if let Some(after) = desired {
+        let plan = vault::LinkPreference::review(reader, after)?;
+        let current = mode(plan.before());
+        let next = mode(after);
+        report["before"] = json!(current);
+        report["requested"] = json!(next);
+        if let Some(code) = a.get("confirm") {
+            plan.apply(reader, code)?;
+            report["written"] = json!(true);
+            report["mode"] = json!(next);
+            format!("Сохранено · {next}")
+        } else {
+            report["mode"] = json!(current);
+            if current == next {
+                format!("Уже установлено · {current}")
+            } else {
+                report["confirm"] = json!(plan.token());
+                format!(
+                    "Обновление ссылок при переносе в окне · {current} → {next}\nПовторите с confirm={}",
+                    plan.token()
+                )
+            }
+        }
+    } else {
+        let current = mode(reader.saved_auto_links()?);
+        report["mode"] = json!(current);
+        current.to_owned()
+    };
+    if out.json {
+        out.write(&report.to_string())?;
+    } else {
+        out.write(&text)?;
+    }
+    out.write("\n")
 }

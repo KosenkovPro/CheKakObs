@@ -621,3 +621,68 @@ fn background_removal_handles_adjacent_escaped_and_unknown_fields() {
         assert_eq!(fs::read_to_string(&file).unwrap(), raw);
     }
 }
+
+#[test]
+fn canvas_image_export_requires_current_revision_and_new_external_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let source = dir.path().join(PATH);
+    fs::write(&source, RAW).unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+    let board = vault.board(PATH).unwrap();
+    let rev = board.file_revision();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    let save = |path: &std::path::Path| vault.export_canvas_image(PATH, rev, path, false, svg);
+    let target = out.path().join("Карта.SVG");
+    save(&target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), svg);
+    fs::write(&target, b"keep").unwrap();
+    assert!(save(&target).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+    let protected = out.path().join(".obsidian");
+    fs::create_dir(&protected).unwrap();
+    for path in [
+        dir.path().join("internal.svg"),
+        protected.join("private.svg"),
+        out.path().join("wrong.png"),
+    ] {
+        assert!(save(&path).is_err());
+        assert!(!path.exists());
+    }
+    assert_eq!(fs::read_to_string(&source).unwrap(), RAW);
+    fs::write(&source, format!("{RAW}\n")).unwrap();
+    let stale = out.path().join("stale.svg");
+    assert!(save(&stale).is_err());
+    assert!(!stale.exists());
+}
+
+#[test]
+fn resizing_group_from_top_left_keeps_nested_nodes_stationary() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(PATH);
+    let source = r#"{"nodes":[
+{"id":"frame","type":"group","x":10,"y":20,"width":200,"height":120,"custom":1.00},
+{"id":"inside","type":"text","x":32,"y":50,"width":90,"height":60,"text":"Узел"},
+{"id":"nested","type":"group","x":30,"y":40,"width":120,"height":80}],
+"edges":[]}"#;
+    let original = format!("\u{feff}{}\r\n", source.replace('\n', "\r\n"));
+    fs::write(&file, &original).unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let board = v.board(PATH).unwrap();
+    let draft = board.resize_draft(PATH, "frame").unwrap();
+    let next = vault::board::Geometry {
+        x: -10,
+        y: 5,
+        width: 220,
+        height: 135,
+    };
+    let plan = v.plan_card_geometry(&draft, next).unwrap();
+    assert!(v.apply_card(&plan, false).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    v.apply_card(&plan, true).unwrap();
+    let expected = original.replace(
+        r#""x":10,"y":20,"width":200,"height":120"#,
+        r#""x":-10,"y":5,"width":220,"height":135"#,
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+}

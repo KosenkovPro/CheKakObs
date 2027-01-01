@@ -1,6 +1,7 @@
 //! Local, inert CSS snapshots. The original source is required to resolve
 //! cross-file variables when an earlier fragment is disabled or moved.
-use super::{Colors, Import, MAX_BYTES, MAX_SOURCES, parse_sources};
+use super::{Colors, Import, MAX_BYTES, MAX_SOURCES, parse_over};
+use crate::file_paths::key;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -15,6 +16,8 @@ struct Sheet {
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 struct Data {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    platform: String,
     base: Colors,
     sheets: Vec<Sheet>,
 }
@@ -40,7 +43,7 @@ impl<'de> Deserialize<'de> for Snippets {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Action {
     Enable,
@@ -85,19 +88,26 @@ impl Snippets {
         let mut data = current
             .map(|set| set.0.as_ref().clone())
             .unwrap_or_else(|| Data {
+                platform: super::PLATFORM_CLASS.into(),
                 base: base.clone(),
                 sheets: Vec::new(),
             });
         let mut names = BTreeSet::new();
         for (name, text) in files {
-            if !names.insert(name.to_lowercase()) {
+            let identity = key(&name).into_owned();
+            if !names.insert(identity.clone()) {
                 return Err(BAD);
             }
-            if let Some(old) = data
+            // Preserve legacy sets with canonically equivalent names on read.
+            // Never guess which saved sheet to overwrite in such a set.
+            let mut candidates = data
                 .sheets
                 .iter_mut()
-                .find(|old| old.name.to_lowercase() == name.to_lowercase())
-            {
+                .filter(|old| key(&old.name) == identity);
+            if let Some(old) = candidates.next() {
+                if candidates.next().is_some() {
+                    return Err("Ambiguous CSS snippet name. Remove the duplicate before updating");
+                }
                 old.text = text;
                 old.name = name;
             } else {
@@ -138,23 +148,57 @@ impl Snippets {
             .map(|s| (s.name.as_str(), s.enabled, s.text.len()))
     }
     pub fn has_name(&self, name: &str) -> bool {
+        let identity = key(name);
         self.0
             .sheets
             .iter()
-            .any(|sheet| sheet.name.to_lowercase() == name.to_lowercase())
+            .any(|sheet| key(&sheet.name) == identity)
     }
     pub fn same_source(&self, other: &Self, name: &str) -> bool {
+        let identity = key(name);
         let find = |set: &Self| {
             set.0
                 .sheets
                 .iter()
-                .position(|sheet| sheet.name.to_lowercase() == name.to_lowercase())
+                .position(|sheet| sheet.name == name)
+                .or_else(|| {
+                    set.0
+                        .sheets
+                        .iter()
+                        .position(|sheet| key(&sheet.name) == identity)
+                })
         };
         match (find(self), find(other)) {
             (Some(i), Some(j)) => self.0.sheets[i].text == other.0.sheets[j].text,
             _ => false,
         }
     }
+    pub(crate) fn same_sources(&self, other: &Self) -> bool {
+        self.base() == other.base() && self.same_sheets(other)
+    }
+
+    pub(crate) fn needs_platform_refresh(&self) -> bool {
+        self.0.platform != super::PLATFORM_CLASS
+    }
+
+    pub(crate) fn with_base(&self, base: Colors) -> Result<Self, &'static str> {
+        let mut next = self.0.as_ref().clone();
+        next.platform = super::PLATFORM_CLASS.into();
+        next.base = base;
+        Self::checked(next)
+    }
+
+    pub(crate) fn same_sheets(&self, other: &Self) -> bool {
+        self.0.sheets.len() == other.0.sheets.len()
+            && self.0.sheets.iter().all(|a| {
+                other
+                    .0
+                    .sheets
+                    .iter()
+                    .any(|b| a.name == b.name && a.text == b.text)
+            })
+    }
+
     pub fn base(&self) -> &Colors {
         &self.0.base
     }
@@ -164,6 +208,10 @@ impl Snippets {
             .to_string()
     }
     pub fn parse_enabled(&self) -> Result<Import, &'static str> {
+        self.parse_layers(None)
+    }
+
+    pub(crate) fn parse_layers(&self, theme: Option<&str>) -> Result<Import, &'static str> {
         let active = self
             .0
             .sheets
@@ -173,8 +221,10 @@ impl Snippets {
             .collect::<Vec<_>>();
         if active.is_empty() {
             Ok(Import::default())
+        } else if let Some(css) = theme {
+            super::parse_cascade(&active, None, Some(css))
         } else {
-            parse_sources(&active)
+            parse_over(&active, Some(self.base()))
         }
     }
 }

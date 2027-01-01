@@ -262,12 +262,13 @@ impl Cursor {
         }
         let m = e.keystroke.modifiers;
         let key = e.keystroke.key.as_str();
-        let chord = (m.control || m.platform) && !m.alt;
-        if chord && key == "x" && !m.shift {
+        let shortcut = crate::hotkeys::chord(&e.keystroke);
+        let chord = shortcut.as_deref();
+        if chord == Some("Ctrl+X") {
             let pos = self.position(rows).filter(|_| !e.is_held);
             return Some(Step::Transfer(pos.map_or(MoveKey::Ignore, MoveKey::PickUp)));
         }
-        if (chord && key == "v" || key == "escape" && !m.modified())
+        if (matches!(chord, Some("Ctrl+V" | "Ctrl+Shift+V")) || key == "escape" && !m.modified())
             && desk
                 .mark_transfer
                 .as_ref()
@@ -297,12 +298,13 @@ impl Cursor {
             return reveal::path(item).map(|_| Step::Reveal(item.clone()));
         }
         if e.is_held
-            || (m.alt || m.shift) && !(e.keystroke.key == "enter" && (m.control || m.platform))
+            || (m.platform && !cfg!(target_os = "macos"))
+            || (m.alt || m.shift) && !(key == "enter" && crate::hotkeys::primary(m))
         {
             return None;
         }
         match e.keystroke.key.as_str() {
-            "c" if m.control || m.platform => Some(Step::Copy(self.position(rows)?)),
+            _ if chord == Some("Ctrl+C") => Some(Step::Copy(self.position(rows)?)),
             "f2" if !m.control && !m.platform => {
                 Some(Step::Edit(rows.rows[self.position(rows)?].1.item.clone()))
             }

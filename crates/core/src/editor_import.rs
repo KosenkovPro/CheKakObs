@@ -32,6 +32,7 @@ pub enum Change {
     Notes(String),
     Attachments(String),
     Exclusions(String),
+    OtherFiles(bool),
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +46,8 @@ pub struct Item {
 
 #[derive(Clone, Debug)]
 pub struct Preview {
+    /// An enabled-ID list can suggest switches absent from the source.
+    pub enabled_list: bool,
     pub items: Vec<Item>,
     pub ignored: usize,
 }
@@ -59,6 +62,7 @@ impl Change {
             Self::LinkPath(v) => format!("{v:?}"),
             Self::DefaultView(v) => v.key().into(),
             Self::Header(v)
+            | Self::OtherFiles(v)
             | Self::Module(_, v)
             | Self::Live(v)
             | Self::Numbers(v)
@@ -87,6 +91,7 @@ impl Change {
             Self::Module(module, v) => module.set(w, v),
             Self::DefaultView(v) => w.default_view = v,
             Self::Header(v) => w.header = v,
+            Self::OtherFiles(v) => w.show_other_files = v,
             Self::Live(v) => w.live = v,
             Self::Numbers(v) => w.numbers = v,
             Self::Guides(v) => w.indent_guides = (!v).then_some(false),
@@ -111,7 +116,7 @@ impl Change {
     }
 }
 
-fn fields(w: &Workspace) -> [(&'static str, &'static str, Change); 25] {
+fn fields(w: &Workspace) -> [(&'static str, &'static str, Change); 26] {
     use Change::*;
     [
         (
@@ -176,6 +181,11 @@ fn fields(w: &Workspace) -> [(&'static str, &'static str, Change); 25] {
             Markdown(w.links.markdown),
         ),
         ("newLinkFormat", "linkPath", LinkPath(w.links.path)),
+        (
+            "showUnsupportedFiles",
+            "showOtherFiles",
+            OtherFiles(w.show_other_files),
+        ),
         (
             "newFileLocation",
             "newNoteFolder",
@@ -266,6 +276,7 @@ fn parse_value(
             _ => return None,
         }),
         Change::Header(_) => Change::Header(v.as_bool()?),
+        Change::OtherFiles(_) => Change::OtherFiles(v.as_bool()?),
         Change::Live(_) => Change::Live(v.as_bool()?),
         Change::Numbers(_) => Change::Numbers(v.as_bool()?),
         Change::Guides(_) => Change::Guides(v.as_bool()?),
@@ -322,8 +333,9 @@ impl Preview {
         for (key, setting, before) in fields(w) {
             if let Some(value) = input.remove(key) {
                 let after = parse_value(vault, &before, &value, note_folder.as_ref());
-                // Replacing existing filters may reveal previously hidden files.
+                // Require a separate choice for changes that may reveal more files.
                 let selected = !matches!(&before, Change::Exclusions(s) if !s.is_empty())
+                    && !matches!(&after, Some(Change::OtherFiles(true)))
                     && after.as_ref().is_some_and(|v| *v != before);
                 items.push(Item {
                     source: key,
@@ -335,6 +347,7 @@ impl Preview {
             }
         }
         Ok(Self {
+            enabled_list: false,
             items,
             ignored: input.len(),
         })
@@ -354,6 +367,8 @@ impl Preview {
                         crate::Exclusions::parse(raw).is_err()
                     }
                     (Change::Exclusions(_), _) | (_, Some(Change::Exclusions(_))) => true,
+                    (Change::OtherFiles(_), Some(Change::OtherFiles(_))) => false,
+                    (Change::OtherFiles(_), _) | (_, Some(Change::OtherFiles(_))) => true,
                     (Change::Module(a, _), Some(Change::Module(b, _))) => a != b,
                     (Change::Module(..), _) | (_, Some(Change::Module(..))) => true,
                     _ => false,

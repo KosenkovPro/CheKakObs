@@ -1,18 +1,71 @@
 use super::{Args, BTreeMap, Output, Result, Value, VaultReader, json};
 use vault::properties::property_values;
 
+// Keep top-level properties unchanged. Additional paths are exactly the
+// unambiguous scalar/list projections accepted by the property panel.
+fn inventory(body: &str, nested: bool) -> Result<BTreeMap<String, Value>> {
+    let mut all = property_values(body)?;
+    if nested
+        && all.values().any(Value::is_object)
+        && let Ok(fields) = vault::properties::panel_fields(body)
+    {
+        let groups = vault::properties::group_paths(&fields);
+        let leaves = fields.iter().map(|f| f.key.as_str());
+        for path in groups.into_iter().chain(leaves).filter(|k| k.contains('.')) {
+            let mut keys = path.split('.');
+            let root = all
+                .get(keys.next().ok_or("Пустой ключ")?)
+                .ok_or("Нет свойства")?;
+            let value = keys
+                .try_fold(root, |node, key| node.get(key))
+                .ok_or("Путь свойства изменился")?
+                .clone();
+            all.entry(path.to_owned()).or_insert(value);
+        }
+    }
+    Ok(all)
+}
+
+fn position(s: &str) -> Result<usize> {
+    s.parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .ok_or_else(|| "Нумерация элементов начинается с единицы".into())
+}
+
 pub(super) fn execute(a: &Args, reader: &mut VaultReader, out: &mut Output<'_>) -> Result<()> {
+    if a.cmd == "properties:recovery" {
+        let rows = reader.property_recovery_status()?;
+        if !out.total {
+            for (journal, path, state) in &rows {
+                out.row(&format!("{journal}\t{state}\t{path:?}"), || {
+                    json!({"journal":journal,"path":path,"recoveryState":state,"needsRestore":state=="applied"})
+                })?;
+            }
+        }
+        return out.finish(rows.len());
+    }
     let name = a.get("name").map(str::to_lowercase);
+    let nested = a.has("nested") || name.as_ref().is_some_and(|s| s.contains('.'));
     if a.cmd == "property:read" {
         let name = name.ok_or("Укажите name=имя_свойства")?;
         let (path, body) = a.note(reader)?;
-        let (_, value) = property_values(&body)
-            .map_err(|e| format!("{path} · {e}"))?
-            .into_iter()
+        let all = inventory(&body, nested).map_err(|e| format!("{path} · {e}"))?;
+        let value = all
+            .iter()
             .find(|(k, _)| k.to_lowercase() == name)
+            .map(|(_, v)| v)
             .ok_or("Свойство не найдено")?;
+        let value = match a.get("index") {
+            Some(raw) => value
+                .as_array()
+                .ok_or("Свойство не является списком")?
+                .get(position(raw)?)
+                .ok_or("Нет такого элемента списка")?,
+            None => value,
+        };
         if a.format == "text"
-            && let Value::String(s) = &value
+            && let Value::String(s) = value
         {
             out.write(s)?;
             return out.write("\n");
@@ -28,14 +81,14 @@ pub(super) fn execute(a: &Args, reader: &mut VaultReader, out: &mut Output<'_>) 
     let mut rows = BTreeMap::new();
     if single {
         let (path, body) = a.note(reader)?;
-        for (key, value) in property_values(&body).map_err(|e| format!("{path} · {e}"))? {
+        for (key, value) in inventory(&body, nested).map_err(|e| format!("{path} · {e}"))? {
             rows.insert(key.to_lowercase(), (key, 1usize, value));
         }
     } else {
         reader.refresh(|| false)?;
         for path in reader.paths() {
             let (body, _) = reader.read(path).map_err(|e| format!("{path} · {e}"))?;
-            for key in property_values(&body)
+            for key in inventory(&body, nested)
                 .map_err(|e| format!("{path} · {e}"))?
                 .into_keys()
             {
@@ -122,22 +175,29 @@ pub(super) fn write_property(a: &Args, reader: &mut VaultReader) -> Result<()> {
     let name = a.get("name").ok_or("Укажите name=имя_свойства")?;
     let value = || a.get("value").ok_or("Укажите value=значение");
     let op = match a.cmd.as_str() {
+        "property:set" if a.has("index") => {
+            if format.is_some() {
+                return Err(
+                    "При изменении элемента списка сохраняется его тип. Уберите type".into(),
+                );
+            }
+            PropertyOperation::SetItem(
+                position(a.get("index").ok_or("Укажите index=N")?)?,
+                value()?,
+            )
+        }
         "property:set" => PropertyOperation::Set(format, value()?),
         "property:append" => PropertyOperation::Append(value()?),
         "property:rename" => PropertyOperation::Rename(a.get("to").ok_or("Укажите to=новый_ключ")?),
         "property:convert" => PropertyOperation::Convert(format.ok_or("Укажите type=тип")?),
-        "property:remove" => {
-            let index = a
-                .get("index")
-                .map(|s| {
-                    s.parse::<usize>()
-                        .ok()
-                        .and_then(|n| n.checked_sub(1))
-                        .ok_or("Нумерация элементов начинается с единицы")
-                })
-                .transpose()?;
-            PropertyOperation::Remove(index)
+        "property:remove" => PropertyOperation::Remove(a.get("index").map(position).transpose()?),
+        "property:move-field" => {
+            PropertyOperation::MoveField(position(a.get("to").ok_or("Укажите to=M")?)?)
         }
+        "property:move" => PropertyOperation::MoveItem {
+            from: position(a.get("index").ok_or("Укажите index=N")?)?,
+            to: position(a.get("to").ok_or("Укажите to=M")?)?,
+        },
         _ => return Err("Неизвестная операция свойства".into()),
     };
     let path = a.note_path(reader)?;

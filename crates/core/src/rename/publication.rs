@@ -75,10 +75,11 @@ impl Vault {
             }
             let dir = self.rename_dir()?;
             let run = format!("{:032x}", fastrand::u128(..));
-            let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(err)?;
-            write_bytes(&mut tmp, run.as_bytes())?;
-            sync_file(tmp.as_file())?;
-            let mut progress = tmp.persist(dir.join(FILE)).map_err(err)?;
+            let failure = |e| storage_error("журнал обновления ссылок в профиле", e);
+            let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(failure)?;
+            write_data(&mut tmp, run.as_bytes()).map_err(failure)?;
+            sync_data(tmp.as_file()).map_err(failure)?;
+            let mut progress = tmp.persist(dir.join(FILE)).map_err(|e| failure(e.error))?;
             j.link_run = Some(run.clone());
             self.journal(j)?;
             let p = &j.plan;
@@ -102,9 +103,13 @@ impl Vault {
                         )
                     },
                     |file| {
+                        self.require_clean_move_note(&path)?;
+                        if path != edit.path {
+                            self.require_clean_move_note(&edit.path)?;
+                        }
                         let key = NoteLock::file_key(file)?;
-                        write_bytes(&mut progress, &record(&run, keys.len(), key))?;
-                        sync_file(&progress)?;
+                        write_data(&mut progress, &record(&run, keys.len(), key)).map_err(failure)?;
+                        sync_data(&progress).map_err(failure)?;
                         keys.push(key);
                         #[cfg(test)]
                         trash::interrupt("rename-link-ready");

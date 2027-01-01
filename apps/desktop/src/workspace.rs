@@ -30,6 +30,10 @@ impl Desk {
     pub(super) fn document_menu_rows(&self, cx: &App) -> Vec<(usize, String, Cmd)> {
         let lang = self.appearance.language;
         let mut rows = Vec::new();
+        let count = self.group_mark_items(None, cx).len();
+        if count > 0 {
+            rows.push((187090, self.mark_group_label(count), Cmd::MarkTabs));
+        }
         if let Some(page) = self.web.active.and_then(|i| self.web.items.get(i)) {
             let pin = if page.pinned {
                 lang.text("Открепить вкладку", "Unpin tab")
@@ -135,6 +139,14 @@ impl Desk {
                     Cmd::CloseOthers,
                 ),
                 (
+                    lang.text("Закрыть вкладки слева", "Close tabs to the left"),
+                    Cmd::CloseSide(false),
+                ),
+                (
+                    lang.text("Закрыть вкладки справа", "Close tabs to the right"),
+                    Cmd::CloseSide(true),
+                ),
+                (
                     lang.text("Вынести вкладку в окно", "Move tab to new window"),
                     Cmd::Popout,
                 ),
@@ -147,8 +159,9 @@ impl Desk {
                 if !self.enabled(&cmd)
                     || (matches!(cmd, Cmd::SwitchGroup | Cmd::MergeGroups) && self.split.is_none())
                     || (matches!(cmd, Cmd::Popout)
+                        && !self.supports_group_window(&path)
                         && (self.shared_file(&path) || self.grid.file(&path).is_some()))
-                    || (matches!(cmd, Cmd::Split(_)) && self.files_out.contains_key(&path))
+                    || (matches!(cmd, Cmd::Split(_)) && !self.can_split_quick_file(&path))
                 {
                     continue;
                 }
@@ -233,7 +246,7 @@ impl Desk {
                         Cmd::RevealTree,
                     ),
                     (
-                        lang.text("Показать в проводнике", "Show in system file manager"),
+                        crate::hotkeys::reveal_title(lang),
                         Cmd::Reveal,
                     ),
                     (
@@ -591,12 +604,8 @@ impl Desk {
                     Cmd::RevealTree,
                 ),
                 (
-                    lang.text("Показать в проводнике", "Show in system file manager"),
+                    crate::hotkeys::reveal_title(lang),
                     Cmd::Reveal,
-                ),
-                (
-                    lang.text("Вкладки в закладки", "Bookmark tabs"),
-                    Cmd::MarkTabs,
                 ),
                 (lang.text("Локальный граф", "Local graph"), Cmd::Graph(true)),
                 (
@@ -611,6 +620,14 @@ impl Desk {
                 (
                     lang.text("Закрыть другие вкладки", "Close other tabs"),
                     Cmd::CloseOthers,
+                ),
+                (
+                    lang.text("Закрыть вкладки слева", "Close tabs to the left"),
+                    Cmd::CloseSide(false),
+                ),
+                (
+                    lang.text("Закрыть вкладки справа", "Close tabs to the right"),
+                    Cmd::CloseSide(true),
                 ),
                 (lang.text("Закрыть вкладку", "Close tab"), Cmd::Close),
                 (lang.text("Удалить заметку…", "Delete note…"), Cmd::Delete),
@@ -634,6 +651,7 @@ impl Desk {
                 if matches!(
                     cmd,
                     Cmd::History
+                        | Cmd::CloseSide(_)
                         | Cmd::AddProperty
                         | Cmd::FindInNote(_)
                         | Cmd::GoToLine
@@ -653,7 +671,6 @@ impl Desk {
                         | Cmd::Compose(_)
                         | Cmd::Slides
                         | Cmd::Bookmark
-                        | Cmd::MarkTabs
                         | Cmd::CenterStack
                         | Cmd::PanStack(_)
                 ) && !self.enabled(&cmd)

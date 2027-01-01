@@ -36,7 +36,10 @@ impl BranchDrag {
             return;
         }
         match &self.key {
-            Pick::File(path) => s.detach_file(path.clone(), Some(at), w, cx),
+            Pick::File(path) => {
+                let group = Arc::downgrade(&s.grid.branches[self.branch].1.branch_links.group);
+                s.detach_from_strip(path.clone(), group, Some(at), w, cx);
+            }
             Pick::Note(path) => s.tear_note(path, at, w, cx),
             Pick::Blank(k) => {
                 let side = s.split.as_ref().map(|p| p.state.second_active);
@@ -454,9 +457,90 @@ impl Desk {
         owners.next().is_none().then_some(first)
     }
 
+    pub(crate) fn parked_role(&self, slot: usize) -> usize {
+        if slot < 2 {
+            self.pane_role(slot == 1)
+        } else {
+            slot
+        }
+    }
+
+    fn strip_for_role(&self, role: usize) -> Option<&tabs::WindowRow> {
+        if self.split.is_none() {
+            return (role == 0).then_some(&self.main_links[0]);
+        }
+        match role {
+            0 | 1 => Some(&self.main_links[usize::from(role != self.pane_role(false))]),
+            i => self
+                .grid
+                .branches
+                .get(i - 2)
+                .map(|(_, pane)| &pane.branch_links),
+        }
+    }
+
+    pub(crate) fn file_dock_available(
+        &self,
+        path: &str,
+        window: AnyWindowHandle,
+        role: usize,
+    ) -> bool {
+        let Some(row) = self.strip_for_role(role) else {
+            return false;
+        };
+        let Some(link) = self.files_out.window(path, window) else {
+            return false;
+        };
+        let owner = self.link_row(path, link);
+        Arc::ptr_eq(&owner.group, &row.group)
+            || !self.visual_keys(role).contains(&Pick::File(path.into()))
+    }
+
+    pub(crate) fn reorder_parked_file(
+        &mut self,
+        role: usize,
+        path: &str,
+        at: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.reorder_in_place(role, &Pick::File(path.into()), at, cx)
+            .is_ok()
+    }
+
+    pub(crate) fn move_parked_file(
+        &mut self,
+        (file, window): (FileView, AnyWindowHandle),
+        source: usize,
+        (target, pos): (usize, usize),
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let path = file.path();
+        if source == target || !self.file_dock_available(path, window, target) {
+            self.status = self
+                .appearance
+                .language
+                .text(
+                    "В этой группе уже есть вкладка документа",
+                    "This group already contains a view of the document",
+                )
+                .into();
+            cx.notify();
+            return false;
+        }
+        self.transfer_grid(
+            (source, target),
+            Pick::File(path.into()),
+            pos,
+            Some((file, window)),
+            w,
+            cx,
+        )
+    }
+
     pub(crate) fn return_grid_file(
         &mut self,
-        file: FileView,
+        (file, window): (FileView, AnyWindowHandle),
         (target, pos): (usize, usize),
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -468,7 +552,7 @@ impl Desk {
             (source, target),
             Pick::File(file.path().into()),
             pos,
-            Some(file),
+            Some((file, window)),
             w,
             cx,
         )
@@ -613,7 +697,7 @@ impl Desk {
         (source, target): (usize, usize),
         key: Pick,
         pos: usize,
-        returning: Option<FileView>,
+        returning: Option<(FileView, AnyWindowHandle)>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -631,12 +715,31 @@ impl Desk {
         {
             return false;
         }
+        // A tab sequence alone cannot identify a group when the same
+        // documents are open side by side. Keep both identities through staging.
+        let Some(origin) = self
+            .strip_for_role(source)
+            .map(|r| Arc::downgrade(&r.group))
+        else {
+            return false;
+        };
+        let Some(destination) = self
+            .strip_for_role(target)
+            .map(|r| Arc::downgrade(&r.group))
+        else {
+            return false;
+        };
         let source_row = self.visual_keys(source);
         let Some(from) = source_row.iter().position(|k| k == &key) else {
             return false;
         };
+        let parked = returning
+            .as_ref()
+            .and_then(|(file, window)| self.files_out.window(file.path(), *window))
+            .and_then(|link| link.owner_group.clone());
         let mut dest = self.visual_keys(target);
         if pos > dest.len()
+            || (returning.is_some() && source != target && dest.contains(&key))
             || (returning.is_none() && source == target && (pos == from || pos == from + 1))
         {
             return false;
@@ -687,6 +790,13 @@ impl Desk {
             || staged.get(src_slot) != Some(&self.pane_role(crossing))
             || self.visual_keys(self.pane_role(false)) != dest
             || (crossing && self.visual_keys(self.pane_role(true)) != source_row)
+            || !destination.ptr_eq(&Arc::downgrade(&self.main_links[0].group))
+            || !origin.ptr_eq(&Arc::downgrade(
+                &self.main_links[usize::from(crossing)].group,
+            ))
+            || parked
+                .as_ref()
+                .is_some_and(|group| !crossing || !group.ptr_eq(&origin))
         {
             return false;
         }
@@ -730,8 +840,8 @@ impl Desk {
         }
         // Keep the child window alive until the destination and both groups
         // have been validated. Its view supersedes the parked snapshot.
-        if let Some(file) = returning {
-            self.finish_file_return(file, cx);
+        if let Some((file, window)) = returning {
+            self.finish_file_return(file, window, parked.is_some(), cx);
             w.activate_window();
         }
         if crossing && let Pick::File(path) = &key {

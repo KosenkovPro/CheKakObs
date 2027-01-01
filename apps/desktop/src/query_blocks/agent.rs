@@ -419,7 +419,7 @@ impl Blocks {
                     .ok_or("Select a nonempty match")?;
                 let version = Arc::downgrade(&slot.version);
                 if full {
-                    if requested != Some(search_panel::MatchPart::Text)
+                    if requested.is_none_or(|part| part.needs_note())
                         && !desk.v.contains_note(&group.path)
                     {
                         return Err("Select a Markdown match");
@@ -432,7 +432,7 @@ impl Blocks {
                     ));
                 }
                 let part = part.ok_or("Missing part")?;
-                if part != search_panel::MatchPart::Text && hit.canvas.is_some() {
+                if part.needs_note() && hit.canvas.is_some() {
                     return Err("Select a Markdown match");
                 }
                 return Ok(QueryAction::Checked(
@@ -489,7 +489,7 @@ impl Blocks {
                     };
                     json!({"hit":k,"row":h.row,"matchBytes":h.match_bytes(),"highlightClipped":h.match_bytes()>h.matched.len(),"before":h.before,"matched":h.matched,"after":h.after,"canvas":canvas})
                 }).collect::<Vec<_>>();
-                json!({"group":i,"path":g.path,"canSplit":desk.can_split_document(&g.path),"canOpenWindow":desk.tree_window_available(&g.path),"foldable":!g.lines.is_empty(),"collapsed":self.collapsed(row,&g.path),"canPreview":desk.workspace.page_preview && desk.previewable_file(&g.path),"count":g.count,"lineOffset":g.line_offset,"previousLines":g.line_offset>0,"moreLines":g.more_lines,"hits":hits})
+                json!({"group":i,"path":g.path,"canOpenTab":desk.can_open_document_tab(&g.path),"tabBehavior":desk.document_tab_behavior(&g.path),"canSplit":desk.can_split_document(&g.path),"canOpenWindow":desk.tree_window_available(&g.path),"foldable":!g.lines.is_empty(),"collapsed":self.collapsed(row,&g.path),"canPreview":desk.workspace.page_preview && desk.previewable_file(&g.path),"count":g.count,"lineOffset":g.line_offset,"previousLines":g.line_offset>0,"moreLines":g.more_lines,"hits":hits})
             });
             let (items, next) = record_page(a, offset, r.groups.len(), groups)?;
             return Ok(QueryAction::Read(
@@ -608,7 +608,7 @@ impl Blocks {
                     .get(i)
                     .filter(|g| a["path"] == g.path)
                     .ok_or("Check group and path")?;
-                if a["separate"] == true && !desk.v.contains_note(&group.path)
+                if a["separate"] == true && !desk.can_open_document_tab(&group.path)
                     || matches!(op, "right" | "down") && !desk.can_split_document(&group.path)
                     || op == "window" && !desk.tree_window_available(&group.path)
                 {

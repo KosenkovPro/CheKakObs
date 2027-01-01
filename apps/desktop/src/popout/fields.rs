@@ -228,6 +228,11 @@ impl Popout {
                 &f.key,
                 matches!(f.action, Op::Add(_)).then_some(&f.name),
                 cache,
+                |query, cx| {
+                    parent
+                        .read(cx)
+                        .wiki_link_drafts(query, &sheet.source.path, cx)
+                },
                 &f.draft,
                 f._names.is_some(),
                 catalog,
@@ -236,6 +241,10 @@ impl Popout {
                 cx,
             );
         }
+    }
+
+    pub(crate) fn blank_composing(&self, cx: &App) -> bool {
+        self.blank.input.read(cx).is_composing()
     }
 
     pub(crate) fn pending_field_path(&self, cx: &App) -> Option<&str> {
@@ -533,6 +542,15 @@ impl Popout {
                 None
             }
             Pick::Edit(key, action) => {
+                if source.fields.as_ref().is_ok_and(|fs| {
+                    !matches!(action, Op::Add(_))
+                        && yaml::values_only(fs)
+                        && !fs
+                            .iter()
+                            .any(|f| f.key == key && f.allows_nested_edit(action))
+                }) {
+                    return;
+                }
                 let current = source
                     .fields
                     .as_ref()
@@ -1027,7 +1045,7 @@ impl Popout {
                         let source = src.clone();
                         let pick = edit(Op::Convert(kind));
                         row = row.child(
-                            d.inline_type_button(f)
+                            d.inline_type_button(f, index)
                                 .when(cursor == Some((index, 0)), |el| el.bg(hover))
                                 .on_click(cx.listener(move |p, _, w, cx| {
                                     cx.stop_propagation();
@@ -1035,30 +1053,33 @@ impl Popout {
                                 })),
                         );
                     }
-                    row = row.child(
-                        target.bind(
-                            button(f.key.clone(), edit(Op::Rename))
-                                .when(cursor == Some((index, 1)), |el| el.bg(hover))
-                                .w(relative(0.28))
-                                .role(Role::Button)
-                                .aria_label(format!(
-                                    "{} «{}»",
-                                    lang.text("Переименовать свойство", "Rename property"),
-                                    f.key
-                                ))
-                                .tooltip({
-                                    let key = d.property_search_hint(f.key.clone(), &f.key, None);
-                                    move |w, cx| {
-                                        gpui_component::tooltip::Tooltip::new(key.clone())
-                                            .build(w, cx)
-                                    }
-                                })
-                                .text_xs(),
-                            None,
-                            cx,
-                            drop_field.clone(),
-                        ),
-                    );
+                    {
+                        row = row.child(
+                            target.bind(
+                                button(f.key.clone(), edit(Op::Rename))
+                                    .when(cursor == Some((index, 1)), |el| el.bg(hover))
+                                    .w(relative(0.28))
+                                    .role(Role::Button)
+                                    .aria_label(format!(
+                                        "{} «{}»",
+                                        lang.text("Переименовать свойство", "Rename property"),
+                                        f.key
+                                    ))
+                                    .tooltip({
+                                        let key =
+                                            d.property_search_hint(f.key.clone(), &f.key, None);
+                                        move |w, cx| {
+                                            gpui_component::tooltip::Tooltip::new(key.clone())
+                                                .build(w, cx)
+                                        }
+                                    })
+                                    .text_xs(),
+                                None,
+                                cx,
+                                drop_field.clone(),
+                            ),
+                        );
+                    }
                     let mut values = div().min_w_0().flex_1().flex().flex_wrap().gap_1();
                     for (i, v) in f.values.iter().enumerate() {
                         item_id += 1;
@@ -1167,14 +1188,16 @@ impl Popout {
                     }
                     list = list.child(row.child(values));
                 }
-                list = list.child(
-                    button(
-                        lang.text("+ Добавить свойство", "+ Add property").into(),
-                        Pick::Edit(String::new(), Op::Add(Format::Text)),
-                    )
-                    .when(cursor == Some((fields.len(), 1)), |el| el.bg(hover))
-                    .text_color(d.accent()),
-                );
+                {
+                    list = list.child(
+                        button(
+                            lang.text("+ Добавить свойство", "+ Add property").into(),
+                            Pick::Edit(String::new(), Op::Add(Format::Text)),
+                        )
+                        .when(cursor == Some((fields.len(), 1)), |el| el.bg(hover))
+                        .text_color(d.accent()),
+                    );
+                }
             }
         }
         let source_row = src.fields.as_ref().map_or(1, |fields| fields.len() + 1);
@@ -1380,14 +1403,14 @@ impl Popout {
                     Ok((before, after)) => {
                         body = body.child(
                             div()
-                                .font_family(crate::fonts::mono())
+                                .map(crate::fonts::code_style)
                                 .text_sm()
                                 .child(format!("− {before}")),
                         );
                         if !after.is_empty() {
                             body = body.child(
                                 div()
-                                    .font_family(crate::fonts::mono())
+                                    .map(crate::fonts::code_style)
                                     .text_color(d.accent())
                                     .child(format!("+ {after}")),
                             );
@@ -1418,7 +1441,14 @@ impl Popout {
                     lang.text("Копировать значение", "Copy value"),
                 ));
             }
-            if current && let Some(removal) = removal_action(f.action, f.kind == Some(Format::List))
+            if current
+                && (matches!(f.action, Op::Value(_))
+                    || sheet
+                        .source
+                        .fields
+                        .as_ref()
+                        .is_ok_and(|fields| yaml::can_delete_field(fields, &f.key)))
+                && let Some(removal) = removal_action(f.action, f.kind == Some(Format::List))
             {
                 let key = f.key.clone();
                 let source = sheet.source.clone();

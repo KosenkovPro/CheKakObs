@@ -49,7 +49,7 @@ impl Desk {
             self.ahead.clear();
         } else {
             // Validate before dismissing the picker or changing selection.
-            let note = self.v.read(&path)?;
+            let note = self.read_note_for_tab(&path)?;
             self.dismiss_picker(w, cx);
             self.dispatch(Cmd::Open(path), Some(PreparedOpen::NewTab(note)), w, cx);
         }
@@ -83,7 +83,7 @@ impl Desk {
                 .chain(self.linked_sources.values())
                 .any(|t| t.n.path == path)
             {
-                let note = self.v.read(&path)?;
+                let note = self.read_note_for_tab(&path)?;
                 let tab = self.tab(note, w, cx);
                 self.linked_sources.insert(tab.e.entity_id(), tab);
             }
@@ -242,15 +242,19 @@ impl Desk {
             let text = e.value();
             if let Some((at, mods, position)) = click {
                 let selection = [(at..at, false)];
-                match vault::cursor_link(&text, &selection) {
+                // linked_click already resolved this caret against the mirror.
+                if at > e.text().len() || e.is_composing() {
+                    return Err("Укажите ссылку в тексте".into());
+                }
+                let row = e.text().byte_to_line_idx(at, ropey::LineType::LF);
+                let contains = |range| crate::live::inline_contains(e, row, &range, position);
+                match vault::cursor_link_where(&text, &selection, contains) {
                     Ok(dest) => Ok(Cmd::clicked_link(from, dest, mods, true)),
                     Err(err) => {
                         if !mods.alt
                             && self.workspace.search_enabled
                             && let Ok((range, name)) = vault::cursor_tag(&text, &selection)
-                            && ((at > range.start && at < range.end)
-                                || e.range_to_bounds(&range)
-                                    .is_some_and(|b| b.contains(&position)))
+                            && contains(range)
                         {
                             return Ok(Cmd::SearchTag(name, mods.shift));
                         }
@@ -276,7 +280,7 @@ impl Desk {
         let mods = event.modifiers();
         let down = &mouse.down;
         let pos = event.position();
-        if !(mods.control || mods.platform)
+        if !crate::hotkeys::primary(mods)
             || down.button != MouseButton::Left
             || down.click_count != 1
             || down.modifiers != mods
@@ -541,7 +545,8 @@ impl Desk {
                 .h(px(36.))
                 .mb_2()
                 .when(self.workspace.header, |row| {
-                    row.child(self.pane_tool(target, 12, Icon::Back, Cmd::GoBack, cx))
+                    self.file_bar(row)
+                        .child(self.pane_tool(target, 12, Icon::Back, Cmd::GoBack, cx))
                         .child(self.pane_tool(target, 13, Icon::Forward, Cmd::GoForward, cx))
                         .child(breadcrumb.trail())
                 })
@@ -628,13 +633,13 @@ impl Desk {
         };
         let pointer = Rc::downgrade(link);
         let mirror = editor.clone();
+        let pane_width = target
+            .pane(self)
+            .map_or(&self.pane_width, |p| &p.pane_width);
+        let note_width = self.note_width(self.note_metrics, pane_width);
         body.child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .justify_center()
-                .px_3()
+            pane_width
+                .measure(crate::note_path::linked_body(&self.appearance), self)
                 .child(
                     link.editor_container(
                         cx.weak_entity(),
@@ -767,9 +772,7 @@ impl Desk {
                             cx,
                         );
                     }))
-                    .when(self.workspace.readable, |d| {
-                        d.max_w(px(self.workspace.readable_width() as f32))
-                    })
+                    .when(self.workspace.readable, |d| d.max_w(note_width))
                     .when(self.appearance.font_wheel, |d| {
                         d.relative()
                             .child(crate::font_wheel::capture(cx.weak_entity(), None))
@@ -786,8 +789,8 @@ impl Desk {
                             .size_full()
                             .appearance(false)
                             .bordered(false)
-                            .font_family(crate::fonts::note(self.appearance.mono))
-                            .text_size(px(self.appearance.font as f32))
+                            .map(crate::fonts::note_style(self.appearance.mono))
+                            .text_size(px(self.appearance.note_font() as f32))
                             .when_some(self.appearance.note_line_height(), |d, h| {
                                 d.line_height(relative(h))
                             })
@@ -864,6 +867,57 @@ impl Desk {
 }
 
 impl Desk {
+    fn range_visit(
+        &self,
+        owner: EntityId,
+        text: gpui_component::input::Rope,
+        range: std::ops::Range<usize>,
+        cx: &App,
+    ) -> Option<(String, vault::Visit)> {
+        use ropey::extra::esoterica::ropes_are_instances;
+        let t = self.link_source(owner)?;
+        if t.e.read(cx).is_composing() || text.try_slice(range.clone()).is_err() {
+            return None;
+        }
+        if !ropes_are_instances(&text, t.e.read(cx).committed_text())
+            && text != *t.e.read(cx).committed_text()
+        {
+            return None;
+        }
+        let mut view = self.duplicate_view(owner, None, cx)?;
+        view.table_anchor_right = None;
+        view.selections = vec![(range.start, range.end, false)];
+        view.set_text_anchor(Some((range.start, 0)));
+        view.reading = Some(false);
+        Some((t.n.path.clone(), vault::Visit::At(Box::new(view))))
+    }
+
+    pub(crate) fn place_source_range(
+        &mut self,
+        owner: EntityId,
+        text: gpui_component::input::Rope,
+        range: std::ops::Range<usize>,
+        place: crate::search_panel::SearchPlace,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if self.jump_busy(cx)
+            || self.mcp_dialog_open()
+            || cx.has_active_drag()
+            || self
+                .link_source(owner)
+                .is_none_or(|t| t.opening || t.conflict.is_some())
+            || !self.guard_file_edit(cx)
+            || !self.sync(w, cx)
+        {
+            return Err("Завершите правку перед открытием источника".into());
+        }
+        let (path, visit) = self
+            .range_visit(owner, text, range, cx)
+            .ok_or("Источник изменился. Выберите вхождение заново")?;
+        self.place_note_visit(&path, place, visit, w, cx)
+    }
+
     pub(crate) fn duplicate_range(
         &mut self,
         owner: EntityId,
@@ -872,34 +926,35 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use ropey::extra::esoterica::ropes_are_instances;
         if !self.guard_file_edit(cx) {
             return;
         }
-        let Some(t) = self.link_source(owner) else {
+        let Some((_, visit)) = self.range_visit(owner, text, range, cx) else {
             return;
         };
-        if t.e.read(cx).is_composing() || text.try_slice(range.clone()).is_err() {
-            return;
+        if let Err(message) = self.open_linked_visit(visit, w, cx) {
+            self.status = message;
+            cx.notify();
         }
-        if !ropes_are_instances(&text, t.e.read(cx).committed_text())
-            && text != *t.e.read(cx).committed_text()
-        {
-            return;
-        }
-        let Some(mut view) = self.duplicate_view(owner, None, cx) else {
-            return;
-        };
-        view.table_anchor_right = None;
-        view.selections = vec![(range.start, range.end, false)];
-        view.set_text_anchor(Some((range.start, 0)));
-        view.reading = Some(false);
-        if let Some(link) = self
-            .restore_mirrors([(0, vault::Visit::At(Box::new(view)))].into(), 1)
+    }
+
+    pub(crate) fn open_linked_visit(
+        &mut self,
+        visit: vault::Visit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let link = self
+            .restore_mirrors([(0, visit)].into(), 1)
             .remove(&0)
-        {
-            self.main_links[0].insert_link(self.empty_tabs.len(), Some(link));
-            self.show_empty(None, w, cx);
-        }
+            .ok_or_else(|| {
+                self.appearance
+                    .language
+                    .text("Источник заметки недоступен", "Source note unavailable")
+                    .to_owned()
+            })?;
+        self.main_links[0].insert_link(self.empty_tabs.len(), Some(link));
+        self.show_empty(None, w, cx);
+        Ok(())
     }
 }

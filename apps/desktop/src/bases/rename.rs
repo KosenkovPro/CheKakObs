@@ -174,10 +174,11 @@ impl View {
         self.summary.as_ref().is_some_and(|panel| panel.has_draft())
     }
 
-    pub(super) fn unfinished_input(&self) -> bool {
+    pub(crate) fn unfinished_input(&self) -> bool {
         self.cell.is_some()
             || self.edit.is_some()
             || self.editing_cursor()
+            || self.item_review.is_some()
             || self.paste.is_some()
             || self.has_definition_draft()
     }
@@ -295,7 +296,7 @@ impl Desk {
                 cx.notify();
                 return false;
             }
-            if v.paste.is_some() || v.editing_cursor() {
+            if v.item_review.is_some() || v.paste.is_some() || v.editing_cursor() {
                 self.status = lang
                     .text(
                         "Завершите или отмените правку диапазона в базе",
@@ -339,21 +340,28 @@ impl Desk {
         added: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        let revision = self.v.base_source_revision(path, plan.preview());
+        let migrate = |state: &mut vault::BaseState| {
+            if plan.migrate_position(state) && state.view_name.is_none() {
+                state.view_revision = Some(revision.clone());
+            }
+        };
         self.bases = self.base_states();
         for entry in &mut self.closed {
             if let crate::reopen::Closed::File(view, _) = entry
                 && let vault::FileView::Base(state) = view.as_mut()
             {
-                plan.migrate_position(state);
+                migrate(state);
             }
         }
         for state in &mut self.bases {
-            plan.migrate_position(state);
+            migrate(state);
             if state.path == path
                 && let Some(index) = added
             {
                 state.view = index;
                 state.view_name = None;
+                state.view_revision = Some(revision.clone());
                 state.position = None;
             }
         }
@@ -374,6 +382,7 @@ impl Desk {
                     Some(vault::FileView::Base(state)) => state.clone(),
                     _ => vault::BaseState {
                         display: None,
+                        view_revision: None,
                         view_name: None,
                         path: path.to_owned(),
                         view: view.index,
@@ -382,14 +391,14 @@ impl Desk {
                     },
                 };
                 view.capture(&mut state);
-                plan.migrate_position(&mut state);
+                migrate(&mut state);
                 let mut next = Self::load_base_from(self.v.clone(), &state, cx);
                 next.source = view.source;
                 **view = next;
             }
             for file in &mut pane.state.shared {
                 if let vault::FileView::Base(state) = file {
-                    plan.migrate_position(state)
+                    migrate(state)
                 }
             }
         }
@@ -474,7 +483,13 @@ impl Desk {
                 };
                 let grouping = if matches!(step, Step::Grouping) {
                     match doc.grouping() {
-                        Ok(value) => Some(grouping::Editor::new(value, w, cx)),
+                        Ok(value) => Some(grouping::Editor::new(
+                            value,
+                            doc.group_choices().cloned(),
+                            self.appearance.language,
+                            w,
+                            cx,
+                        )),
                         Err(error) => {
                             self.status = error;
                             cx.notify();
@@ -864,7 +879,7 @@ impl Desk {
                         .into(),
                     );
                     if let Some(draft) = edit.summaries.as_ref().and_then(|s| s.draft.as_ref()) {
-                        draft.expression.update(cx, |i, cx| i.focus(w, cx));
+                        draft.focus(w, cx);
                     } else {
                         edit.input.update(cx, |i, cx| i.focus(w, cx));
                     }
@@ -1131,7 +1146,7 @@ impl Desk {
                         } else if let Some(draft) =
                             edit.summaries.as_ref().and_then(|s| s.draft.as_ref())
                         {
-                            draft.expression.update(cx, |i, cx| i.focus(w, cx));
+                            draft.focus(w, cx);
                         } else {
                             edit.input.update(cx, |i, cx| i.focus(w, cx));
                         }
@@ -1243,10 +1258,17 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mods = e.keystroke.modifiers;
-        if e.keystroke.key == "z"
-            && (mods.control || mods.platform)
-            && !mods.alt
+        if self.view_focus.is_focused(w)
+            && let Some(token) = self
+                .base
+                .as_ref()
+                .filter(|v| v.unresolved.is_some())
+                .map(|v| Arc::downgrade(&v.generation))
+            && self.base_alternatives_key(None, &token, e, w, cx)
+        {
+            return true;
+        }
+        if let Some(redo) = crate::hotkeys::history_redo(&e.keystroke)
             && self.view_focus.is_focused(w)
             && self
                 .base
@@ -1256,11 +1278,15 @@ impl Desk {
             cx.stop_propagation();
             w.prevent_default();
             if !e.is_held {
-                self.preview_history(None, mods.shift, w, cx);
+                self.preview_history(None, redo, w, cx);
             }
             return true;
         }
-        if e.keystroke.key == "escape" && self.base.as_mut().and_then(|v| v.paste.take()).is_some()
+        if e.keystroke.key == "escape"
+            && self
+                .base
+                .as_mut()
+                .is_some_and(|v| v.item_review.take().is_some() || v.paste.take().is_some())
         {
             cx.stop_propagation();
             w.prevent_default();
@@ -1278,11 +1304,7 @@ impl Desk {
             return true;
         }
         let Some(edit) = self.base.as_ref().and_then(|v| v.edit.as_ref()) else {
-            let mods = e.keystroke.modifiers;
-            if e.keystroke.key == "f"
-                && (mods.control || mods.platform)
-                && !mods.shift
-                && !mods.alt
+            if crate::hotkeys::chord(&e.keystroke).as_deref() == Some("Ctrl+F")
                 && self.view_focus.is_focused(w)
                 && self.base.as_ref().is_some_and(|v| {
                     !v.source
@@ -1444,6 +1466,7 @@ impl Desk {
             Step::Add => (145121, lang.text("+ Добавить", "+ Add")),
             Step::Type("table") => (145122, lang.text("Таблица", "Table")),
             Step::Type("cards") => (145123, lang.text("Карточки", "Cards")),
+            Step::Type("kanban") => (145149, lang.text("Канбан", "Kanban")),
             Step::Type(_) => (145124, lang.text("Список", "List")),
             Step::Remove => (145136, lang.text("Удалить представление…", "Delete view…")),
             Step::History => (145139, lang.text("История", "History")),
@@ -1732,7 +1755,7 @@ impl Desk {
                 .overflow_scroll()
                 .p_3()
                 .bg(self.panel())
-                .font_family(crate::fonts::mono())
+                .map(crate::fonts::code_style)
                 .whitespace_nowrap();
             if let Some(preview) = &edit.preview {
                 source = source.child(self.filter_report(preview, cx));
@@ -1913,7 +1936,7 @@ impl Desk {
                 area = area.child(message!("Копируются сохранённые настройки «{source}». Заметки и ссылки останутся прежними.", "Copying saved settings from “{source}”. Notes and links will stay unchanged."));
             } else if let Some(Adding::Empty(active)) = edit.adding {
                 let mut kinds = div().flex().flex_wrap().gap_1();
-                for kind in ["table", "cards", "list"] {
+                for kind in ["table", "cards", "list", "kanban"] {
                     kinds = kinds.child(
                         div()
                             .rounded_md()

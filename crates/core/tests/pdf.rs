@@ -1,6 +1,33 @@
 use std::fs;
 use vault::{LocalMedia, PdfTarget, Vault};
 #[test]
+fn selection_caption_without_an_open_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = "A B.pdf";
+    fs::write(dir.path().join(file), b"%PDF-1.4\ntest").unwrap();
+    let vault = Vault::open(dir.path()).unwrap();
+    let fragment = "#page=2&selection=1,0,1,7";
+    let caption = Some("A B, стр. 2");
+    let wiki = vault
+        .clipboard_pdf_caption(file, fragment, false, caption)
+        .unwrap();
+    assert_eq!(wiki, format!("[[{file}{fragment}|A B, стр. 2]]"));
+    let md = vault
+        .clipboard_pdf_caption(file, fragment, true, caption)
+        .unwrap();
+    assert!(md.starts_with("[A B, стр. 2](A%20B.pdf#page=2"));
+    assert!(
+        vault
+            .clipboard_pdf_caption(file, fragment, false, Some("bad|label"))
+            .is_err()
+    );
+    assert_eq!(
+        vault.clipboard_pdf_fragment(file, fragment, false).unwrap(),
+        format!("[[{file}{fragment}]]")
+    );
+}
+
+#[test]
 fn links_and_reading() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path();

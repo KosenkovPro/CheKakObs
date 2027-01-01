@@ -1,5 +1,5 @@
 //! Vault-wide read-only property inventory. Never retain note bodies or values.
-use super::{Format, Kind, fields, nested, read};
+use super::{Format, Kind, nested, panel_fields, read};
 use crate::{Result, Vault};
 use serde_json::Value;
 use std::{
@@ -21,6 +21,7 @@ struct Header {
 
 pub struct Catalog {
     pub recovery: Option<super::PropertyRename>,
+    pub recovery_states: BTreeMap<String, &'static str>,
     pub(super) root: std::path::PathBuf,
     cache: BTreeMap<Arc<str>, Header>,
     pub watch: Arc<crate::QueryWatch>,
@@ -38,6 +39,10 @@ pub struct CatalogKey {
 }
 
 impl CatalogKey {
+    pub fn is_group(&self) -> bool {
+        self.types.contains("Объект")
+    }
+
     pub fn file_format(&self, index: usize) -> Option<Format> {
         self.formats.get(index).copied().flatten()
     }
@@ -58,7 +63,17 @@ impl CatalogKey {
     /// Empty values carry no type evidence. Never guess a mixed type.
     pub fn suggested_format(&self) -> Option<super::Format> {
         use super::Format;
-        super::changes::check_name(&[], &self.name, None).ok()?;
+        if self.name.contains('.') {
+            if self.name.len() > 1024
+                || self.name.matches('.').count() > 16
+                || self.formats.iter().all(Option::is_none)
+            {
+                return None;
+            }
+        }
+        for part in self.name.split('.') {
+            super::changes::check_name(&[], part, None).ok()?;
+        }
         let mut kinds = self.types.iter().copied().filter(|kind| *kind != "Пусто");
         let kind = kinds.next();
         if kinds.next().is_some() {
@@ -76,29 +91,38 @@ impl CatalogKey {
     }
 }
 
+/// Distinct mapping paths, including intermediate groups shared by several leaves.
+pub fn group_paths(fields: &[super::Field]) -> BTreeSet<&str> {
+    fields
+        .iter()
+        .filter(|f| !f.read_only)
+        .flat_map(|f| f.key.match_indices('.').map(move |(i, _)| &f.key[..i]))
+        .collect()
+}
+
 fn kinds(text: &str) -> Option<Vec<Observation>> {
-    if let Ok(fields) = fields(text) {
-        return Some(
-            fields
-                .into_iter()
-                .map(|f| {
-                    let kind = if f.list {
-                        "Список"
-                    } else {
-                        match f.values.first().map(|v| v.kind) {
-                            None => "Пусто",
-                            Some(Kind::Number) => "Число",
-                            Some(Kind::Boolean) => "Флажок",
-                            Some(Kind::Date) => "Дата",
-                            Some(Kind::DateTime) => "Дата и время",
-                            Some(Kind::Text) => "Текст",
-                        }
-                    };
-                    let format = f.format();
-                    (f.key, kind, format)
-                })
-                .collect(),
-        );
+    if let Ok(fields) = panel_fields(text) {
+        let mut observed = group_paths(&fields)
+            .into_iter()
+            .map(|name| (name.to_owned(), "Объект", None))
+            .collect::<Vec<Observation>>();
+        observed.extend(fields.into_iter().map(|f| {
+            let kind = if f.list {
+                "Список"
+            } else {
+                match f.values.first().map(|v| v.kind) {
+                    None => "Пусто",
+                    Some(Kind::Number) => "Число",
+                    Some(Kind::Boolean) => "Флажок",
+                    Some(Kind::Date) => "Дата",
+                    Some(Kind::DateTime) => "Дата и время",
+                    Some(Kind::Text) => "Текст",
+                }
+            };
+            let format = f.format();
+            (f.key, kind, format)
+        }));
+        return Some(observed);
     }
     Some(
         nested(text)?
@@ -130,9 +154,16 @@ impl Vault {
         let mut keys = BTreeMap::new();
         let previous = previous.filter(|p| p.root == self.root);
         let watch = crate::QueryWatch::capture(self, &cancel).ok_or("Сбор свойств отменён")?;
+        let recovery = self.pending_property_rename()?;
+        let recovery_states = recovery
+            .as_ref()
+            .map(|plan| plan.recovery_states(self, &cancel))
+            .transpose()?
+            .unwrap_or_default();
         let mut catalog = Catalog {
             root: self.root.clone(),
-            recovery: self.pending_property_rename()?,
+            recovery,
+            recovery_states,
             cache: Default::default(),
             watch: Arc::new(watch),
             keys: Vec::new(),
@@ -223,10 +254,9 @@ impl Vault {
     }
 }
 
-/// A read-only view for the property rails. All edits still reparse the
-/// original document with fields(), which accepts only lossless operations.
+/// Fall back to a read-only projection when no lossless field edit is available.
 pub fn preview_fields(text: &str) -> Result<Vec<super::Field>> {
-    let error = match fields(text) {
+    let error = match super::panel_fields(text) {
         Ok(fields) => return Ok(fields),
         Err(error) => error,
     };
@@ -273,4 +303,16 @@ pub fn preview_fields(text: &str) -> Result<Vec<super::Field>> {
         });
     }
     Ok(out)
+}
+
+#[test]
+fn catalog_lists_nested_leaves_and_preserves_groups() {
+    let labels = kinds("---\na: {b: 1, c: [x, y]}\nstatus: 'active'\n---\n").unwrap();
+    assert!(labels.contains(&("a".into(), "Объект", None)));
+    assert!(labels.contains(&("a.b".into(), "Число", Some(Format::Number))));
+    assert!(labels.contains(&("a.c".into(), "Список", Some(Format::List))));
+    assert_eq!(labels.len(), 4);
+    let labels = kinds("---\na: {b: {c: 1, d: 2}}\n---\n").unwrap();
+    assert!(labels.contains(&("a.b".into(), "Объект", None)));
+    assert_eq!(labels.len(), 4);
 }

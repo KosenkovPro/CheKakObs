@@ -174,3 +174,76 @@ pub(crate) fn located_fields(text: &str) -> Option<Vec<LocatedField>> {
     result.sort_by_key(|f| f.anchor.start);
     Some(result)
 }
+
+/// Restore date types only when the original YAML span proves the scalar
+/// was plain. The caller has already checked the complete untyped projection
+/// for reserved keys. Never deserialize tagged formula values from YAML.
+pub(crate) fn project_plain_dates(
+    text: &str,
+    props: &mut BTreeMap<String, Value>,
+    parse: impl Fn(&str) -> Option<Value>,
+) {
+    fn candidate(v: &Value) -> bool {
+        match v {
+            Value::String(s) => {
+                matches!(s.len(), 10 | 16 | 19)
+                    && s.as_bytes()[4] == b'-'
+                    && s.as_bytes()[7] == b'-'
+            }
+            Value::Array(a) => a.iter().any(candidate),
+            Value::Object(o) => o.values().any(candidate),
+            _ => false,
+        }
+    }
+    if !props.values().any(candidate) {
+        return;
+    }
+    let Some((base, nodes)) = super::read::mapping::<Spanned<Node>>(text) else {
+        return;
+    };
+    let header = &text[..text.len() - super::body(text).len()];
+    fn visit(
+        node: &Spanned<Node>,
+        base: usize,
+        header: &str,
+        value: &mut Value,
+        parse: &impl Fn(&str) -> Option<Value>,
+    ) {
+        match (&node.value, value) {
+            (Node::Scalar(Value::String(s)), slot)
+                if slot.as_str() == Some(s)
+                    && candidate(slot)
+                    && matches!(super::kind(s), super::Kind::Date | super::Kind::DateTime) =>
+            {
+                let Some(span) = range(node, base, header) else {
+                    return;
+                };
+                if &header[span.clone()] == s
+                    && !header[..span.start].ends_with(['\'', '"'])
+                    && !header[span.end..].starts_with(['\'', '"'])
+                    && let Some(date) = parse(s)
+                {
+                    *slot = date;
+                }
+            }
+            (Node::List(entries), Value::Array(items)) if entries.len() == items.len() => {
+                for (n, item) in entries.iter().zip(items) {
+                    visit(n, base, header, item, parse);
+                }
+            }
+            (Node::Object(entries), Value::Object(items)) if entries.len() == items.len() => {
+                for (key, n) in entries {
+                    if let Some(item) = items.get_mut(key) {
+                        visit(n, base, header, item, parse);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (name, node) in nodes {
+        if let Some(value) = props.get_mut(&name) {
+            visit(&node, base, header, value, &parse);
+        }
+    }
+}

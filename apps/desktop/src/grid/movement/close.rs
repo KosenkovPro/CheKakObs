@@ -122,7 +122,16 @@ impl Desk {
                     );
                 }
             }
-            Pick::File(path) if self.files_out.contains_key(path) => {
+            Pick::File(path)
+                if self.file_parked_in(
+                    path,
+                    if role >= 2 {
+                        &self.grid.branches[role - 2].1.branch_links
+                    } else {
+                        &self.main_links[usize::from(role != current)]
+                    },
+                ) =>
+            {
                 return Err("Dock the file first");
             }
             Pick::File(_) | Pick::Blank(_) => {}
@@ -203,6 +212,7 @@ impl Desk {
         self.boards.retain(|v| v.path != path);
         self.bases.retain(|v| v.path != path);
         self.pdf.tabs.retain(|v| v.path != path);
+        self.pdf.prune_history();
     }
 
     fn close_current_view(

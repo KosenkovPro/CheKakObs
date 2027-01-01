@@ -51,6 +51,7 @@ enum Choice {
     EditUse(usize),
     Use(usize),
     Duplicate(Option<usize>),
+    Place(SearchPlace, Option<usize>),
     Copy(&'static str, Option<usize>),
     Separator,
 }
@@ -99,8 +100,28 @@ fn items(note: &vault::Footnote, occurrence: Option<usize>, lang: vault::UiLangu
     add(
         lang.text("Открыть в новой вкладке", "Open in new tab"),
         Duplicate(occurrence),
-        Some(Action::Duplicate(row, span)),
+        Some(Action::Duplicate(row, span.clone())),
     );
+    for (place, title) in [
+        (
+            SearchPlace::Split { down: false },
+            lang.text("Открыть справа", "Open to the right"),
+        ),
+        (
+            SearchPlace::Split { down: true },
+            lang.text("Открыть снизу", "Open below"),
+        ),
+        (
+            SearchPlace::Window,
+            lang.text("Открыть в новом окне", "Open in new window"),
+        ),
+    ] {
+        add(
+            title,
+            Place(place, occurrence),
+            Some(Action::Place(row, span.clone(), place)),
+        );
+    }
     add("", Separator, None);
     let primary = if occurrence.is_some() {
         (
@@ -155,6 +176,9 @@ pub(crate) fn describe_menu(
                 Choice::Use(j) => ("go", Some(j), None),
                 Choice::EditUse(j) => ("editUse", Some(j), None),
                 Choice::Duplicate(at) => ("duplicate", at, None),
+                Choice::Place(place, at) => {
+                    (crate::sidebar::link_menu::source_operation(place), at, None)
+                }
                 Choice::Copy(part, at) => ("copyResult", at, Some(part)),
                 Choice::Separator => return json!({"kind":"separator"}),
             };

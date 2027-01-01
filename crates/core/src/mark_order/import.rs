@@ -18,6 +18,9 @@ struct Entry {
     path: Option<String>,
     subpath: Option<String>,
     query: Option<String>,
+    // Retain original JSON so duplicate keys are visible to the graph decoder.
+    #[serde(alias = "state")]
+    options: Option<Box<serde_json::value::RawValue>>,
     case_sensitive: Option<bool>,
     url: Option<String>,
     items: Option<Vec<Entry>>,
@@ -27,6 +30,10 @@ struct Entry {
 pub struct ImportMark {
     pub title: String,
     pub depth: usize,
+    #[serde(rename = "emptyGroup")]
+    pub empty_group: bool,
+    #[serde(rename = "ignoredGraphFields", skip_serializing_if = "Option::is_none")]
+    pub ignored_graph_fields: Option<usize>,
     pub destination: String,
     pub item: Option<MarkItem>,
     pub issue: Option<&'static str>,
@@ -65,7 +72,7 @@ impl Builder<'_> {
         let file = self.vault.checked(path).map_err(|_| "missing")?;
         let limit = self.remaining.min(1024 * 1024);
         let mut raw = Vec::new();
-        let read = std::fs::File::open(file)
+        let read = crate::access::pin_reference(&file)
             .map_err(|_| "missing")?
             .take(limit + 1)
             .read_to_end(&mut raw);
@@ -89,14 +96,9 @@ impl Builder<'_> {
                 .strip_prefix('#')
                 .filter(|s| !s.is_empty())
                 .ok_or("fragment")?;
-            let headings = crate::outline(&note.text);
-            let mut matching = headings
-                .iter()
-                .filter(|h| h.title == title || h.source_title == title);
-            let row = matching.next().ok_or("fragment")?.row;
-            if matching.next().is_some() {
-                return Err("fragment");
-            }
+            let headings = crate::navigation_outline(&note.text);
+            let row =
+                crate::references::unique_navigation_row(&headings, title).ok_or("fragment")?;
             Bookmark::heading(path, &note.text, row).map_err(|_| "fragment")?
         };
         Ok((MarkItem::Target(mark), note.rev))
@@ -135,6 +137,14 @@ impl Builder<'_> {
                 }
                 Ok(MarkItem::Target(Bookmark::Folder(key)))
             }
+            "graph" => {
+                let raw = e.options.as_ref().ok_or("graph")?;
+                let plan = crate::graph::GraphImport::bookmark(raw.get()).map_err(|_| "graph")?;
+                row.ignored_graph_fields = Some(plan.ignored);
+                row.destination = plan.next.options.query.clone();
+                let graph = crate::GraphBookmark::try_from(plan.next).map_err(|_| "graph")?;
+                Ok(MarkItem::Target(Bookmark::Graph(graph)))
+            }
             "search" => {
                 let term = e.query.as_deref().filter(|v| clean(v)).ok_or("invalid")?;
                 Ok(MarkItem::Target(Bookmark::Search {
@@ -170,7 +180,9 @@ impl Builder<'_> {
                 title: title.into(),
                 destination,
                 depth,
+                empty_group: group && entry.items.as_ref().is_some_and(Vec::is_empty),
                 selected: false,
+                ignored_graph_fields: None,
                 issue: None,
                 item: None,
                 revision: None,
@@ -190,7 +202,7 @@ impl Builder<'_> {
             };
             match target {
                 Ok(item) if self.known.insert(item.clone()) => {
-                    row.selected = true;
+                    row.selected = row.ignored_graph_fields.unwrap_or(0) == 0;
                     row.item = Some(item);
                 }
                 Ok(_) => row.issue = Some("duplicate"),
@@ -200,11 +212,15 @@ impl Builder<'_> {
             self.rows.push(row);
             if group && self.rows[at].selected {
                 self.add(entry.items.as_deref().unwrap_or_default(), depth + 1);
-                if !self.rows[at + 1..].iter().any(|r| r.selected) {
+                let children = &self.rows[at + 1..];
+                let selected = children.iter().any(|r| r.selected);
+                // A genuinely empty source group can be imported on request.
+                // A branch containing only rejected entries stays unavailable.
+                if !children.is_empty() && children.iter().all(|r| r.item.is_none()) {
                     self.rows[at].item = None;
                     self.rows[at].issue = Some("empty");
-                    self.rows[at].selected = false;
                 }
+                self.rows[at].selected = selected;
             }
         }
     }
@@ -275,8 +291,15 @@ impl BookmarkImport {
         for row in &mut self.rows[i..end] {
             row.selected = selected && row.item.is_some()
         }
+        // Update just the ancestors. An unrelated empty sibling may have
+        // been explicitly selected and has no children to derive its state from.
+        let mut depth = self.rows[i].depth;
         for j in (0..i).rev() {
-            if self.rows[j].item.as_ref().is_some_and(MarkItem::group) {
+            if depth == 0 {
+                break;
+            }
+            if self.rows[j].depth < depth {
+                depth = self.rows[j].depth;
                 self.rows[j].selected = self.rows[j + 1..self.end(j)].iter().any(|r| r.selected);
             }
         }
@@ -314,7 +337,7 @@ impl BookmarkImport {
                         Bookmark::Heading { path, .. } | Bookmark::Block { path, .. } => {
                             let file = vault.checked(path).map_err(|_| CHANGED)?;
                             let mut raw = Vec::new();
-                            std::fs::File::open(file)
+                            crate::access::pin_reference(&file)
                                 .map_err(|_| CHANGED)?
                                 .take(1024 * 1024 + 1)
                                 .read_to_end(&mut raw)
@@ -342,5 +365,147 @@ impl BookmarkImport {
         }
         next.check_marks().map_err(|_| CHANGED)?;
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_bookmarks_share_filters_but_restore_their_own_view() {
+        let root = tempfile::tempdir().unwrap();
+        let v = Vault::open(root.path()).unwrap();
+        let w = Workspace {
+            bookmarks_enabled: true,
+            ..Workspace::default()
+        };
+        let settings = serde_json::json!({
+            "showTags": true, "search": "alpha", "scale": 1.75,
+            "collapse-forces":false, "centerStrength":0.8,
+            "colorGroups":[{"query":"beta","color":{"rgb":1193046}}]
+        });
+        let source = serde_json::json!({"items":[
+            {"type":"graph","title":"Map","options":settings},
+            {"type":"graph","title":"Copy","state":settings},
+            {"type":"graph","options":{"scale":2,"future":true}},
+            {"type":"graph","options":{"future":true}},
+            {"type":"graph","options":{"scale":0}},
+            {"type":"graph","options":{"showTags":1}}
+        ]});
+        let mut plan = BookmarkImport::parse(&v, &w, &source.to_string()).unwrap();
+        assert_eq!(plan.count(), 1);
+        assert_eq!(plan.rows()[1].issue, Some("duplicate"));
+        assert_eq!(plan.rows()[2].ignored_graph_fields, Some(1));
+        assert!(plan.rows()[3..].iter().all(|r| r.issue == Some("graph")));
+        plan.set_row(2, true).unwrap();
+        let next = plan.apply(&v, &w).unwrap();
+        let rows = next.mark_rows();
+        assert_eq!(rows.len(), 2);
+        let MarkItem::Target(Bookmark::Graph(graph)) = &rows[0].item else {
+            panic!()
+        };
+        let state = graph.state();
+        assert_eq!(state.zoom, 1.75);
+        assert!(state.sections[3]);
+        assert!(state.options.tags);
+        assert_eq!(state.options.query, "alpha");
+        assert_eq!(state.groups[0].color, 0x123456);
+        let initial = crate::GraphState::initial(None, false);
+        let direct = crate::graph::GraphImport::parse(&initial, &settings.to_string()).unwrap();
+        assert_eq!(direct.ignored, 2);
+        assert_eq!(direct.next.zoom, initial.zoom);
+        assert_eq!(direct.next.options, state.options);
+        assert_eq!(direct.next.groups, state.groups);
+        let repeated = BookmarkImport::parse(&v, &next, &source.to_string()).unwrap();
+        assert!(repeated.rows().iter().all(|r| r.item.is_none()));
+    }
+
+    #[test]
+    fn graph_bookmarks_keep_duplicate_keys_visible_to_decoder() {
+        let root = tempfile::tempdir().unwrap();
+        let v = Vault::open(root.path()).unwrap();
+        let plan = BookmarkImport::parse(
+            &v,
+            &Workspace::default(),
+            r#"{"items":[
+            {"type":"graph","options":{"showTags":true,"showTags":false}},
+            {"type":"graph","options":{"colorGroups":[{"query":"a","color":{"rgb":1,"rgb":2}}]}}
+        ]}"#,
+        )
+        .unwrap();
+        assert!(plan.rows().iter().all(|r| r.issue == Some("graph")));
+    }
+
+    #[test]
+    fn import_empty_groups_preserves_sibling_choices() {
+        let root = tempfile::tempdir().unwrap();
+        let v = Vault::open(root.path()).unwrap();
+        let w = Workspace {
+            bookmarks_enabled: true,
+            ..Workspace::default()
+        };
+        let mut plan = BookmarkImport::parse(
+            &v,
+            &w,
+            r#"{"items":[
+            {"type":"group","title":"A","items":[{"type":"group","title":"B","items":[]}]},
+            {"type":"group","title":"C","items":[{"type":"file","path":"missing.md"}]},
+            {"type":"search","query":"hello"}
+        ]}"#,
+        )
+        .unwrap();
+        assert_eq!(plan.count(), 1);
+        assert!(plan.rows()[1].empty_group);
+        assert!(plan.set_row(2, true).is_err());
+        plan.set_row(1, true).unwrap();
+        plan.set_row(4, false).unwrap();
+        let next = plan.apply(&v, &w).unwrap();
+        let rows = next.mark_rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (
+                rows[0].title.as_str(),
+                rows[1].title.as_str(),
+                rows[1].depth
+            ),
+            ("A", "B", 1)
+        );
+        plan.set_row(1, false).unwrap();
+        assert_eq!(plan.count(), 0);
+    }
+
+    #[test]
+    fn import_hierarchical_fragments_rechecks_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("A.md");
+        let body = "# One\n## Café\n# Two\n## Café\n# Three#Child\n# Three\n## Child\n";
+        std::fs::write(&file, body).unwrap();
+        let v = Vault::open(root.path()).unwrap();
+        let w = Workspace {
+            bookmarks_enabled: true,
+            ..Workspace::default()
+        };
+        let source = serde_json::json!({"items":[
+            {"type":"file","path":"A.md","subpath":"#Café"},
+            {"type":"file","path":"A.md","subpath":"#TWO#Cafe%CC%81"},
+            {"type":"file","path":"A.md","subpath":"#Three#Child"},
+            {"type":"file","path":"A.md","subpath":"#Three%23Child"}
+        ]})
+        .to_string();
+        let plan = BookmarkImport::parse(&v, &w, &source).unwrap();
+        assert_eq!(plan.count(), 2);
+        assert_eq!(plan.rows()[0].issue, Some("fragment"));
+        assert_eq!(plan.rows()[2].issue, Some("fragment"));
+        let next = plan.apply(&v, &w).unwrap();
+        let rows = next.mark_rows();
+        for (row, expected) in rows.iter().zip([3, 4]) {
+            let MarkItem::Target(mark) = &row.item else {
+                panic!()
+            };
+            assert_eq!(mark.row(body).unwrap(), expected);
+        }
+        std::fs::write(&file, format!("{body}changed")).unwrap();
+        assert!(plan.apply(&v, &w).is_err());
     }
 }

@@ -21,6 +21,76 @@ fn capture_backlinks(state: &mut vault::MainPanel, plain: bool, p: &backlinks::P
 }
 
 impl Desk {
+    pub(crate) fn sidebar_link_options(
+        &self,
+    ) -> (vault::WindowBacklinks, vault::WindowBacklinks, bool) {
+        let saved = &self.sidebar.saved;
+        let mut linked = saved.backlink_options.clone();
+        let mut plain = saved.mention_options.as_ref().unwrap_or(&linked).clone();
+        for (is_plain, panel) in self
+            .backlinks
+            .iter()
+            .map(|p| (self.sidebar.plain, p))
+            .chain(
+                self.sidebar
+                    .companion_links
+                    .iter()
+                    .map(|(plain, p)| (*plain, p)),
+            )
+        {
+            if is_plain {
+                plain = panel.window_options();
+            } else {
+                linked = panel.window_options();
+            }
+        }
+        (linked, plain, self.sidebar.links.folded)
+    }
+
+    pub(crate) fn apply_sidebar_link_options(
+        &mut self,
+        changes: vault::sidebar_import::DisplayOptions,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(folded) = changes.outgoing_folded {
+            self.fold_outgoing(folded, cx);
+        }
+        if changes.backlink_order.is_none()
+            && changes.backlink_context.is_none()
+            && changes.backlink_collapse.is_none()
+            && changes.backlink_folded.is_none()
+            && changes.mentions_folded.is_none()
+        {
+            return;
+        }
+        let (linked, plain, _) = self.sidebar_link_options();
+        let saved = &mut self.sidebar.saved;
+        // Split legacy inherited settings before changing either report.
+        if saved.mention_options.is_none() {
+            saved.mention_filter.clone_from(&saved.backlinks);
+            saved.show_mention_filter = saved.show_filter;
+        }
+        saved.backlink_options = linked;
+        saved.mention_options = Some(plain);
+        changes.apply_links(saved);
+        let options = |plain| {
+            if plain {
+                saved
+                    .mention_options
+                    .as_ref()
+                    .unwrap_or(&saved.backlink_options)
+            } else {
+                &saved.backlink_options
+            }
+        };
+        if let Some(panel) = self.backlinks.as_mut() {
+            panel.import_options(options(self.sidebar.plain));
+        }
+        if let Some((plain, panel)) = self.sidebar.companion_links.as_mut() {
+            panel.import_options(options(*plain));
+        }
+    }
+
     pub(crate) fn park_backlinks(&mut self, cx: &App) {
         if let Some(panel) = self.backlinks.take() {
             capture_backlinks(&mut self.sidebar.saved, self.sidebar.plain, &panel, cx);
@@ -62,7 +132,9 @@ impl Desk {
             self,
         );
         state.bookmark_position = self.mark_cursor.snapshot(&self.mark_scroll, self);
-        if let Some(p) = &self.sidebar.suggestions {
+        if let Some(p) = &self.sidebar.suggestions
+            && !p.draft
+        {
             state.suggestion_position = Some(p.snapshot());
         }
         if let Some(input) = &self.sidebar.links.input {

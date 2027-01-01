@@ -123,3 +123,373 @@ fn context_and_atomic_range() {
             .is_empty()
     )
 }
+
+#[test]
+fn large_nested_alias_headers_agree_across_lookup_suggestions_and_drafts() {
+    let (dir, vault) = lab();
+    let path = "Идеи/Море.md";
+    let header = format!(
+        "\u{feff}---\r\n# {}\r\nmeta: {{color: blue}}\r\naliases:\r\n  - >-\r\n    Тихая\r\n    гавань\r\n...\r\n",
+        "x".repeat(70_000)
+    );
+    let original = format!("{header}# Тело\r\n");
+    fs::write(dir.path().join(path), &original).unwrap();
+    let cache = Cache::default();
+    let rows = matches(&vault, &cache, "[[тихая гав");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].replacement(), "[[Море|Тихая гавань]]");
+    assert_eq!(vault.quick("тихая гавань", 0), [path]);
+    let index = vault::quick::Index::default();
+    let excluded = Exclusions::default();
+    let find = |index: &vault::quick::Index, query: &str| {
+        let request = vault::quick::Request {
+            query,
+            recent: &[],
+            excluded: &excluded,
+            canvas: false,
+            bases: false,
+            attachments: false,
+            offset: 0,
+            limit: 10,
+        };
+        index.find(&vault, &request, true, || false)
+    };
+    assert_eq!(find(&index, "тихая гавань")[0].path, path);
+    let edited = original.replace("Тихая", "Лунная");
+    let overlay = index.clone().with_drafts(std::iter::once((
+        path.into(),
+        vault::quick::saved_alias_prefix(&original).to_owned(),
+        vault::quick::alias_prefix(edited.chars()),
+    )));
+    assert!(find(&overlay, "тихая гавань").is_empty());
+    assert_eq!(find(&overlay, "лунная гавань")[0].path, path);
+    assert!(find(&index, "лунная гавань").is_empty());
+    assert_eq!(fs::read_to_string(dir.path().join(path)).unwrap(), original);
+    fs::write(dir.path().join(path), format!("{original}правка")).unwrap();
+    assert!(!rows[0].valid(&vault, "Здесь.md", "[[тихая гав"));
+}
+
+#[test]
+fn alias_unicode_equivalence_keeps_the_first_original_spelling() {
+    let (dir, vault) = lab();
+    let path = "Идеи/Море.md";
+    fs::write(
+        dir.path().join(path),
+        "---\naliases: [Cafe\u{301}, Café]\n---\n",
+    )
+    .unwrap();
+    let rows = matches(&vault, &Cache::default(), "[[CAFÉ");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].replacement(), "[[Море|Cafe\u{301}]]");
+    assert_eq!(vault.quick("CAFÉ", 0), [path]);
+    assert_eq!(vault.quick("Cafe\u{301}", 0), [path]);
+}
+
+#[test]
+fn unsaved_aliases_are_local_to_the_request_and_need_current_yaml_and_revision() {
+    let (dir, vault) = lab();
+    let cache = Cache::default();
+    let from = "Здесь.md";
+    let path = "Идеи/Море.md";
+    let note = vault.read(path).unwrap();
+    let old = matches(&vault, &cache, "[[Волна").pop().unwrap();
+    let header = "---\naliases: [Прилив]\n---\n";
+    assert!(old.clone().confirm_alias(Some(header)).is_none());
+    let overlay = |text: &str| {
+        cache.clone().with_alias_drafts(std::iter::once((
+            path.to_owned(),
+            note.rev.clone(),
+            text.to_owned(),
+        )))
+    };
+    let edited = overlay(header);
+    let query = "[[Прилив";
+    let excluded = Exclusions::default();
+    let complete = |cache: &Cache, text: &str| {
+        let q = Query::parse(text, text.len()).unwrap();
+        cache
+            .complete(&vault, from, text, &q, &excluded, || false)
+            .choices
+    };
+    assert!(complete(&edited, "[[Волна").is_empty());
+    assert!(complete(&overlay(""), "[[Волна").is_empty());
+    assert!(complete(&cache, query).is_empty());
+    assert_eq!(complete(&cache, "[[Волна").len(), 1);
+    let choice = complete(&edited, query).pop().unwrap();
+    assert!(choice.draft_alias());
+    assert_eq!(choice.replacement(), "[[Море|Прилив]]");
+    assert_eq!(choice.source_revision(), Some(note.rev.as_str()));
+    assert!(!choice.valid(&vault, from, query));
+    assert!(choice.clone().confirm_alias(None).is_none());
+    assert!(choice.clone().confirm_alias(Some("")).is_none());
+    let changed = "---\naliases: [Прилив, Отлив]\n---\n";
+    assert!(choice.clone().confirm_alias(Some(changed)).is_none());
+    let confirmed = choice.confirm_alias(Some(header)).unwrap();
+    assert!(confirmed.valid(&vault, from, query));
+    let property = Query::property(query).unwrap();
+    let hit = edited
+        .property_choices(&vault, from, "", &property, &excluded, || false)
+        .next()
+        .unwrap();
+    assert!(hit.draft_alias());
+    assert_eq!(hit.replacement(), confirmed.replacement());
+    assert_eq!(
+        fs::read_to_string(dir.path().join(path)).unwrap(),
+        note.text
+    );
+    fs::write(dir.path().join(path), "external change").unwrap();
+    assert!(!confirmed.valid(&vault, from, query));
+}
+
+#[test]
+fn cross_note_draft_headings_and_blocks_use_the_current_snapshot_only() {
+    let (dir, vault) = lab();
+    let from = "Здесь.md";
+    let path = "Идеи/Море.md";
+    let note = vault.read(path).unwrap();
+    let text = "# Прилив\n\nСкала ^cliff\n\nСвободный абзац\n";
+    let cache = Cache::default();
+    let edited = cache.clone().with_document_drafts(std::iter::once((
+        path.to_owned(),
+        note.rev.clone(),
+        move || Some(text.to_owned()),
+    )));
+    let excluded = Exclusions::default();
+    let find = |index: &Cache, source: &str| {
+        let q = Query::parse(source, source.len()).unwrap();
+        index
+            .complete(&vault, from, source, &q, &excluded, || false)
+            .choices
+    };
+    let saved = find(&cache, "[[Море#Назва").pop().unwrap();
+    assert!(saved.confirm_fragment(Some(text)).is_none());
+    assert!(find(&edited, "[[Море#Назва").is_empty());
+    assert!(find(&edited, "[[Море#^свободный").is_empty());
+    assert!(find(&cache, "[[Море#Прилив").is_empty());
+    for (query, expected) in [
+        ("[[Море#Прилив", "Море#Прилив"),
+        ("[[##Прилив", "Море#Прилив"),
+        ("[[Море#^скала", "Море#^cliff"),
+        ("[[^^cliff", "Море#^cliff"),
+    ] {
+        let hit = find(&edited, query)
+            .into_iter()
+            .find(|row| row.path == path)
+            .unwrap();
+        assert_eq!(hit.link, expected);
+        assert!(hit.draft_fragment());
+        assert!(!hit.draft_alias());
+        assert!(!hit.needs_id());
+        assert!(!hit.valid(&vault, from, query));
+        assert!(hit.clone().confirm_fragment(None).is_none());
+        assert!(hit.clone().confirm_fragment(Some("# Правка")).is_none());
+        assert!(hit.clone().confirm_alias(Some(text)).is_none());
+        let confirmed = hit.confirm_fragment(Some(text)).unwrap();
+        assert!(confirmed.valid(&vault, from, query));
+        let q = Query::parse(query, query.len()).unwrap();
+        let (replacement, marker) = confirmed
+            .preview(&vault, from, query, &q, Default::default())
+            .unwrap();
+        assert_eq!(replacement, format!("[[{expected}]]"));
+        assert!(marker.is_none());
+    }
+    let q = Query::property("[[Море#Прилив").unwrap();
+    let hit = edited
+        .property_choices(&vault, from, "", &q, &excluded, || false)
+        .next()
+        .unwrap();
+    assert!(hit.draft_fragment());
+    assert_eq!(
+        fs::read_to_string(dir.path().join(path)).unwrap(),
+        note.text
+    );
+    fs::write(dir.path().join(path), "external change").unwrap();
+    assert!(
+        !hit.confirm_fragment(Some(text))
+            .unwrap()
+            .valid(&vault, from, "[[Море#Прилив")
+    );
+}
+
+#[test]
+fn qualified_fragment_lookup_does_not_read_unrelated_drafts_or_fall_back_on_conflict() {
+    let (_dir, vault) = lab();
+    let query = "[[Море#Назва";
+    let blocked = Cache::default().with_document_drafts(
+        ["Идеи/Море.md", "Архив/Маяк.md"].into_iter().map(|path| {
+            (path.to_owned(), vault.read(path).unwrap().rev, move || {
+                assert_eq!(path, "Идеи/Море.md");
+                None
+            })
+        }),
+    );
+    let q = Query::parse(query, query.len()).unwrap();
+    assert!(
+        blocked
+            .complete(
+                &vault,
+                "Здесь.md",
+                query,
+                &q,
+                &Exclusions::default(),
+                || false
+            )
+            .choices
+            .is_empty()
+    );
+}
+
+#[test]
+fn tag_suggestions_count_other_drafts_and_canvases_without_polluting_disk_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let from = "Source.md";
+    fs::write(root.join(from), "#savedSource").unwrap();
+    fs::write(root.join("Other.md"), "#old").unwrap();
+    fs::write(root.join("Clean.md"), "#city/West #city/West").unwrap();
+    let raw = serde_json::json!({
+        "nodes": [
+            {"type":"text","id":"a","x":0,"y":0,"width":120,"height":120,
+             "text":"#city/West %% #secret %%"},
+            {"type":"text","id":"b","x":160,"y":0,"width":120,"height":120,
+             "text":"#city/West \u{60}#hidden\u{60}"}
+        ],
+        "edges":[{"id":"e","fromNode":"a","toNode":"b","label":"#Bridge #bridge"}],
+        "extra":"#unknown"
+    })
+    .to_string();
+    fs::write(root.join("Map.canvas"), &raw).unwrap();
+    let vault = Vault::open(root).unwrap();
+    let disk = Cache::default();
+    let excluded = Exclusions::default();
+    let inline = |index: &Cache, text: &str| {
+        let q = Query::editor(text, text.len()).unwrap();
+        index
+            .complete(&vault, from, text, &q, &excluded, || false)
+            .choices
+    };
+    assert_eq!(inline(&disk, "#ol")[0].link, "#old");
+    let overlay = disk.clone().with_document_drafts(std::iter::once((
+        "Other.md".into(),
+        vault.read("Other.md").unwrap().rev,
+        || Some("---\ntags: [City/West]\n---\n#CITY/West #unsaved".to_owned()),
+    )));
+    let rows = inline(&overlay, "#");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].link.to_lowercase(), "#city/west");
+    assert_eq!(rows[0].tag_count, Some(2));
+    assert_eq!(rows[0].tag_draft_count, 1);
+    assert_eq!(rows[0].tag_canvas_count, 1);
+    let bridge = rows
+        .iter()
+        .find(|r| r.link.eq_ignore_ascii_case("#bridge"))
+        .unwrap();
+    assert_eq!(bridge.tag_count, Some(0));
+    assert_eq!(bridge.tag_canvas_count, 1);
+    assert_eq!(inline(&overlay, "#uns")[0].tag_draft_count, 1);
+    assert!(inline(&overlay, "#ol").is_empty());
+    assert!(inline(&disk, "#uns").is_empty());
+    assert_eq!(inline(&disk, "#ol")[0].link, "#old");
+    let draft = "---\nmeta: {id: 1}\ntags: [bridge]\n---\n#bodyOnly";
+    let query = Query::property_tag("").unwrap();
+    let properties = overlay
+        .property_choices(&vault, from, draft, &query, &excluded, || false)
+        .collect::<Vec<_>>();
+    assert!(
+        !properties
+            .iter()
+            .any(|r| r.link.eq_ignore_ascii_case("#bridge"))
+    );
+    assert!(properties.iter().any(|r| r.link == "#bodyOnly"));
+    assert_eq!(properties[0].tag_count, Some(2));
+    assert_eq!(properties[0].tag_canvas_count, 1);
+    assert_eq!(properties[0].tag_draft_count, 1);
+    assert_eq!(fs::read_to_string(root.join("Map.canvas")).unwrap(), raw);
+    assert_eq!(fs::read_to_string(root.join("Other.md")).unwrap(), "#old");
+}
+
+#[test]
+fn canvas_tag_drafts_replace_only_their_own_fields_for_the_matching_revision() {
+    use vault::{
+        CanvasMatch::{Edge, Node},
+        suggest::CanvasTagDraft,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = "Work.canvas";
+    let raw = serde_json::json!({
+        "nodes": [
+            {"type":"text","id":"a","x":0,"y":0,"width":120,"height":120,"text":"#before #shared"},
+            {"type":"text","id":"b","x":160,"y":0,"width":120,"height":120,"text":"#shared"},
+            {"type":"group","id":"g","x":320,"y":0,"width":120,"height":120}
+        ],
+        "edges":[{"id":"e","fromNode":"a","toNode":"b","label":"#oldEdge"}],
+        "custom":{"note":"#hidden"}
+    })
+    .to_string();
+    fs::write(root.join(path), &raw).unwrap();
+    fs::write(root.join("Source.md"), "").unwrap();
+    let vault = Vault::open(root).unwrap();
+    let revision = vault.board(path).unwrap().file_revision().to_owned();
+    let draft = |target, text: &str| CanvasTagDraft {
+        path: path.into(),
+        target,
+        revision: revision.clone(),
+        text: text.into(),
+    };
+    let cache = Cache::default();
+    let tags = |edits: Vec<CanvasTagDraft>| {
+        cache
+            .clone()
+            .with_canvas_tag_drafts(edits.into_iter())
+            .complete(
+                &vault,
+                "Source.md",
+                "#",
+                &Query::editor("#", 1).unwrap(),
+                &Exclusions::default(),
+                || false,
+            )
+            .choices
+            .into_iter()
+            .map(|c| {
+                assert_eq!(c.tag_count, Some(0));
+                assert_eq!(c.tag_canvas_count, 1);
+                (c.link, c.tag_canvas_draft_count)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let original = tags(vec![]);
+    let replace = draft(Some(Node("a".into())), "#after %% #private %%");
+    let edge = draft(Some(Edge("e".into())), "#after #connection");
+    let updated = tags(vec![
+        replace.clone(),
+        edge.clone(),
+        draft(Some(Node("g".into())), "#group"),
+        draft(Some(Node("absent".into())), "#invalid"),
+        draft(None, "---\ntags: [newCard]\n---\n"),
+    ]);
+    assert_eq!(updated.len(), 5);
+    assert_eq!(updated["#shared"], 0);
+    for name in ["#after", "#connection", "#group", "#newCard"] {
+        assert_eq!(updated[name], 1);
+    }
+    let conflict = tags(vec![
+        replace.clone(),
+        draft(Some(Node("a".into())), "#other"),
+        edge,
+    ]);
+    assert_eq!(conflict["#before"], 0);
+    assert_eq!(conflict["#connection"], 1);
+    assert!(!conflict.contains_key("#other"));
+    assert_eq!(
+        tags(vec![draft(Some(Node("a".into())), "")]).get("#before"),
+        None
+    );
+    assert_eq!(tags(vec![]), original);
+    assert_eq!(fs::read_to_string(root.join(path)).unwrap(), raw);
+    fs::write(root.join(path), raw.replace("#before", "#outside")).unwrap();
+    let stale = tags(vec![replace]);
+    assert_eq!(stale["#outside"], 0);
+    assert!(!stale.contains_key("#after"));
+}

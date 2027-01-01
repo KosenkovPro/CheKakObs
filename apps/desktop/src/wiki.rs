@@ -2,18 +2,99 @@ use super::*;
 use gpui_component::input::Rope;
 use ropey::{LineType, extra::esoterica::ropes_are_instances};
 use std::sync::Weak;
-use vault::suggest::{Cache, Query, Suggestions};
+use vault::suggest::{Cache, Choice, Query, Suggestions};
 
 mod mcp;
 mod page;
 pub(crate) use page::Motion;
 const PAGE: usize = 6;
 
+pub(crate) fn tag_detail(
+    lang: vault::UiLanguage,
+    notes: usize,
+    drafts: usize,
+    canvases: usize,
+    canvas_drafts: usize,
+) -> String {
+    let mut detail = format!(
+        "{} · {notes}",
+        lang.text("Заметок с тегом", "Notes with tag")
+    );
+    if drafts != 0 {
+        detail.push_str(&format!(
+            " · {} {drafts}",
+            lang.text("из них черновиков", "including drafts")
+        ));
+    }
+    if canvases != 0 {
+        detail.push_str(&format!(
+            " · {} {canvases}",
+            lang.text("Холстов", "Canvases")
+        ));
+    }
+    if canvas_drafts != 0 {
+        detail.push_str(&format!(
+            " · {} {canvas_drafts}",
+            lang.text("из них черновиков", "including drafts")
+        ));
+    }
+    detail
+}
+
 fn next_serial() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
+pub(crate) struct CanvasInput {
+    pub path: String,
+    pub revision: String,
+    pub target: Option<vault::CanvasMatch>,
+    pub text: Rope,
+}
+
+#[derive(Default)]
+pub(crate) struct LinkSnapshots {
+    notes: Vec<(String, String, Option<Rope>)>,
+    canvases: Vec<CanvasInput>,
+}
+
+impl LinkSnapshots {
+    pub(crate) fn apply(self, cache: Cache, query: &Query, flag: &Weak<()>) -> Cache {
+        if query.searches_fragments() || query.is_tag() {
+            let cache = cache.with_canvas_tag_drafts(
+                self.canvases
+                    .into_iter()
+                    .take_while(|_| flag.strong_count() != 0)
+                    .map(|field| vault::suggest::CanvasTagDraft {
+                        path: field.path,
+                        revision: field.revision,
+                        target: field.target,
+                        text: field.text.to_string(),
+                    }),
+            );
+            return cache.with_document_drafts(self.notes.into_iter().map(
+                |(path, revision, text)| {
+                    (path, revision, move || {
+                        text.as_ref().map(ToString::to_string)
+                    })
+                },
+            ));
+        }
+        cache.with_alias_drafts(
+            self.notes
+                .into_iter()
+                .take_while(|_| flag.strong_count() != 0)
+                .map(|(path, revision, text)| {
+                    let header = text
+                        .map(|rope| vault::quick::alias_prefix(rope.chars()))
+                        .unwrap_or_default();
+                    (path, revision, header)
+                }),
+        )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Wiki {
     pub dirty: Option<EntityId>,
@@ -146,6 +227,94 @@ impl Desk {
         }
     }
 
+    pub(crate) fn wiki_link_drafts(&self, query: &Query, from: &str, cx: &App) -> LinkSnapshots {
+        // Keep the names-only pass fast. Only the worker reads committed
+        // snapshots, after resolving any file qualifier in a fragment query.
+        let mut targets = Vec::new();
+        if query.is_tag() || query.searches_fragments() || !query.search_term().is_empty() {
+            for target in self.tabs.iter().chain(self.linked_sources.values()) {
+                if target.n.path == from {
+                    continue;
+                }
+                let text = if target.opening || target.conflict.is_some() {
+                    None
+                } else if target.committed_dirty(cx) {
+                    Some(target.e.read(cx).committed_text().clone())
+                } else {
+                    continue;
+                };
+                targets.push((target.n.path.clone(), target.n.rev.clone(), text));
+            }
+        }
+        let mut canvases = Vec::new();
+        if query.is_tag() {
+            let mut collect = |desk: &Desk| {
+                let views = desk.board.iter().chain(
+                    desk.split
+                        .iter()
+                        .chain(desk.grid.branches.iter().map(|(_, pane)| pane))
+                        .filter_map(|pane| match pane.file.as_ref()? {
+                            pane_file::Preview::Board(view) => Some(view.as_ref()),
+                            _ => None,
+                        }),
+                );
+                canvases.extend(views.filter_map(|view| view.tag_input(cx)));
+            };
+            collect(self);
+            for (path, link) in self.files_out.iter() {
+                if self.v.is_board(path) {
+                    collect(link.view.read(cx));
+                }
+            }
+        }
+        LinkSnapshots {
+            notes: targets,
+            canvases,
+        }
+    }
+
+    pub(crate) fn confirm_wiki_target(&self, choice: &Choice, cx: &App) -> Option<Choice> {
+        // Self-links use the source draft in Choice::valid instead.
+        if !(choice.is_alias() || choice.note_fragment()) || choice.source_revision().is_none() {
+            return Some(choice.clone());
+        }
+        let mut targets = self
+            .tabs
+            .iter()
+            .chain(self.linked_sources.values())
+            .filter(|t| t.n.path == choice.path);
+        let Some(t) = targets.next() else {
+            return if choice.is_alias() {
+                choice.clone().confirm_alias(None)
+            } else {
+                choice.clone().confirm_fragment(None)
+            };
+        };
+        let editor = t.e.read(cx);
+        if targets.next().is_some()
+            || t.opening
+            || t.conflict.is_some()
+            || editor.is_composing()
+            || choice.source_revision() != Some(t.n.rev.as_str())
+            || t.popout.is_some_and(|h| !self.has_window(h))
+            || self
+                .pending_save
+                .as_ref()
+                .is_some_and(|p| p.contains(t.e.entity_id()))
+        {
+            return None;
+        }
+        if choice.is_alias() {
+            let header = vault::quick::alias_prefix(editor.committed_text().chars());
+            choice.clone().confirm_alias(Some(&header))
+        } else {
+            let current = t.committed_dirty(cx).then(|| editor.value());
+            choice
+                .clone()
+                .confirm_fragment(current.as_ref().map(|text| text.as_ref()))
+        }
+    }
+
     pub(super) fn sync_wiki(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let owner = self.wiki_owner(w);
         if owner.is_none() {
@@ -226,6 +395,7 @@ impl Desk {
         let from = t.n.path.clone();
         let rules = self.workspace.search.excluded.clone();
         let cache = self.wiki.cache.clone();
+        let mut targets = self.wiki_link_drafts(&query, &from, cx);
         let draft = Arc::new(draft);
         popup.task = Some(cx.spawn(async move |this, cx| {
             for (q, pending) in query
@@ -242,10 +412,16 @@ impl Desk {
                     token.clone(),
                     rules.clone(),
                 );
+                let snapshots = if pending {
+                    LinkSnapshots::default()
+                } else {
+                    std::mem::take(&mut targets)
+                };
                 let list = cx
                     .background_executor()
                     .spawn(async move {
                         let rules = vault::Exclusions::parse(&rules).unwrap_or_default();
+                        let cache = snapshots.apply(cache, &q, &flag);
                         cache.complete(&v, &from, &draft, &q, &rules, || flag.strong_count() == 0)
                     })
                     .await;
@@ -325,6 +501,12 @@ impl Desk {
         *self.wiki.slot(owner) = None;
         let result = (|| -> Result<(), String> {
             let t = self.wiki_tab(w).ok_or("Редактор закрыт")?;
+            let choice = self.confirm_wiki_target(&choice, cx).ok_or_else(|| {
+                self.appearance.language.text(
+                    "Цель ссылки изменилась · обновите подсказки",
+                    "Link target changed · refresh suggestions",
+                )
+            })?;
             let editor = t.e.clone();
             let draft = editor.read(cx).value();
             if choice.needs_id() && choice.path != t.n.path {

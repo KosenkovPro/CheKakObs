@@ -55,6 +55,17 @@ impl Selection {
         if self.dragging || !self.active(page) || editor.read(cx).is_composing() {
             return false;
         }
+        let state = editor.read(cx);
+        if state.selection_summary().0 == 1
+            && let Some(ranges) =
+                self.requested_editor_ranges(state.committed_text(), page, rows, hidden)
+        {
+            editor.update(cx, |field, cx| {
+                crate::groups::reveal_selections(field, ranges.iter().map(|(r, _)| r), cx);
+                field.set_selections(ranges, cx);
+            });
+            return true;
+        }
         let source = self.source(page, rows, hidden);
         // The entire Markdown selection can project onto just one literal
         // caption. Returning unchanged must not select only that caption.
@@ -71,7 +82,7 @@ impl Selection {
         });
         let state = editor.read(cx);
         // Keep all editor cursors intact if the reading selection changed.
-        if self.multiple.is_empty()
+        if (self.multiple.is_empty() || self.requested_ranges.is_some())
             && (source.is_none() || self.cells.is_some() || state.selection_summary().0 > 1)
             && let Some(display) = self.capture_visible(page, rows, hidden)
         {

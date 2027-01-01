@@ -80,12 +80,16 @@ impl Vault {
             let status = if note.rev == entry.before {
                 "original"
             } else if note.rev == entry.after {
-                "applied"
+                match crate::pair::has_draft(self, path) {
+                    Ok(false) => "applied",
+                    Ok(true) => "draft",
+                    Err(_) => "unavailable",
+                }
             } else {
                 "conflict"
             };
             states.push((path.clone(), status.into(), Some(note.rev.clone())));
-            if keep || note.rev != entry.after {
+            if keep || status != "applied" {
                 continue;
             }
             rows.push(entry.reverse(self, note, &mut size)?);
@@ -172,7 +176,7 @@ impl RangePlan {
             }
             for r in self.rows.iter().rev() {
                 let lock = claims.get_mut(&r.path).ok_or("Нет блокировки заметки")?;
-                v.save_claimed(&r.path, &r.rev, &r.next, lock)?;
+                v.save_journaled(&r.path, &r.rev, &r.next, lock, &mut false)?;
             }
         }
         let mut outcome = RangeOutcome {
@@ -184,7 +188,7 @@ impl RangePlan {
             outcome.unresolved = plan
                 .states
                 .iter()
-                .filter(|(_, status, _)| matches!(status.as_str(), "conflict" | "unavailable"))
+                .filter(|(_, status, _)| !matches!(status.as_str(), "original" | "applied"))
                 .map(|(path, _, _)| path.clone())
                 .collect();
         }

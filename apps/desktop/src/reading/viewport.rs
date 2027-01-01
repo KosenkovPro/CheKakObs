@@ -12,7 +12,7 @@ type Position = (usize, u32);
 pub(crate) struct EditorTop {
     source: Rope,
     selections: Vec<(std::ops::Range<usize>, bool)>,
-    line: usize,
+    byte: usize,
     fraction: u16,
     start: bool,
 }
@@ -22,15 +22,16 @@ impl EditorTop {
         if editor.is_composing() || editor.search_session().open {
             return None;
         }
-        let start = editor.scroll_y_f64() >= 0.;
-        let (byte, fraction) = if start {
-            (0, 0)
-        } else {
-            editor.viewport_block_anchor()?
-        };
+        // A pending restore may already have a source anchor while the
+        // fallback pixel offset still points at the beginning of the note.
+        let at_top = editor.scroll_y_f64() >= 0.;
+        let (byte, fraction) = editor
+            .viewport_block_anchor()
+            .or(at_top.then_some((0, 0)))?;
+        let start = at_top && (byte, fraction) == (0, 0);
         let source = editor.text().clone();
         Some(Self {
-            line: source.byte_to_line_idx(byte, LineType::LF),
+            byte,
             selections: editor.selections(),
             source,
             fraction,
@@ -38,13 +39,7 @@ impl EditorTop {
         })
     }
 
-    pub(crate) fn enter(
-        self,
-        editor: &EditorState,
-        rows: &[vault::ReadingLine],
-        hidden: &[bool],
-        scroll: &Viewport,
-    ) -> bool {
+    pub(crate) fn enter(self, editor: &EditorState, scroll: &Viewport) -> bool {
         if !ropes_are_instances(&self.source, editor.committed_text())
             || editor.is_composing()
             || editor.search_session().open
@@ -52,34 +47,27 @@ impl EditorTop {
         {
             return false;
         }
-        // Never use an embedded note's own row numbers or reopen folded sections.
-        let visible = rows.iter().enumerate().rev().find(|(i, row)| {
-            row.depth == 0
-                && row.source_row as usize <= self.line
-                && !hidden.get(*i).copied().unwrap_or(true)
-        });
-        if !self.start
-            && let Some((item, row)) = visible
-        {
-            let first = row.source_row as usize;
-            let last = row.layout.last_source_row.unwrap_or(row.source_row) as usize;
-            let fraction = block_fraction(first, last, self.line, self.fraction);
-            if fraction > 0. {
-                scroll.reveal_first.set(false);
-                *scroll.state.borrow_mut() = State::Entering {
-                    byte: self.source.line_to_byte_idx(first, LineType::LF),
-                    source: self.source,
-                    item,
-                    fraction,
-                };
-            } else {
-                scroll.scroll_to_top_of_item(item);
-            }
-        } else {
+        if self.start {
             scroll.scroll_to_start();
+        } else {
+            // Embedded rows and folds can change before prepaint. Resolve the
+            // source position against the page that actually gets measured.
+            scroll.reveal_first.set(false);
+            *scroll.state.borrow_mut() = State::Entering {
+                source: self.source,
+                byte: self.byte,
+                fraction: self.fraction,
+            };
         }
         true
     }
+}
+
+fn source_position(first: usize, last: usize, part: f32) -> (usize, u16) {
+    let scaled = part * (last - first + 1) as f32;
+    let delta = (scaled.floor() as usize).min(last - first);
+    let fraction = ((scaled - delta as f32) * 10000.).round().clamp(0., 9999.) as u16;
+    (first + delta, fraction)
 }
 
 fn block_fraction(first: usize, last: usize, line: usize, part: u16) -> f32 {
@@ -115,11 +103,11 @@ impl Page {
             .enumerate()
             .filter_map(|(i, l)| {
                 let row = l.source_row as usize;
-                (l.depth == 0 && row <= last).then_some((
-                    i,
-                    row,
-                    l.layout.last_source_row.unwrap_or(l.source_row) as usize,
-                ))
+                if l.depth != 0 || row > last {
+                    return None;
+                }
+                let end = l.layout.last_source_row.unwrap_or(l.source_row) as usize;
+                Some((i, row, end.clamp(row, last)))
             })
             .collect();
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,6 +120,25 @@ impl Page {
             yaml: Default::default(),
             roots,
         }
+    }
+
+    fn block_span(&self, index: usize) -> Option<std::ops::Range<usize>> {
+        let start = self.roots.get(index)?.0;
+        let end = self
+            .roots
+            .get(index + 1)
+            .map_or(self.row_count, |next| next.0);
+        (start < end).then_some(start..end)
+    }
+
+    fn position(&self, row: usize, fraction: f32) -> serde_json::Value {
+        serde_json::json!({"page":self.serial.to_string(),"row":row,"fraction":fraction})
+    }
+
+    fn owns_position(&self, position: &serde_json::Value) -> bool {
+        position["page"]
+            .as_str()
+            .is_some_and(|id| id == self.serial.to_string())
     }
 
     fn item(&self, byte: usize) -> Option<usize> {
@@ -169,8 +176,7 @@ enum State {
     Entering {
         source: Rope,
         byte: usize,
-        item: usize,
-        fraction: f32,
+        fraction: u16,
     },
 }
 
@@ -183,10 +189,21 @@ struct TextAnchor {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeadingMetrics {
+    size: u32,
+    height: Option<u32>,
+    weight: Option<u32>,
+    italic: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Typography {
+    generation: u64,
+    fixed: bool,
     size: u8,
     line_height_bits: Option<u32>,
-    heading_metrics: [(Option<u32>, Option<u32>, Option<bool>); 6],
+    heading_metrics: [HeadingMetrics; 6],
+    quote_metrics: (u32, bool),
     body: &'static str,
     code: &'static str,
     interface: &'static str,
@@ -194,18 +211,26 @@ pub(crate) struct Typography {
 
 impl Typography {
     fn current(appearance: &vault::Appearance) -> Self {
+        let style = appearance.theme_colors.tasks(appearance.light);
+        let em = f32::from(appearance.note_font());
+        let (border, italic) = style.blockquote(em);
         Self {
-            size: appearance.font,
+            generation: crate::fonts::generation(),
+            fixed: appearance.mono,
+            size: appearance.note_font(),
             line_height_bits: appearance.note_line_height().map(f32::to_bits),
+            quote_metrics: (border.to_bits(), italic),
             heading_metrics: std::array::from_fn(|i| {
-                let style = appearance.theme_colors.tasks(appearance.light);
-                (
-                    style
-                        .heading_size(i + 1, f32::from(appearance.font))
-                        .map(f32::to_bits),
-                    style.heading_weight(i + 1).map(f32::to_bits),
-                    style.heading_italic(i + 1),
-                )
+                let level = i + 1;
+                let size = style
+                    .heading_size(level, em)
+                    .unwrap_or(em * lists::heading_scale(level));
+                HeadingMetrics {
+                    size: size.to_bits(),
+                    height: style.heading_line_height(level, size).map(f32::to_bits),
+                    weight: style.heading_weight(level).map(f32::to_bits),
+                    italic: style.heading_italic(level),
+                }
             }),
             body: crate::fonts::note(appearance.mono),
             code: crate::fonts::mono(),
@@ -310,33 +335,22 @@ impl Viewport {
         }
         let (item, _) = self.rendered_top(page)?;
         let end = page.roots.partition_point(|(index, _, _)| *index <= item);
-        let (root, first, last) = page.roots[end.checked_sub(1)?];
-        let byte = page.source.line_to_byte_idx(first, LineType::LF);
-        if root != item {
-            // Children belong to a different file. Keep the enclosing embed.
-            return Some((byte, 0));
-        }
-        let (top, height) = self.body_bounds(root)?;
+        let index = end.checked_sub(1)?;
+        let (_, first, last) = page.roots[index];
+        let (top, height) = self.block_bounds(page, index)?;
         let clipped = f32::from(self.bounds().top() - self.offset().y - top);
         if clipped < 0. {
             return Some((0, 0));
         }
-        let last = last
-            .min(
-                page.source
-                    .byte_to_line_idx(page.source.len(), LineType::LF),
-            )
-            .max(first);
-        let scaled = (clipped / f32::from(height)) * (last - first + 1) as f32;
-        let delta = (scaled.floor() as usize).min(last - first);
-        let fraction = ((scaled - delta as f32) * 10000.).round().clamp(0., 9999.) as u16;
-        Some((
-            page.source.line_to_byte_idx(first + delta, LineType::LF),
-            fraction,
-        ))
+        let (row, fraction) = source_position(first, last, clipped / f32::from(height));
+        Some((page.source.line_to_byte_idx(row, LineType::LF), fraction))
     }
 
-    pub(crate) fn follow_anchor(&self, (byte, fraction): (usize, u16)) -> bool {
+    pub(crate) fn follow_anchor(&self, anchor: (usize, u16)) -> bool {
+        self.follow_position(anchor, anchor == (0, 0))
+    }
+
+    fn follow_position(&self, (byte, fraction): (usize, u16), start: bool) -> bool {
         let state = self.state.borrow();
         let State::Painted(page) = &*state else {
             return false;
@@ -345,18 +359,18 @@ impl Viewport {
             return false;
         }
         let row = page.source.byte_to_line_idx(byte, LineType::LF);
-        let y = if byte == 0 && fraction == 0 {
+        let y = if start {
             px(0.)
         } else {
             // Omitted source lines (frontmatter, folded blocks) follow the nearest
             // preceding visible root. Nested notes never use the parent's row numbers.
             let end = page.roots.partition_point(|(_, source, _)| *source <= row);
-            let visible = page.roots[..end]
-                .iter()
-                .rev()
-                .find_map(|&(item, source, last)| {
-                    self.body_y(item, block_fraction(source, last, row, fraction))
-                });
+            let visible = (0..end).rev().find_map(|index| {
+                let (_, source, last) = page.roots[index];
+                let (top, height) = self.block_bounds(page, index)?;
+                let part = block_fraction(source, last, row, fraction);
+                Some(self.bounds().top() - top - height * part)
+            });
             visible.unwrap_or(px(0.))
         };
         let mut offset = self.offset();
@@ -388,19 +402,23 @@ impl Viewport {
         None
     }
 
-    fn body_bounds(&self, row: usize) -> Option<(Pixels, Pixels)> {
-        let item = self.bounds_for_item(row)?;
-        let header = if row == 0 {
+    // A source block owns all nested rows up to the next root. Both
+    // directions use this span so child offsets stay local to the embed.
+    fn block_bounds(&self, page: &Page, index: usize) -> Option<(Pixels, Pixels)> {
+        let span = page.block_span(index)?;
+        let item = self.bounds_for_item(span.start)?;
+        let header = if span.start == 0 {
             self.header_height.get()
         } else {
             px(0.)
         };
-        (item.size.height > header).then_some((item.top() + header, item.size.height - header))
-    }
-
-    fn body_y(&self, row: usize, fraction: f32) -> Option<Pixels> {
-        let (top, height) = self.body_bounds(row)?;
-        Some((self.bounds().top() - top - height * fraction).clamp(-self.max_offset().y, px(0.)))
+        let top = item.top() + header;
+        let bottom = if span.len() == 1 {
+            item.bottom()
+        } else {
+            self.bounds_for_item(span.end - 1)?.bottom()
+        };
+        (bottom > top).then_some((top, bottom - top))
     }
 
     fn rendered_y(&self, row: usize, fraction: f32) -> Option<Pixels> {
@@ -448,8 +466,7 @@ impl Viewport {
             return None;
         };
         let (row, fraction) = self.rendered_top(page)?;
-        let mut position =
-            serde_json::json!({"page":page.serial.to_string(),"row":row,"fraction":fraction});
+        let mut position = page.position(row, fraction);
         if let Some((byte, clip)) = self.text_anchor(layouts, page, row) {
             position["text"] = serde_json::json!({"byte":byte, "clip":clip});
         }
@@ -466,7 +483,7 @@ impl Viewport {
         let State::Painted(page) = &*state else {
             return Err("Wait for reading layout");
         };
-        if position["page"] != page.serial {
+        if !page.owns_position(position) {
             return Err("Reading page changed. Refresh desktop_reading_selection");
         }
         let row = position["row"]
@@ -558,9 +575,14 @@ impl Viewport {
                 }
             });
         }
-        let pending = self
-            .capture(&map.source)
-            .and_then(|(byte, clip)| Some((map.item(byte)?, clip)));
+        // An editor anchor carries a fraction of a source line, not a pixel
+        // offset. Remap it only once, against the page actually being painted.
+        let pending = if matches!(&*self.state.borrow(), State::Entering { .. }) {
+            None
+        } else {
+            self.capture(&map.source)
+                .and_then(|(byte, clip)| Some((map.item(byte)?, clip)))
+        };
         let viewport = self.clone();
         let previous = self.offset().y;
         page.on_children_prepainted(move |_, window, _| {
@@ -570,17 +592,15 @@ impl Viewport {
             let previous_state = viewport.state.replace(State::Painted(map.clone()));
             if let State::Entering {
                 source,
-                item,
+                byte,
                 fraction,
-                ..
             } = previous_state
             {
                 let min = -viewport.max_offset().y;
-                if (map.matches_source(&source) || map.source == source)
-                    && viewport.offset().y == previous.clamp(min, px(0.))
-                    && let Some(y) = viewport.body_y(item, fraction)
+                if viewport.offset().y == previous.clamp(min, px(0.))
+                    && let Some((at, _)) = remap(Some((byte, 0)), &source, &map.source)
+                    && viewport.follow_position((at, fraction), false)
                 {
-                    viewport.set_offset(point(viewport.offset().x, y));
                     window.on_next_frame(|w, _| w.refresh());
                 }
                 return;
@@ -614,5 +634,58 @@ impl Viewport {
                 window.on_next_frame(|w, _| w.refresh());
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entering_reader_tracks_an_intact_line_after_external_insertion() {
+        let before = Rope::from("Title\nПример\nEnd");
+        let after = Rope::from("Title\nAdded\nПример\nEnd");
+        let at = "Title\n".len();
+        assert_eq!(
+            remap(Some((at, 0)), &before, &after),
+            Some(("Title\nAdded\n".len(), 0))
+        );
+        assert_eq!(
+            remap(Some((at, 0)), &before, &Rope::from("Title\nEnd")),
+            None
+        );
+    }
+
+    #[test]
+    fn reading_position_uses_the_same_opaque_id_in_both_directions() {
+        let mut page = Page::build(&Rope::from(""), &[]);
+        page.serial = u64::MAX;
+        let mut saved = page.position(0, 0.25);
+        assert!(page.owns_position(&saved));
+        page.serial -= 1;
+        assert!(!page.owns_position(&saved));
+        saved["page"] = serde_json::json!(page.serial);
+        assert!(!page.owns_position(&saved));
+    }
+
+    #[test]
+    fn source_blocks_include_nested_rows_until_the_next_root_or_end() {
+        let mut page = Page::build(&Rope::from("![[A]]\na\nb\nc\n![[B]]"), &[]);
+        page.roots = vec![(0, 0, 0), (4, 1, 3), (5, 4, 4)];
+        page.row_count = 9;
+        assert_eq!(page.block_span(0), Some(0..4));
+        assert_eq!(page.block_span(1), Some(4..5));
+        assert_eq!(page.block_span(2), Some(5..9));
+        assert_eq!(page.block_span(3), None);
+        for (first, last, part, expected) in [
+            (0, 0, 0.75, (0, 7500)),
+            (1, 3, 0.5, (2, 5000)),
+            (4, 4, 0.25, (4, 2500)),
+        ] {
+            let (line, fraction) = source_position(first, last, part);
+            assert_eq!((line, fraction), expected);
+            assert_eq!(block_fraction(first, last, line, fraction), part);
+        }
+        assert_eq!(source_position(1, 3, 1.), (3, 9999));
     }
 }

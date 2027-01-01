@@ -2,14 +2,19 @@
 use super::{Result, Vault, err, properties, tags};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, fs, io::Read};
+use std::{collections::BTreeMap, io::Read};
 mod clipboard;
 mod display;
 pub(crate) use clipboard::write_spreadsheet_cell;
 pub use clipboard::{CsvExport, CsvSeparator};
 pub use display::{CellFormat, SavedDisplay};
 mod folds;
+mod group_choices;
+mod item;
+mod kanban;
 pub use folds::FoldSnapshot;
+pub use group_choices::GroupChoices;
+pub use kanban::{KanbanCard, KanbanMove, lane_edit};
 mod expr;
 mod suggestions;
 pub use suggestions::Suggestion;
@@ -42,7 +47,7 @@ use scalar::Scalar;
 mod diagnostics;
 mod views;
 pub use diagnostics::{ViewInfo, ViewIssue};
-pub use embed::{Embed, LiveBase, LiveQuery, live_bases, live_blocks};
+pub use embed::{Embed, EmbedPreview, LiveBase, LiveQuery, TabRequest, live_bases, live_blocks};
 use expr::{Expr, Plan};
 pub use views::{Cover, Marker, Presentation};
 
@@ -153,10 +158,14 @@ pub struct Document {
     display_revision: String,
     pub table: Result<Table>,
 }
-pub(crate) fn valid_saved_name(name: &str) -> bool {
+pub fn valid_saved_name(name: &str) -> bool {
     name.len() <= 1024 && !name.trim().is_empty() && !name.chars().any(char::is_control)
 }
 impl Document {
+    pub fn view_catalog(&self) -> &[ViewInfo] {
+        &self.view_info
+    }
+
     /// Literal type from YAML, including types the renderer cannot load.
     pub fn view_kind(&self, index: usize) -> Option<&str> {
         self.view_info.get(index)?.kind.as_deref()
@@ -169,7 +178,10 @@ impl Document {
 
     /// Only identifies the renderer. Invalid options can still prevent loading.
     pub fn supported_view_kind(&self, index: usize) -> bool {
-        matches!(self.view_kind(index), Some("table" | "list" | "cards"))
+        matches!(
+            self.view_kind(index),
+            Some("table" | "list" | "cards" | "kanban")
+        )
     }
 
     pub fn link_name(&self) -> Option<&str> {
@@ -252,7 +264,12 @@ pub struct Table {
     /// Identity of a volatile result, never serialized into the definition or workspace.
     pub random_sample: Option<String>,
     pub presentation: Presentation,
+    pub kanban: bool,
     pub summaries: BTreeMap<usize, Vec<String>>,
+    // The title may contain the same separator as the rendered value.
+    // Keep the exact name and whether it is a user-defined expression.
+    summary_rules: Vec<Option<(String, bool)>>,
+    group_column: Option<usize>,
     keys: Vec<String>,
     pub headers: Vec<String>,
     pub widths: Vec<f32>,
@@ -260,7 +277,10 @@ pub struct Table {
     pub skipped: usize,
     pub incomplete_backlinks: usize,
     pub incomplete_yaml: usize,
+    group_property: Option<String>,
     pub group_label: Option<String>,
+    pub group_choices: GroupChoices,
+    empty_groups: Vec<group_choices::EmptyGroup>,
     groups: folds::Groups,
     descending: bool,
     directions: Vec<bool>,
@@ -274,7 +294,7 @@ pub struct CellLink {
     pub label: String,
 }
 /// UTF-8 byte range in the displayed cell, excluding any list separators.
-#[derive(Debug, serde::Serialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct CellIcon {
     pub start: usize,
     pub end: usize,
@@ -283,6 +303,7 @@ pub struct CellIcon {
 
 #[derive(Debug)]
 pub struct Row {
+    group_choice: usize,
     saved_order: usize,
     // Snapshot the parsed YAML keys, including explicit nulls. The display
     // string alone cannot distinguish absent keys from empty values.
@@ -299,12 +320,36 @@ pub struct Row {
     pub group_icons: Vec<CellIcon>,
     pub group_html: Vec<HtmlRun>,
     group_key: Scalar,
+    group_slot: usize,
+    group_identity: Option<[u8; 16]>,
     rank: Option<usize>,
     checks: Vec<Option<bool>>,
     pub cover: Option<Cover>,
-    sort_keys: Vec<(String, Scalar)>,
+    sort_keys: Vec<(String, Scalar, usize)>,
+    structured_order: Box<[(usize, expr::order::StructuredOrder)]>,
 }
 impl Row {
+    /// Portable row data for CLI and desktop MCP. View-local overrides are
+    /// added by the desktop after this record has been constructed.
+    pub fn query_record(&self, index: usize) -> Value {
+        use serde_json::json;
+        let cover = match &self.cover {
+            Some(Cover::Image(path)) => json!({"kind":"image","path":path}),
+            Some(Cover::Color(color)) => json!({"kind":"color","color":format!("#{color:06x}")}),
+            Some(Cover::Remote(url)) => json!({"kind":"remote","url":url}),
+            Some(Cover::Unavailable) => json!({"kind":"unavailable"}),
+            None => Value::Null,
+        };
+        json!({
+            "index":index, "path":self.path, "group":self.group, "cells":self.cells,
+            "propertyPresent":(0..self.cells.len()).map(|col| self.property_present(col)).collect::<Vec<_>>(),
+            "cellLinks":self.link_cells, "imageCells":self.image_cells,
+            "iconCells":self.icon_cells, "htmlCells":self.html_cells,
+            "groupIcons":self.group_icons, "groupHtml":self.group_html,
+            "cover":cover,
+        })
+    }
+
     /// Numeric value before display formatting. Never coerce dates or text.
     pub fn cell_number(&self, column: usize) -> Option<f64> {
         self.scalars.get(column).copied()?.number()
@@ -318,16 +363,49 @@ impl Row {
     pub fn checkbox(&self, column: usize) -> Option<bool> {
         self.checks.get(column).copied().flatten()
     }
-    pub fn same_group(&self, other: &Self) -> bool {
-        self.rank == other.rank
-            && self
-                .group_key
-                .compare(
+    fn structured_key(&self, index: usize) -> Option<&expr::order::StructuredOrder> {
+        let i = self
+            .structured_order
+            .binary_search_by_key(&index, |entry| entry.0)
+            .ok()?;
+        Some(&self.structured_order[i].1)
+    }
+
+    fn compare_column(
+        &self,
+        other: &Self,
+        index: usize,
+        a: (Scalar, &str),
+        b: (Scalar, &str),
+    ) -> std::cmp::Ordering {
+        match (self.structured_key(index), other.structured_key(index)) {
+            (Some(x), Some(y)) => x.cmp(y),
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (None, None) => a.0.compare(a.1, b.0, b.1),
+        }
+    }
+
+    fn compare_group(&self, other: &Self) -> std::cmp::Ordering {
+        if self.group.is_none() && other.group.is_none() {
+            return std::cmp::Ordering::Equal;
+        }
+        // Compare list elements and object fields before the rendered label. Distinct groups
+        // can share the same caption, and aliases can hide numeric order.
+        self.structured_key(self.group_slot)
+            .cmp(&other.structured_key(other.group_slot))
+            .then_with(|| {
+                self.group_key.compare(
                     self.group.as_deref().unwrap_or_default(),
                     other.group_key,
                     other.group.as_deref().unwrap_or_default(),
                 )
-                .is_eq()
+            })
+            .then_with(|| self.group_identity.cmp(&other.group_identity))
+    }
+
+    pub fn same_group(&self, other: &Self) -> bool {
+        self.rank == other.rank && self.compare_group(other).is_eq()
     }
 }
 fn property_name(key: &str) -> Option<&str> {
@@ -362,11 +440,7 @@ impl Table {
             if !rank.is_eq() {
                 return rank;
             }
-            let group = a.group_key.compare(
-                a.group.as_deref().unwrap_or_default(),
-                b.group_key,
-                b.group.as_deref().unwrap_or_default(),
-            );
+            let group = a.compare_group(b);
             if !group.is_eq() {
                 return if self.descending {
                     group.reverse()
@@ -376,14 +450,19 @@ impl Table {
             }
             let Some(k) = column else {
                 for ((x, y), desc) in a.sort_keys.iter().zip(&b.sort_keys).zip(&self.directions) {
-                    let cmp = x.1.compare(&x.0, y.1, &y.0);
+                    let cmp = a.compare_column(b, x.2, (x.1, &x.0), (y.1, &y.0));
                     if !cmp.is_eq() {
                         return if *desc { cmp.reverse() } else { cmp };
                     }
                 }
                 return group;
             };
-            let order = a.scalars[k].compare(&a.cells[k], b.scalars[k], &b.cells[k]);
+            let order = a.compare_column(
+                b,
+                k,
+                (a.scalars[k], &a.cells[k]),
+                (b.scalars[k], &b.cells[k]),
+            );
             if desc { order.reverse() } else { order }
         })
     }
@@ -569,6 +648,9 @@ impl<'a> File<'a> {
         let Ok(fields) = properties::fields(text) else {
             return self.read_nested(text, scan_links);
         };
+        if fields.iter().any(|f| f.key == "$address") && fields.iter().any(|f| f.key == "$split") {
+            return self.read_nested(text, scan_links);
+        }
         if scan_links {
             self.collect_links(text, &fields)?;
         }
@@ -595,6 +677,19 @@ impl<'a> File<'a> {
         }
         Ok(())
     }
+    fn note_value(&self, key: &str) -> Option<&Value> {
+        // Preserve the meaning of literal dotted keys. Such keys are never
+        // accepted by the lossless property editor.
+        if let Some(value) = self.props.get(key) { return Some(value); }
+        let mut parts = key.split('.');
+        let mut value = self.props.get(parts.next()?)?;
+        for part in parts {
+            if part.is_empty() || temporal::kind(value).is_some() { return None; }
+            value = value.as_object()?.get(part)?;
+        }
+        Some(value)
+    }
+
     fn value(&self, k: &str) -> Value {
         match k {
             "file.properties" => Value::Object(self.props.clone().into_iter().collect()),
@@ -607,13 +702,15 @@ impl<'a> File<'a> {
             "file.folder" => self.folder.into(),
             "file.ext" => self.ext.into(),
             "file.links" => self.links.value(),
-            "file.backlinks" => {
-                Value::Array(self.incoming.iter().map(|p| Value::from(*p)).collect())
-            }
+            "file.backlinks" => Value::Array(
+                self.incoming
+                    .iter()
+                    .map(|p| computed::indexed(p, ""))
+                    .collect(),
+            ),
             "file.tags" => Value::Array(self.tags.iter().cloned().map(Value::String).collect()),
             _ => self
-                .props
-                .get(k.strip_prefix("note.").unwrap_or(k))
+                .note_value(k.strip_prefix("note.").unwrap_or(k))
                 .cloned()
                 .unwrap_or_default(),
         }
@@ -679,7 +776,8 @@ impl<'a> File<'a> {
                         text.push_str(label);
                     } else {
                         text.push_str(
-                            &temporal::display(&other).unwrap_or_else(|| other.to_string()),
+                            &temporal::display(&other)
+                                .unwrap_or_else(|| temporal::json_text(&other)),
                         );
                     }
                 }
@@ -695,6 +793,21 @@ impl<'a> File<'a> {
 }
 
 impl Vault {
+    pub fn set_base_language(&self, language: crate::UiLanguage) {
+        self.base_english.store(
+            language == crate::UiLanguage::En,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn base_language(&self) -> crate::UiLanguage {
+        if self.base_english.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::UiLanguage::En
+        } else {
+            crate::UiLanguage::Ru
+        }
+    }
+
     pub fn is_base(&self, p: &str) -> bool {
         self.bases.contains(p)
     }
@@ -727,24 +840,21 @@ impl Vault {
         if !self.is_base(path) {
             return Err("База не найдена".into());
         }
-        let mut source = String::new();
-        self.open_indexed_input(path)?
-            .take(1_048_577)
-            .read_to_string(&mut source)
-            .map_err(err)?;
-        if source.len() > 1_048_576 {
-            return Err("Описание базы больше 1 МиБ".into());
-        }
-        Ok(source)
+        let bytes = self.structured_bytes(path, 1_048_576, "Описание базы больше 1 МиБ")?;
+        String::from_utf8(bytes).map_err(err)
+    }
+    /// Identify reviewed YAML for a guarded preview without reopening a file
+    /// that another editor could already have replaced.
+    pub fn base_source_revision(&self, path: &str, source: &str) -> String {
+        self.revision(path, source.as_bytes())
     }
     pub fn base_changed(&self, path: &str, rev: &str) -> bool {
         self.read_definition(path)
             .ok()
             .is_none_or(|source| self.revision(path, source.as_bytes()) != rev)
     }
-    /// Reordering views in an external editor should not redirect the
-    /// active view. Only match unique names. A renamed or removed view
-    /// falls back to its former slot, then the first remaining slot.
+    /// Reordering may move a unique literal name. Never substitute another
+    /// view when the requested name has disappeared or become ambiguous.
     pub fn refresh_base(
         &self,
         path: &str,
@@ -752,30 +862,7 @@ impl Vault {
         name: Option<&str>,
         cancelled: impl Fn() -> bool,
     ) -> Result<(usize, Document)> {
-        let source = self.read_definition(path)?;
-        let mut selected = index;
-        if let Ok(def) = serde_saphyr::from_str::<Definition>(source.trim_start_matches('\u{feff}'))
-        {
-            if index >= def.views.len() {
-                selected = 0
-            }
-            if let Some(name) = name {
-                let mut hits = def
-                    .views
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| v["name"].as_str() == Some(name));
-                if let Some((id, _)) = hits.next()
-                    && hits.next().is_none()
-                {
-                    selected = id
-                }
-            }
-        }
-        let rev = self.revision(path, source.as_bytes());
-        let mut doc = self.source_in(source, selected, Some(path), cancelled)?;
-        doc.origin = Some((rev, selected));
-        Ok((selected, doc))
+        self.base_selected(path, index, name, cancelled)
     }
 
     pub(crate) fn base_view_catalog(source: &str) -> Result<Vec<ViewInfo>> {
@@ -823,7 +910,18 @@ impl Vault {
         } else {
             index
         };
-        let rev = self.revision(path, source.as_bytes());
+        self.base_snapshot(path, source, index, context, cancelled)
+    }
+
+    fn base_snapshot(
+        &self,
+        path: &str,
+        source: String,
+        index: usize,
+        context: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(usize, Document)> {
+        let rev = self.base_source_revision(path, &source);
         let mut doc = self.source_in(source, index, Some(context), cancelled)?;
         doc.origin = Some((rev, index));
         Ok((index, doc))
@@ -862,7 +960,8 @@ impl Vault {
         let mut view_info = vec![];
         let mut unique_name = None;
         let mut rows_watch = RowWatch::default();
-        let mut plan = Plan::default();
+        let linked_watch = std::cell::RefCell::new(RowWatch::default());
+        let mut plan = Plan::with_language(self.base_language());
         let table = (|| {
             let def: Definition =
                 serde_saphyr::from_str(source.trim_start_matches('\u{feff}')).map_err(err)?;
@@ -889,13 +988,13 @@ impl Vault {
                 view_info
                     .get(index)
                     .and_then(|v| v.issue.as_ref())
-                    .map(|issue| issue.message.clone())
+                    .map(|issue| format!("{} · {}", issue.path, issue.message))
                     .unwrap_or_else(|| "Представление отсутствует".into())
             })?;
             let image_key = view
                 .image
                 .as_ref()
-                .filter(|k| view.kind == "cards" && !k.is_empty());
+                .filter(|k| matches!(view.kind.as_str(), "cards" | "kanban") && !k.is_empty());
             if view.order.is_empty() {
                 view.order.push("file.name".into())
             }
@@ -942,6 +1041,9 @@ impl Vault {
                 .as_ref()
                 .is_some_and(|g| matches!(g.direction, Direction::Desc));
             let mut scan = crate::index::Scan::default();
+            if plan.localized {
+                rows_watch.language = Some(plan.language);
+            }
             if plan.minute || plan.daily {
                 rows_watch.start_clock(plan.clock.get_or_init(temporal::clock), plan.minute);
             }
@@ -956,7 +1058,43 @@ impl Vault {
             } else {
                 backlinks::Relations::default()
             };
-            plan.linked_incoming(&relations.incoming)?;
+            // Index expressions may compute their field at runtime. Avoid scanning
+            // the vault for unrelated map keys and branches that never execute.
+            let deferred = std::cell::OnceCell::new();
+            let eager = plan.backlinks.then_some(&relations.incoming);
+            let lookup = |path: &str| -> Result<Value> {
+                let incoming = match eager {
+                    Some(index) => index,
+                    None => {
+                        &deferred
+                            .get_or_init(|| {
+                                backlinks::Relations::build(
+                                    self,
+                                    &mut linked_watch.borrow_mut(),
+                                    &mut crate::index::Scan::default(),
+                                    false,
+                                    &cancelled,
+                                )
+                            })
+                            .as_ref()
+                            .map_err(Clone::clone)?
+                            .incoming
+                    }
+                };
+                let sources = incoming.get(path).map_or(&[][..], Vec::as_slice);
+                if sources.len() > 32_768
+                    || sources.iter().map(|p| p.len() + 176).sum::<usize>() > 4 * 1024 * 1024
+                {
+                    return Err("Слишком большой список обратных ссылок Bases".into());
+                }
+                Ok(Value::Array(
+                    sources.iter().map(|p| computed::indexed(p, "")).collect(),
+                ))
+            };
+            let query = expr::Query {
+                plan: &plan,
+                incoming: &lookup,
+            };
             let mut partial = relations.partial;
             let mut context = context.map(|path| File::new(path, self));
             if plan.context {
@@ -984,7 +1122,45 @@ impl Vault {
             let need = plan.fields || scan_tags || read_links;
             let properties: Vec<_> = view.order.iter().map(|key| property_name(key)).collect();
             let has_properties = properties.iter().any(Option::is_some);
-            let mut rows = Vec::new();
+            let mut group_choices = GroupChoices::from_order(view.group_order.as_deref());
+            // Folder moves need a displayed file identity even when no
+            // metadata columns are present in the view.
+            let folder_board = view.kind == "kanban"
+                && view
+                    .group_by
+                    .as_ref()
+                    .is_some_and(|g| g.property == "file.folder");
+            // Reuse a displayed list key when the saved sort uses that property.
+            // Hidden sort properties get their own slots beyond the visible columns.
+            let visible_slots: BTreeMap<_, _> =
+                view.order.iter().enumerate().map(|(i, k)| (k, i)).collect();
+            let sort_slots: Vec<_> = view
+                .sort
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    visible_slots
+                        .get(&s.property)
+                        .copied()
+                        .unwrap_or(view.order.len() + i)
+                })
+                .collect();
+            // Only a hidden group absent from the sort specification needs
+            // another key. Visible and saved sort columns already retain it.
+            let group_slot = view
+                .group_by
+                .as_ref()
+                .and_then(|g| {
+                    visible_slots.get(&g.property).copied().or_else(|| {
+                        view.sort
+                            .iter()
+                            .position(|s| s.property == g.property)
+                            .map(|i| sort_slots[i])
+                    })
+                })
+                .unwrap_or(usize::MAX);
+            let mut rows: Vec<Row> = Vec::new();
+            let mut representatives = BTreeMap::<[u8; 16], usize>::new();
             let mut skipped = 0;
             let mut bytes = 0;
             for p in self.paths.iter().chain(&self.canvases).chain(&self.assets) {
@@ -1010,7 +1186,7 @@ impl Vault {
                         file.links = links;
                     }
                 }
-                if plan.metadata {
+                if plan.metadata || folder_board {
                     rows_watch.metadata(&mut file, self, &mut scan)
                 }
                 if need
@@ -1028,35 +1204,66 @@ impl Vault {
                         continue;
                     }
                 }
-                let mut eval = plan.evaluator(&file, context.as_ref());
+                let mut eval = query.evaluator(&file, context.as_ref());
                 let error = |msg: String| format!("{p} · {msg}");
                 if !eval.test(&filters[0]).map_err(error)?
                     || !eval.test(&filters[1]).map_err(error)?
                 {
                     continue;
                 }
+                let mut structured_order = Vec::new();
                 let mut rank = None;
                 let mut group_key = Scalar::Other;
+                let mut choice_index = None;
+                let mut group_identity = None;
                 let mut group_icons = Vec::new();
                 let mut group_html = Vec::new();
                 let group = if let Some(g) = &view.group_by {
                     let val = eval.column(&g.property).map_err(error)?;
+                    let rank_value = temporal::display(&val).map(Value::String).or_else(|| {
+                        computed::icon_name(&val)
+                            .or_else(|| html::text(&val))
+                            .map(Value::from)
+                    });
+                    let item = rank_value.as_ref().unwrap_or(&val);
+                    let key = views::rank_key(item);
+                    choice_index = group_choices.observe(item, &key);
                     if let Some(order) = &ranks {
-                        let rank_value = temporal::display(&val).map(Value::String).or_else(|| {
-                            computed::icon_name(&val)
-                                .or_else(|| html::text(&val))
-                                .map(Value::from)
-                        });
-                        let Some(i) =
-                            order.get(&views::rank_key(rank_value.as_ref().unwrap_or(&val))?)
-                        else {
+                        let Some(i) = order.get(&key?) else {
                             continue;
                         };
                         rank = Some(*i);
                     }
+                    if group_slot == usize::MAX
+                        && let Some(key) = expr::order::StructuredOrder::read(&val, &mut bytes)
+                    {
+                        structured_order.push((group_slot, key));
+                    }
                     group_key = Scalar::read(&val);
-                    let text =
-                        file.display_parts(&g.property, val, &mut group_icons, &mut group_html);
+                    group_identity = folds::value_identity(&val);
+                    // Use a single caption and its matching UTF-8 decorations for all
+                    // aliases of the same target, even after sorting by another column.
+                    let text = if let Some(first) =
+                        group_identity.and_then(|id| representatives.get(&id))
+                    {
+                        let row = &rows[*first];
+                        group_icons.clone_from(&row.group_icons);
+                        group_html.clone_from(&row.group_html);
+                        row.group.clone().unwrap_or_default()
+                    } else if let Some(label) = group_choices::empty_caption(&val) {
+                        label.to_owned()
+                    } else {
+                        file.display_parts(&g.property, val, &mut group_icons, &mut group_html)
+                    };
+                    if let Some(id) = group_identity {
+                        bytes += 16;
+                        if let std::collections::btree_map::Entry::Vacant(slot) =
+                            representatives.entry(id)
+                        {
+                            bytes += 48;
+                            slot.insert(rows.len());
+                        }
+                    }
                     bytes += std::mem::size_of_val(group_html.as_slice());
                     bytes += text.len() + group_icons.len() * std::mem::size_of::<CellIcon>();
                     Some(text)
@@ -1064,19 +1271,27 @@ impl Vault {
                     None
                 };
                 let mut sort_keys = Vec::new();
-                for s in &view.sort {
+                for (s, &slot) in view.sort.iter().zip(&sort_slots) {
                     let v = eval.column(&s.property).map_err(error)?;
+                    if slot >= view.order.len()
+                        && let Some(key) = expr::order::StructuredOrder::read(&v, &mut bytes)
+                    {
+                        structured_order.push((slot, key));
+                    }
                     let scalar = Scalar::read(&v);
                     let text = file.display(&s.property, v);
-                    bytes += text.len() + 40;
-                    sort_keys.push((text, scalar));
+                    bytes += text.len() + std::mem::size_of::<(String, Scalar, usize)>();
+                    if bytes > 32 * 1024 * 1024 {
+                        return Err("Слишком большая таблица. Уточните фильтр".into());
+                    }
+                    sort_keys.push((text, scalar, slot));
                 }
                 let cover = if let Some(key) = image_key {
                     self.base_cover(p, eval.column(key).map_err(error)?)
                 } else {
                     None
                 };
-                if let Some(Cover::Image(path)) = &cover {
+                if let Some(Cover::Image(path) | Cover::Remote(path)) = &cover {
                     bytes += path.len()
                 }
                 let mut checks = Vec::new();
@@ -1098,18 +1313,20 @@ impl Vault {
                         .as_array()
                         .map(Vec::as_slice)
                         .unwrap_or(std::slice::from_ref(&val));
-                    if !items.is_empty() && items.iter().all(|v| computed::local_image(v).is_some())
-                    {
-                        let paths: Vec<String> = items
+                    if !items.is_empty()
+                        && let Some(paths) = items
                             .iter()
-                            .filter_map(computed::local_image)
-                            .map(str::to_owned)
-                            .collect();
+                            .map(computed::gallery_source)
+                            .collect::<Option<Vec<_>>>()
+                    {
                         bytes += paths.iter().map(|p| p.len() + 32).sum::<usize>();
                         image_cells.insert(cells.len(), paths);
                     }
                     checks.push(val.as_bool());
                     scalars.push(Scalar::read(&val));
+                    if let Some(key) = expr::order::StructuredOrder::read(&val, &mut bytes) {
+                        structured_order.push((cells.len(), key));
+                    }
                     if summaries.needs_value(cells.len()) {
                         bytes += expr::weight(&val, 0)?;
                         summary_values.push(val.clone());
@@ -1143,13 +1360,15 @@ impl Vault {
                     }
                     properties
                         .iter()
-                        .map(|name| name.map(|n| file.props.contains_key(n)))
+                        .map(|name| name.map(|n| file.note_value(n).is_some()))
                         .collect()
                 } else {
                     Box::default()
                 };
+                structured_order.sort_unstable_by_key(|entry| entry.0);
                 rows.push(Row {
                     property_presence,
+                    group_choice: choice_index.unwrap_or(usize::MAX),
                     saved_order: 0,
                     summary_values: summary_values.into_boxed_slice(),
                     path: p.clone(),
@@ -1163,9 +1382,12 @@ impl Vault {
                     group_icons,
                     group_html,
                     group_key,
+                    group_slot,
+                    group_identity,
                     rank,
                     checks,
                     sort_keys,
+                    structured_order: structured_order.into_boxed_slice(),
                     cover,
                 });
             }
@@ -1175,7 +1397,21 @@ impl Vault {
                     .then(|| format!("{:032x}", fastrand::u128(..))),
                 keys: view.order.clone(),
                 presentation,
+                kanban: view.kind == "kanban",
                 summaries: BTreeMap::new(),
+                summary_rules: view
+                    .order
+                    .iter()
+                    .map(|k| {
+                        view.summaries
+                            .get(k)
+                            .map(|name| (name.clone(), def.summaries.contains_key(name)))
+                    })
+                    .collect(),
+                group_column: view
+                    .group_by
+                    .as_ref()
+                    .and_then(|g| view.order.iter().position(|key| key == &g.property)),
                 directions: view
                     .sort
                     .iter()
@@ -1187,12 +1423,20 @@ impl Vault {
                 skipped,
                 incomplete_backlinks: relations.failed.len(),
                 incomplete_yaml: partial.len(),
+                group_property: view.group_by.as_ref().map(|g| g.property.clone()),
                 group_label,
+                group_choices,
+                empty_groups: Vec::new(),
                 groups: Default::default(),
                 descending,
             };
             if table.group_label.is_some() || !view.sort.is_empty() {
                 table.sort(None, false)
+            }
+            if let Some(order) = &view.group_order {
+                table.place_empty_groups(order, view.limit);
+            } else if table.group_label.is_some() {
+                table.group_choices.match_rows(&mut table.rows);
             }
             if let Some(n) = view.limit {
                 table.rows.truncate(n)
@@ -1211,13 +1455,19 @@ impl Vault {
             table.summaries = summaries.render(
                 &view,
                 &mut table.rows,
-                &plan,
+                &query,
                 &base,
                 context.as_ref(),
                 &cancelled,
             )?;
+            if let Some(Ok(index)) = deferred.get() {
+                table.incomplete_backlinks = index.failed.len();
+                partial.extend(index.partial.iter().copied());
+                table.incomplete_yaml = partial.len();
+            }
             Ok(table)
         })();
+        rows_watch.merge_rows(linked_watch.into_inner());
         plan.finish_linked(&mut rows_watch);
         Ok(Document {
             rows_watch: std::sync::Arc::new(rows_watch),

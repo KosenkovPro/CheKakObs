@@ -22,6 +22,7 @@ pub(crate) struct RecoverySession {
     epoch: u64,
     writes: u64,
     reviewed_expiry: usize,
+    reviewed_trash: usize,
     last_write: Option<(std::sync::Weak<()>, String, Receipt)>,
 }
 
@@ -36,6 +37,7 @@ impl RecoverySession {
         if !self.stamp.ptr_eq(&next) {
             self.epoch += 1;
             self.reviewed_expiry = 0;
+            self.reviewed_trash = 0;
             self.stamp = next;
         }
         let token = digest_hex(&json!([self.epoch, state]).to_string());
@@ -112,6 +114,9 @@ impl RecoverySession {
                         | "confirmAttachmentCopy"
                         | "confirmAttachmentTrash"
                         | "confirmTreeCopy"
+                        | "confirmNoteTrash"
+                        | "confirmTreeTrash"
+                        | "confirmFolderTrash"
                 )
             )
             || name == "desktop_conflict_control"
@@ -119,6 +124,11 @@ impl RecoverySession {
         // The panel may close when the newly-created file opens. Hold only the
         // result of this client's own operation and never expose another vault.
         let receipt = writing.then(|| Receipt {
+            batch_media: a["operation"] == "confirmTreeTrash",
+            batch_trash: matches!(
+                a["operation"].as_str(),
+                Some("confirmNoteTrash" | "confirmTreeTrash" | "confirmFolderTrash")
+            ),
             archived: a["operation"] == "confirmAttachmentTrash",
             ..Default::default()
         });
@@ -147,6 +157,9 @@ impl RecoverySession {
             if owner.ptr_eq(&Arc::downgrade(&d.vault_session)) {
                 reply["lastWrite"] = match receipt.result.get() {
                     None => json!({"id":id,"state":"writing"}),
+                    Some(Ok(count)) if receipt.batch_trash => {
+                        json!({"id":id,"state":if receipt.batch_media {"archived"} else {"trashed"},"count":count.parse::<usize>().ok()})
+                    }
                     Some(Ok(path)) if receipt.archived => {
                         json!({"id":id,"state":"archived","path":path})
                     }
@@ -204,6 +217,9 @@ impl RecoverySession {
                 "selectMatch" => Some("index"),
                 "inspect" | "focus" | "compare" | "setBase" | "jumpDate" => Some("index"),
                 "selectBlock" => Some("block"),
+                "confirmNoteTrash" | "confirmTreeTrash" | "confirmFolderTrash" => {
+                    Some("confirmCount")
+                }
                 "page" => Some("page"),
                 "scroll" => Some("pixels"),
                 "setDestination"
@@ -253,6 +269,67 @@ impl RecoverySession {
         }
         if let Some(request) = &d.deleting {
             let (path, revision, stamp) = (&request.path, &request.revision, &request.stamp);
+            if let Some(batch) = request.batch() {
+                let (panel, confirm) = if batch.folder {
+                    ("folderTrash", "confirmFolderTrash")
+                } else if batch.mixed {
+                    ("treeTrash", "confirmTreeTrash")
+                } else {
+                    ("noteTrash", "confirmNoteTrash")
+                };
+                let plan = batch.plan.as_ref().and_then(|p| p.as_ref().ok());
+                let error = batch.plan.as_ref().and_then(|p| p.as_ref().err());
+                let valid = request.current(d, cx);
+                let phase = if error.is_some() {
+                    "error"
+                } else if plan.is_some() {
+                    "confirm"
+                } else {
+                    "loading"
+                };
+                let total = plan.map_or(0, |p| p.entries().len());
+                let token =
+                    self.snapshot(stamp, json!([panel, revision, phase, total, valid]), a)?;
+                return match op {
+                    "" => {
+                        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+                        let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+                        if offset > total
+                            || offset > self.reviewed_trash
+                            || a.get("itemOffset").is_some()
+                        {
+                            return Err("Read all selected files in order using nextOffset");
+                        }
+                        let rows = plan.into_iter().flat_map(|p|p.entries()).skip(offset).take(limit)
+                            .map(|(path,rev,bytes,media)| json!({"path":path,"directory":path.ends_with('/'),"revision":rev,"bytes":bytes,"recovery":if batch.folder {"folderTrash"} else if media {"fileRecovery"} else {"trash"}}));
+                        let (items, next) = record_page(a, offset, total, rows)?;
+                        self.reviewed_trash = self.reviewed_trash.max(offset + items.len());
+                        Ok(
+                            json!({"panel":panel,"phase":phase,"token":token,"revision":revision,
+                            "total":total,"items":items,"nextOffset":next,"error":error,"reviewed":self.reviewed_trash,
+                            "confirm":(valid && self.reviewed_trash==total).then_some(confirm)}),
+                        )
+                    }
+                    "close" => {
+                        d.deleting = None;
+                        d.focus_document(w, cx);
+                        cx.notify();
+                        Ok(json!({"dispatched":true}))
+                    }
+                    operation
+                        if operation == confirm
+                            && valid
+                            && self.reviewed_trash == total
+                            && a["confirmCount"] == total =>
+                    {
+                        if !d.confirm_note_trash(w, cx) {
+                            return Err("Batch removal did not start");
+                        }
+                        Ok(json!({"dispatched":true}))
+                    }
+                    _ => Err(INVALID),
+                };
+            }
             if let Some(tree) = request.tree_copy() {
                 let plan = tree.plan.as_ref().and_then(|p| p.as_ref().ok());
                 let error = tree.plan.as_ref().and_then(|p| p.as_ref().err());
@@ -787,6 +864,7 @@ impl RecoverySession {
                 if !T::TRASH {
                     out["diskAtPreview"] = json!(p.comparison);
                 }
+                out["directory"] = json!(p.directory());
                 out["copyFolder"] = json!(p.folder());
                 let ready = phase == "preview" && !composing;
                 if T::TRASH && p.original_folder() {
@@ -797,7 +875,8 @@ impl RecoverySession {
                 out["destination"] = json!(destination);
                 let custom = ready
                     && !destination.is_empty()
-                    && vault.validate_recovery_copy(&destination).is_ok();
+                    && preview
+                        .is_some_and(|p| vault.validate_preview_copy(p, &destination).is_ok());
                 out["canCopyAs"] = json!(custom);
                 out["canRestoreAs"] = json!(custom && T::TRASH);
                 out["copyError"] = json!(list.copy_error);
@@ -961,7 +1040,8 @@ impl RecoverySession {
                     && a["removeFromTrash"] == true
                     && !destination.is_empty()
                     && a["destination"] == destination
-                    && vault.validate_recovery_copy(&destination).is_ok() =>
+                    && preview
+                        .is_some_and(|p| vault.validate_preview_copy(p, &destination).is_ok()) =>
             {
                 Some(Action::RestoreAs)
             }
@@ -969,7 +1049,8 @@ impl RecoverySession {
                 if phase == "preview"
                     && a["path"].as_str() == path
                     && a["destination"] == destination
-                    && vault.validate_recovery_copy(&destination).is_ok() =>
+                    && preview
+                        .is_some_and(|p| vault.validate_preview_copy(p, &destination).is_ok()) =>
             {
                 Some(Action::CopyAs)
             }

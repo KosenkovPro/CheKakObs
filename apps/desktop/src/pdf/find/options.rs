@@ -26,7 +26,7 @@ impl Find {
     }
 
     pub(in crate::pdf) fn can_change_options(&self) -> bool {
-        self.anchor.is_none() && self.error.is_none()
+        self.searching() && self.anchor.is_none() && self.error.is_none()
     }
 
     pub(super) fn options_token(&self, t: &PdfTarget, cx: &App) -> String {

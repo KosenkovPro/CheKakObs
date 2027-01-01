@@ -31,7 +31,10 @@ impl Vault {
         property_date: Option<Date>,
     ) -> Result<(String, Option<Note>)> {
         let zone = TimeZone::try_system().map_err(err)?;
-        let at = zone.to_datetime(Timestamp::from_millisecond(ms).map_err(err)?);
+        let instant = Timestamp::from_millisecond(ms)
+            .map_err(err)?
+            .to_zoned(zone.clone());
+        let at = instant.datetime();
         if at.date() != zone.to_datetime(Timestamp::now()).date() {
             return Err("Дата изменилась. Откройте ссылку повторно".into());
         }
@@ -83,7 +86,12 @@ impl Vault {
             None
         } else {
             let mut note = self.read(template)?;
-            note.text = j.expand(&note.text, &path, at)?;
+            let stamp = if at == instant.datetime() {
+                DisplayTime::Exact(&instant)
+            } else {
+                DisplayTime::Local(at)
+            };
+            note.text = j.expand(&note.text, &path, stamp)?;
             Some(note)
         };
         Ok((path, expanded))

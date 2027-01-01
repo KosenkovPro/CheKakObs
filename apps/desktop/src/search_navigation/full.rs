@@ -140,10 +140,16 @@ impl MatchPart {
         markdown: bool,
     ) -> Option<vault::Result<String>> {
         let checked = match self {
-            Self::Text => return None,
-            Self::SectionUri | Self::BlockUri => {
-                v.checked_match_uri(path, hit, self == Self::BlockUri)
-            }
+            Self::Text | Self::Paragraph => return None,
+            Self::SectionUri
+            | Self::BlockUri
+            | Self::ObsidianSectionUri
+            | Self::ObsidianBlockUri => v.checked_match_uri_for(
+                path,
+                hit,
+                matches!(self, Self::BlockUri | Self::ObsidianBlockUri),
+                matches!(self, Self::ObsidianSectionUri | Self::ObsidianBlockUri),
+            ),
             Self::Block | Self::BlockEmbed => v.checked_block_link(path, hit, markdown),
             Self::Section | Self::Embed => v.checked_section_link(path, hit, markdown),
         };
@@ -183,6 +189,13 @@ impl MatchRead {
         let (snapshot, task) =
             Snapshot::start(d, path, hit, source, input, cx, move |v, path, hit| {
                 let part = part?;
+                if part == MatchPart::Paragraph {
+                    return v.with_checked_paragraph(path, hit, |text| {
+                        let mut page = Self::text_page(text, &args, Some(line))?;
+                        page["section"] = json!(part.id());
+                        Ok(page)
+                    });
+                }
                 if part == MatchPart::Text {
                     return v.with_checked_match(path, hit, |text| {
                         Self::text_page(text, &args, Some(line))
@@ -345,6 +358,9 @@ impl Desk {
             input,
             cx,
             move |v, path, hit| match part {
+                MatchPart::Paragraph => {
+                    v.with_checked_paragraph(path, hit, |text| Ok(text.to_owned()))
+                }
                 MatchPart::Text => v.with_checked_match(path, hit, |text| Ok(text.to_owned())),
                 _ => part.fragment(v, path, hit, markdown),
             },
@@ -376,6 +392,9 @@ impl Desk {
                     Some(Ok(value)) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(value));
                         d.status = match part {
+                            MatchPart::Paragraph => {
+                                lang.text("Абзац скопирован", "Paragraph copied")
+                            }
                             MatchPart::Text => {
                                 lang.text("Совпадение скопировано целиком", "Full match copied")
                             }
@@ -388,10 +407,10 @@ impl Desk {
                             MatchPart::Block => {
                                 lang.text("Ссылка на блок скопирована", "Block link copied")
                             }
-                            MatchPart::SectionUri => {
+                            MatchPart::SectionUri | MatchPart::ObsidianSectionUri => {
                                 lang.text("URI раздела скопирован", "Section URI copied")
                             }
-                            MatchPart::BlockUri => {
+                            MatchPart::BlockUri | MatchPart::ObsidianBlockUri => {
                                 lang.text("URI блока скопирован", "Block URI copied")
                             }
                             MatchPart::BlockEmbed => {

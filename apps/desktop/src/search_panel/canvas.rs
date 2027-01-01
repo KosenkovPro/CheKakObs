@@ -47,8 +47,7 @@ impl DestinationBoard {
             let Some(v) = desk.board.as_ref().filter(|v| v.accepts_file_cards()) else {
                 return;
             };
-            if v.data.nodes.len() >= 3000 || (window.is_none() && d.files_out.contains_key(&v.path))
-            {
+            if v.data.nodes.len() >= 3000 || (window.is_none() && d.active_file_parked(&v.path)) {
                 return;
             }
             targets.push(Self {
@@ -76,9 +75,9 @@ impl DestinationBoard {
 
     pub(crate) fn current(&self, d: &Desk, cx: &App) -> bool {
         let desk = match self.window {
-            None if !d.files_out.contains_key(&self.path) => d,
+            None if !d.active_file_parked(&self.path) => d,
             Some(window) => {
-                let Some(link) = d.files_out.get(&self.path).filter(|l| l.window == window) else {
+                let Some(link) = d.files_out.window(&self.path, window) else {
                     return false;
                 };
                 link.view.read(cx)

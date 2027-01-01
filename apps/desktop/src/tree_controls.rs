@@ -5,8 +5,119 @@ use gpui_component::{
 };
 use vault::TreeOrder;
 
+pub(crate) type Overrides = (Option<TreeOrder>, Option<bool>);
+
+#[derive(Clone, Copy)]
+pub(crate) enum ExplorerChange {
+    Sort(TreeOrder),
+    Follow(bool),
+    Inherit,
+}
+
+#[derive(Clone)]
+pub(super) struct Controls {
+    desk: WeakEntity<Desk>,
+    window: Option<WeakEntity<crate::popout::Popout>>,
+    source: std::sync::Weak<Vault>,
+    layout: Overrides,
+    overrides: Overrides,
+    order: TreeOrder,
+    follow: bool,
+}
+
+impl Controls {
+    fn current(&self, d: &Desk) -> bool {
+        self.source.ptr_eq(&Arc::downgrade(&d.v))
+            && d.workspace.files_enabled
+            && self.layout == d.explorer_overrides()
+            && self.order == self.overrides.0.unwrap_or_else(|| d.explorer_order())
+            && self.follow == self.overrides.1.unwrap_or_else(|| d.explorer_follows())
+    }
+
+    fn change(&self, action: ExplorerChange, cx: &mut App) {
+        if let Some(window) = &self.window {
+            if self
+                .desk
+                .read_with(cx, |d, _| self.current(d))
+                .unwrap_or(false)
+            {
+                let _ = window.update(cx, |p, cx| {
+                    if p.window_explorer_overrides() == self.overrides {
+                        p.change_window_explorer(action, cx);
+                    }
+                });
+            }
+        } else {
+            let _ = self.desk.update(cx, |s, cx| {
+                if self.current(s) {
+                    match action {
+                        ExplorerChange::Sort(order) => {
+                            s.set_tree_order(order, cx);
+                        }
+                        ExplorerChange::Follow(enabled) => {
+                            s.set_follow_file(enabled, cx);
+                        }
+                        ExplorerChange::Inherit => s.inherit_explorer(cx),
+                    }
+                }
+            });
+        }
+    }
+}
+
 impl Desk {
-    pub(super) fn tree_sort_menu(&self, desk: WeakEntity<Desk>) -> impl IntoElement {
+    pub(super) fn explorer_controls(
+        &self,
+        desk: WeakEntity<Desk>,
+        window: Option<(WeakEntity<crate::popout::Popout>, Overrides)>,
+    ) -> Controls {
+        let layout = self.explorer_overrides();
+        let overrides = window.as_ref().map_or(layout, |(_, options)| *options);
+        Controls {
+            desk,
+            window: window.map(|(w, _)| w),
+            source: Arc::downgrade(&self.v),
+            layout,
+            overrides,
+            order: overrides.0.unwrap_or_else(|| self.explorer_order()),
+            follow: overrides.1.unwrap_or_else(|| self.explorer_follows()),
+        }
+    }
+
+    pub(crate) fn explorer_order(&self) -> TreeOrder {
+        self.sidebar
+            .saved
+            .file_order
+            .or(self.workspace.tree_order)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn explorer_follows(&self) -> bool {
+        self.sidebar
+            .saved
+            .follow_file
+            .unwrap_or(self.workspace.follow_active_file)
+    }
+
+    pub(crate) fn explorer_overrides(&self) -> (Option<TreeOrder>, Option<bool>) {
+        (
+            self.sidebar.saved.file_order,
+            self.sidebar.saved.follow_file,
+        )
+    }
+
+    pub(crate) fn inherit_explorer(&mut self, cx: &mut Context<Self>) {
+        let old_order = self.explorer_order();
+        self.sidebar.saved.file_order = None;
+        self.sidebar.saved.follow_file = None;
+        self.followed_file = None;
+        if old_order != self.explorer_order() {
+            self.refresh_tree_order(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn tree_sort_menu(&self, controls: Controls) -> impl IntoElement {
         let lang = self.appearance.language;
         use TreeOrder::*;
         Button::new("tree-sort")
@@ -17,12 +128,16 @@ impl Desk {
             .tooltip(lang.text("Сортировка файлов", "Sort files"))
             .accessibility_label(lang.text("Сортировка файлов", "Sort files"))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, cx| {
-                let Some(owner) = desk.upgrade() else {
+                let Some(owner) = controls.desk.upgrade() else {
                     return menu;
                 };
                 let state = owner.read(cx);
-                let current = state.workspace.tree_order.unwrap_or_default();
-                let source = Arc::downgrade(&state.v);
+                if !controls.current(state) {
+                    return menu;
+                }
+                let current = controls.order;
+                let follow = controls.follow;
+                let source = controls.source.clone();
                 for (order, title) in [
                     (Name, lang.text("Имя · А–Я", "Name · A to Z")),
                     (Reverse, lang.text("Имя · Я–А", "Name · Z to A")),
@@ -43,22 +158,35 @@ impl Desk {
                         lang.text("Созданы · сначала старые", "Created · Oldest first"),
                     ),
                 ] {
-                    let desk = desk.clone();
-                    let source = source.clone();
+                    let target = controls.clone();
                     menu = menu.item(
                         PopupMenuItem::new(title)
                             .checked(order == current)
                             .on_click(move |_, _, cx| {
-                                let _ = desk.update(cx, |s, cx| {
-                                    if source.ptr_eq(&Arc::downgrade(&s.v)) {
-                                        s.set_tree_order(order, cx);
-                                    }
-                                });
+                                target.change(ExplorerChange::Sort(order), cx)
                             }),
                     );
                 }
+                if controls.overrides != (None, None) {
+                    let target = controls.clone();
+                    let title = if target.window.is_some() {
+                        lang.text(
+                            "Использовать настройки проводника из раскладки",
+                            "Use layout explorer preferences",
+                        )
+                    } else {
+                        lang.text(
+                            "Вернуть настройки проводника из хранилища",
+                            "Use vault explorer preferences",
+                        )
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(title)
+                            .on_click(move |_, _, cx| target.change(ExplorerChange::Inherit, cx)),
+                    );
+                }
                 let show = state.workspace.show_other_files;
-                let toggle = desk.clone();
+                let toggle = controls.desk.clone();
                 let tree = source.clone();
                 menu = menu.item(
                     PopupMenuItem::new(
@@ -75,30 +203,21 @@ impl Desk {
                         });
                     }),
                 );
-                let follow = state.workspace.follow_active_file;
-                let desk = desk.clone();
+                let target = controls.clone();
                 menu.item(
                     PopupMenuItem::new(lang.text(
                         "Показывать активный файл автоматически",
                         "Auto-reveal active file",
                     ))
                     .checked(follow)
-                    .on_click(move |_, _, cx| {
-                        let _ = desk.update(cx, |s, cx| {
-                            if source.ptr_eq(&Arc::downgrade(&s.v))
-                                && s.workspace.follow_active_file == follow
-                            {
-                                s.set_follow_file(!follow, cx);
-                            }
-                        });
-                    }),
+                    .on_click(move |_, _, cx| target.change(ExplorerChange::Follow(!follow), cx)),
                 )
             })
     }
 
-    pub(super) fn follow_file_button(&self, desk: WeakEntity<Desk>) -> impl IntoElement {
+    pub(super) fn follow_file_button(&self, controls: Controls) -> impl IntoElement {
         let lang = self.appearance.language;
-        let follow = self.workspace.follow_active_file;
+        let follow = controls.follow;
         let title = if follow {
             lang.text(
                 "Отключить автопоказ активного файла",
@@ -110,7 +229,6 @@ impl Desk {
                 "Enable auto-reveal active file",
             )
         };
-        let source = Arc::downgrade(&self.v);
         let hover = self.chrome_hover();
         div()
             .id("explorer-auto-reveal")
@@ -128,20 +246,13 @@ impl Desk {
             .child(self.glyph(Icon::FollowFile, 17.))
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(title).build(w, cx))
             .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
-            .on_click(move |_, _, cx| {
-                let _ = desk.update(cx, |s, cx| {
-                    if source.ptr_eq(&Arc::downgrade(&s.v))
-                        && s.workspace.follow_active_file == follow
-                    {
-                        s.set_follow_file(!follow, cx);
-                    }
-                });
-            })
+            .on_click(move |_, _, cx| controls.change(ExplorerChange::Follow(!follow), cx))
     }
 
     pub(super) fn tree_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let lang = self.appearance.language;
-        let sort = self.tree_sort_menu(cx.weak_entity());
+        let controls = self.explorer_controls(cx.weak_entity(), None);
+        let sort = self.tree_sort_menu(controls.clone());
         let root_target = !crate::vault_menu::Profile::resolve(self).visible;
         let accent = self.accent();
         div()
@@ -169,7 +280,7 @@ impl Desk {
             .child(self.tool(80060, Icon::New, Cmd::New, cx))
             .child(self.tool(80061, Icon::FolderPlus, Cmd::NewFolder, cx))
             .child(sort)
-            .child(self.follow_file_button(cx.weak_entity()))
+            .child(self.follow_file_button(controls))
             .child(
                 Button::new("tree-reveal")
                     .ghost()
@@ -210,7 +321,13 @@ impl Desk {
     }
 
     pub(super) fn set_follow_file(&mut self, enabled: bool, cx: &mut Context<Self>) -> bool {
-        if enabled == self.workspace.follow_active_file {
+        if enabled == self.explorer_follows() {
+            return true;
+        }
+        if self.sidebar.saved.follow_file.is_some() {
+            self.sidebar.saved.follow_file = Some(enabled);
+            self.followed_file = None;
+            cx.notify();
             return true;
         }
         let mut next = self.workspace.clone();
@@ -229,7 +346,7 @@ impl Desk {
     // Follow transitions only. Manual folding and scrolling last until the
     // next document change. Never park search or move focus out of an editor.
     pub(super) fn follow_tree_file(&mut self, w: &Window, cx: &mut Context<Self>) {
-        if !self.workspace.follow_active_file || !self.workspace.files_enabled {
+        if !self.explorer_follows() || !self.workspace.files_enabled {
             self.followed_file = None;
             return;
         }
@@ -282,17 +399,33 @@ impl Desk {
             return false;
         }
         self.workspace = next;
-        if !show {
+        self.other_files_changed(cx);
+        true
+    }
+
+    // Shared by the tree menu, preferences, and a reviewed settings import.
+    pub(super) fn other_files_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.workspace.show_other_files {
             self.tree_cursor.take_if(|p| self.v.is_other_file(p));
             self.selection.hide_other_files(&self.v);
         }
         self.tree_cache = None;
-        self.refresh_at(self.v.clone(), self.tree_cursor.clone(), cx);
-        true
+        // A running note search does not depend on the file explorer filter.
+        // Its results and current selection must survive the visibility toggle.
+        if self.term.is_empty() {
+            self.refresh_at(self.v.clone(), self.tree_cursor.clone(), cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub(super) fn set_tree_order(&mut self, order: TreeOrder, cx: &mut Context<Self>) -> bool {
-        if self.workspace.tree_order.unwrap_or_default() == order {
+        if self.explorer_order() == order {
+            return true;
+        }
+        if self.sidebar.saved.file_order.is_some() {
+            self.sidebar.saved.file_order = Some(order);
+            self.refresh_tree_order(cx);
             return true;
         }
         let mut next = self.workspace.clone();
@@ -309,6 +442,10 @@ impl Desk {
 
     pub(super) fn refresh_tree_order(&mut self, cx: &mut Context<Self>) {
         self.tree_cache = None;
+        if !self.term.is_empty() {
+            cx.notify();
+            return;
+        }
         self.refresh_at(
             self.v.clone(),
             self.tree_cursor
@@ -319,7 +456,7 @@ impl Desk {
     }
 
     pub(super) fn keep_manual_tree_position(&mut self) {
-        if self.workspace.follow_active_file {
+        if self.explorer_follows() {
             self.followed_file = self.active_tree_path().map(str::to_owned);
         }
     }
@@ -333,6 +470,16 @@ impl Desk {
         self.tree_cursor = None;
         self.selection = Default::default();
         self.refresh(cx);
+    }
+
+    pub(crate) fn tree_rows_current(&self) -> bool {
+        self.workspace.files_enabled
+            && self.tree_cache.as_ref().is_some_and(|cache| {
+                cache.order == self.explorer_order()
+                    && cache.show_other_files == self.workspace.show_other_files
+                    && cache.matches(&self.v, &self.collapsed)
+                    && std::rc::Rc::ptr_eq(&cache.paths, &self.paths)
+            })
     }
 
     pub(super) fn tree_key(
@@ -360,33 +507,62 @@ impl Desk {
             }
             return false;
         }
-        if k.key == "delete" && !m.alt && !m.control && !m.platform && !m.shift {
-            if !e.is_held
-                && !self.mcp_dialog_open()
-                && !self.jump_busy(cx)
-                && !cx.has_active_drag()
-                && let Some(path) = crate::tree_menu::delete_target(
-                    &self.selection.files,
-                    self.tree_cursor.as_deref(),
-                    &self.paths,
-                )
-                .map(str::to_owned)
-                && tree_selection::selectable(&self.v, &path, &self.collapsed)
-            {
-                let result = if self.v.contains_note(&path) {
-                    self.tree_note_action(&path, Cmd::Delete, w, cx)
-                } else {
-                    self.request_attachment(&path, false, cx)
-                };
-                if result.is_err() {
-                    self.status = self
-                        .appearance
-                        .language
-                        .text(
-                            "Удаление недоступно. Проверьте тип файла и открытые вкладки",
-                            "Cannot remove this file. Check its type and open tabs",
-                        )
-                        .into();
+        if tree_selection::trash_key(&k.key, m) {
+            use tree_selection::TrashTarget;
+            if e.is_held || self.mcp_dialog_open() || self.jump_busy(cx) || cx.has_active_drag() {
+                return true;
+            }
+            let lang = self.appearance.language;
+            if !self.tree_rows_current() {
+                self.status = lang
+                    .text(
+                        "Дождитесь обновления списка файлов",
+                        "Wait for the file list to refresh",
+                    )
+                    .into();
+                cx.notify();
+                return true;
+            }
+            let target = self
+                .selection
+                .trash_target(&self.paths, self.tree_cursor.as_deref());
+            match target {
+                Some(TrashTarget::Group(_)) => self.review_selected_trash(cx),
+                Some(TrashTarget::Folder(path))
+                    if tree_selection::selectable(&self.v, path, &self.collapsed) =>
+                {
+                    let paths = [path.to_owned()].into();
+                    if self.request_batch_trash(paths, cx).is_err() {
+                        self.status = lang
+                            .text(
+                                "Закройте файлы папки и завершите операции",
+                                "Close files in the folder and finish pending operations",
+                            )
+                            .into();
+                        cx.notify();
+                    }
+                }
+                Some(TrashTarget::File(path))
+                    if tree_selection::selectable(&self.v, path, &self.collapsed) =>
+                {
+                    let path = path.to_owned();
+                    let result = if self.v.contains_note(&path) {
+                        self.tree_note_action(&path, Cmd::Delete, w, cx)
+                    } else {
+                        self.request_attachment(&path, false, cx)
+                    };
+                    if result.is_err() {
+                        self.status = lang
+                            .text(
+                                "Удаление недоступно. Проверьте тип файла и открытые вкладки",
+                                "Cannot remove this file. Check its type and open tabs",
+                            )
+                            .into();
+                        cx.notify();
+                    }
+                }
+                _ => {
+                    self.status = tree_selection::trash_hint(lang).into();
                     cx.notify();
                 }
             }
@@ -410,22 +586,29 @@ impl Desk {
             }
             return true;
         }
-        if k.key == "enter" && m.secondary(cx) && (m.alt || !m.shift) {
-            let path = self
+        let primary = tree_selection::primary(m);
+        if k.key == "enter" && primary {
+            let Some(path) = self
                 .tree_cursor
                 .as_deref()
                 .or_else(|| self.active_tree_path())
-                .filter(|p| {
-                    (self.v.contains_note(p) || m.alt && self.can_split_quick_file(p))
-                        && self.paths.iter().any(|r| r == p)
-                })
-                .map(str::to_owned);
-            let Some(path) = path else { return false };
-            if !e.is_held {
-                let result = if m.alt {
-                    self.split_document(&path, m.shift, w, cx)
-                } else {
-                    self.new_note_tab(path, w, cx)
+                .filter(|p| self.paths.iter().any(|r| r == p))
+                .map(str::to_owned)
+            else {
+                return false;
+            };
+            let Some(op) = tree_selection::open_key(self, &path, m) else {
+                return false;
+            };
+            if !e.is_held && !self.mcp_dialog_open() && !self.jump_busy(cx) && !cx.has_active_drag()
+            {
+                let result = match op {
+                    "window" => {
+                        self.open_tree_window(path, w, cx);
+                        Ok(())
+                    }
+                    "openDuplicate" => self.open_document_tab(&path, w, cx),
+                    _ => self.split_document(&path, op == "openDown", w, cx),
                 };
                 match result {
                     Ok(()) => self.selection = Default::default(),
@@ -435,28 +618,28 @@ impl Desk {
             }
             return true;
         }
-        if m.alt || ((m.control || m.platform) && !m.secondary(cx)) {
+        if m.alt || ((m.control || m.platform) && !primary) {
             return false;
         }
-        if m.secondary(cx) && k.key == "space" {
-            if !e.is_held
-                && let Some(path) = self
-                    .tree_cursor
-                    .clone()
-                    .or_else(|| self.active_tree_path().map(str::to_owned))
-                    .filter(|p| self.paths.contains(p))
-                    .or_else(|| self.paths.first().cloned())
-            {
-                self.tree_cursor = Some(path.clone());
-                self.click_tree_file(&path, m, cx);
-            }
-            return true;
-        }
-        if m.secondary(cx) && !tree_selection::vertical_key(&k.key) {
-            let cmd = match k.key.as_str() {
-                "a" if !m.shift => Cmd::SelectTreeFiles,
-                "c" if m.shift => Cmd::CopyTreeLinks,
-                "c" => Cmd::CopyTreePaths,
+        if primary && !tree_selection::vertical_key(&k.key) {
+            let cmd = match tree_selection::selection_key(e) {
+                Some("toggle" | "addRange") => {
+                    if !e.is_held
+                        && let Some(path) = self
+                            .tree_cursor
+                            .clone()
+                            .or_else(|| self.active_tree_path().map(str::to_owned))
+                            .filter(|p| self.paths.contains(p))
+                            .or_else(|| self.paths.first().cloned())
+                    {
+                        self.tree_cursor = Some(path.clone());
+                        self.click_tree_file(&path, m, cx);
+                    }
+                    return true;
+                }
+                Some("selectAll") => Cmd::SelectTreeFiles,
+                Some("link") => Cmd::CopyTreeLinks,
+                Some("path") => Cmd::CopyTreePaths,
                 _ => return false,
             };
             if !e.is_held {
@@ -470,10 +653,12 @@ impl Desk {
                         .clone()
                         .or_else(|| self.active_tree_path().map(str::to_owned))
                         && self.paths.contains(&path)
-                        && (self.v.visible_file(&path, &self.collapsed)
-                            || (!m.shift
-                                && self.workspace.show_other_files
-                                && self.v.is_other_file(&path)))
+                        && tree_selection::selectable(&self.v, &path, &self.collapsed)
+                        && if m.shift {
+                            self.v.visible_file(&path, &self.collapsed)
+                        } else {
+                            self.workspace.show_other_files || !self.v.is_other_file(&path)
+                        }
                     {
                         self.copy_tree_files(&[&path], m.shift, cx)
                     }
@@ -500,11 +685,7 @@ impl Desk {
             if !e.is_held {
                 let paths = self.selection.files.clone();
                 let rows = self.paths.clone();
-                let ready = self.tree_cache.as_ref().is_some_and(|cache| {
-                    cache.order == self.workspace.tree_order.unwrap_or_default()
-                        && cache.matches(&self.v, &self.collapsed)
-                        && std::rc::Rc::ptr_eq(&cache.paths, &rows)
-                });
+                let ready = self.tree_rows_current();
                 let path = path.to_owned();
                 if ready
                     && self.send_explorer_notes(
@@ -531,7 +712,36 @@ impl Desk {
             }
             return true;
         }
-        if let Some(nav) = tree_selection::Navigation::keyboard(&k.key, m.shift, m.secondary(cx)) {
+        if k.key == "f2" {
+            if e.is_held || cx.has_active_drag() || self.jump_busy(cx) || self.mcp_dialog_open() {
+                return true;
+            }
+            let cursor = self
+                .tree_cursor
+                .as_deref()
+                .or_else(|| self.active_tree_path());
+            if self.tree_rows_current()
+                && self.can_move_tree()
+                && let Some(path) = self.selection.rename_target(&self.paths, cursor)
+                && (self.v.contains_note(path) || self.v.movable_entry(path))
+                && (self.selection.files.is_empty() || self.enabled(&Cmd::MoveTreeFiles))
+            {
+                let path = path.to_owned();
+                self.tree_cursor = Some(path.clone());
+                self.action(Cmd::RenameEntry(path), w, cx);
+            } else {
+                self.status = tree_selection::rename_hint(self.appearance.language).into();
+                cx.notify();
+            }
+            return true;
+        }
+        if let Some(query) = self.tree_prefix.typed(e) {
+            w.prevent_default();
+            cx.stop_propagation();
+            self.navigate_tree(tree_selection::Navigation::typed(&query), false, w, cx);
+            return true;
+        }
+        if let Some(nav) = tree_selection::Navigation::keyboard(&k.key, m.shift, primary) {
             self.navigate_tree(nav, e.is_held, w, cx);
             return true;
         }
@@ -564,26 +774,13 @@ impl Desk {
                 }
                 true
             }
-            "enter" | "space" | "f2" => {
+            "enter" | "space" => {
                 if e.is_held {
                     return true;
                 }
                 self.tree_cursor = Some(path.clone());
                 if k.key == "space" && !folder {
                     self.click_tree_file(&path, Modifiers { control: true, ..m }, cx);
-                } else if k.key == "f2" {
-                    if !self.selection.files.is_empty() && self.enabled(&Cmd::MoveTreeFiles) {
-                        self.action(Cmd::MoveTreeFiles, w, cx)
-                    } else if self.selection.files.is_empty()
-                        && self.can_move_tree()
-                        && (self.v.contains_note(&path) || self.v.movable_entry(&path))
-                    {
-                        self.action(Cmd::RenameEntry(path), w, cx)
-                    } else {
-                        self.status =
-                            "Переименование или перенос выбранных элементов недоступны".into();
-                        cx.notify()
-                    }
                 } else if folder {
                     self.action(Cmd::Collapse(path), w, cx);
                 } else {

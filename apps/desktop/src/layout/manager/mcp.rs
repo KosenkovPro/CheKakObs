@@ -3,6 +3,7 @@ use super::*;
 fn media_record(state: &vault::MediaWindowState) -> serde_json::Value {
     serde_json::json!({
         "placement":state.window, "zoomMilli":state.zoom_milli, "scroll":state.scroll,
+        "resumeMs":state.audio_position.map(vault::AudioPosition::milliseconds),
         "segment":state.segment().map(|time| {
             let (start, end) = time.milliseconds();
             serde_json::json!({"startMs":start, "endMs":end})
@@ -13,12 +14,14 @@ use crate::mcp_session::{check_parameters, digest_hex, record_page};
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 
-const STALE: &str = "Workspace list, form or current layout changed. Refresh desktop_layouts.";
+pub(super) const STALE: &str =
+    "Workspace list, form or current layout changed. Refresh desktop_layouts.";
 const INVALID: &str = "Unavailable workspace operation or arguments";
 
 impl Operation {
     fn id(self) -> &'static str {
         match self {
+            Self::Import => "import",
             Self::Rename => "rename",
             Self::Copy => "copy",
             Self::Replace => "replace",
@@ -27,7 +30,17 @@ impl Operation {
     }
 }
 
-fn snapshot_id(layout: &Layout) -> Result<String, &'static str> {
+fn import_snapshot(edit: &Edit) -> Result<String, &'static str> {
+    if let Some(batch) = &edit.batch {
+        serde_json::to_string(&(&edit.before, batch, edit.imported))
+            .map(|s| digest_hex(&s))
+            .map_err(|_| INVALID)
+    } else {
+        snapshot_id(&edit.before)
+    }
+}
+
+pub(super) fn snapshot_id(layout: &Layout) -> Result<String, &'static str> {
     serde_json::to_string(layout)
         .map(|s| digest_hex(&s))
         .map_err(|_| INVALID)
@@ -39,8 +52,9 @@ impl Desk {
         pending: &[pending::Entry],
         screens: &[crate::placement::Screen],
         w: &Window,
-        cx: &App,
+        cx: &mut App,
     ) -> Result<String, &'static str> {
+        let captured_pages = self.page_token_states(self.graph_groups().len(), cx);
         let form = self.manager.as_ref().map(|m| {
             json!([
                 format!("{:?}", m.name.entity_id()),
@@ -51,7 +65,13 @@ impl Desk {
                 m.scroll_state(),
                 m.filter.read(cx).focus_handle(cx).is_focused(w),
                 m.name.read(cx).focus_handle(cx).is_focused(w),
-                m.editing.as_ref().map(|e| (e.op.id(), &e.source)),
+                m.editing.as_ref().map(|e| (
+                    e.op.id(),
+                    &e.source,
+                    e.imported,
+                    e.imported.map(|_| &e.before),
+                    &e.batch
+                )),
                 m.message
             ])
         });
@@ -79,12 +99,7 @@ impl Desk {
             .values()
             .flat_map(|layout| &layout.pages)
             .filter(|page| page.video_time.is_some())
-            .map(|page| {
-                matches!(
-                    self.v.local_media(&page.target),
-                    Some(vault::LocalMedia::Video)
-                )
-            })
+            .map(|page| self.v.indexed_page_source(&page.target))
             .collect::<Vec<_>>();
         let data = serde_json::to_string(&(
             (
@@ -102,7 +117,7 @@ impl Desk {
                 videos,
                 screens.iter().map(|s| s.fingerprint()).collect::<Vec<_>>(),
             ),
-            self.capture_pages(self.graph_groups().len()),
+            captured_pages,
             &self.layouts.named,
             &self.layouts.shortcuts,
             &self.layouts.command_ids,
@@ -120,8 +135,10 @@ impl Desk {
         Ok(digest_hex(&data))
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn read_layouts(
         &mut self,
+        review: &mut PlaybackReview,
         a: &Value,
         token: &str,
         pending: &[pending::Entry],
@@ -161,7 +178,7 @@ impl Desk {
                 .filter(|s| s.allowed && s.uuid.is_some())
                 .map(
                     |s| json!({"displayNumber":s.number,"current":s.current,"primary":s.primary,
-                "displayIdentity":s.identity_kind(),
+                "displayIdentity":s.identity_kind(),"compositorPlaced":s.compositor_placed,
                 "workAreaSize":[f32::from(s.work.size.width),f32::from(s.work.size.height)]})
                 )
                 .collect::<Vec<_>>()
@@ -216,6 +233,23 @@ impl Desk {
                 "composing":m.composing(cx),"expanded":m.expanded,"message":m.message,
                 "mode":m.editing.as_ref().map_or("create",|e|e.op.id()),"source":m.editing.as_ref().map(|e|&e.source)});
         }
+        let draft = self
+            .manager
+            .as_ref()
+            .and_then(|m| m.editing.as_ref())
+            .filter(|e| e.op == Operation::Import);
+        if let Some(counts) = draft.and_then(|e| e.imported) {
+            out["form"]["import"] = json!(counts);
+        }
+        if let Some(edit) = draft.filter(|e| e.batch.is_some()) {
+            out["form"]["import"]["names"] =
+                json!(edit.imports("").map(|(name, _)| name).collect::<Vec<_>>());
+            if let Some(batch) = &edit.batch {
+                out["form"]["import"]["entries"] = json!(batch.sources.iter().map(|(name,(source,skipped))| json!({"name":name,"source":source,"skipped":skipped})).collect::<Vec<_>>());
+            }
+            out["form"]["import"]["batchSnapshot"] = json!(import_snapshot(edit)?);
+        }
+        let imported = a["imported"] == true;
         let current = a["current"] == true;
         let name = a["name"].as_str();
         let graphs = a["graphs"] == true;
@@ -228,7 +262,11 @@ impl Desk {
         let note_states = a["noteStates"] == true;
         let navigation = a["navigationHistory"] == true;
         let windows = a["windowPlacements"] == true;
-        if current && name.is_some()
+        if imported
+            && (current
+                || draft.is_none()
+                || name.is_some() && draft.is_none_or(|e| e.batch.is_none()))
+            || current && name.is_some()
             || a["changes"] == true && !current
             || [
                 graphs,
@@ -256,19 +294,43 @@ impl Desk {
                 || note_states
                 || navigation
                 || windows)
-                && (a["changes"] == true || !current && name.is_none())
+                && (a["changes"] == true || !current && !imported && name.is_none())
         {
             return Err(INVALID);
         }
-        let live = if current {
-            Some(self.snapshot(w, cx))
+        let live;
+        let data = if imported {
+            out["imported"] = json!(true);
+            let edit = draft.ok_or(INVALID)?;
+            if edit.batch.is_some() {
+                let (selected, layout) = edit
+                    .imports("")
+                    .find(|(key, _)| name.is_none_or(|n| n == *key))
+                    .ok_or(INVALID)?;
+                out["importedName"] = json!(selected);
+                Some(layout)
+            } else {
+                Some(&edit.before)
+            }
+        } else if let Some(name) = name {
+            Some(self.layouts.named.get(name).ok_or(INVALID)?)
+        } else if current {
+            live = if continuing
+                || a.get("snapshot").is_some()
+                || self
+                    .manager
+                    .as_ref()
+                    .is_some_and(|m| m.replacement.is_some())
+            {
+                self.reviewed_layout(w, cx, Some(review))
+            } else {
+                let (layout, clocks) = self.layout_for_review(w, cx);
+                *review = clocks;
+                layout
+            };
+            Some(&live)
         } else {
             None
-        };
-        let data = if let Some(name) = name {
-            Some(self.layouts.named.get(name).ok_or(INVALID)?)
-        } else {
-            live.as_ref()
         };
         let (total, (items, next)) = if let Some(data) = data {
             let snapshot = snapshot_id(data)?;
@@ -530,12 +592,12 @@ impl Desk {
                         let state = &data.pages[index];
                         row["page"] = json!({"slot":index+1, "restore":entry.action.code(), "group":state.group,
                             "selectedAfterRestore":entry.selected,"fallbackSlot":entry.fallback.map(|i| i + 1),
-                            "pinned":state.pinned,"selected":state.selected,"videoTime":state.video_time});
+                            "pinned":state.pinned,"selected":state.selected,"videoTime":state.video_time,"savedPlayback":state.playback,"windowOnLoad":state.window.is_some()});
                     }
                     if d.kind == "pdf" && let Some(tab) = data.pdfs.iter().find(|tab| tab.path == d.path) {
                         row["pdf"] = json!({"page":tab.page,"linkPage":tab.link.as_ref().map(|l| l.page()),
                             "hasRegion":tab.region.is_some(),"textSelectionPage":tab.text_selection.as_ref().map(|s| s.page()),
-                            "fitWidth":tab.zoom==vault::PdfState::FIT_WIDTH,"zoomLevel":(tab.zoom<=5).then_some(tab.zoom),"zoomPercent":vault::PdfState::zoom_percent(tab.zoom),"scroll":tab.scroll});
+                            "spread":tab.spread,"fitWidth":tab.zoom==vault::PdfState::FIT_WIDTH,"fitHeight":tab.zoom==vault::PdfState::FIT_HEIGHT,"zoomLevel":(tab.zoom<=5).then_some(tab.zoom),"zoomPercent":vault::PdfState::zoom_percent(tab.zoom),"scroll":tab.scroll});
                     }
                     row
                 });
@@ -571,6 +633,7 @@ impl Desk {
         &mut self,
         tool: &str,
         a: &Value,
+        review: &mut PlaybackReview,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Reply {
@@ -581,7 +644,7 @@ impl Desk {
         let screens = placements::screens(w, cx);
         let token = self.layout_token(&pending, &screens, w, cx)?;
         if tool == "desktop_layouts" {
-            return self.read_layouts(a, &token, &pending, &screens, w, cx);
+            return self.read_layouts(review, a, &token, &pending, &screens, w, cx);
         }
         if a["token"] != token {
             return Err(STALE);
@@ -589,6 +652,7 @@ impl Desk {
         let op = a["operation"].as_str().ok_or(INVALID)?;
         let allowed: &[&str] = match op {
             "show" | "close" | "cancel" | "collapse" => &[],
+            "previewImport" => &["json", "includePages"],
             "filter" => &["query"],
             "set" => &["value"],
             "select" | "expand" | "rename" | "copy" | "replace" | "delete" => &["name"],
@@ -640,9 +704,24 @@ impl Desk {
         }
         let name = || a["name"].as_str().ok_or(INVALID);
         match op {
+            "previewImport" => {
+                let text = a["json"].as_str().ok_or(INVALID)?;
+                let include_pages = match a.get("includePages") {
+                    None => false,
+                    Some(v) => v.as_bool().ok_or(INVALID)?,
+                };
+                return Ok(
+                    match self.review_workspace_import(text, include_pages, w, cx) {
+                        Ok(()) => {
+                            json!({"state":"review","source": self.manager.as_ref().and_then(|m|m.editing.as_ref()).map(|e|&e.source)})
+                        }
+                        Err(message) => json!({"state":"rejected","error":message}),
+                    },
+                );
+            }
             "filter" | "set" => {
                 let filtering = op == "filter";
-                if m.editing.as_ref().is_some_and(|e| !e.op.needs_name()) {
+                if m.editing.as_ref().is_some_and(|e| !e.needs_name()) {
                     return Err(INVALID);
                 }
                 let text = a[if filtering { "query" } else { "value" }]
@@ -739,17 +818,25 @@ impl Desk {
                 {
                     return Err("Review the current form and supply the exact source name");
                 }
+                let mut expected = None;
                 if m.editing
                     .as_ref()
                     .is_none_or(|e| e.op == Operation::Replace)
                 {
-                    if a["snapshot"] != snapshot_id(&self.snapshot(w, cx))? {
+                    let id = a["snapshot"].as_str().ok_or(STALE)?;
+                    if id != snapshot_id(&self.reviewed_layout(w, cx, Some(review)))? {
+                        return Err(STALE);
+                    }
+                    expected = Some((id, &*review));
+                } else if let Some(edit) = m.editing.as_ref().filter(|e| e.op == Operation::Import)
+                {
+                    if a["snapshot"] != import_snapshot(edit)? {
                         return Err(STALE);
                     }
                 } else if a.get("snapshot").is_some() {
                     return Err(INVALID);
                 }
-                return Ok(match self.submit_layout(w, cx) {
+                return Ok(match self.submit_layout(expected, w, cx) {
                     Ok(message) => json!({"state":"saved","message":message}),
                     Err(error) => json!({"state":"rejected","error":error}),
                 });

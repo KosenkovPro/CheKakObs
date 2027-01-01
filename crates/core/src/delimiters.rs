@@ -92,7 +92,7 @@ pub(crate) fn protected(src: &str) -> Vec<Range<usize>> {
         })
         .collect()
 }
-fn safe_result(src: &str, edit: FormatEdit) -> Result<FormatEdit> {
+pub(super) fn safe_result(src: &str, edit: FormatEdit) -> Result<FormatEdit> {
     if edit.range.start < src.find('\n').unwrap_or(src.len()).saturating_add(1) {
         let first = src[..edit.range.start]
             .chars()

@@ -2,7 +2,10 @@
 //! Never send a request to an href supplied by the server.
 mod journal;
 mod protection;
-pub use protection::{MAX_STORED_FILE, generate_sync_key, server_key_id};
+pub use protection::{
+    ArchiveKey, MAX_ARCHIVE_NOTE, MAX_STORED_FILE, generate_sync_key, server_key_id,
+    server_logical_path,
+};
 mod git;
 pub use git::Git;
 mod s3;
@@ -68,8 +71,10 @@ pub struct Inventory {
     pub compared: bool,
     pub git_commit: Option<String>,
     preview: Option<(String, super::MoveLinks)>,
+    move_index: Option<Box<crate::Vault>>,
     edits: BTreeMap<String, links::Edit>,
     pub moves: BTreeMap<String, String>,
+    recorded_moves: BTreeSet<String>,
     pub deleted_both: usize,
     deleted_paths: BTreeMap<String, String>,
     journal: Option<journal::Session>,
@@ -251,6 +256,25 @@ fn properties(response: Node<'_, '_>) -> Result<(bool, File)> {
 }
 
 impl Endpoint {
+    pub fn sync_root(raw: &str) -> Result<String> {
+        let endpoint = Self::parse(raw)?;
+        if !endpoint.is_sync_server() {
+            return Err("Для CheKak Sync нужен адрес HTTPS с путём /vault/".into());
+        }
+        Ok(endpoint.root.to_string())
+    }
+
+    pub fn history_url(&self, path: &str) -> Result<String> {
+        if !self.is_sync_server() || !path.to_ascii_lowercase().ends_with(".md") {
+            return Err(OUTSIDE.into());
+        }
+        let url = self.file_url(path)?;
+        if server_path(url.path().strip_prefix("/vault").ok_or(OUTSIDE)?)? != path {
+            return Err(OUTSIDE.into());
+        }
+        Ok(url.into())
+    }
+
     pub fn is_sync_server(&self) -> bool {
         self.root.path() == "/vault/"
     }
@@ -567,6 +591,10 @@ impl Endpoint {
         }
         check()?;
         inventory.detect_moves(&old);
+        inventory.recover_moves(&mut next);
+        // Keep the index from this comparison, including excluded names.
+        // Never use it to expand the set of files read or transferred.
+        inventory.move_index = (!inventory.moves.is_empty()).then(|| Box::new(v));
         session.store(&old, &next)?;
         inventory.deleted_paths = next.deleted;
         inventory.journal = Some(session);

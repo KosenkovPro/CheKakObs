@@ -1,6 +1,8 @@
 //! A self-contained diagram. Only text nodes contain user strings, never SVG markup or URLs to load.
 use super::*;
 mod content;
+mod export;
+pub(super) use export::Export;
 mod images;
 use content::Part;
 use serde_json::json;
@@ -14,6 +16,8 @@ const CHANGED: &str = "Canvas changed. Refresh desktop_canvas.";
 pub(super) struct Diagram {
     pub(super) selection: bool,
     png: bool,
+    pub(super) save: bool,
+    settings: Option<Export>,
     pub(super) images: bool,
 }
 
@@ -28,33 +32,44 @@ impl Diagram {
         lang.text(ru, message)
     }
 
-    pub(super) fn choices(lang: vault::UiLanguage) -> [(Self, &'static str, &'static str); 8] {
+    pub(super) fn choices(
+        lang: vault::UiLanguage,
+    ) -> impl Iterator<Item = (Self, &'static str, &'static str)> {
         [
             (
                 Self {
                     selection: true,
+                    save: false,
+                    settings: None,
                     png: true,
                     images: false,
                 },
                 "copySelectionPng",
+                "exportSelectionPng",
                 lang.text("Копировать выделение как PNG", "Copy selection as PNG"),
             ),
             (
                 Self {
                     selection: true,
+                    save: false,
+                    settings: None,
                     png: false,
                     images: false,
                 },
                 "copySelectionSvg",
+                "exportSelectionSvg",
                 lang.text("Копировать выделение как SVG", "Copy selection as SVG"),
             ),
             (
                 Self {
                     selection: true,
+                    save: false,
+                    settings: None,
                     png: true,
                     images: true,
                 },
                 "copySelectionPngWithImages",
+                "exportSelectionPngWithImages",
                 lang.text(
                     "Копировать выделение как PNG с изображениями",
                     "Copy selection as PNG with images",
@@ -63,10 +78,13 @@ impl Diagram {
             (
                 Self {
                     selection: true,
+                    save: false,
+                    settings: None,
                     png: false,
                     images: true,
                 },
                 "copySelectionSvgWithImages",
+                "exportSelectionSvgWithImages",
                 lang.text(
                     "Копировать выделение как SVG с изображениями",
                     "Copy selection as SVG with images",
@@ -75,28 +93,37 @@ impl Diagram {
             (
                 Self {
                     selection: false,
+                    save: false,
+                    settings: None,
                     png: true,
                     images: false,
                 },
                 "copyCanvasPng",
+                "exportCanvasPng",
                 lang.text("Копировать весь холст как PNG", "Copy entire canvas as PNG"),
             ),
             (
                 Self {
                     selection: false,
+                    save: false,
+                    settings: None,
                     png: false,
                     images: false,
                 },
                 "copyCanvasSvg",
+                "exportCanvasSvg",
                 lang.text("Копировать весь холст как SVG", "Copy entire canvas as SVG"),
             ),
             (
                 Self {
                     selection: false,
+                    save: false,
+                    settings: None,
                     png: true,
                     images: true,
                 },
                 "copyCanvasPngWithImages",
+                "exportCanvasPngWithImages",
                 lang.text(
                     "Копировать весь холст как PNG с изображениями",
                     "Copy entire canvas as PNG with images",
@@ -105,16 +132,39 @@ impl Diagram {
             (
                 Self {
                     selection: false,
+                    save: false,
+                    settings: None,
                     png: false,
                     images: true,
                 },
                 "copyCanvasSvgWithImages",
+                "exportCanvasSvgWithImages",
                 lang.text(
                     "Копировать весь холст как SVG с изображениями",
                     "Copy entire canvas as SVG with images",
                 ),
             ),
         ]
+        .into_iter()
+        .flat_map(move |(action, copy, key, label)| {
+            let title = match (action.png, action.images) {
+                (true, false) => "PNG…",
+                (false, false) => "SVG…",
+                (true, true) => lang.text("PNG с изображениями…", "PNG with images…"),
+                (false, true) => lang.text("SVG с изображениями…", "SVG with images…"),
+            };
+            [
+                (action, copy, label),
+                (
+                    Self {
+                        save: true,
+                        ..action
+                    },
+                    key,
+                    title,
+                ),
+            ]
+        })
     }
 
     pub(super) fn available(self, v: &View) -> bool {
@@ -246,6 +296,7 @@ impl ImageScope {
 }
 
 struct Drawing {
+    frame: export::Frame,
     images: images::Images,
     scale: f32,
     svg: String,
@@ -262,6 +313,7 @@ impl Drawing {
         light: bool,
         cache: &pictures::Cache,
     ) -> Result<Self, &'static str> {
+        let private = action.settings.is_some_and(|s| s.private);
         let board = &v.data;
         let selection = if action.selection {
             let first = board
@@ -360,29 +412,33 @@ impl Drawing {
                 let w = 16. + text.graphemes(true).count() as f32 * 9.;
                 x0 = x0.min(x - w / 2.);
                 right = right.max(x + w / 2.);
-                write!(labels,r##"<rect x="{}" y="{}" width="{w}" height="24" rx="5" fill="#{paper:06x}"/><text x="{x}" y="{}" text-anchor="middle" font-size="14">{}</text>"##,x-w/2.,y-12.,y+5.,escape(&text)).unwrap();
+                if !private {
+                    write!(labels,r##"<rect x="{}" y="{}" width="{w}" height="24" rx="5" fill="#{paper:06x}"/><text x="{x}" y="{}" text-anchor="middle" font-size="14">{}</text>"##,x-w/2.,y-12.,y+5.,escape(&text)).unwrap();
+                }
             }
             if labels.len() + edges.len() > 2_000_000 {
                 return Err(LARGE);
             }
         }
-        let w = right - x0 + 64.;
-        let h = bottom - y0 + 64.;
-        if w.max(h) > 4_000_000. {
-            return Err(LARGE);
+        let frame = export::Frame {
+            width: right - x0 + 64.,
+            height: bottom - y0 + 64.,
+            area,
+        };
+        let mut origin = [x0 - 32., y0 - 32.];
+        let mut visible = frame;
+        if let Some(settings) = action.settings.filter(|s| s.viewport) {
+            let [x, y, width, height] = settings.region(v)?;
+            origin = [x - left as f32, y - top as f32];
+            visible.width = width;
+            visible.height = height;
         }
-        let scale = (3072. / w.max(h)).min(1.5);
-        let width = (w * scale).ceil() as u32;
-        let height = (h * scale).ceil() as u32;
-        if action.png && area * f64::from(scale).powi(2) > 96_000_000. {
-            return Err(LARGE);
-        }
+        let (w, h) = (visible.width, visible.height);
+        let (width, height, scale) =
+            visible.output(action.settings.map_or(0, |s| s.zoom), action.png)?;
         let mut svg = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="{width}" height="{height}" viewBox="{} {} {w} {h}" font-family="sans-serif" font-size="16" fill="#{fg:06x}"><rect x="{}" y="{}" width="{w}" height="{h}" fill="#{paper:06x}"/>"##,
-            x0 - 32.,
-            y0 - 32.,
-            x0 - 32.,
-            y0 - 32.
+            origin[0], origin[1], origin[0], origin[1]
         );
         let mut images = images::Images::default();
         let mut tiles = 1024;
@@ -430,6 +486,9 @@ impl Drawing {
                                 svg.push_str("</g>");
                             }
                             Part::Text { y, line, bold } => {
+                                if private {
+                                    continue;
+                                }
                                 let weight = if *bold { 700 } else { 400 };
                                 write!(svg,r#"<text x="14" y="{y}" xml:space="preserve" font-weight="{weight}">{}</text>"#,escape(line)).unwrap();
                             }
@@ -450,7 +509,7 @@ impl Drawing {
                     Kind::Link { url } => url.as_str(),
                     Kind::Text { text } => text.as_str(),
                 };
-                if w >= 32 && h >= 28 && (!has_content || group) {
+                if !private && w >= 32 && h >= 28 && (!has_content || group) {
                     let rows = if group {
                         1
                     } else {
@@ -477,11 +536,18 @@ impl Drawing {
             }
         }
         svg.push_str(&labels);
+        if action.settings.is_some_and(|s| s.logo) {
+            let k = (w / 130.).min(h / 40.).min(1. / scale);
+            let x = origin[0] + 8. * k;
+            let y = origin[1] + h - 32. * k;
+            write!(svg,r##"<g transform="translate({x} {y}) scale({k})"><rect width="114" height="24" rx="6" fill="#48367c"/><text x="10" y="17" font-size="15" font-weight="700" fill="#ffffff">CheKakObs</text></g>"##).unwrap();
+        }
         svg.push_str("</svg>");
         if action.images && images.paths.is_empty() {
             return Err(images::MISSING);
         }
         Ok(Self {
+            frame,
             images,
             scale,
             svg,
@@ -555,9 +621,10 @@ impl View {
 }
 
 impl Desk {
-    pub(in crate::board) fn copy_diagram(
+    pub(in crate::board) fn render_diagram(
         &mut self,
         action: Diagram,
+        w: &Window,
         cx: &mut Context<Self>,
     ) -> chekakobs_mcp::Reply {
         let v = self
@@ -578,6 +645,11 @@ impl Desk {
             return Err(CHANGED);
         }
         let light = self.appearance.light;
+        let region = action
+            .settings
+            .filter(|s| s.viewport)
+            .map(|s| s.region(v))
+            .transpose()?;
         let mut drawing = Drawing::new(v, action, light, &self.pictures)?;
         let content_id = action
             .images
@@ -586,13 +658,17 @@ impl Desk {
         let format = if action.png { "PNG" } else { "SVG" };
         let success = format!(
             "{} · {format} · {} × {}",
-            lang.text("Схема скопирована", "Diagram copied"),
+            if action.save {
+                lang.text("Схема сохранена", "Diagram saved")
+            } else {
+                lang.text("Схема скопирована", "Diagram copied")
+            },
             drawing.width,
             drawing.height
         );
         let mut reply = json!({"format":format,"selection":action.selection,
             "images":drawing.images.paths.len(),"nodes":drawing.cards,"edges":drawing.connections,"width":drawing.width,"height":drawing.height});
-        if !action.png && !action.images {
+        if !action.save && !action.png && !action.images {
             if !matches!(
                 self.v.board_if_changed(&v.path, v.data.file_revision()),
                 Ok(None)
@@ -625,30 +701,59 @@ impl Desk {
             Png(Vec<u8>),
             Svg(String),
         }
-        let task = cx.background_executor().spawn(async move {
-            if action.images {
-                drawing.svg =
-                    std::mem::take(&mut drawing.images).embed(&drawing.svg, drawing.scale)?;
-            }
-            if action.png {
-                drawing.png().map(Output::Png)
-            } else {
-                Ok(Output::Svg(drawing.svg))
-            }
+        let dialog = action.save.then(|| {
+            let ext = if action.png { "png" } else { "svg" };
+            let name = std::path::Path::new(&path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.contains(['/', '\\', ':'])
+                        && !s.chars().any(char::is_control)
+                })
+                .unwrap_or("Canvas");
+            let suffix = if action.selection { "-selection" } else { "" };
+            rfd::AsyncFileDialog::new()
+                .set_parent(w)
+                .set_title(lang.text("Новый файл вне хранилища", "New file outside the vault"))
+                .add_filter(format, &[ext])
+                .set_file_name(format!("{name}{suffix}.{ext}"))
+                .save_file()
         });
         cx.spawn(async move |this, cx| {
+            let target = match dialog {
+                Some(dialog) => dialog.await.map(|f| f.path().to_owned()),
+                None => None,
+            };
+            let cancelled = action.save && target.is_none();
+            let task = cx.background_executor().spawn(async move {
+                if cancelled {
+                    return Err("Cancelled");
+                }
+                if action.images {
+                    drawing.svg =
+                        std::mem::take(&mut drawing.images).embed(&drawing.svg, drawing.scale)?;
+                }
+                if action.png {
+                    drawing.png().map(Output::Png)
+                } else {
+                    Ok(Output::Svg(drawing.svg))
+                }
+            });
             let result = task.await;
-            job.status.set("cancelled");
-            let _ = this.update(cx, |desk, cx| {
+            let save = this.update(cx, |desk, cx| {
                 let Some(v) = desk.board.as_ref().filter(|v| {
                     v.diagram
                         .as_ref()
                         .is_some_and(|active| std::rc::Rc::ptr_eq(active, &job))
                 }) else {
-                    return;
+                    job.status.set("cancelled");
+                    return None;
                 };
-                let current = generation.ptr_eq(&Arc::downgrade(&v.generation))
+                let current = !cancelled
+                    && generation.ptr_eq(&Arc::downgrade(&v.generation))
                     && session.ptr_eq(&Arc::downgrade(&desk.vault_session))
+                    && region.is_none_or(|r| action.settings.and_then(|s|s.region(v).ok())==Some(r))
                     && v.path == path
                     && v.data.file_revision() == revision
                     && v.external.is_none()
@@ -663,14 +768,24 @@ impl Desk {
                     && desk.review.is_none()
                     && desk.move_progress.is_none()
                     && matches!(desk.v.board_if_changed(&path, &revision), Ok(None));
+                job.status.set("cancelled");
                 desk.status = match result {
+                    _ if cancelled => lang.text("Сохранение отменено", "Save cancelled").into(),
                     _ if !current => lang
                         .text(
-                            "Копирование отменено. Холст, изображения или выделение изменились",
-                            "Copy cancelled. Canvas, images or selection changed",
+                            "Операция отменена. Холст, изображения или выделение изменились",
+                            "Operation cancelled. Canvas, images or selection changed",
                         )
                         .into(),
                     Ok(output) => {
+                        if let Some(target) = target {
+                            job.status.set("pending");
+                            let bytes = match output {
+                                Output::Png(bytes) => bytes,
+                                Output::Svg(svg) => svg.into_bytes(),
+                            };
+                            return Some((desk.v.clone(),target,bytes));
+                        }
                         let item = match output {
                             Output::Png(bytes) => ClipboardItem::new_image(
                                 &gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes),
@@ -679,13 +794,33 @@ impl Desk {
                         };
                         cx.write_to_clipboard(item);
                         job.status.set("copied");
-                        success
+                        success.clone()
                     }
                     Err(message) => {
                         job.status.set("failed");
                         Diagram::error(lang, message).to_owned()
                     }
                 };
+                cx.notify();
+                None
+            });
+            let Ok(Some((vault, target, bytes))) = save else { return };
+            let saved = cx.background_executor().spawn(async move {
+                vault.export_canvas_image(&path, &revision, &target, action.png, &bytes)
+            }).await;
+            job.status.set(if saved.is_ok() { "saved" } else { "failed" });
+            let _ = this.update(cx, |desk, cx| {
+                if desk.board.as_ref().and_then(|v| v.diagram.as_ref())
+                    .is_some_and(|active| std::rc::Rc::ptr_eq(active, &job))
+                {
+                    desk.status = match saved {
+                        Ok(()) => success,
+                        Err(_) => lang.text(
+                            "Не удалось сохранить схему. Проверьте версию холста и выберите новое имя вне хранилища",
+                            "Could not save diagram. Check canvas revision and choose a new name outside the vault",
+                        ).into(),
+                    };
+                }
                 cx.notify();
             });
         })

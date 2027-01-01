@@ -6,6 +6,7 @@ mod dictionary;
 mod documents;
 pub(crate) mod embeds;
 mod packages;
+pub(crate) use packages::command_page as extension_command_page;
 mod preferences;
 pub(crate) mod references;
 mod shortcuts;
@@ -13,6 +14,7 @@ mod tab_menu;
 mod transfer;
 mod tree;
 mod tree_copy;
+mod vault_search;
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 use std::{
@@ -32,6 +34,7 @@ pub(super) struct Session {
 }
 #[derive(Default)]
 struct Client {
+    layout_review: crate::layout::PlaybackReview,
     playback: recorder::PlaybackSession,
     views: tab_search::Views,
     tree: tree::TreeSession,
@@ -68,13 +71,7 @@ pub(super) fn start() -> ExitCode {
     let (Ok(reader), Ok(guard)) = (VaultReader::open(&path), VaultReader::open(&path)) else {
         return ExitCode::FAILURE;
     };
-    run_session(
-        Some(path),
-        None,
-        Some(Session { reader, guard }),
-        #[cfg(windows)]
-        None,
-    );
+    run_session(Some(path), None, Some(Session { reader, guard }), None);
     ExitCode::SUCCESS
 }
 
@@ -163,6 +160,11 @@ impl Session {
         cx.spawn_in(w, async move |this, cx| {
             let mut session = Client::default();
             while let Ok(mut req) = session.transfer.receive(&rx, cx.background_executor()).await {
+                if req.name == "desktop_search_vault" {
+                    let result = vault_search::run(&req, &guard, &this, cx).await;
+                    let _ = req.reply.send(result);
+                    continue;
+                }
                 if req.name == "desktop_canvas_draft" && (req.args.get("searchView").is_some() || req.args.get("canvasFilesToken").is_some()) {
                     if req.expired.load(Ordering::Acquire) || Instant::now() >= req.deadline {
                         let _ = req.reply.send(Err("Search request expired"));
@@ -200,6 +202,7 @@ impl Session {
                         | "desktop_canvas_find"
                         | "desktop_canvas_open"
                         | "desktop_canvas_code_control"
+                        | "desktop_canvas_base_view"
                         | "desktop_canvas_options"
                         | "desktop_canvas_draft"
                         | "desktop_canvas_nudge"
@@ -214,20 +217,46 @@ impl Session {
                         | "desktop_document_review"
                         | "desktop_document_discard"
                 ) || (matches!(req.name.as_str(),"desktop_picture"|"desktop_picture_control")
-                    && req.args.get("basePath").is_some()) {
-                    let detached = this
+                    && (req.args.get("basePath").is_some() || req.args.get("baseView").is_some())) {
+                    let selector = match req.name.as_str() {
+                        "desktop_pdf" | "desktop_pdf_text" | "desktop_pdf_navigate" => "pdfView",
+                        "desktop_picture" | "desktop_picture_control" | "desktop_base" | "desktop_base_navigate" | "desktop_base_plan"
+                        | "desktop_cell_plan" | "desktop_range_plan" | "desktop_range_recovery_plan" => "baseView",
+                        "desktop_document_review" | "desktop_document_apply" | "desktop_document_discard"
+                            if req.args.get("baseView").is_some() => "baseView",
+                        _ => "canvasView",
+                    };
+                    let view = req.args.as_object_mut().and_then(|a| a.remove(selector));
+                    if ["canvasView", "baseView", "pdfView"].iter().any(|key| req.args.get(*key).is_some()) {
+                        let _ = req.reply.send(Err("Use one matching document view ID"));
+                        continue;
+                    }
+                    let routed = this
                         .read_with(cx, |desk, _| {
                             // A detached document has its own Desk. Transfers belong to the main vault.
                             session.transfer.expire(&desk.vault_session);
                             let key = if matches!(req.name.as_str(),"desktop_picture"|"desktop_picture_control") {
                                 "basePath"
                             } else {"path"};
-                            desk.files_out
-                                .get(req.args[key].as_str()?)
-                                .map(|link| (link.window, link.view.clone()))
+                            if let Some(id) = &view {
+                                let path = req.args[key].as_str().ok_or("Missing document path or basePath")?;
+                                return session.views.document_window(desk, path, id, selector);
+                            }
+                            let Some(path)=req.args[key].as_str() else { return Ok(None) };
+                            match desk.files_out.links(path) {
+                                []=>Ok(None),
+                                [link]=>Ok(Some((link.window,link.view.clone()))),
+                                _=>Err("Multiple detached views. Select a current canvasView, baseView or pdfView from desktop_views"),
+                            }
                         })
-                        .ok()
-                        .flatten();
+                        .unwrap_or(Err("Workspace closed"));
+                    let detached = match routed {
+                        Ok(detached) => detached,
+                        Err(message) => {
+                            let _ = req.reply.send(Err(message));
+                            continue;
+                        }
+                    };
                     if let Some((handle, child)) = detached {
                         let result = handle
                             .update(cx, |_, w, cx| {
@@ -412,7 +441,7 @@ impl Session {
                         | "desktop_open_slash"
                         | "desktop_commands"
                         | "desktop_execute"
-                        | "desktop_palette" | "desktop_follow_shortcut"
+                        | "desktop_palette" | "desktop_follow_shortcut" | "desktop_extensions"
                         | "desktop_picker"
                         | "desktop_filter"
                         | "desktop_picker_select" | "desktop_picker_scroll"
@@ -497,7 +526,7 @@ impl Session {
                                         | "desktop_bookmarks" | "desktop_bookmark_control"
                                         | "desktop_commands"
                                         | "desktop_execute"
-                                        | "desktop_palette" | "desktop_follow_shortcut"
+                                        | "desktop_palette" | "desktop_follow_shortcut" | "desktop_extensions"
                                         | "desktop_picker"
                                         | "desktop_filter"
                                         | "desktop_picker_select" | "desktop_picker_scroll"
@@ -797,14 +826,16 @@ impl Session {
                                         if session.views.resolve(d, &req.args)?.editor_window() != Some(handle) {
                                             return Err("Source window changed. Refresh desktop_views");
                                         }
-                                        request.finish(d, main, cx)
+                                        request.finish(d, main, cx, Some(&mut session.tree.copy))
                                     }).unwrap_or(Err("Workspace closed"))
                                 }).unwrap_or(Err("Main window closed"))
                             });
                             let result = Self::finish_range_files(result, session.range_files.take(),
                                 &req, &guard, &this, window, cx);
+                            let result = session.tree.finish_copy(result).await;
                             let result = Self::finish_match(result, session.read_match.take(), &req, &guard, &this, cx).await;
                             if backlink_window.is_none() || result.is_err() {
+                                let result = Self::finish_tree_metadata(result, &req, &guard, &this, cx).await;
                                 let result = Self::finish_typed(result, &req, &mut session.transfer, &guard, &this, cx);
                                 let _ = req.reply.send(result);
                                 continue;
@@ -890,6 +921,7 @@ impl Session {
                         .unwrap_or(Err("Workspace closed"))
                     })
                     .unwrap_or(Err("Window closed"));
+                let result = session.tree.finish_copy(result).await;
                 let result = Self::finish_match(result, session.read_match.take(), &req, &guard, &this, cx).await;
                 let result = if let Some(action) = session.mirror_action.take() {
                     // Release both main-window borrows before the popout moves
@@ -970,6 +1002,7 @@ impl Session {
                 } else {
                     session.documents.finish(result, &req, cx.background_executor()).await
                 };
+                let result = Self::finish_tree_metadata(result, &req, &guard, &this, cx).await;
                 let result = Self::finish_typed(result, &req, &mut session.transfer, &guard, &this, cx);
                 let _ = req.reply.send(result);
             }
@@ -1097,7 +1130,9 @@ impl Desk {
             "desktop_suggestions" | "desktop_suggestion_control" => {
                 self.main_outgoing_mcp(&mut session.references, name, args, w, cx)
             }
-            "desktop_layouts" | "desktop_layout_control" => self.mcp_layouts(name, args, w, cx),
+            "desktop_layouts" | "desktop_layout_control" => {
+                self.mcp_layouts(name, args, &mut session.layout_review, w, cx)
+            }
             "desktop_bookmarks" | "desktop_bookmark_control" => {
                 self.mcp_bookmarks(name, args, w, cx)
             }
@@ -1253,7 +1288,7 @@ impl Desk {
                         )? {
                             return Ok(reply);
                         }
-                        self.mcp_note_links(None, name, args, w, cx)?
+                        self.mcp_note_links(None, None, name, args, w, cx)?
                     };
                 if let Some(action) = action {
                     use crate::preview::NoteAction;
@@ -1263,6 +1298,19 @@ impl Desk {
                                 .map_err(
                                     |_| "Card target unavailable. Refresh desktop_note_cards",
                                 )?;
+                        }
+                        NoteAction::CardTaskHistory(page, task, redo) => {
+                            if !self
+                                .tabs
+                                .get(self.active)
+                                .is_some_and(|t| t.has_live_card(&page, cx))
+                            {
+                                return Err("Card changed. Refresh desktop_note_cards");
+                            }
+                            self.focus_document(w, cx);
+                            if !self.change_task(task, Some(redo), w, cx) {
+                                return Err("Task history changed. Refresh desktop_note_cards");
+                            }
                         }
                         NoteAction::CardTask(page, task) => {
                             self.focus_document(w, cx);
@@ -1274,6 +1322,12 @@ impl Desk {
                         NoteAction::CardLink(_, cmd) => {
                             self.focus_document(w, cx);
                             self.action(cmd, w, cx);
+                        }
+                        NoteAction::ReaderTaskHistory(task, redo) => {
+                            self.dismiss_hover(cx);
+                            if !self.change_task(task, Some(redo), w, cx) {
+                                return Err("Task history changed. Refresh desktop_note_markers");
+                            }
                         }
                         NoteAction::Command(Cmd::ToggleTask(task)) => {
                             self.dismiss_hover(cx);
@@ -1371,7 +1425,30 @@ impl Desk {
             }
             "desktop_videos" => self.mcp_videos(args, offset, limit),
             "desktop_picture" | "desktop_picture_control" => self.mcp_picture(name, args, w, cx),
-            "desktop_recorder" => Ok(self.audio.recording_info(self.workspace.recorder)),
+            "desktop_recorder" => {
+                let hit = args.get("view").map(|_| views.resolve(self, args)).transpose()?;
+                let host = hit.as_ref().and_then(|h|h.editor_window());
+                let tab = self.recording_tab(host);
+                if let Some(hit) = &hit
+                    && !tab.is_some_and(|t| {
+                        let id = t.e.entity_id();
+                        hit.main_editor(id) || hit.popout_editor().is_some_and(|(_, editor)| editor == id)
+                    })
+                {
+                    return Err("Select the active recorder note in that window and refresh desktop_views");
+                }
+                let mut state = self.recorder_state();
+                state["target"] = json!(tab.map(|t|&t.n.path));
+                state["targetRevision"] = json!(tab.map(|t|&t.n.rev));
+                state["targetEditable"] = json!(tab.is_some_and(|t| {
+                    let editor = t.e.read(cx);
+                    t.conflict.is_none() && editor.is_editable() && !editor.is_composing()
+                        && self.move_progress.is_none() && self.review.is_none()
+                }));
+                Ok(state)
+            },
+            "desktop_recorder_format" => self.mcp_recording_format(args, w, cx),
+            "desktop_recorder_input" => self.mcp_microphone(args,cx),
             "desktop_playback" | "desktop_playback_control" => {
                 session.playback.handle(self, name, args, w, cx)
             }
@@ -1403,6 +1480,7 @@ impl Desk {
                     self.mcp_status(name, args, w, cx)
                 }
             }
+            "desktop_sync_history" | "desktop_sync_history_control" => self.mcp_sync_history(name, args, cx),
             "desktop_pair" | "desktop_pair_control" => self.mcp_pair(name, args, w, cx),
             "desktop_publish" | "desktop_publish_control" => self.mcp_publish(name, args, w, cx),
             "desktop_journal_settings" | "desktop_save_journal_settings" => {
@@ -1421,9 +1499,11 @@ impl Desk {
             "desktop_css_colors" => preferences::css_colors(self, args),
             "desktop_callout_icons" => preferences::callout_icons(args),
             "desktop_fonts" => preferences::fonts(args),
-            "desktop_updates" | "desktop_update_control" => self
-                .update_panel
-                .update(cx, |panel, cx| panel.request(name, args, cx)),
+            "desktop_updates" | "desktop_update_control" => {
+                self.update_panel.update(cx, |panel, cx| {
+                    panel.request(name, args, self.appearance.language, cx)
+                })
+            }
             "desktop_preferences_control"
                 if args["operation"] == "openReview" && args.get("transferToken").is_some() =>
             {
@@ -1490,7 +1570,19 @@ impl Desk {
                 self.mcp_base(&mut session.range_files, name, args, w, cx)
             }
             "desktop_canvas_find" => self.mcp_canvas_find(args, w, cx),
-            "desktop_canvas_note_task" => self.mcp_canvas_note_task(args, w, cx),
+            "desktop_canvas_note_task" => {
+                let source = if let Some(id) = args.get("canvasView") {
+                    let path = args["path"].as_str().ok_or("Missing Canvas path")?;
+                    Some(
+                        views
+                            .document_window(self, path, id, "canvasView")?
+                            .map_or(w.window_handle(), |(h, _)| h),
+                    )
+                } else {
+                    None
+                };
+                self.mcp_canvas_note_task(args, source, w, cx)
+            }
             "desktop_canvas_open" => self.mcp_canvas_open(args, w, cx),
             "desktop_canvas"
                 if args.get("fragmentsFor").is_some() || args.get("section").is_some() =>
@@ -1499,6 +1591,7 @@ impl Desk {
             }
             "desktop_canvas"
             | "desktop_canvas_code_control"
+            | "desktop_canvas_base_view"
             | "desktop_canvas_navigate"
             | "desktop_canvas_options"
             | "desktop_canvas_nudge"
@@ -1536,7 +1629,7 @@ impl Desk {
                 let i = views
                     .resolve(self, args)?
                     .page_index(self)
-                    .ok_or("Select a web or video tab")?;
+                    .ok_or("Select a web or media tab")?;
                 self.page_session(i, args, w, cx)
             }
             "desktop_web_open" => self.mcp_open_web(args, w, cx),
@@ -1706,10 +1799,7 @@ impl Desk {
                 self.mcp_proposal(name, args, w, cx)
             }
             "desktop_state" => {
-                #[cfg(windows)]
-                let index_events = self.index_events.as_ref().map(|m| m.state());
-                #[cfg(not(windows))]
-                let index_events = None::<serde_json::Value>;
+                let index_events = self.index_snapshot();
                 let tabs = self.tabs.iter().enumerate().skip(offset).take(limit).map(|(i,t)|
                     json!({"path":t.n.path,"selected":i==self.active,"reading":t.reading,"pinned":t.pinned,"separateWindow":t.popout.is_some(),"conflict":t.conflict.is_some(),"opening":t.opening})
                 ).collect::<Vec<_>>();
@@ -1786,6 +1876,10 @@ impl Desk {
                 let graph_source = p.graph_plan.as_ref().map(|plan| plan.source());
                 let daily_stale = matches!(p.mode, Mode::Daily(..)) && !self.daily_current(p);
                 let graph_choices = matches!(p.mode, Mode::GraphSources(_));
+                let (menu_path, menu_stale) = match &p.mode {
+                    Mode::FileMenu(menu) => (Some(menu.path.as_str()), !menu.current(self)),
+                    _ => (None, false),
+                };
                 let graph_link = p
                     .graph_plan
                     .as_ref()
@@ -1832,6 +1926,8 @@ impl Desk {
                         folder_destination,
                         create,
                         graph_link,
+                        menu_path,
+                        menu_stale,
                         graph_choices
                     ])
                     .to_string(),
@@ -1853,7 +1949,7 @@ impl Desk {
                     token
                 };
                 let blocked = |cmd: &Cmd| {
-                    matches!(cmd, Cmd::Folder | Cmd::Extension(..))
+                    menu_stale || matches!(cmd, Cmd::Folder | Cmd::Extension(..))
                         || cmd.pdf_clipboard_format().is_some()
                 };
                 let jump_stale = matches!(&p.mode,Mode::GoTo(target)
@@ -2119,6 +2215,9 @@ impl Desk {
                                 _ => Value::Null,
                             };
                         }
+                        if let Cmd::FileMenuItem(action) = cmd {
+                            row["fileAction"] = json!(action.operation());
+                        }
                         if let Some(items) = &mut origins {
                             row["graphLink"] = graph::missing::details(
                                 items.next().ok_or("Refresh graph sources")?,
@@ -2132,7 +2231,7 @@ impl Desk {
                     }
                     let end = offset + rows.len();
                     return Ok(
-                        json!({"selected":(p.index<p.rows.len()).then_some(p.index),"linkChoice":false,"graphSourceChoice":graph_choices,"graphSource":graph_source,"graphLink":graph_link,"template":template,"createKind":create_kind,"canChooseFolder":p.can_pick_creation_folder() && !busy,"noteDestination":destination,"canvasDestination":canvas_destination,"baseDestination":base_destination,"folderDestination":folder_destination,"creationError":creation_error,"parentFolder":p.parent_folder,"query":query,"token":token,"pending":busy,"error":p.error,"canCreate":create && !busy,"rows":rows,"total":p.rows.len(),"nextOffset":(end<p.rows.len()).then_some(end)}),
+                        json!({"selected":(p.index<p.rows.len()).then_some(p.index),"linkChoice":false,"fileMenuPath":menu_path,"fileMenuStale":menu_stale,"graphSourceChoice":graph_choices,"graphSource":graph_source,"graphLink":graph_link,"template":template,"createKind":create_kind,"canChooseFolder":p.can_pick_creation_folder() && !busy,"noteDestination":destination,"canvasDestination":canvas_destination,"baseDestination":base_destination,"folderDestination":folder_destination,"creationError":creation_error,"parentFolder":p.parent_folder,"query":query,"token":token,"pending":busy,"error":p.error,"canCreate":create && !busy,"rows":rows,"total":p.rows.len(),"nextOffset":(end<p.rows.len()).then_some(end)}),
                     );
                 }
                 if args["token"] != token || busy {
@@ -2142,6 +2241,9 @@ impl Desk {
                     return Err(
                         "Daily note or source window changed. Refresh the date or dismiss and reopen from the original tab.",
                     );
+                }
+                if menu_stale && name != "desktop_dismiss" {
+                    return Err("File menu changed. Dismiss and reopen.");
                 }
                 if jump_stale && name != "desktop_dismiss" {
                     return Err("Jump source changed. Dismiss and reopen.");
@@ -2317,6 +2419,7 @@ impl Desk {
                                     p.mode,
                                     Mode::Palette
                                         | Mode::Slash(_)
+                                        | Mode::FileMenu(_)
                                         | Mode::Links { .. }
                                         | Mode::GoTo(_)
                                         | Mode::Templates { .. }
@@ -2340,6 +2443,13 @@ impl Desk {
                             let value = self.choose_destination(&folder, w, cx)?;
                             return Ok(json!({"dispatched":true,"folder":folder,"value":value,
                                 "forCreation":creation,"created":false,"planned":false}));
+                        }
+                        if let Cmd::FileMenuItem(action) = p.rows[index].1 {
+                            let mut result = self.run_file_menu(action, w, cx)?;
+                            result["fileAction"] = json!(action.operation());
+                            result["renameOpen"] = json!(self.rename.is_some());
+                            result["bookmarkOpen"] = json!(self.mark_edit.is_some());
+                            return Ok(result);
                         }
                         self.choose(index, w, cx);
                     }
@@ -2473,7 +2583,7 @@ pub(super) fn picker_snapshot(
             }]);
         }
     }
-    let template = review.map(|r|json!({"target":r.list.target,"path":r.plan.path,"preview":r.plan.preview,"body":r.plan.body,
+    let template = review.map(|r|json!({"target":r.list.target,"path":r.plan.path,"reviewedAt":r.plan.reviewed_at(),"preview":r.plan.preview,"body":r.plan.body,
         "selectionCount":r.list.selections.len(),"replacedSelections":if r.plan.body.is_empty(){0}else{r.list.selections.iter().filter(|(range,_)|!range.is_empty()).count()}}));
     if let Some(r) = review {
         hash.update(r.plan.revision.as_bytes());

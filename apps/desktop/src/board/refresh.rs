@@ -46,6 +46,7 @@ impl View {
         self.card_folds.retain(|id, _| same(id));
         self.figure_sources.retain(|id, _| same(id));
         self.unwrapped.retain(|id, _| same(id));
+        self.base_sources.retain(|id, _| same(id));
     }
 
     fn retain_scroll_sources(
@@ -94,6 +95,8 @@ impl View {
         self.card_scroll = std::mem::take(&mut old.card_scroll);
         self.figure_sources = std::mem::take(&mut old.figure_sources);
         self.unwrapped = std::mem::take(&mut old.unwrapped);
+        self.base_sources = std::mem::take(&mut old.base_sources);
+        self.base_tiles.restore_views(old.base_tiles.save_views());
     }
 }
 
@@ -123,7 +126,7 @@ impl Desk {
             return;
         }
         let vault = self.v.clone();
-        for (path, link) in &self.files_out {
+        for (path, link) in self.files_out.iter() {
             if !path.to_ascii_lowercase().ends_with(".canvas") {
                 continue;
             }
@@ -143,7 +146,10 @@ impl Desk {
         // timestamp on coarse filesystems. Invalidate older in-flight reads.
         if let Some(paths) = changed {
             for v in self.watched_boards() {
-                if v.pending.is_some() || paths.affects(&v.cards) {
+                if v.pending.is_some()
+                    || matches!(&paths, SourceChanges::Paths(set) if set.contains(&v.path))
+                    || paths.affects(&v.cards)
+                {
                     v.refresh_cards = true;
                 }
             }
@@ -157,17 +163,26 @@ impl Desk {
         self.refresh_canvas_peers(path, true, cx);
         if let Some(host) = &self.file_host {
             let path = path.to_owned();
+            let writer = cx.entity_id();
             host.with_owner(
                 move |desk, _, cx| {
                     desk.refresh_canvas_peers(&path, false, cx);
                     desk.after_canvas_write(&path, cx);
+                    desk.refresh_canvas_windows(&path, Some(writer), cx);
                 },
                 cx,
             );
             return;
         }
         self.after_canvas_write(path, cx);
-        if let Some(link) = self.files_out.get(path) {
+        self.refresh_canvas_windows(path, None, cx);
+    }
+
+    fn refresh_canvas_windows(&self, path: &str, writer: Option<EntityId>, cx: &mut Context<Self>) {
+        for link in self.files_out.links(path) {
+            if Some(link.view.entity_id()) == writer {
+                continue;
+            }
             let child = link.view.downgrade();
             let path = path.to_owned();
             cx.defer(move |cx| {
@@ -187,6 +202,10 @@ impl Desk {
     fn after_canvas_write(&mut self, path: &str, cx: &mut Context<Self>) {
         let changed = std::collections::BTreeSet::from([path.to_owned()]);
         self.search_index.invalidate_paths(&changed);
+        if let Some(tags) = &mut self.tags {
+            tags.invalidate_paths(&changed);
+            self.poll_tag_changes(cx);
+        }
         self.forget_graph_rewrites(&changed, cx);
         self.poll_base_inputs(Some(SourceChanges::Paths(Arc::new(changed))), cx);
         self.refresh_content_views(cx);

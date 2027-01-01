@@ -24,8 +24,15 @@ pub(crate) fn extra_panes(d: &Desk, item: &MarkItem) -> &'static [(&'static str,
     if note_path(item).is_some_and(|p| d.v.contains_note(p)) {
         &NOTE
     } else if let MarkItem::File(path) = item {
+        const TAB_WINDOW: [(&str, SearchOpen); 2] = [NOTE[0], NOTE[3]];
         if d.can_split_quick_file(path) {
-            &NOTE[1..]
+            if d.can_open_document_tab(path) {
+                &NOTE
+            } else {
+                &NOTE[1..]
+            }
+        } else if d.can_open_document_tab(path) {
+            &TAB_WINDOW
         } else if d.tree_window_available(path) {
             &NOTE[3..]
         } else {
@@ -109,6 +116,7 @@ impl Desk {
             && !self.v.contains_note(path)
         {
             return match open {
+                SearchOpen::Duplicate => self.open_document_tab(path, w, cx),
                 SearchOpen::Place(SearchPlace::Split { down }) => {
                     self.quick_file_split(path, down, w, cx)
                 }
@@ -163,7 +171,7 @@ impl Desk {
                 range,
             )
         } else {
-            let note = self.v.read(path)?;
+            let note = self.read_note_for_tab(path)?;
             let (row, range) = position(mark, &note.text)?;
             if open == SearchOpen::Duplicate {
                 self.finish_search_jump(
@@ -205,7 +213,7 @@ pub(super) fn menu(
 ) -> PopupMenu {
     for (title, open) in [
         (
-            lang.text("Открыть в новой вкладке", "Open in new tab"),
+            lang.text("Открыть во вкладке", "Open in tab"),
             SearchOpen::Duplicate,
         ),
         (
@@ -299,6 +307,7 @@ mod tests {
         let mark = Bookmark::Heading {
             path: "a.md".into(),
             trail: vec!["Раздел".into()],
+            nested: false,
             occurrence: 1,
         };
         let prefix = "# Раздел\r\nТекст 🌲\r\n";

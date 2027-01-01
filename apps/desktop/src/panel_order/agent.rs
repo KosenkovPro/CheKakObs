@@ -57,10 +57,10 @@ impl Desk {
             || cx.has_active_drag();
         let pin_command = |kind| match kind {
             RightTab::Properties if self.sidebar.catalog.active => None,
-            RightTab::Properties | RightTab::Outline | RightTab::Footnotes => {
+            RightTab::Properties | RightTab::Outline | RightTab::Footnotes | RightTab::Outgoing => {
                 Some(Cmd::PinPanel(kind))
             }
-            RightTab::Backlinks | RightTab::Outgoing | RightTab::Mentions => Some(Cmd::PinLinks),
+            RightTab::Backlinks | RightTab::Mentions => Some(Cmd::PinLinks),
             _ => None,
         };
         let pin = pin_command(kind);
@@ -116,8 +116,11 @@ impl Desk {
         );
         let mut stacks = Vec::new();
         let mut edges = Vec::new();
-        let layout = self.stack_layout(self.editor_widths(w, widths).0, None);
+        let editor_width = self.editor_widths(w, panels).0;
+        let layout = self.stack_layout(editor_width, None);
         let current = usize::from(self.split.as_ref().is_some_and(|p| p.state.second_active));
+        let active_stack = layout.get(current).and_then(Option::as_ref).map(|p| p.view);
+        data["activeContentWidth"] = json!(self.active_content_width(editor_width, active_stack));
         let order = if self.split.is_some() {
             self.grid.group_order()
         } else {

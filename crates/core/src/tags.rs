@@ -1,4 +1,6 @@
 use super::*;
+mod rename;
+pub use rename::{CanvasReview, RenamePlan, nested_name};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -112,6 +114,7 @@ pub(crate) fn matches(name: &str, term: &str) -> bool {
 #[derive(Default)]
 pub struct Catalog {
     pub skipped: usize,
+    exclusions: Arc<crate::Exclusions>,
     entries: BTreeMap<String, Entry>,
     documents: BTreeMap<Arc<str>, NoteTags>,
 }
@@ -133,6 +136,14 @@ pub struct Row {
 #[derive(Default, PartialEq, Eq)]
 pub struct NoteTags(BTreeMap<String, (String, bool, bool)>);
 impl NoteTags {
+    /// A parent introduced only by a nested tag is not a literal completion.
+    pub(crate) fn direct_names(self) -> Vec<String> {
+        self.0
+            .into_values()
+            .filter_map(|(name, direct, _)| direct.then_some(name))
+            .collect()
+    }
+
     /// Match an indexed tag without the leading hash, optionally including descendants.
     pub fn contains(&self, name: &str, descendants: bool) -> bool {
         self.0
@@ -142,6 +153,11 @@ impl NoteTags {
 
     pub fn parse(text: &str) -> Self {
         let mut names = Self::default();
+        names.extend_text(text);
+        names
+    }
+
+    pub(crate) fn extend_text(&mut self, text: &str) {
         for tag in occurrences(text) {
             let mut name = String::new();
             for component in tag.name.split('/') {
@@ -150,7 +166,7 @@ impl NoteTags {
                 }
                 name.push_str(component);
                 let direct = name == tag.name;
-                let entry = names
+                let entry = self
                     .0
                     .entry(name.to_lowercase())
                     .or_insert_with(|| (name.clone(), false, false));
@@ -158,11 +174,13 @@ impl NoteTags {
                 entry.2 |= !direct;
             }
         }
-        names
     }
 }
 impl Catalog {
     pub fn update(&mut self, path: &str, tags: NoteTags) -> bool {
+        if self.exclusions.matches(path) {
+            return false;
+        }
         if self
             .documents
             .get(path)
@@ -273,7 +291,10 @@ impl Catalog {
 /// Bound to the same immutable Vault as the catalog. Entries follow the
 /// vault's ordered path set, so a rescan always starts a new watch.
 #[derive(Default)]
-pub struct TagWatch(Vec<(Option<super::index::Stamp>, bool)>);
+pub struct TagWatch {
+    stamps: Vec<(Option<super::index::Stamp>, bool)>,
+    exclusions: Arc<crate::Exclusions>,
+}
 pub struct TagDelta {
     next: TagWatch,
     changes: Vec<(String, NoteTags)>,
@@ -301,16 +322,19 @@ impl TagWatch {
         cancel: impl Fn() -> bool,
     ) -> Option<TagDelta> {
         let mut scan = super::index::Scan::default();
-        let mut next = Vec::with_capacity(v.paths.len());
+        let mut next = Vec::with_capacity(self.stamps.len());
         let mut changes = Vec::new();
         let mut skipped = 0;
-        for (i, path) in v.paths.iter().enumerate() {
+        for path in v.paths.iter().chain(&v.canvases) {
             if cancel() {
                 return None;
             }
+            if self.exclusions.matches(path) {
+                continue;
+            }
             let stamp = scan.stamp(&v.root, path);
             let failed = if stamp.is_some()
-                && self.0.get(i) == Some(&(stamp, false))
+                && self.stamps.get(next.len()) == Some(&(stamp, false))
                 && !paths.contains(path)
             {
                 false
@@ -324,42 +348,66 @@ impl TagWatch {
             next.push((stamp, failed));
         }
         Some(TagDelta {
-            next: TagWatch(next),
+            next: TagWatch {
+                stamps: next,
+                exclusions: self.exclusions.clone(),
+            },
             changes,
             skipped,
         })
     }
 }
 impl Vault {
-    fn tags_for_file(&self, path: &str) -> Result<NoteTags> {
+    pub(crate) fn tags_for_file(&self, path: &str) -> Result<NoteTags> {
+        if self.is_board(path) {
+            let board = self.board(path)?;
+            return Ok(self.canvas_document(path, &board, true).canvas_tags());
+        }
         let text = fs::read_to_string(self.checked(path)?).map_err(err)?;
         Ok(NoteTags::parse(
             &text.trim_start_matches('\u{feff}').replace("\r\n", "\n"),
         ))
     }
     pub fn tag_catalog(&self, cancel: impl Fn() -> bool) -> Option<Catalog> {
-        self.scan_tag_catalog(false, cancel)
+        self.scan_tag_catalog(false, Default::default(), cancel)
             .map(|(catalog, _)| catalog)
     }
     pub fn watched_tags(&self, cancel: impl Fn() -> bool) -> Option<(Catalog, TagWatch)> {
-        self.scan_tag_catalog(true, cancel)
+        self.watched_tags_excluding(Default::default(), cancel)
+    }
+    pub fn watched_tags_excluding(
+        &self,
+        exclusions: crate::Exclusions,
+        cancel: impl Fn() -> bool,
+    ) -> Option<(Catalog, TagWatch)> {
+        self.scan_tag_catalog(true, Arc::new(exclusions), cancel)
     }
     fn scan_tag_catalog(
         &self,
         watch: bool,
+        exclusions: Arc<crate::Exclusions>,
         cancel: impl Fn() -> bool,
     ) -> Option<(Catalog, TagWatch)> {
-        let mut catalog = Catalog::default();
+        let mut catalog = Catalog {
+            exclusions: exclusions.clone(),
+            ..Default::default()
+        };
         let mut scan = super::index::Scan::default();
-        let mut stamps = TagWatch::default();
-        for path in &self.paths {
+        let mut stamps = TagWatch {
+            exclusions,
+            ..Default::default()
+        };
+        for path in self.paths.iter().chain(&self.canvases) {
             if cancel() {
                 return None;
+            }
+            if stamps.exclusions.matches(path) {
+                continue;
             }
             let stamp = watch.then(|| scan.stamp(&self.root, path)).flatten();
             let tags = self.tags_for_file(path);
             if watch {
-                stamps.0.push((stamp, tags.is_err()));
+                stamps.stamps.push((stamp, tags.is_err()));
             }
             match tags {
                 Ok(tags) => {

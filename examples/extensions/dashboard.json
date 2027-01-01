@@ -3,7 +3,7 @@
   "id": "writing-desk",
   "name": "Работа с текстом",
   "author": "CheKakObs",
-  "version": "1.1.0",
+  "version": "1.5.0",
   "commands": [
     {
       "id": "dashboard",
@@ -13,7 +13,7 @@
         "widgets": [
           {"type": "note"},
           {"type": "metrics"},
-          {"type": "actions", "commands": ["outline", "references", "fields"]},
+          {"type": "actions", "commands": ["outline", "references", "unlinked", "fields"]},
           {"type": "counter", "event": "revisionChanged", "label": "Новых ревизий за сеанс"},
           {"type": "activity", "events": ["activeNote", "revisionChanged", "conflictChanged", "modeChanged", "vaultCreate", "vaultModify", "vaultRename", "vaultDelete"]}
         ]
@@ -27,11 +27,43 @@
         "widgets": [
           {"type": "activeView"},
           {"type": "workspace"},
+          {"type": "actions", "commands": ["files", "tabs", "recent", "find", "reading"]},
+          {"type": "actions", "commands": ["back", "forward", "next-tab", "previous-tab", "reopen-tab", "new-tab"]},
+          {"type": "appearance"},
           {"type": "counter", "event": "activeViewChanged", "label": "Смен вкладки"},
-          {"type": "activity", "events": ["activeViewChanged", "layoutChanged", "modeChanged"]}
+          {"type": "activity", "events": ["activeViewChanged", "layoutChanged", "modeChanged", "appearanceChanged"]}
         ]
       }
     },
+    {
+      "id": "modules",
+      "name": "Встроенные модули",
+      "action": {
+        "type": "view",
+        "widgets": [
+          {"type": "actions", "commands": ["random", "layouts", "templates", "history", "slides"]},
+          {"type": "counter", "event": "modulesChanged", "label": "Изменений набора модулей"},
+          {"type": "modules"}
+        ]
+      }
+    },
+    {"id": "back", "name": "Назад", "action": {"type": "goBack"}},
+    {"id": "forward", "name": "Вперёд", "action": {"type": "goForward"}},
+    {"id": "next-tab", "name": "Следующая вкладка", "action": {"type": "nextTab"}},
+    {"id": "previous-tab", "name": "Предыдущая вкладка", "action": {"type": "previousTab"}},
+    {"id": "reopen-tab", "name": "Вернуть закрытую вкладку", "action": {"type": "reopenTab"}},
+    {"id": "new-tab", "name": "Новая вкладка", "action": {"type": "newTab"}},
+    {"id": "unlinked", "name": "Несвязанные упоминания", "action": {"type": "unlinkedMentions"}},
+    {"id": "files", "name": "Показать файлы", "action": {"type": "fileExplorer"}},
+    {"id": "tabs", "name": "Найти вкладку", "action": {"type": "findTabs"}},
+    {"id": "recent", "name": "Недавние вкладки", "action": {"type": "recentTabs"}},
+    {"id": "find", "name": "Найти в текущей вкладке", "action": {"type": "findInView"}},
+    {"id": "reading", "name": "Переключить режим чтения", "action": {"type": "toggleReading"}},
+    {"id": "random", "name": "Случайная заметка", "action": {"type": "randomNote"}},
+    {"id": "layouts", "name": "Рабочие пространства", "action": {"type": "workspaces"}},
+    {"id": "templates", "name": "Выбрать шаблон", "action": {"type": "templates"}},
+    {"id": "history", "name": "История заметки", "action": {"type": "history"}},
+    {"id": "slides", "name": "Показать слайды", "action": {"type": "slides"}},
     {"id": "outline", "name": "Структура", "action": {"type": "outline"}},
     {"id": "references", "name": "Обратные ссылки", "action": {"type": "backlinks"}},
     {"id": "fields", "name": "Свойства", "action": {"type": "properties"}}

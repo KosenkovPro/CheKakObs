@@ -429,6 +429,10 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
             yes as extern "C" fn(_, Sel) -> Bool,
         );
         decl.add_method(
+            sel!(windowShouldZoom:toFrame:),
+            window_should_zoom as extern "C" fn(_, Sel, *mut AnyObject, NSRect) -> Bool,
+        );
+        decl.add_method(
             sel!(windowDidResize:),
             window_did_resize as extern "C" fn(_, Sel, *mut AnyObject),
         );
@@ -703,6 +707,7 @@ struct MacWindowState {
     // windows draw their own titlebar and move the window via `start_window_move`.
     app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
+    zoom_restore_bounds: Option<Bounds<Pixels>>,
     is_exiting_fullscreen: bool,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
@@ -1001,6 +1006,8 @@ impl MacWindowState {
             WindowBounds::Fullscreen(self.fullscreen_restore_bounds)
         } else if let Some(state) = &self.simple_fullscreen_state {
             WindowBounds::Windowed(state.bounds)
+        } else if self.is_maximized() || self.native_window().isZoomed() {
+            WindowBounds::Maximized(self.zoom_restore_bounds.unwrap_or_else(|| self.bounds()))
         } else {
             WindowBounds::Windowed(self.bounds())
         }
@@ -1219,6 +1226,7 @@ impl MacWindow {
                     first_mouse: false,
                     app_owns_titlebar_drag,
                     fullscreen_restore_bounds: Bounds::default(),
+                    zoom_restore_bounds: None,
                     is_exiting_fullscreen: false,
                     simple_fullscreen_state: None,
                     move_tab_to_new_window_callback: None,
@@ -1553,7 +1561,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn content_size(&self) -> Size<Pixels> {
-        self.0.as_ref().lock().content_size()
+        crate::zoom::logical_size(self.0.as_ref().lock().content_size())
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
@@ -1763,7 +1771,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn scale_factor(&self) -> f32 {
-        self.0.as_ref().lock().scale_factor()
+        self.0.as_ref().lock().scale_factor() * crate::zoom::factor()
     }
 
     fn appearance(&self) -> WindowAppearance {
@@ -1786,7 +1794,10 @@ impl PlatformWindow for MacWindow {
             .lock()
             .native_window()
             .mouseLocationOutsideOfEventStream();
-        convert_mouse_position(position, self.content_size().height)
+        crate::zoom::logical(convert_mouse_position(
+            position,
+            self.0.lock().content_size().height,
+        ))
     }
 
     fn modifiers(&self) -> Modifiers {
@@ -2083,7 +2094,10 @@ impl PlatformWindow for MacWindow {
     }
 
     fn zoom(&self) {
-        let this = self.0.lock();
+        let mut this = self.0.lock();
+        if !this.is_fullscreen() && !this.native_window().isZoomed() && !this.is_maximized() {
+            this.zoom_restore_bounds = Some(this.bounds());
+        }
         let window = this.native_window;
         let closed = this.closed.clone();
         this.foreground_executor
@@ -2153,7 +2167,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>) {
-        self.0.as_ref().lock().event_callback = Some(callback);
+        self.0.as_ref().lock().event_callback = Some(crate::zoom::input(callback));
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
@@ -2169,6 +2183,11 @@ impl PlatformWindow for MacWindow {
     fn on_hover_status_change(&self, _: Box<dyn FnMut(bool)>) {}
 
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>) {
+        let (size, scale) = {
+            let state = self.0.as_ref().lock();
+            (state.content_size(), state.scale_factor())
+        };
+        let callback = crate::zoom::resize(size, scale, callback);
         self.0.as_ref().lock().resize_callback = Some(callback);
     }
 
@@ -3401,6 +3420,16 @@ fn rebuild_view_display_link(frames: &DisplayLinkFrames, native_view: NonNull<NS
     });
 }
 
+// CheKakObs: double-clicking the title bar zooms directly through AppKit.
+extern "C" fn window_should_zoom(this: &AnyObject, _: Sel, _: *mut AnyObject, _: NSRect) -> Bool {
+    let state = unsafe { get_window_state(this) };
+    let mut lock = state.lock();
+    if !lock.is_fullscreen() && !lock.native_window().isZoomed() && !lock.is_maximized() {
+        lock.zoom_restore_bounds = Some(lock.bounds());
+    }
+    Bool::YES
+}
+
 extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let window_state = unsafe { get_window_state(this) };
     window_state.as_ref().lock().move_traffic_light();
@@ -3845,7 +3874,9 @@ extern "C" fn first_rect_for_character_range(
 ) -> NSRect {
     let frame = get_frame(this);
     with_input_handler(this, |input_handler| {
-        input_handler.bounds_for_range(range.to_range()?)
+        input_handler
+            .bounds_for_range(range.to_range()?)
+            .map(crate::zoom::native)
     })
     .flatten()
     .map_or(
@@ -3898,7 +3929,13 @@ extern "C" fn insert_text(
         let text = text.to_str();
         let replacement_range = replacement_range.to_range();
         with_input_handler(this, |input_handler| {
-            input_handler.replace_text_in_range(replacement_range, text)
+            if text.is_empty() && replacement_range.is_none() {
+                if let Some(marked) = input_handler.marked_text_range() {
+                    input_handler.replace_and_mark_text_in_range(Some(marked), "", None);
+                }
+            } else {
+                input_handler.replace_text_in_range(replacement_range, text);
+            }
         });
     }
 }
@@ -4028,7 +4065,7 @@ extern "C" fn opaque_rect_for_window_move_when_in_titlebar(this: &AnyObject, _: 
 extern "C" fn character_index_for_point(this: &AnyObject, _: Sel, position: NSPoint) -> NSUInteger {
     let position = screen_point_to_gpui_point(this, position);
     with_input_handler(this, |input_handler| {
-        input_handler.character_index_for_point(position)
+        input_handler.character_index_for_point(crate::zoom::logical(position))
     })
     .flatten()
     .unwrap_or(NSNotFound as NSUInteger)

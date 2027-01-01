@@ -1,6 +1,8 @@
 use super::*;
 mod cache;
+mod import;
 mod inline;
+pub use import::{GraphImport, PARAMETER_LIMITS};
 pub(crate) use inline::{
     caption as inline_caption, image as linked_image, images as linked_images,
     label_range as caption_range,
@@ -77,16 +79,30 @@ pub struct Node {
     pub path: String,
     pub kind: Kind,
 }
-struct CardOrigin {
+enum CanvasSite {
+    Node { position: usize, file: bool },
+    Edge,
+}
+struct CanvasOrigin {
     id: String,
-    position: usize,
-    file: bool,
+    site: CanvasSite,
     revision: std::sync::Arc<str>,
+}
+impl CanvasOrigin {
+    fn position(&self) -> Option<usize> {
+        match self.site {
+            CanvasSite::Node { position, .. } => Some(position),
+            CanvasSite::Edge => None,
+        }
+    }
+    fn file(&self) -> bool {
+        matches!(self.site, CanvasSite::Node { file: true, .. })
+    }
 }
 
 #[derive(Clone)]
 struct TextOrigin {
-    // Canvas revisions are shared by all occurrences through CardOrigin.
+    // Canvas revisions are shared by all occurrences through CanvasOrigin.
     revision: Option<std::sync::Arc<blake3::Hash>>,
     span: std::ops::Range<usize>,
     row: u32,
@@ -96,7 +112,7 @@ struct TextOrigin {
 
 pub struct Reference {
     site: Option<TextOrigin>,
-    card: Option<std::sync::Arc<CardOrigin>>,
+    card: Option<std::sync::Arc<CanvasOrigin>>,
     pub from: usize,
     pub to: usize,
     pub offset: Option<usize>,
@@ -109,40 +125,40 @@ pub struct Index {
     scoped_to: Option<crate::Exclusions>,
     pub links: Vec<Reference>,
     ids: HashMap<String, usize>,
-    attachments: [std::sync::Arc<crate::file_paths::Lookup>; 2],
-    notes: std::sync::Arc<crate::file_paths::Lookup>,
+    attachments: [crate::file_paths::IndexedPaths; 2],
+    notes: crate::file_paths::IndexedPaths,
     // Search sees every spelling, while the graph keeps one edge per folded tag.
     tag_variants: HashMap<usize, BTreeSet<std::sync::Arc<str>>>,
+    // Repeated tags have separate jump destinations, but do not add graph weight.
+    extra_sources: HashMap<usize, Vec<Reference>>,
 }
-fn tag_sites(
-    text: &str,
-    variants: &mut BTreeSet<std::sync::Arc<str>>,
-) -> BTreeMap<String, std::ops::Range<usize>> {
-    let mut names = BTreeMap::new();
-    for tag in crate::tags::occurrences(text) {
-        let spelling = format!("#{}", tag.name);
-        match names.entry(tag.name.to_lowercase()) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert((spelling, tag.span));
-            }
-            std::collections::btree_map::Entry::Occupied(slot) => {
-                if slot.get().0 != spelling && !variants.contains(spelling.as_str()) {
-                    variants.insert(spelling.into());
-                }
-            }
-        }
-    }
-    names.into_values().collect()
-}
-
 #[cfg(test)]
 fn tags(text: &str) -> BTreeSet<String> {
-    tag_sites(text, &mut BTreeSet::new()).into_keys().collect()
+    let mut names = BTreeMap::new();
+    for tag in crate::tags::occurrences(text) {
+        names
+            .entry(tag.name.to_lowercase())
+            .or_insert_with(|| format!("#{}", tag.name));
+    }
+    names.into_values().collect()
 }
 impl Reference {
     pub fn source_card(&self) -> Option<(&str, &str)> {
         let card = self.card.as_ref()?;
+        card.position()?;
         (!card.id.is_empty()).then_some((&card.id, &card.revision))
+    }
+
+    pub fn source_edge(&self) -> Option<(&str, &str)> {
+        let origin = self.card.as_ref()?;
+        (matches!(origin.site, CanvasSite::Edge) && !origin.id.is_empty())
+            .then_some((&origin.id, &origin.revision))
+    }
+
+    pub fn has_canvas_source(&self) -> bool {
+        self.card
+            .as_ref()
+            .is_some_and(|origin| !origin.id.is_empty())
     }
 
     pub fn source_row(&self) -> Option<u32> {
@@ -154,8 +170,14 @@ impl Reference {
 
     /// Byte positions in the decoded JSON text field. Preserve CRLF here.
     pub fn card_location(&self) -> Option<(u32, u32, std::ops::Range<usize>)> {
+        self.source_card()?;
+        self.canvas_location()
+    }
+
+    /// Byte positions in a decoded node field or edge label, preserving CRLF.
+    pub fn canvas_location(&self) -> Option<(u32, u32, std::ops::Range<usize>)> {
         let site = self.site.as_ref()?;
-        self.card.as_ref().filter(|c| !c.file)?;
+        self.card.as_ref().filter(|c| !c.file())?;
         Some((site.row, site.column, site.span.clone()))
     }
 
@@ -177,6 +199,21 @@ impl Reference {
 }
 
 impl Index {
+    pub fn source_count(&self, link: usize) -> usize {
+        if link >= self.links.len() {
+            return 0;
+        }
+        1 + self.extra_sources.get(&link).map_or(0, Vec::len)
+    }
+
+    pub fn source_at(&self, link: usize, occurrence: usize) -> Option<&Reference> {
+        if occurrence == 0 {
+            self.links.get(link)
+        } else {
+            self.extra_sources.get(&link)?.get(occurrence - 1)
+        }
+    }
+
     pub fn excludes_source(&self, path: &str) -> bool {
         self.scoped_to
             .as_ref()
@@ -199,61 +236,51 @@ impl Index {
         if target.is_empty() {
             return Some((from, false));
         }
-        let markdown =
-            (!target.to_ascii_lowercase().ends_with(".md")).then(|| format!("{target}.md"));
-        for name in markdown.as_deref().into_iter().chain([target]) {
-            let mut parts = self.nodes[from].path.split('/').collect::<Vec<_>>();
-            parts.pop();
-            for part in name.split('/') {
-                match part {
-                    ".." => {
-                        parts.pop()?;
-                    }
-                    "." => {}
-                    s => parts.push(s),
-                }
-            }
-            let local = parts.join("/");
-            if name.to_ascii_lowercase().ends_with(".md") {
-                let note = |path: &str| {
-                    self.ids
-                        .get(path)
-                        .filter(|&&id| self.nodes[id].kind == Kind::Note)
-                        .or_else(|| self.notes.alternate(path).and_then(|p| self.ids.get(p)))
-                };
-                if let Some(&id) = note(&local)
-                    .or_else(|| note(name))
-                    .or_else(|| self.notes.short(name).and_then(|p| self.ids.get(p)))
-                {
-                    return Some((id, self.notes.candidates(name).len() > 1));
-                }
-                continue;
-            }
-            let file = |path: &str| {
-                self.ids
-                    .get(path)
-                    .filter(|&&id| matches!(self.nodes[id].kind, Kind::Canvas | Kind::Attachment))
-                    .or_else(|| {
-                        self.attachments
-                            .iter()
-                            .find_map(|index| index.alternate(path).and_then(|p| self.ids.get(p)))
-                    })
-            };
-            let mut candidates = self
-                .attachments
+        let source = &self.nodes[from].path;
+        // Match the attachment picker, including its lack of a preferred
+        // folder for a bare name. An ambiguous edge keeps a stable witness.
+        let [assets, canvases] = &self.attachments;
+        let attachment = assets.indexed_file_with(canvases, source, target, true, |name| {
+            let mut candidates = assets
+                .candidates(name)
                 .iter()
-                .flat_map(|index| index.candidates(name));
-            let first = candidates.next();
-            let ambiguous = candidates.next().is_some();
-            if let Some(&id) = file(&local)
-                .or_else(|| file(name))
-                .or_else(|| first.and_then(|p| self.ids.get(p.as_ref())))
-            {
-                return Some((id, ambiguous));
-            }
+                .chain(canvases.candidates(name));
+            let first = candidates.next()?.to_string();
+            Some(if candidates.next().is_some() {
+                Err(first)
+            } else {
+                Ok(first)
+            })
+        });
+        if let Some(result) = attachment {
+            let ambiguous = result.is_err();
+            let path = result.unwrap_or_else(|first| first);
+            return Some((*self.ids.get(&path)?, ambiguous));
         }
-        None
+        let path = self.notes.resolve_with(source, target, |name| {
+            self.notes.index().short(name).map(str::to_owned)
+        })?;
+        let leaf = path.rsplit('/').next()?;
+        let ambiguous =
+            !references::qualified(target, &path) && self.notes.candidates(leaf).len() > 1;
+        Some((*self.ids.get(&path)?, ambiguous))
     }
+    /// The edge endpoint is only a display representative for ambiguous
+    /// short links. Return spellings from the exact snapshot behind that edge.
+    pub fn link_candidates(&self, source: usize) -> &[std::sync::Arc<str>] {
+        let Some(link) = self.links.get(source).filter(|l| l.ambiguous) else {
+            return &[];
+        };
+        let node = &self.nodes[link.to];
+        let name = node.path.rsplit('/').next().unwrap_or(&node.path);
+        match node.kind {
+            Kind::Note => self.notes.candidates(name),
+            Kind::Attachment => self.attachments[0].candidates(name),
+            Kind::Canvas => self.attachments[1].candidates(name),
+            Kind::Missing | Kind::Tag => &[],
+        }
+    }
+
     pub(super) fn links_to(&self, from: &str, raw: &str, target: &str, canvas: bool) -> bool {
         let Some(&id) = self.ids.get(from) else {
             return false;
@@ -261,6 +288,12 @@ impl Index {
         self.destination(id, raw, canvas)
             .is_some_and(|(to, _)| self.nodes[to].path == target)
     }
+    pub(super) fn note_destination(&self, from: &str, raw: &str, file_card: bool) -> Option<&str> {
+        let (to, _) = self.destination(*self.ids.get(from)?, raw, file_card)?;
+        let node = &self.nodes[to];
+        (node.kind == Kind::Note).then_some(node.path.as_str())
+    }
+
     fn destination(&self, from: usize, raw: &str, canvas: bool) -> Option<(usize, bool)> {
         let name = references::path_part(raw).trim();
         if name.contains(':') || name.starts_with("//") {
@@ -270,21 +303,16 @@ impl Index {
         if canvas {
             return self.ids.get(raw).copied().map(|id| (id, false));
         }
-        self.resolve(from, name).or_else(|| {
-            self.resolve(
-                from,
-                &percent_encoding::percent_decode_str(name).decode_utf8_lossy(),
-            )
-        })
+        self.resolve(from, name)
     }
     fn connect(
         &mut self,
         from: usize,
         raw: String,
         site: Option<TextOrigin>,
-        card: Option<std::sync::Arc<CardOrigin>>,
+        card: Option<std::sync::Arc<CanvasOrigin>>,
     ) {
-        let file_card = card.as_ref().is_some_and(|c| c.file);
+        let file_card = card.as_ref().is_some_and(|c| c.file());
         let name = if file_card {
             raw.as_str()
         } else {
@@ -349,8 +377,8 @@ impl Vault {
     }
     pub(super) fn path_index(&self) -> Index {
         let mut index = Index {
-            notes: self.paths.index().clone(),
-            attachments: [self.assets.index().clone(), self.canvases.index().clone()],
+            notes: self.paths.clone(),
+            attachments: [self.assets.clone(), self.canvases.clone()],
             ..Default::default()
         };
         for (paths, kind) in [
@@ -783,7 +811,7 @@ fn yaml_comments_are_not_tags() {
 
 pub(super) fn inline_label(source: &str, target: &str) -> String {
     if source.starts_with("[[") {
-        link_label(target)
+        crate::references::wiki_label(target, false)
     } else if let Some(label) = caption_range(source) {
         let mut value = String::new();
         let mut at = label.start;

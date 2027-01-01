@@ -14,13 +14,12 @@ impl Panel {
         &mut self,
         name: &str,
         a: &Value,
+        lang: vault::UiLanguage,
         cx: &mut Context<Self>,
     ) -> chekakobs_mcp::Reply {
         let phase = match self.phase {
             Phase::Idle => "idle",
-            #[cfg(all(windows, target_arch = "x86_64"))]
             Phase::InspectingInstall => "inspectingInstall",
-            #[cfg(all(windows, target_arch = "x86_64"))]
             Phase::InstallReport => "installReport",
             Phase::Checking => "checking",
             Phase::Ready => "ready",
@@ -44,13 +43,12 @@ impl Panel {
         let mut actions = vec![];
         if !self.busy {
             actions.extend(["checkStable", "checkPreview", "open"]);
-            #[cfg(all(windows, target_arch = "x86_64"))]
             actions.push("inspectInstall");
             if platform.is_some() {
                 actions.push("openPlatform");
             }
             if recommended.is_some() {
-                actions.extend(["copyName", "copyDigest"]);
+                actions.extend(["copyName", "copyDigest", "copyDownloadUrl"]);
             }
             if total > 0 {
                 actions.push("verifyPicked");
@@ -60,10 +58,10 @@ impl Panel {
             "includePreview":self.preview,"limited":report.is_some_and(|r|r.limited),
             "latest":latest.map(describe),"fallback":fallback.map(describe),
             "url":report.map(Report::url).unwrap_or_else(||RELEASES.into()),
+            "recommendedUrl":platform.and_then(Release::recommended_url),
             "platformUpdate":platform.map(|r|&r.tag),"recommended":recommended.map(|a|&a.name),
             "checkError":matches!(self.phase, Phase::Failed).then_some(&self.message),
             "verification":self.verification,"actions":actions,"total":total});
-        #[cfg(all(windows, target_arch = "x86_64"))]
         if let Some(result) = &self.installation {
             state["installation"] = result.state();
         }
@@ -134,12 +132,12 @@ impl Panel {
             "openPlatform" => Task::VisitPlatform,
             "copyName" => Task::CopyName,
             "copyDigest" => Task::CopyDigest,
+            "copyDownloadUrl" => Task::CopyDownloadUrl,
             "verifyPicked" => Task::Verify,
-            #[cfg(all(windows, target_arch = "x86_64"))]
             "inspectInstall" => Task::InspectInstall,
             _ => return Err("Unknown update action"),
         };
-        self.update_task(task, cx);
+        self.update_task(task, lang, cx);
         Ok(json!({"dispatched":true,"busy":self.busy}))
     }
 }

@@ -37,6 +37,46 @@ pub(crate) fn spacing(style: vault::theme_colors::TaskStyle, em: f32) -> f32 {
         .map_or(0., |v| v.pixels(em, 16., 0.).clamp(0., 48.))
 }
 
+pub(crate) fn paragraph_gap(style: vault::theme_colors::TaskStyle, em: f32) -> Option<f32> {
+    style
+        .paragraph_spacing
+        .map(|v| v.pixels(em, 16., 0.).clamp(0., 128.))
+}
+
+pub(crate) fn paragraph_row(
+    layout: vault::ReadingLayout,
+    style: vault::theme_colors::TaskStyle,
+    em: f32,
+) -> Option<Pixels> {
+    if layout.paragraph_gap_rows == 0 {
+        return None;
+    }
+    Some(px(
+        paragraph_gap(style, em)? / layout.paragraph_gap_rows as f32
+    ))
+}
+
+pub(crate) fn heading_gap(style: vault::theme_colors::TaskStyle, em: f32) -> Option<f32> {
+    style
+        .heading_spacing
+        .map(|v| v.pixels(em, 16., 0.).clamp(0., 128.))
+}
+
+pub(crate) fn heading_margin(
+    line: &vault::ReadingLine,
+    style: vault::theme_colors::TaskStyle,
+    em: f32,
+) -> Pixels {
+    if line
+        .layout
+        .heading_rows
+        .is_some_and(|(first, _)| line.source_row != first)
+    {
+        return px(0.);
+    }
+    px(heading_gap(style, em).unwrap_or_default())
+}
+
 pub(crate) fn gap(layout: vault::ReadingLayout, font: u8, light: bool) -> Pixels {
     px(if layout.marker.is_some() {
         spacing(colors::tasks(light), font as f32)
@@ -52,7 +92,9 @@ pub(crate) fn indent(depth: usize, font: u8, light: bool) -> f32 {
 // A single decoration spans the entire row, including wrapped content. It does
 // not take part in flex layout, text selection or the row's pointer handling.
 pub(crate) fn guides(layout: vault::ReadingLayout, font: u8, light: bool) -> impl IntoElement {
-    let stride = step(colors::tasks(light), font as f32, STEP);
+    let style = colors::tasks(light);
+    let stride = step(style, font as f32, STEP);
+    let gutter = style.folding_offset(f32::from(font)).unwrap_or(17.);
     let count = if stride > 0. {
         layout.list_depth.saturating_sub(1).min(16)
     } else {
@@ -70,14 +112,14 @@ pub(crate) fn guides(layout: vault::ReadingLayout, font: u8, light: bool) -> imp
             while columns != 0 {
                 let at = columns.trailing_zeros();
                 columns &= columns - 1;
-                let left = bounds.left() + px(15. + at as f32 * f32::from(font) * 0.45);
+                let left = bounds.left() + px(gutter - 2. + at as f32 * f32::from(font) * 0.45);
                 w.paint_quad(fill(
                     Bounds::new(point(left, bounds.top()), size(px(1.), bounds.size.height)),
                     color,
                 ));
             }
             for level in 0..count {
-                let left = bounds.left() + px(32. + stride * level as f32);
+                let left = bounds.left() + px(gutter + 15. + stride * level as f32);
                 w.paint_quad(fill(
                     Bounds::new(point(left, bounds.top()), size(px(1.), bounds.size.height)),
                     color,
@@ -98,17 +140,21 @@ mod bullet;
 pub(crate) use bullet::{Bullet, bullet};
 
 pub(crate) fn marker(style: vault::ReadingLayout, light: bool, font: u8) -> Div {
+    scaled_marker(style, light, font, 1.)
+}
+
+pub(crate) fn scaled_marker(style: vault::ReadingLayout, light: bool, font: u8, scale: f32) -> Div {
     let normal = colors::list_marker(light, style.folded);
     let hover = colors::color(light, "--list-marker-color-hover", normal);
     if matches!(style.marker, Some(ListMarker::Bullet))
         && let Some(dot) = bullet(colors::tasks(light), font as f32)
     {
-        return dot.render(font as f32, normal, hover);
+        return dot.render_scaled(font as f32 * scale, normal, hover, scale);
     }
     div()
-        .min_w(px(STEP))
+        .min_w(px(STEP * scale))
         .flex_none()
-        .pr_2()
+        .pr(px(8. * scale))
         .text_right()
         .text_color(normal)
         .hover(move |el| el.text_color(hover))
@@ -132,12 +178,37 @@ pub(crate) fn heading_text<T: Styled>(
     em: f32,
     fallback: f32,
 ) -> T {
+    heading_text_with_font(
+        view,
+        style,
+        level,
+        em,
+        fallback,
+        crate::fonts::heading(level),
+    )
+}
+
+pub(crate) fn heading_text_with_font<T: Styled>(
+    mut view: T,
+    style: vault::theme_colors::TaskStyle,
+    level: usize,
+    em: f32,
+    fallback: f32,
+    font: Option<crate::fonts::HeadingFont>,
+) -> T {
+    if let Some((name, fallbacks)) = font {
+        view.text_style().font_fallbacks = Some(fallbacks);
+        view = view.font_family(name);
+    }
     let size = style.heading_size(level, em).unwrap_or(fallback);
     let weight = style
         .heading_weight(level)
         .map(FontWeight)
-        .unwrap_or(FontWeight::SEMIBOLD);
-    let view = view.text_size(px(size)).font_weight(weight);
+        .unwrap_or_else(|| FontWeight(style.semibold_weight()));
+    let mut view = view.text_size(px(size)).font_weight(weight);
+    if let Some(height) = style.heading_line_height(level, size) {
+        view = view.line_height(relative(height));
+    }
     if style.heading_italic(level) == Some(true) {
         view.italic()
     } else {
@@ -146,12 +217,23 @@ pub(crate) fn heading_text<T: Styled>(
 }
 
 pub(crate) fn editor_scale(style: vault::theme_colors::TaskStyle, level: usize, em: f32) -> u8 {
-    // The GPUI editor keeps a uniform baseline grid, including wrapped lines.
+    // Keep the existing editor font scale independent of the line interval.
     if let Some(size) = style.heading_size(level, em) {
         (100. * size / em).round().clamp(100., 150.) as u8
     } else {
         (100. + (heading_scale(level) - 1.) * 48.).round() as u8
     }
+}
+
+pub(crate) fn editor_heading_height(
+    style: vault::theme_colors::TaskStyle,
+    level: usize,
+    em: f32,
+) -> Option<f32> {
+    let size = em * f32::from(editor_scale(style, level, em)) / 100.;
+    style
+        .heading_line_height(level, size)
+        .map(|ratio| ratio * size)
 }
 
 pub(crate) fn heading_scale(level: usize) -> f32 {
@@ -368,7 +450,12 @@ pub(crate) fn gutter(
     let marked =
         line.task.is_none() && !line.heading && line.code.is_none() && style.list_depth > 0;
     let arrow = div()
-        .w(px(17.))
+        .w(px(desk
+            .appearance
+            .theme_colors
+            .tasks(light)
+            .folding_offset(f32::from(desk.appearance.note_font()))
+            .unwrap_or(17.)))
         .flex_none()
         .text_center()
         .text_color(if light { rgb(0x656571) } else { rgb(0xaaaab4) });
@@ -380,7 +467,7 @@ pub(crate) fn gutter(
             d.child(if style.folded { "▸" } else { "▾" })
         }))
         .when(marked, |d| {
-            d.child(marker(style, light, desk.appearance.font))
+            d.child(marker(style, light, desk.appearance.note_font()))
         });
     if style.fold_end.is_none() {
         return content;

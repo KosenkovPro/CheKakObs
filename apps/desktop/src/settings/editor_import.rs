@@ -2,6 +2,21 @@ use super::*;
 use gpui_component::checkbox::Checkbox;
 use vault::editor_import::{Change, Module, Preview};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileViews {
+    explorer: bool,
+    quick: bool,
+}
+
+impl FileViews {
+    fn capture(w: &vault::Workspace) -> Self {
+        Self {
+            explorer: w.files_enabled,
+            quick: w.quick_switcher && w.quick_attachments,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Plan {
     pub(super) session: Arc<()>,
@@ -10,12 +25,14 @@ pub(crate) struct Plan {
     modules: bool,
     network_pages: Option<(String, usize, usize)>,
     files: Vec<file_modules::Impact>,
+    views: FileViews,
 }
 
 impl Plan {
     pub(crate) fn build(d: &Desk, source: &str, modules: bool) -> Result<Self, &'static str> {
         Ok(Self {
             session: d.vault_session.clone(),
+            views: FileViews::capture(&d.workspace),
             preview: if modules {
                 Preview::parse_modules(&d.workspace, source)?
             } else {
@@ -47,6 +64,33 @@ impl Plan {
 
     pub(crate) fn file_impact(&self) -> Vec<serde_json::Value> {
         self.closing_files().map(|impact| impact.record()).collect()
+    }
+
+    fn visibility_change(&self) -> Option<(bool, bool)> {
+        self.preview
+            .items
+            .iter()
+            .find_map(|i| match (&i.before, &i.after) {
+                (Change::OtherFiles(old), Some(Change::OtherFiles(new))) if old != new => {
+                    Some((*new, i.selected))
+                }
+                _ => None,
+            })
+    }
+
+    pub(crate) fn file_visibility(&self) -> Option<serde_json::Value> {
+        let (show, selected) = self.visibility_change()?;
+        Some(serde_json::json!({
+            "selected":selected, "showOtherFiles":show,
+            "explorerIfApplied":show && self.views.explorer,
+            "quickSwitcherIfApplied":show && self.views.quick,
+            "revealOnly":true
+        }))
+    }
+
+    pub(super) fn visibility_current(&self, d: &Desk) -> bool {
+        !matches!(self.visibility_change(), Some((_, true)))
+            || self.views == FileViews::capture(&d.workspace)
     }
 
     fn disables_web(&self) -> bool {
@@ -94,12 +138,13 @@ impl Plan {
     }
     pub(crate) fn token(&self) -> String {
         crate::mcp_session::digest_hex(&format!(
-            "{:p}:{}:{:?}:{:?}:{:?}",
+            "{:p}:{}:{:?}:{:?}:{:?}:{:?}",
             Arc::as_ptr(&self.session),
             self.digest,
             self.preview,
             self.network_pages.as_ref().filter(|_| self.disables_web()),
-            self.closing_files().collect::<Vec<_>>()
+            self.closing_files().collect::<Vec<_>>(),
+            self.visibility_change().map(|_| self.views)
         ))
     }
 }
@@ -148,6 +193,7 @@ fn label(change: &Change, lang: vault::UiLanguage) -> &'static str {
         Change::Strict(_) => lang.text("Строгие переносы строк", "Strict line breaks"),
         Change::Properties(_) => lang.text("Свойства в документе", "Properties in document"),
         Change::Markdown(_) => lang.text("Ссылки Markdown", "Markdown links"),
+        Change::OtherFiles(_) => lang.text("Показывать все расширения", "Show all file extensions"),
         Change::LinkPath(_) => lang.text("Путь новых ссылок", "New link format"),
     }
 }
@@ -239,8 +285,8 @@ impl Preferences {
             };
             let hint = if modules {
                 lang.text(
-                    "Отключение модуля может закрыть его вкладки. Код расширений не запускается.",
-                    "Disabling a module may close its tabs. No plugin code is run.",
+                    "Скопируйте объект с переключателями или список включённых модулей. Отключение может закрыть вкладки. Код расширений не запускается.",
+                    "Copy a settings object or an array of enabled module IDs. Disabling a module may close its tabs. No plugin code is run.",
                 )
             } else {
                 lang.text(
@@ -283,9 +329,18 @@ impl Preferences {
                                     s.error.clear();
                                 }
                                 Err(_) => {
-                                    s.error = format!("{file} · {}", s.language.text(
-                            "Скопируйте объект JSON до 64 КиБ и 512 полей без повторов.",
-                            "Copy a JSON object up to 64 KiB and 512 unique fields."))
+                                    let message = if modules {
+                                        s.language.text(
+                                            "Нужен объект JSON или массив идентификаторов до 64 КиБ и 512 элементов без повторов.",
+                                            "Copy a JSON object or ID array up to 64 KiB and 512 unique entries.",
+                                        )
+                                    } else {
+                                        s.language.text(
+                                            "Скопируйте объект JSON до 64 КиБ и 512 полей без повторов.",
+                                            "Copy a JSON object up to 64 KiB and 512 unique fields.",
+                                        )
+                                    };
+                                    s.error = format!("{file} · {message}");
                                 }
                             }
                             cx.notify();
@@ -304,6 +359,17 @@ impl Preferences {
                 lang.text("Пропущено полей", "Ignored fields"),
                 plan.preview.ignored
             )));
+        if plan.preview.enabled_list && plan.preview.items.is_empty() {
+            panel = panel.child(div().text_sm().child(lang.text(
+                "В списке нет знакомых встроенных модулей.",
+                "No recognized built-in modules in this list.",
+            )));
+        } else if plan.preview.enabled_list {
+            panel = panel.child(div().text_sm().child(lang.text(
+                "Список включённых модулей. Чтобы отключить отсутствующий в нём модуль, отметьте его вручную.",
+                "Enabled module list. To disable a module missing from this list, select it manually.",
+            )));
+        }
         for notice in plan
             .closing_files()
             .filter_map(|impact| impact.notice(lang))
@@ -350,6 +416,24 @@ impl Preferences {
             if after == &item.before {
                 panel = panel.child(div().text_color(muted).child(format!("{name} · {old}")));
                 continue;
+            }
+            if matches!(after, Change::OtherFiles(true)) {
+                let destinations = match (plan.views.explorer, plan.views.quick) {
+                    (true, true) => {
+                        lang.text("Дерево и быстрый переход", "Explorer and quick switcher")
+                    }
+                    (true, false) => lang.text("Только дерево", "Explorer only"),
+                    (false, true) => lang.text("Только быстрый переход", "Quick switcher only"),
+                    (false, false) => lang.text(
+                        "После включения дерева или быстрого поиска вложений",
+                        "After enabling the explorer or quick attachment search",
+                    ),
+                };
+                panel = panel.child(div().text_xs().text_color(muted).child(format!(
+                    "{destinations} · {}", lang.text(
+                    "Выберите отдельно, чтобы показать другие типы файлов. Enter покажет расположение файла.",
+                    "Select separately to show other file types. Enter reveals their location.",
+                ))));
             }
             if matches!(item.before, Change::Exclusions(_)) {
                 panel = panel.child(div().text_xs().text_color(muted).child(lang.text(

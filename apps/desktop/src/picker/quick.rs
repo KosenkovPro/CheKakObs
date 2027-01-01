@@ -34,10 +34,11 @@ impl Picker {
         let Some(enter) = self.enter.take() else {
             return;
         };
-        let Some((_, Cmd::Open(target))) = self.rows.get(self.index) else {
-            return;
+        let target = match self.rows.get(self.index) {
+            Some((_, Cmd::Open(path))) => Some(path.clone()),
+            None if self.rows.is_empty() => None,
+            _ => return,
         };
-        let target = target.clone();
         let stamp = Arc::downgrade(&self.intent);
         enter.dispatch(cx, move |d, input, (origin, separate), w, cx| {
             let Some(p) = &d.picker else { return };
@@ -50,11 +51,20 @@ impl Picker {
                 || d.jump_busy(cx)
                 || d.rename.is_some()
                 || d.deleting.is_some()
-                || !matches!(p.rows.get(p.index), Some((_, Cmd::Open(path))) if *path == target)
+                || !p
+                    .context
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.current(d))
+                || match &target {
+                    Some(target) => {
+                        !matches!(p.rows.get(p.index), Some((_, Cmd::Open(path))) if path == target)
+                    }
+                    None => !p.rows.is_empty(),
+                }
             {
                 return;
             }
-            d.choose_with_tab(p.index, separate, w, cx);
+            d.accept_quick_result(separate, w, cx);
         });
     }
 }
@@ -88,8 +98,27 @@ impl Desk {
         if p.pending {
             p.enter = Some(sidebar::Enter::new(&p.input, (origin, separate), w, cx));
         } else {
-            let i = p.index;
-            self.choose_with_tab(i, separate, w, cx);
+            self.accept_quick_result(separate, w, cx);
+        }
+    }
+
+    // Only the keyboard may turn an empty completed search into creation.
+    // MCP and clicks must still name a row or explicitly request creation.
+    fn accept_quick_result(&mut self, target: QuickTarget, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.picker else { return };
+        if !p.rows.is_empty() {
+            return self.choose_with_tab(p.index, target, w, cx);
+        }
+        if target == QuickTarget::Current
+            && !p.pending
+            && p.offset == 0
+            && p.error.is_empty()
+            && p.input.read(cx).value().as_ref() == p.query
+            && self
+                .quick_candidate(&p.query, self.note_origin().as_deref())
+                .is_ok()
+        {
+            self.create_from_picker(w, cx);
         }
     }
 
@@ -130,7 +159,7 @@ impl Desk {
             .with_other_files(self.workspace.show_other_files);
         let mut drafts = Vec::new();
         if vault::quick::SwitcherQuery::parse(query).uses_aliases() {
-            for tab in &self.tabs {
+            for (tab, _) in self.save_owners() {
                 if tab.opening {
                     continue;
                 }
@@ -139,7 +168,10 @@ impl Desk {
                 if !saved.starts_with("---") && !rope.chars().take(3).eq("---".chars()) {
                     continue;
                 }
-                let prefix = vault::quick::alias_prefix(saved.chars());
+                if !tab.committed_dirty(cx) {
+                    continue;
+                }
+                let prefix = vault::quick::saved_alias_prefix(saved).to_owned();
                 drafts.push((tab.n.path.clone(), prefix, rope.clone()));
             }
         }
@@ -300,4 +332,23 @@ pub(super) fn scope_choices(
         query.chars().count() <= 4096 && !query.chars().any(char::is_control)
     });
     choices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switcher_keeps_previous_note_one_step_below_active() {
+        let mut recent = [
+            "last.md".to_string(),
+            "second.md".into(),
+            "current.md".into(),
+        ];
+        QuickContext::prioritize_active(&mut recent, "current.md");
+        assert_eq!(recent, ["current.md", "last.md", "second.md"]);
+        QuickContext::prioritize_active(&mut recent, "forgotten.md");
+        assert_eq!(recent, ["current.md", "last.md", "second.md"]);
+        QuickContext::prioritize_active(&mut [], "forgotten.md");
+    }
 }

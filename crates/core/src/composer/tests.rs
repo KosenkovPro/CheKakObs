@@ -40,6 +40,48 @@ fn bytes(v: &Vault) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 #[test]
+fn extract_nested_links_requalifies_both_forms_and_restores_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = "# Old\n> ## Quote\n> inside\n\n- ## Item\n  detail\n\n# Tail\n";
+    for (name, body) in [
+        ("А.md", src),
+        ("B.md", "# New\n"),
+        ("Ref.md", "[[А#Old#Quote|title]] [read](А.md#Old#Item)"),
+    ] {
+        fs::write(dir.path().join(name), body).unwrap();
+    }
+    let mut v = Vault::open(dir.path()).unwrap();
+    let before = bytes(&v);
+    let span = src.find('>').unwrap()..src.find("# Tail").unwrap();
+    let req = request(&v, "B.md", Some(span));
+    let plan = v.plan_composition(req).unwrap();
+    assert_eq!(bytes(&v), before);
+    v.apply_composition(plan).unwrap();
+    let links = v.read("Ref.md").unwrap().text;
+    assert_eq!(links, "[[B#Quote|title]] [read](B.md#Item)");
+    let dest = v.read("B.md").unwrap().text;
+    for name in ["Quote", "Item"] {
+        let row = crate::fragment_row(&dest, &format!("#{name}")).unwrap();
+        assert!(dest.lines().nth(row as usize).unwrap().ends_with(name));
+    }
+    v.undo_composition().unwrap();
+    assert_eq!(bytes(&v), before);
+}
+
+#[test]
+fn merge_cannot_capture_an_unresolved_nested_address() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("А.md"), "# Moved\n> ## Quote\n> text").unwrap();
+    fs::write(dir.path().join("B.md"), "# B\n[[#Moved#Quote]]").unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let before = bytes(&v);
+    let req = request(&v, "B.md", None);
+    let err = v.plan_composition(req).err().unwrap();
+    assert!(err.contains("Moved#Quote"));
+    assert_eq!(bytes(&v), before);
+}
+
+#[test]
 fn extract_links_alias_asset_and_reopen_undo() {
     let (d, mut v) = sample();
     let original = bytes(&v);
@@ -349,4 +391,54 @@ fn separate_profiles_compose_and_undo() {
         assert_eq!(original, bytes(&Vault::open(d.path()).unwrap()));
         assert_eq!(fs::read(d.path().join("фото.png")).unwrap(), b"asset");
     }
+}
+
+#[test]
+fn heading_preview_rejects_stale_bookmarks_and_undo_restores_the_original() {
+    let (_dir, mut v) = sample();
+    let original = bytes(&v);
+    let mut req = request(&v, "А.md", None);
+    req.heading = Some((1, "Раздел".into()));
+    let initial = v.workspace().unwrap();
+    let mut profile = initial.clone();
+    let bookmark = Bookmark::heading("А.md", &v.read("А.md").unwrap().text, 1).unwrap();
+    profile.targets.insert(bookmark.clone());
+    let preview = |v: &Vault, w: &Workspace| {
+        v.plan_composition_with_marks_until(req.clone(), w.links, Some(w), || false)
+            .unwrap()
+    };
+    let stale = preview(&v, &initial);
+    assert_eq!(stale.heading_bookmark_count(), Some(0));
+    v.save_workspace(&initial, &profile).unwrap();
+    assert!(
+        v.apply_composition_with_marks(stale, Some(&initial))
+            .is_err()
+    );
+    assert_eq!(bytes(&v), original);
+
+    let future = Bookmark::heading("А.md", "# Раздел", 0).unwrap();
+    let mut collision = profile.clone();
+    collision.targets.insert(future.clone());
+    let warning = preview(&v, &collision);
+    assert_eq!(warning.heading_bookmark_count(), Some(0));
+    assert!(
+        warning
+            .warnings()
+            .iter()
+            .any(|message| message.contains("Закладки разделов"))
+    );
+
+    let plan = preview(&v, &profile);
+    assert_eq!(plan.heading_bookmark_count(), Some(1));
+    let next = v
+        .apply_composition_with_marks(plan, Some(&profile))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(next.targets.contains(&future));
+    assert!(!next.targets.contains(&bookmark));
+    v.save_workspace(&profile, &next).unwrap();
+    let (_, restored) = v.undo_composition_with_marks(None, Some(&next)).unwrap();
+    assert_eq!(restored.unwrap(), Some(profile));
+    assert_eq!(bytes(&v), original);
 }

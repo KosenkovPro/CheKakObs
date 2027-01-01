@@ -147,8 +147,16 @@ impl Address {
                     menu = menu.submenu(title, cells);
                 }
             }
+            let mut headings = NativeMenu::new();
             for (_, title, action) in desk.card_commands(line) {
-                menu = menu.menu(title, self.command(Choice::Source(action)));
+                if action.heading_command().is_some() {
+                    headings = headings.menu(title, self.command(Choice::Source(action)));
+                } else {
+                    menu = menu.menu(title, self.command(Choice::Source(action)));
+                }
+            }
+            if !headings.is_empty() {
+                menu = menu.submenu(lang.text("Заголовок", "Heading"), headings);
             }
         }
         if !linked && let Some(task) = &line.task {
@@ -221,6 +229,7 @@ impl Desk {
             self.appearance.language,
             row.code.as_ref().map(|c| c.editable_language),
             row.callout.is_some(),
+            row.heading,
             self.workspace.bookmarks_enabled,
             self.workspace.files_enabled,
         )

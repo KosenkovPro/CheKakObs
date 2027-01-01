@@ -1,5 +1,7 @@
-//! WebKit runs in a separate process so GTK/AppKit can own its main loop.
+//! Embed the reviewed edition. A separate WebKit process handles PDF export
+//! and provides a fallback on systems without a usable child surface.
 use super::site_worker::{FOCUS, NO_SCREEN, PRINT, PRINT_ERROR, PRINT_RETURNED, READY};
+use super::visual::{Signal, child::Surface};
 use super::*;
 use std::{
     cell::Cell,
@@ -9,8 +11,10 @@ use std::{
 };
 
 pub(crate) struct Preview {
+    edition: Arc<crate::publish::PrintDocument>,
     process: Option<Child>,
-    commands: mpsc::Sender<u8>,
+    commands: Option<Rc<mpsc::Sender<u8>>>,
+    embedded: Option<(Rc<Surface>, async_channel::Sender<Signal>)>,
     life: Rc<()>,
     loaded: bool,
     printing: Cell<bool>,
@@ -37,7 +41,7 @@ impl Drop for Preview {
 
 impl Preview {
     fn start(
-        edition: Arc<vault::publish::Edition>,
+        edition: Arc<crate::publish::PrintDocument>,
     ) -> std::io::Result<(Self, async_channel::Receiver<u8>)> {
         let mut child = Command::new(std::env::current_exe()?)
             .arg("--edition-stdio")
@@ -47,11 +51,13 @@ impl Preview {
             .spawn()?;
         let mut input = child.stdin.take().expect("piped edition input");
         let mut output = child.stdout.take().expect("piped edition status");
-        let (commands, rx) = mpsc::channel::<u8>();
+        let (commands, rx) = super::worker_commands();
         let (send, events) = async_channel::bounded(8);
         let preview = Self {
+            edition: edition.clone(),
             process: Some(child),
-            commands,
+            commands: Some(commands),
+            embedded: None,
             life: Rc::new(()),
             loaded: false,
             printing: Cell::new(false),
@@ -89,22 +95,67 @@ impl Preview {
     pub(crate) fn printable(&self) -> bool {
         self.loaded && !self.printing.get()
     }
+    pub(crate) fn pdf(
+        &self,
+        settings: crate::publish::PdfSettings,
+    ) -> Result<async_channel::Receiver<vault::Result<Vec<u8>>>, String> {
+        if !self.printable() {
+            return Err("Дождитесь готовности окна печати".into());
+        }
+        let edition = self.edition.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::Builder::new()
+            .name("edition-pdf".into())
+            .spawn(move || {
+                let result = render_pdf(edition, settings, &tx).map_err(|e| format!("PDF · {e}"));
+                let _ = tx.try_send(result);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rx)
+    }
     pub(crate) fn print(&self) -> Result<(), String> {
         if !self.printable() {
             return Err("Дождитесь готовности окна печати".into());
         }
-        self.commands
-            .send(PRINT)
-            .map_err(|_| "Окно предпросмотра закрыто".to_owned())?;
+        if let Some((_, tx)) = &self.embedded {
+            tx.try_send(Signal::Print)
+                .map_err(|_| "Предпросмотр недоступен")?;
+        } else {
+            self.send(PRINT)?;
+        }
         self.printing.set(true);
         Ok(())
     }
     pub(crate) fn focus(&self) -> Result<(), String> {
+        self.send(FOCUS)
+    }
+    pub(crate) fn key(&self, event: &gpui::KeyDownEvent) -> bool {
+        self.printable()
+            && self
+                .embedded
+                .as_ref()
+                .is_some_and(|(surface, _)| surface.key(event))
+    }
+    pub(crate) fn separate(&self) -> bool {
+        self.embedded.is_none()
+    }
+    fn send(&self, command: u8) -> Result<(), String> {
         self.commands
-            .send(FOCUS)
+            .as_ref()
+            .ok_or("Нет отдельного окна")?
+            .send(command)
             .map_err(|_| "Окно предпросмотра закрыто".to_owned())
     }
     pub(crate) fn view(&self) -> Div {
+        if let Some((surface, _)) = &self.embedded {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(surface.element());
+        }
         div()
             .flex()
             .flex_1()
@@ -120,6 +171,57 @@ impl Preview {
     }
 }
 
+// Render the reviewed snapshot separately. The preview keeps its own print
+// preferences. Never pass a vault path or the chosen destination to WebKit.
+fn render_pdf(
+    edition: Arc<crate::publish::PrintDocument>,
+    settings: crate::publish::PdfSettings,
+    tx: &async_channel::Sender<vault::Result<Vec<u8>>>,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Error;
+    use vault::publish::PDF_LIMIT;
+    let scratch = tempfile::tempdir()?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("--edition-pdf-stdio")
+        .env("TMPDIR", scratch.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdin.take().expect("piped edition");
+    let output = child.stdout.take().expect("piped PDF");
+    let transfer = std::thread::Builder::new()
+        .name("edition-pdf-stream".into())
+        .spawn(move || {
+            let bytes = edition.html().as_bytes();
+            input.write_all(&settings.encode())?;
+            input.write_all(&(bytes.len() as u32).to_le_bytes())?;
+            input.write_all(bytes)?;
+            drop(input);
+            let mut data = Vec::new();
+            output.take(PDF_LIMIT as u64 + 1).read_to_end(&mut data)?;
+            if data.len() > PDF_LIMIT || !data.starts_with(b"%PDF-") {
+                return Err(Error::other("WebKit не вернул допустимый PDF"));
+            }
+            Ok(data)
+        });
+    let start = std::time::Instant::now();
+    while transfer.is_ok() && !tx.is_closed() && start.elapsed() < Duration::from_secs(85) {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                return transfer?
+                    .join()
+                    .map_err(|_| Error::other("Поток PDF остановлен"))?;
+            }
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(Error::other("Не удалось завершить экспорт PDF"))
+}
+
 impl Desk {
     pub(crate) fn toggle_site(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.publish.as_mut() else {
@@ -129,10 +231,85 @@ impl Desk {
             cx.notify();
             return;
         }
-        let Some(edition) = p.edition.clone() else {
+        let Some(edition) = p.print_document(self.appearance.language, cx) else {
             return;
         };
         p.error.clear();
+        let (tx, rx) = async_channel::bounded(16);
+        let surface = Surface::new(edition.html().to_owned(), tx.clone());
+        let target = Rc::downgrade(&surface);
+        let life = Rc::new(());
+        let weak = Rc::downgrade(&life);
+        p.visual = Some(Preview {
+            edition,
+            process: None,
+            commands: None,
+            embedded: Some((surface, tx)),
+            life,
+            loaded: false,
+            printing: Cell::new(false),
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                // AppKit/GTK can enter a nested loop. Release GPUI and surface
+                // borrows before opening the native print dialog.
+                let printed = if matches!(&event, Signal::Print) {
+                    let Some(surface) = target.upgrade() else {
+                        break;
+                    };
+                    let view = surface.print_target();
+                    drop(surface);
+                    Some(view.is_some_and(|view| view.print().is_ok()))
+                } else {
+                    None
+                };
+                let keep = this.update(cx, |d, cx| {
+                    let Some(p) = d.publish.as_mut() else {
+                        return false;
+                    };
+                    let Some(v) = p
+                        .visual
+                        .as_mut()
+                        .filter(|v| weak.ptr_eq(&Rc::downgrade(&v.life)))
+                    else {
+                        return false;
+                    };
+                    match event {
+                        Signal::Ready => v.loaded = true,
+                        Signal::Print => {
+                            v.printing.set(false);
+                            if printed != Some(true) {
+                                p.error = "Не удалось открыть диалог печати".into();
+                            }
+                        }
+                        Signal::Copy(text) if v.loaded => {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text))
+                        }
+                        Signal::Failed | Signal::Fallback(_) => {
+                            p.visual = None;
+                            d.start_separate_site(cx);
+                            return false;
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    fn start_separate_site(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.publish.as_mut() else {
+            return;
+        };
+        let Some(edition) = p.print_document(self.appearance.language, cx) else {
+            return;
+        };
         let (view, events) = match Preview::start(edition) {
             Ok(v) => v,
             Err(e) => {

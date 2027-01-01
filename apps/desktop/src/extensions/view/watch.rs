@@ -25,7 +25,24 @@ fn subscribe(
                 Ok(event) => event,
                 Err(_) => Event::new(EventKind::Other),
             };
-            if send.try_send(item).is_err() {
+            // Some backends report a group of affected paths in one event.
+            // Keep rename pairs intact. Each independent path consumes one
+            // queue slot, with the same overflow signal as individual events.
+            if item.paths.len() > 1
+                && !item.need_rescan()
+                && matches!(
+                    item.kind,
+                    EventKind::Create(_) | EventKind::Remove(_)
+                        | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
+                )
+            {
+                for path in item.paths {
+                    if send.try_send(Event::new(item.kind).add_path(path)).is_err() {
+                        overflow.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            } else if send.try_send(item).is_err() {
                 overflow.store(true, Ordering::Release);
             }
         },

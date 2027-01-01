@@ -7,37 +7,23 @@ impl Popout {
         let host = w.window_handle();
         let owner = self.owner;
         let desk = self.desk.clone();
-        let Ok((expected, stamp)) = desk.read_with(cx, |d, _| {
-            (
-                d.recording_tab(Some(host)).map(|t| t.e.entity_id()),
-                d.audio.capture_stamp(),
-            )
-        }) else {
+        let Ok(Some(intent)) = desk.read_with(cx, |d, _| d.recording_intent(&cmd, Some(host)))
+        else {
             return;
         };
         let window = cx.weak_entity();
         cx.defer(move |cx| {
             let _ = owner.update(cx, |_, main, cx| {
                 let outcome = desk.update(cx, |d, cx| {
-                    let tab = d.recording_tab(Some(host)).map(|t| t.e.entity_id());
-                    if stamp.upgrade().is_none() {
-                        return Some(
-                            d.appearance
-                                .language
-                                .text(
-                                    "Состояние диктофона изменилось. Повторите команду.",
-                                    "Recorder state changed. Retry the command.",
-                                )
-                                .to_owned(),
-                        );
-                    }
-                    let result = if tab != expected
-                        && matches!(cmd, Cmd::StartRecording | Cmd::StopRecording)
-                    {
-                        Err("Вкладка изменилась. Повторите команду диктофона".to_owned())
-                    } else {
-                        d.record_in(cmd, Some(host), main, cx)
-                    };
+                    let result =
+                        if intent.current(d) {
+                            d.record_in(cmd, Some(host), main, cx)
+                        } else {
+                            Err(d.appearance.language.text(
+                            "Изменилась вкладка или состояние диктофона. Повторите команду.",
+                            "The tab or recorder changed. Retry the command.",
+                        ).to_owned())
+                        };
                     if let Err(message) = &result {
                         d.status = message.clone();
                         d.audio.notice = message.clone();
@@ -59,8 +45,10 @@ impl Popout {
         id: &'static str,
         label: &'static str,
         cmd: Cmd,
+        source: (&Desk, AnyWindowHandle),
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
+        let intent = source.0.recording_intent(&cmd, Some(source.1));
         div()
             .id(id)
             .role(Role::Button)
@@ -73,6 +61,14 @@ impl Popout {
             .hover(|d| d.bg(rgba(0x88888832)))
             .child(label)
             .on_click(cx.listener(move |p, _, w, cx| {
+                if !p
+                    .desk
+                    .read_with(cx, |d, _| intent.as_ref().is_some_and(|i| i.current(d)))
+                    .unwrap_or(false)
+                {
+                    cx.notify();
+                    return;
+                }
                 p.window_command(cmd.clone(), palette::Source::Key(false), w, cx);
             }))
     }
@@ -112,13 +108,20 @@ impl Popout {
                 )
                 .children(d.audio.level_meter())
                 .when_some(d.audio.pause_button(lang), |bar, (label, cmd)| {
-                    bar.child(self.record_button("window-record-pause", label, cmd, cx))
+                    bar.child(self.record_button("window-record-pause", label, cmd, (d, h), cx))
                 })
-                .child(self.record_button("window-record-stop", action, Cmd::StopRecording, cx))
+                .child(self.record_button(
+                    "window-record-stop",
+                    action,
+                    Cmd::StopRecording,
+                    (d, h),
+                    cx,
+                ))
                 .child(self.record_button(
                     "window-record-cancel",
                     lang.text("Отменить запись", "Discard recording"),
                     Cmd::CancelRecording,
+                    (d, h),
                     cx,
                 )),
         )

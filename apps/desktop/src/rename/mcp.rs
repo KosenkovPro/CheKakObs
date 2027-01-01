@@ -146,6 +146,15 @@ impl Desk {
                     })
             })
             .collect::<Vec<_>>();
+        let bookmark_count = r
+            .plan
+            .as_ref()
+            .map_or(0, |p| self.workspace.planned_bookmarks(p));
+        let journal_fields = r
+            .plan
+            .as_ref()
+            .map(|p| self.workspace.journal.planned_fields(p))
+            .unwrap_or_default();
         let conflicts = r.move_conflicts(cx);
         let token = digest_hex(
             &json!([
@@ -157,6 +166,15 @@ impl Desk {
                 phase,
                 r.source,
                 folders,
+                bookmark_count,
+                r.layouts.bookmark_warning,
+                (bookmark_count > 0).then_some((
+                    &self.workspace.bookmarks,
+                    &self.workspace.targets,
+                    &self.workspace.mark_order
+                )),
+                journal_fields,
+                (!journal_fields.is_empty()).then_some(&self.workspace.journal),
                 r.layouts.named,
                 r.layouts.last,
                 r.layouts.recent,
@@ -286,8 +304,7 @@ impl Desk {
             }));
             let limit = a["limit"].as_u64().unwrap_or(25) as usize;
             let (items, next) = record_page(a, offset, total, records.skip(offset).take(limit))?;
-            return Ok(
-                json!({"phase":phase,"token":token,"busy":busy,"inline":r.inline.is_some(),"detachedInput":r.window_title().is_some(),"value":value,
+            let mut answer = json!({"phase":phase,"token":token,"busy":busy,"inline":r.inline.is_some(),"detachedInput":r.window_title().is_some(),"value":value,
                 "fieldSelection":selection,"undo":undo,"redo":redo,
                 "selectedRoots":r.roots.len(),
                 "selectionPages":r.roots.len().div_ceil(conflicts::ROOTS_PER_PAGE),
@@ -297,7 +314,8 @@ impl Desk {
                 "conflictCount":conflicts.len(),"conflictPages":conflicts.len().div_ceil(conflicts::CONFLICT_PAGE),
                 "conflictPage":(!conflicts.is_empty()).then_some(r.review_page),
                 "rejectedWrite":r.rejected_write,
-                "canChooseFolder":phase == "input" && r.inline.is_none() && !busy,
+                "canChooseFolder":phase == "input" && r.inline.is_none() && !busy});
+            let mut review_fields = json!({"bookmarkCount":bookmark_count,"bookmarkWarning":r.layouts.bookmark_warning,"journalFields":journal_fields,
                 "layoutImpact":{"namedCount":r.layouts.named.len(),"last":r.layouts.last,"recent":r.layouts.recent,"warning":r.layouts.warning},
                 "clipRuleCount":rule_count,"destinationChanges":folders,"selectedCount":selected,"moveCount":moves,"warningCount":warnings,"nameMatchCount":plan.map_or(0, |p| p.name_matches().len()),"documentLinkCount":plan.map_or(0, |p| p.document_links().len()),"linkCount":plan.map(|p|p.count()),
                 "comparison":r.versions.and_then(|(file,page)| {
@@ -305,8 +323,12 @@ impl Desk {
                     Some(json!({"file":file,"page":page,"pages":a.len().max(b.len()).div_ceil(composer::PART).max(1)}))
                 }),"changes":changes,"summaryPage":r.review_page,"summaryPages":plan.map(|p|review::total(p).div_ceil(PAGE).max(1)),
                 "affectedFiles":plan.map(|p|p.files().len()),"items":items,"nextOffset":next,"total":total,
-                "status":self.status.chars().take(1024).collect::<String>()}),
-            );
+                "status":self.status.chars().take(1024).collect::<String>()});
+            answer
+                .as_object_mut()
+                .unwrap()
+                .append(review_fields.as_object_mut().unwrap());
+            return Ok(answer);
         }
         if busy {
             return Err("Finish input or close the other dialog first");

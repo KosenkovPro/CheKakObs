@@ -57,6 +57,7 @@ impl Dependency {
 /// containing vault's index generation is checked separately by the caller.
 #[derive(Default)]
 pub struct RowWatch {
+    pub(super) language: Option<crate::UiLanguage>,
     host: Option<Dependency>,
     stamps: Vec<(String, Option<Stamp>)>,
     clock: Option<(jiff::Zoned, bool)>,
@@ -81,9 +82,22 @@ impl RowWatch {
             || v.is_board(path)
             || v.is_base(path)
             || v.local_media(path).is_some())
-            || v.canonical_file(path).is_err()
+        {
+            return true;
+        }
+        self.row_changed(v, path)
+    }
+
+    pub(super) fn has_file_stamp(&self, path: &str) -> bool {
+        self.stamps
+            .iter()
+            .any(|(p, stamp)| p == path && stamp.is_some())
+    }
+
+    pub(super) fn row_changed(&self, v: &Vault, path: &str) -> bool {
+        if v.canonical_file(path).is_err()
             || self.host.as_ref().is_some_and(|host| host.changed(v))
-            || self.clock_changed()
+            || self.context_changed(v)
         {
             return true;
         }
@@ -181,13 +195,19 @@ impl RowWatch {
         if self.host.as_ref().is_some_and(|host| host.changed(v)) {
             return true;
         }
-        if self.clock_changed() {
+        if self.context_changed(v) {
             return true;
         }
         self.check_files(v, cancel, complete, writes)
     }
 
-    fn clock_changed(&self) -> bool {
+    fn context_changed(&self, v: &Vault) -> bool {
+        if self
+            .language
+            .is_some_and(|language| v.base_language() != language)
+        {
+            return true;
+        }
         if let Some((then, minute)) = &self.clock {
             let now = super::temporal::clock();
             if now.date() != then.date()

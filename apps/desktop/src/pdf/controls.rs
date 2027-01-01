@@ -234,16 +234,21 @@ impl Pdf {
     }
 
     fn current_percent(&self) -> Option<i32> {
-        if self.zoom != vault::PdfState::FIT_WIDTH {
+        if !matches!(
+            self.zoom,
+            vault::PdfState::FIT_WIDTH | vault::PdfState::FIT_HEIGHT
+        ) {
             return vault::PdfState::zoom_percent(self.zoom);
         }
-        let page = self.get(self.active.as_ref()?)?;
-        let width = f32::from(self.scroll.bounds().size.width);
-        (width > 0.).then(|| (100. * width / page.width.max(1) as f32).round() as i32)
+        let scale = self.effective_scale(self.get(self.active.as_ref()?)?);
+        (scale > 0.).then(|| (100. * scale).round() as i32)
     }
 
     pub(super) fn step_zoom(&mut self, increase: bool) {
-        let code = if self.zoom == vault::PdfState::FIT_WIDTH {
+        let code = if matches!(
+            self.zoom,
+            vault::PdfState::FIT_WIDTH | vault::PdfState::FIT_HEIGHT
+        ) {
             self.current_percent().unwrap_or(100).clamp(25, 400)
         } else {
             self.zoom
@@ -271,6 +276,12 @@ impl Pdf {
     pub(super) fn track_width(&self, page: u32) -> impl IntoElement + use<> {
         let scroll = self.scroll.clone();
         let anchor = self.width_anchor.clone();
+        let followed = self.continuous()
+            && self
+                .active
+                .as_ref()
+                .and_then(|t| self.page_count(t))
+                .is_some_and(|count| page < count);
         canvas(
             move |paper, w, _| {
                 let height = f32::from(paper.size.height);
@@ -281,7 +292,11 @@ impl Pdf {
                     && old_page == page
                     && old_height != height
                 {
-                    let limit = (paper.size.height - scroll.bounds().size.height).max(px(0.));
+                    let limit = if followed {
+                        paper.size.height
+                    } else {
+                        (paper.size.height - scroll.bounds().size.height).max(px(0.))
+                    };
                     let next = point(px(0.), -px(height * top).min(limit));
                     if next != scroll.offset() {
                         scroll.set_offset(next);
@@ -314,7 +329,9 @@ impl Pdf {
         {
             let offset = self.scroll.offset();
             let resolve = |code| {
-                if code == vault::PdfState::FIT_WIDTH {
+                if code == vault::PdfState::FIT_HEIGHT {
+                    f32::from(size.height) / p.height.max(1) as f32
+                } else if code == vault::PdfState::FIT_WIDTH {
                     f32::from(size.width) / p.width.max(1) as f32
                 } else {
                     Self::zoom_scale(code)

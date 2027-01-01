@@ -10,6 +10,7 @@ mod destinations;
 mod history;
 mod links;
 mod markers;
+mod media;
 mod pages;
 mod placement;
 pub(crate) use markers::NoteAction;
@@ -21,6 +22,7 @@ enum CopyPreview {
 }
 
 pub(super) struct Content {
+    pub media: Option<vault::MediaPreview>,
     pub(super) base: Option<base::Snapshot>,
     pub(crate) canvas: Option<Arc<board::thumbnail::Overview>>,
     pub path: String,
@@ -59,6 +61,20 @@ impl Content {
                 pages: Default::default(),
                 text: format!("{width} × {height}"),
                 picture: Some((image, [width, height])),
+                media: None,
+            });
+        }
+        if let Some(result) = v.preview_media(target, &cancel) {
+            let media = result?;
+            return Ok(Self {
+                path: media.path.clone(),
+                media: Some(media),
+                picture: None,
+                text: String::new(),
+                pages: Default::default(),
+                lines: Vec::new(),
+                base: None,
+                canvas: None,
             });
         }
         let (note, lines, truncated) = v.preview_document(target, buffers)?;
@@ -74,6 +90,7 @@ impl Content {
             text: note.text,
             lines,
             picture: None,
+            media: None,
         })
     }
 }
@@ -106,29 +123,56 @@ struct Snapshot {
 
 #[derive(Clone)]
 pub(super) enum SearchSource {
+    Explorer(
+        std::rc::Weak<Vec<String>>,
+        std::sync::Weak<Vault>,
+        Option<AnyWindowHandle>,
+    ),
     Panel(u64),
     Mention(Arc<crate::backlinks::BacklinkMatch>),
     Results(std::sync::Weak<()>, Option<AnyWindowHandle>),
+    Suggestion(std::sync::Weak<()>, Option<AnyWindowHandle>),
 }
 impl SearchSource {
     fn window(&self) -> Option<AnyWindowHandle> {
         match self {
+            Self::Explorer(_, _, h) => *h,
             Self::Panel(_) => None,
-            Self::Results(_, h) => *h,
+            Self::Results(_, h) | Self::Suggestion(_, h) => *h,
             Self::Mention(key) => key.window,
         }
     }
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
+            (Self::Explorer(a, v, x), Self::Explorer(b, u, y)) => {
+                x == y && a.ptr_eq(b) && v.ptr_eq(u)
+            }
             (Self::Panel(a), Self::Panel(b)) => a == b,
             (Self::Mention(a), Self::Mention(b)) => Arc::ptr_eq(a, b),
-            (Self::Results(a, x), Self::Results(b, y)) => x == y && a.ptr_eq(b),
+            (Self::Results(a, x), Self::Results(b, y))
+            | (Self::Suggestion(a, x), Self::Suggestion(b, y)) => x == y && a.ptr_eq(b),
             _ => false,
         }
     }
     pub(crate) fn current(&self, desk: &Desk, cx: &App) -> bool {
         match self {
+            Self::Explorer(rows, vault, window) => {
+                desk.workspace.files_enabled
+                    && vault.ptr_eq(&Arc::downgrade(&desk.v))
+                    && rows.strong_count() > 0
+                    && match window {
+                        Some(h) => desk.has_window(*h),
+                        None => {
+                            rows.ptr_eq(&std::rc::Rc::downgrade(&desk.paths))
+                                && desk.tree_rows_current()
+                        }
+                    }
+            }
             Self::Mention(key) => key.current(desk, cx),
+            Self::Suggestion(stamp, window) => stamp.upgrade().is_some_and(|stamp| match window {
+                Some(h) => desk.window_suggestion_current(*h, &stamp, cx),
+                None => desk.main_suggestion_current(&stamp, cx),
+            }),
             Self::Panel(id) => {
                 desk.workspace.search_enabled && desk.query_id == *id && desk.search_ready(cx)
             }
@@ -147,6 +191,7 @@ fn next_serial() -> u64 {
 }
 
 pub(super) struct Hover {
+    frame_pending: bool,
     desk: WeakEntity<Desk>,
     bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     entered: std::cell::Cell<bool>,
@@ -173,6 +218,7 @@ pub(super) struct Hover {
 }
 impl Hover {
     fn release_content(&mut self, cx: &mut Context<Desk>) {
+        self.frame_pending = false;
         if let Some(Ok(mut content)) = self.result.take() {
             if let Some(base) = &mut content.base {
                 base.clear_covers(cx);
@@ -209,6 +255,7 @@ impl Hover {
         // A stale target can be edited in another pane while the pointer stays still.
         if let Some(Ok(data)) = &self.result
             && data.picture.is_none()
+            && data.media.is_none()
         {
             if data.base.is_some() && !s.workspace.bases {
                 return false;
@@ -409,7 +456,7 @@ impl Desk {
             source.as_ref().is_some_and(|s| s.reader.is_none()) || self.workspace.preview_ctrl;
         if !self.workspace.page_preview
             || e.dragging()
-            || (ctrl && !(e.modifiers.control || e.modifiers.platform))
+            || (ctrl && !crate::hotkeys::primary(e.modifiers))
         {
             self.dismiss_hover(cx);
             return;
@@ -490,7 +537,9 @@ impl Desk {
                 .background_executor()
                 .spawn(async move {
                     let board = match &request {
-                        PreviewTarget::File(path, _) if vault.is_board(path) => {
+                        PreviewTarget::File(path, _) | PreviewTarget::Fragment(path, _)
+                            if vault.is_board(path) =>
+                        {
                             Some(Ok(path.clone()))
                         }
                         PreviewTarget::Link(from, link) => vault.board_target(from, link),
@@ -512,9 +561,47 @@ impl Desk {
                     }
                 })
                 .await;
-            if let Some(token) = token.upgrade() {
-                let _ = this.update(cx, |s, cx| s.finish_hover(&token, data, cx));
-            }
+            let Ok(Some((vault, path, time, source))) = this.update(cx, |s, cx| {
+                let current = token.upgrade()?;
+                s.finish_hover(&current, data, cx);
+                let h = s.hover.as_mut()?;
+                if !Arc::ptr_eq(&current, &h.generation) {
+                    return None;
+                }
+                let media = h.result.as_mut()?.as_mut().ok()?.media.as_mut()?;
+                let source = media.take_video_source()?;
+                h.frame_pending = true;
+                Some((s.v.clone(), media.path.clone(), media.time, source))
+            }) else {
+                return;
+            };
+            let timeout = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(5));
+            let frame = cx
+                .background_executor()
+                .spawn(web::thumbnail(vault, path, time, source, timeout))
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.validate_hover(cx);
+                let Some(h) = s.hover.as_mut() else { return };
+                if !token.ptr_eq(&Arc::downgrade(&h.generation)) || !h.frame_pending {
+                    return;
+                }
+                h.frame_pending = false;
+                if let Some((image, size, duration)) = frame
+                    && let Some(Ok(content)) = h.result.as_mut()
+                    && let Some(media) = content.media.as_mut()
+                {
+                    media.duration_ms = duration.or(media.duration_ms);
+                    content.picture = Some((image, size));
+                    h.bounds.set(None);
+                }
+                if h.pinned {
+                    h.serial = next_serial();
+                }
+                cx.notify();
+            });
         })
     }
     fn begin_hover(
@@ -537,6 +624,7 @@ impl Desk {
         #[cfg(all(test, windows))]
         smoke::group_preview::clear_interruption();
         self.hover = Some(Hover {
+            frame_pending: false,
             strict_line_breaks: self.workspace.strict_line_breaks,
             folding: self.workspace.folding(),
             serial: next_serial(),
@@ -573,8 +661,9 @@ impl Desk {
             && Arc::ptr_eq(&h.generation, token)
         {
             if let Ok(content) = &data {
-                h.snapshots
-                    .retain(|t| content.picture.is_none() && t.path == content.path);
+                h.snapshots.retain(|t| {
+                    content.picture.is_none() && content.media.is_none() && t.path == content.path
+                });
             } else {
                 h.snapshots.clear();
             }
@@ -729,18 +818,35 @@ impl Desk {
         if lines.is_empty() {
             return body.child("Пустая заметка");
         }
+        let fold_width = self
+            .appearance
+            .theme_colors
+            .tasks(self.appearance.light)
+            .folding_offset(14.)
+            .unwrap_or(17.);
         body.children(data.page_lines().map(|(i, line)| {
             let parent = line
                 .parent_callout
                 .and_then(|i| lines.get(i))
                 .and_then(|l| l.callout.as_ref());
+            if let Some(height) = reading::lists::paragraph_row(
+                line.layout,
+                reading::colors::tasks(self.appearance.light),
+                14.,
+            ) {
+                return div().h(height).flex_none();
+            }
             let mut row = div().min_h(px(if line.text.is_empty() { 8. } else { 20. }));
             let layout = line.layout;
             let block = line.callout.as_ref().or(parent);
             let quoted = layout.quotes.saturating_sub(usize::from(block.is_some()));
             let light = self.appearance.light;
+            let quote = (quoted > 0 && block.is_none())
+                .then(|| reading::colors::quote(light, 14., self.accent()));
             let indent = reading::lists::indent(layout.list_depth, 14, light)
-                + quoted.saturating_sub(1).min(7) as f32 * 10.;
+                + quote.map_or(quoted.saturating_sub(1).min(7) as f32 * 10., |q| {
+                    q.extra(quoted, 1.)
+                });
             row = row.mt(reading::lists::gap(layout, 14, light));
             let plain = reading::lists::plain_indent(layout, 14);
             row = row.ml(px((indent + plain).min(88.)));
@@ -752,12 +858,8 @@ impl Desk {
                     row.relative()
                         .child(reading::lists::guides(layout, 14, self.appearance.light));
             }
-            if quoted > 0 && block.is_none() {
-                row = row
-                    .border_l_2()
-                    .border_color(self.accent())
-                    .pl_2()
-                    .bg(rgba(0x8888880a));
+            if let Some(q) = quote {
+                row = q.nested(row, quoted.min(1 + (88. / (q.width + 8.)) as usize), 1.);
             }
             if layout.rule && line.table.is_none() && line.code.is_none() {
                 return row
@@ -770,15 +872,19 @@ impl Desk {
                     "block",
                     layout.folded,
                     end > i + 2,
+                    fold_width,
                 ));
             } else if layout.indent_columns.is_some() {
-                row = row.flex().items_start().child(div().w(px(17.)).flex_none());
+                row = row
+                    .flex()
+                    .items_start()
+                    .child(div().w(px(fold_width)).flex_none());
             }
             if let Some(closed) = line.callout.as_ref().and_then(|c| c.fold) {
                 row = row
                     .flex()
                     .items_start()
-                    .child(nav.fold_button(i, "callout", closed, true));
+                    .child(nav.fold_button(i, "callout", closed, true, 17.));
             }
             if layout.list_depth > 0 && layout.prefix_bytes > 0 {
                 row = row
@@ -795,15 +901,22 @@ impl Desk {
                 };
                 let style = reading::colors::tasks(light);
                 let height = style.heading_size(line.heading_level, 14.).unwrap_or(size) + 6.;
-                row = reading::lists::heading_text(row, style, line.heading_level, 14., size)
+                row = row
                     .line_height(px(height))
-                    .when_some(interval, |d, h| d.line_height(relative(h)))
-                    .text_color(reading::colors::heading(
-                        self.appearance.light,
-                        line.heading_level,
-                        self.accent(),
-                    ))
-                    .mb_1();
+                    .when_some(interval, |d, h| d.line_height(relative(h)));
+                row = reading::lists::heading_text(
+                    row.mt(reading::lists::heading_margin(line, style, 14.)),
+                    style,
+                    line.heading_level,
+                    14.,
+                    size,
+                )
+                .text_color(reading::colors::heading(
+                    self.appearance.light,
+                    line.heading_level,
+                    self.accent(),
+                ))
+                .mb_1();
             }
             if let Some(c) = line.callout.as_ref().or(parent) {
                 let color = reading::callout_color(c.kind, &c.identifier, self.appearance.light);
@@ -834,7 +947,7 @@ impl Desk {
                     row = row.child(nav.code_header(i, &code.info, self.muted_text()));
                 }
                 row = row
-                    .font_family(crate::fonts::mono())
+                    .map(crate::fonts::code_style)
                     .when_some(
                         reading::colors::get(self.appearance.light, "--code-normal"),
                         |el, c| el.text_color(c),
@@ -877,8 +990,8 @@ impl Desk {
                 flow.into_any_element()
             };
             let row = if let Some(table) = &line.table {
-                let font = px(self.appearance.font as f32);
-                row.font_family(crate::fonts::note(self.appearance.mono))
+                let font = px(self.appearance.note_font() as f32);
+                row.map(crate::fonts::note_style(self.appearance.mono))
                     .text_size(font)
                     .line_height(font * interval.unwrap_or(1.4))
                     .child(
@@ -961,6 +1074,14 @@ impl Desk {
                     .into_any_element(),
             ),
             None => return None,
+            Some(Ok(Content {
+                media: Some(media),
+                picture,
+                ..
+            })) => (
+                media.path.clone(),
+                self.media_preview_card(media, card_size, picture.as_ref(), h.frame_pending),
+            ),
             Some(Ok(Content {
                 path,
                 text,
@@ -1066,8 +1187,8 @@ impl Desk {
                             })
                             .child(title)
                             .context_menu(move |mut menu, _, cx| {
-                                use crate::search_panel::SearchPlace;
-                                let Ok(Some((split, window))) =
+                                use crate::search_panel::SearchOpen;
+                                let Ok(Some((tab, split, window))) =
                                     menu_nav.desk.read_with(cx, |d, cx| {
                                         let hover = d.hover.as_ref()?;
                                         if !menu_nav
@@ -1079,26 +1200,34 @@ impl Desk {
                                             return None;
                                         }
                                         Some((
-                                            title_dest.supports_place(
-                                                d,
-                                                SearchPlace::Split { down: false },
-                                            ),
-                                            title_dest.supports_place(d, SearchPlace::Window),
+                                            title_dest.supports_place(d, SearchOpen::Duplicate),
+                                            title_dest.supports_place(d, SearchOpen::split(false)),
+                                            title_dest.supports_place(d, SearchOpen::WINDOW),
                                         ))
                                     })
                                 else {
                                     return menu;
                                 };
-                                for (enabled, label, pop) in [
+                                for (enabled, label, place) in [
+                                    (
+                                        tab,
+                                        lang.text("Открыть во вкладке", "Open in tab"),
+                                        SearchOpen::Duplicate,
+                                    ),
                                     (
                                         split,
                                         lang.text("Открыть справа", "Open to the right"),
-                                        false,
+                                        SearchOpen::split(false),
+                                    ),
+                                    (
+                                        split,
+                                        lang.text("Открыть снизу", "Open below"),
+                                        SearchOpen::split(true),
                                     ),
                                     (
                                         window,
                                         lang.text("Открыть в отдельном окне", "Open in new window"),
-                                        true,
+                                        SearchOpen::WINDOW,
                                     ),
                                 ] {
                                     if !enabled {
@@ -1110,13 +1239,15 @@ impl Desk {
                                         move |_, w, cx| {
                                             let nav = nav.clone();
                                             let dest = dest.clone();
-                                            let mods = Modifiers {
-                                                control: true,
-                                                alt: true,
-                                                shift: pop,
-                                                ..Default::default()
-                                            };
-                                            w.defer(cx, move |w, cx| nav.visit(dest, mods, w, cx));
+                                            w.defer(cx, move |w, cx| {
+                                                nav.visit_at(
+                                                    dest,
+                                                    Modifiers::default(),
+                                                    Some(place),
+                                                    w,
+                                                    cx,
+                                                )
+                                            });
                                         },
                                     ));
                                 }
@@ -1135,11 +1266,7 @@ impl Desk {
                         h.result
                             .as_ref()
                             .and_then(|r| r.as_ref().ok())
-                            .is_some_and(|d| {
-                                d.base.as_ref().is_some_and(|b| {
-                                    matches!(b.style, vault::bases::Presentation::Table)
-                                })
-                            }),
+                            .is_some_and(|d| d.base.as_ref().is_some_and(|b| b.horizontal())),
                         |v| v.overflow_scroll(),
                     )
                     .track_scroll(&h.scroll)
@@ -1185,7 +1312,7 @@ impl Desk {
         {
             return;
         }
-        if ev.modifiers.control || ev.modifiers.platform {
+        if crate::hotkeys::primary(ev.modifiers) {
             if self.workspace.page_preview
                 && self.picker.is_none()
                 && self.review.is_none()

@@ -16,10 +16,7 @@ pub(super) enum Destination {
 impl Destination {
     pub(super) fn choices(lang: vault::UiLanguage) -> [(&'static str, Self); 5] {
         [
-            (
-                lang.text("Открыть в новой вкладке", "Open in new tab"),
-                Self::Tab,
-            ),
+            (lang.text("Открыть во вкладке", "Open in tab"), Self::Tab),
             (
                 lang.text("Открыть справа", "Open to the right"),
                 Self::Split { down: false },
@@ -68,21 +65,38 @@ impl Destination {
 // A detached graph has its own Desk. File ownership always belongs to the main one.
 pub(super) struct Files {
     vault: Arc<vault::Vault>,
+    pub(super) bookmarks: bool,
+    pub(super) file_menu: bool,
+    pub(super) explorer: bool,
     canvas: bool,
     bases: bool,
     detached: std::collections::BTreeSet<String>,
+    unavailable_tabs: std::collections::BTreeSet<String>,
+    groups: serde_json::Value,
+    opening: std::collections::BTreeSet<String>,
 }
 
 impl Files {
     pub(super) fn capture(d: &Desk) -> Self {
         Self {
             vault: d.v.clone(),
+            bookmarks: d.workspace.bookmarks_enabled,
+            file_menu: d.workspace.quick_switcher,
+            explorer: d.workspace.files_enabled,
             canvas: d.workspace.canvas,
             bases: d.workspace.bases,
+            opening: d.file_openings.keys().cloned().collect(),
+            groups: d.document_pane_signature(),
+            unavailable_tabs: d
+                .files_out
+                .keys()
+                .filter(|path| !d.can_open_document_tab(path))
+                .cloned()
+                .collect(),
             detached: d
                 .files_out
                 .keys()
-                .chain(d.file_openings.keys())
+                .filter(|path| !d.can_split_quick_file(path))
                 .cloned()
                 .collect(),
         }
@@ -101,19 +115,75 @@ impl Files {
     pub(super) fn stamp(&self) -> serde_json::Value {
         serde_json::json!([
             format!("{:p}", Arc::as_ptr(&self.vault)),
+            self.bookmarks,
+            self.file_menu,
+            self.explorer,
             self.canvas,
             self.bases,
-            self.detached
+            self.detached,
+            self.unavailable_tabs,
+            self.groups,
+            self.opening,
         ])
     }
 
+    pub(super) fn source_editors(&self, path: &str) -> Vec<&'static str> {
+        if self.vault.contains_note(path) {
+            return vec!["tab", "right", "down", "new"];
+        }
+        ["tab", "right", "down", "new"]
+            .into_iter()
+            .filter(|key| {
+                Destination::from_placement(key).is_some_and(|dest| self.supports(path, dest))
+            })
+            .collect()
+    }
+
+    pub(super) fn choice_editors(&self, paths: &[Arc<str>]) -> Vec<&'static str> {
+        if paths.len() < 2 {
+            return vec![];
+        }
+        let (mut tab, mut split, mut window) = (true, true, true);
+        for path in paths {
+            if self.vault.contains_note(path) {
+                continue;
+            }
+            tab = tab && self.supports(path, Destination::Tab);
+            split = split && self.supports(path, Destination::Split { down: false });
+            window = window && self.supports(path, Destination::New);
+            if !tab && !split && !window {
+                break;
+            }
+        }
+        let mut keys = Vec::new();
+        if tab {
+            keys.push("tab");
+        }
+        if split {
+            keys.extend(["right", "down"]);
+        }
+        if window {
+            keys.push("new");
+        }
+        keys
+    }
+
     pub(super) fn supports(&self, path: &str, destination: Destination) -> bool {
+        if self.opening.contains(path) {
+            return false;
+        }
         let media = self.vault.local_media(path);
         let document = (self.canvas && self.vault.is_board(path))
             || (self.bases && self.vault.is_base(path))
             || media == Some(vault::LocalMedia::Pdf);
         match destination {
-            Destination::Split { .. } => document && !self.detached.contains(path),
+            Destination::Split { .. } => {
+                (document || media.is_some()) && !self.detached.contains(path)
+            }
+            Destination::Tab => {
+                self.vault.indexed_page_source(path)
+                    || (document && !self.unavailable_tabs.contains(path))
+            }
             Destination::New => document || media.is_some(),
             _ => false,
         }
@@ -188,6 +258,7 @@ impl Desk {
         }
         if !self.v.contains_note(&path) {
             let result = match destination {
+                Destination::Tab => self.open_document_tab(&path, w, cx),
                 Destination::Split { down } if self.can_split_quick_file(&path) => {
                     self.quick_file_split(&path, down, w, cx)
                 }
@@ -398,6 +469,8 @@ mod tests {
             "Notes.base",
             "Read.pdf",
             "Image.png",
+            "Audio.wav",
+            "Video.mp4",
             "A.md",
         ] {
             std::fs::write(dir.path().join(path), b"").unwrap();
@@ -407,6 +480,9 @@ mod tests {
             canvas: true,
             bases: true,
             detached: Default::default(),
+            unavailable_tabs: Default::default(),
+            groups: serde_json::Value::Null,
+            opening: Default::default(),
         };
         let right = Destination::Split { down: false };
         let down = Destination::Split { down: true };
@@ -415,7 +491,11 @@ mod tests {
             assert!(files.supports(path, down));
             assert!(files.supports(path, Destination::New));
             assert!(!files.supports(path, Destination::LocalGraph));
+            assert!(files.supports(path, Destination::Tab));
+            files.unavailable_tabs.insert(path.into());
             assert!(!files.supports(path, Destination::Tab));
+            assert!(files.supports(path, right));
+            files.unavailable_tabs.remove(path);
             files.detached.insert(path.into());
             assert!(!files.supports(path, right));
             assert!(files.supports(path, Destination::New));
@@ -427,8 +507,15 @@ mod tests {
         assert!(!files.supports("Board.canvas", right));
         assert!(!files.supports("Notes.base", Destination::New));
         assert!(files.supports("Read.pdf", down));
-        assert!(!files.supports("Image.png", down));
-        assert!(files.supports("Image.png", Destination::New));
+        for path in ["Image.png", "Audio.wav", "Video.mp4"] {
+            assert!(files.supports(path, Destination::Tab));
+            assert!(files.supports(path, right));
+            assert!(files.supports(path, down));
+            assert!(files.supports(path, Destination::New));
+            files.opening.insert(path.into());
+            assert!(!files.supports(path, Destination::Tab));
+            files.opening.remove(path);
+        }
         assert!(!files.supports("A.md", right));
         assert!(!files.supports("Missing.pdf", Destination::New));
     }

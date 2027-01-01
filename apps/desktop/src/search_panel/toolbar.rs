@@ -36,8 +36,10 @@ impl Desk {
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx))
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn search_toolbar(
         &self,
+        window: Option<vault::LayoutSearch>,
         term: &str,
         case: bool,
         menu: Option<Menu>,
@@ -47,7 +49,7 @@ impl Desk {
     ) -> Div {
         use super::Action::*;
         let lang = self.appearance.language;
-        let prefs = &self.workspace.search;
+        let prefs = self.search_view_for(window);
         let hover = self.chrome_hover();
         let selected = self.selected();
         let tool =
@@ -142,7 +144,7 @@ impl Desk {
             ));
         let controls = div().flex().flex_col().text_xs().child(bar);
         let Some(menu) = menu else { return controls };
-        let rows = self.search_menu_items(term, case, menu, copy_source.is_some());
+        let rows = self.search_menu_items(window, term, case, menu, copy_source.is_some());
         let selected_index = cursor.index(&rows);
         let mut list = div()
             .id(("search-menu", menu as usize))
@@ -215,6 +217,7 @@ pub(crate) enum MenuKey {
 impl Desk {
     pub(crate) fn search_menu_items(
         &self,
+        window: Option<vault::LayoutSearch>,
         term: &str,
         case: bool,
         menu: Menu,
@@ -222,7 +225,7 @@ impl Desk {
     ) -> Vec<MenuItem> {
         use super::Action::*;
         let lang = self.appearance.language;
-        let prefs = &self.workspace.search;
+        let prefs = self.search_view_for(window);
         let mut rows = Vec::new();
         match menu {
             Menu::Operators => {
@@ -277,7 +280,7 @@ impl Desk {
                     ),
                     (
                         lang.text("Запоминать запросы", "Remember searches"),
-                        !prefs.history_off,
+                        !self.workspace.search.history_off,
                         History,
                     ),
                     (
@@ -286,6 +289,26 @@ impl Desk {
                         Forget,
                     ),
                 ]);
+                if !window
+                    .unwrap_or(self.sidebar.saved.search_display)
+                    .inherited()
+                {
+                    rows.push((
+                        if window.is_some() {
+                            lang.text(
+                                "Использовать настройки поиска из раскладки",
+                                "Use layout search preferences",
+                            )
+                        } else {
+                            lang.text(
+                                "Вернуть настройки поиска из хранилища",
+                                "Use vault search preferences",
+                            )
+                        },
+                        false,
+                        InheritDisplay,
+                    ));
+                }
             }
             Menu::Copy => {
                 if can_copy {
@@ -300,8 +323,10 @@ impl Desk {
         rows
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn search_menu_key(
         &self,
+        window: Option<vault::LayoutSearch>,
         event: &KeyDownEvent,
         term: &str,
         case: bool,
@@ -313,7 +338,7 @@ impl Desk {
         let m = &k.modifiers;
         let key = k.key.as_str();
         let modified = m.control || m.platform || m.shift;
-        if m.alt && !modified && key == "f" {
+        if crate::hotkeys::chord(k).as_deref() == Some("Alt+F") {
             return Some(if event.is_held {
                 MenuKey::Ignore
             } else {
@@ -350,7 +375,7 @@ impl Desk {
         ) {
             return None;
         }
-        let rows = self.search_menu_items(term, case, menu, can_copy);
+        let rows = self.search_menu_items(window, term, case, menu, can_copy);
         let current = cursor.index(&rows);
         let last = rows.len().checked_sub(1)?;
         let index = match key {

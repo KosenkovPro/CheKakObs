@@ -51,6 +51,20 @@ impl Owner {
         }
     }
 
+    pub fn import_id(self) -> Option<&'static str> {
+        match self {
+            Self::Builtin(module) => Some(module.import_id()),
+            Self::Pair | Self::Publish => None,
+        }
+    }
+
+    pub fn matches_key(self, key: &str) -> bool {
+        self.setting().eq_ignore_ascii_case(key)
+            || self
+                .import_id()
+                .is_some_and(|id| id.eq_ignore_ascii_case(key))
+    }
+
     pub fn title(self, lang: UiLanguage) -> &'static str {
         match self {
             Self::Builtin(module) => module_title(module, lang),
@@ -68,17 +82,31 @@ impl Owner {
     }
 }
 
+pub(crate) fn bookmark_target_module(mark: &vault::Bookmark) -> Option<Owner> {
+    use vault::Bookmark;
+    Some(Owner::Builtin(match mark {
+        Bookmark::Search { .. } => Module::Search,
+        Bookmark::Folder(_) => Module::Files,
+        Bookmark::Graph(_) => Module::Graph,
+        Bookmark::Link(_) => Module::Web,
+        Bookmark::Heading { .. } | Bookmark::Block { .. } => return None,
+    }))
+}
+
+pub(crate) fn package_module(action: &vault::extensions::Action) -> Option<Owner> {
+    action.required_module().map(Owner::Builtin)
+}
+
 impl Cmd {
     // When multiple modules are required, show the first missing switch.
     pub(crate) fn owner_module(&self, p: &Workspace) -> Option<Owner> {
         use Module::*;
         let module = match self {
-            Cmd::MarkSearch | Cmd::VisitMark(vault::Bookmark::Search { .. })
-                if p.bookmarks_enabled =>
-            {
-                Search
+            Cmd::Extension(_, command) => return package_module(&command.action),
+            Cmd::MarkSearch if p.bookmarks_enabled => Search,
+            Cmd::VisitMark(mark) if p.bookmarks_enabled => {
+                return bookmark_target_module(mark).or(Some(Owner::Builtin(Bookmarks)));
             }
-            Cmd::VisitMark(vault::Bookmark::Folder(_)) if p.bookmarks_enabled => Files,
             Cmd::Bookmarks
             | Cmd::Bookmark
             | Cmd::MarkTabs
@@ -114,7 +142,7 @@ impl Cmd {
             | Cmd::NoteProperties
             | Cmd::AddInlineProperty => Properties,
             Cmd::NewBase | Cmd::InsertBase | Cmd::InsertBaseBlock => Bases,
-            Cmd::NewCanvas => Canvas,
+            Cmd::NewCanvas | Cmd::CanvasExport | Cmd::CanvasGroup => Canvas,
             Cmd::Backlinks
             | Cmd::LinkedBacklinks
             | Cmd::WindowLinked(..)
@@ -130,7 +158,6 @@ impl Cmd {
             | Cmd::LinkPage(_)
             | Cmd::LinkDetails(..)
             | Cmd::LinkSource(..) => Outgoing,
-            Cmd::PinLinks if p.outgoing => Outgoing,
             Cmd::PinLinks => Backlinks,
             Cmd::PinPanel(kind) => match kind {
                 RightTab::Properties => Properties,
@@ -159,11 +186,12 @@ impl Cmd {
             | Cmd::SearchProperty(_)
             | Cmd::SearchTag(..)
             | Cmd::Search
+            | Cmd::SearchRebuild(_)
             | Cmd::SearchPane
             | Cmd::SearchPanel(_)
             | Cmd::Case
             | Cmd::Clear => Search,
-            Cmd::Quick => Quick,
+            Cmd::Quick | Cmd::QuickMenu | Cmd::FileMenuItem(_) => Quick,
             Cmd::Layouts | Cmd::SaveLayout | Cmd::LoadLayout(_) | Cmd::RemoveLayout(_) => {
                 Workspaces
             }
@@ -178,6 +206,17 @@ impl Cmd {
         };
         Some(Owner::Builtin(module))
     }
+    // Keep filters stable when a required switch changes. owner_module still
+    // reports the first switch the user needs to enable for dispatch.
+    pub(crate) fn modules(&self, p: &Workspace) -> [Option<Owner>; 2] {
+        let bookmarks = Some(Owner::Builtin(Module::Bookmarks));
+        match self {
+            Cmd::MarkSearch => [bookmarks, Some(Owner::Builtin(Module::Search))],
+            Cmd::VisitMark(mark) => [bookmarks, bookmark_target_module(mark)],
+            _ => [self.owner_module(p), None],
+        }
+    }
+
     pub(crate) fn disabled_module(&self, p: &Workspace) -> Option<Owner> {
         self.owner_module(p).filter(|m| !m.active(p))
     }
@@ -226,18 +265,35 @@ impl settings::Setting {
     }
 }
 
-pub(super) fn counts(desk: &Desk) -> std::collections::BTreeMap<&'static str, usize> {
-    let mut counts = std::collections::BTreeMap::new();
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CommandCounts {
+    pub total: usize,
+    pub assigned: usize,
+    pub custom: usize,
+    pub conflicts: usize,
+    pub disabled: usize,
+}
+
+pub(super) fn counts(desk: &Desk) -> std::collections::BTreeMap<&'static str, CommandCounts> {
+    let mut counts = std::collections::BTreeMap::<_, CommandCounts>::new();
     if desk.v.name().is_none() {
         return counts;
     }
-    for command in hotkeys::COMMANDS {
-        if let Some(owner) = command.action().owner_module(&desk.workspace) {
-            *counts.entry(owner.setting()).or_default() += 1;
+    let prefs = &desk.workspace;
+    let conflicts = hotkeys::conflicts(prefs, &desk.layouts);
+    for (binding, _, keys, custom) in
+        hotkeys::shortcut_rows(&desk.layouts, prefs, desk.appearance.language)
+    {
+        let modules = binding.modules(prefs);
+        let disabled = modules.iter().flatten().any(|owner| !owner.active(prefs));
+        for module in modules.into_iter().flatten() {
+            let row = counts.entry(module.setting()).or_default();
+            row.total += 1;
+            row.assigned += usize::from(!keys.is_empty());
+            row.custom += usize::from(custom);
+            row.conflicts += usize::from(keys.iter().any(|key| conflicts.contains(key)));
+            row.disabled += usize::from(disabled);
         }
-    }
-    if desk.workspace.workspaces && !desk.layouts.named.is_empty() {
-        *counts.entry("workspaces").or_default() += desk.layouts.named.len();
     }
     counts
 }

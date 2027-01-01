@@ -223,3 +223,141 @@ impl Desk {
             )
     }
 }
+
+impl Desk {
+    // One scroll target per gap preserves row and card geometry. Long runs
+    // of empty groups are virtualized independently of the data page.
+    pub(super) fn empty_group_strip(
+        &self,
+        table: &vault::bases::Table,
+        boundary: usize,
+        lanes: Option<kanban::Board<'_>>,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let groups = table.empty_groups_before(boundary);
+        if groups.len() == 0 {
+            return None;
+        }
+        let labels: Vec<SharedString> = groups.map(|s| s.to_owned().into()).collect();
+        let kanban = table.kanban;
+        let property = table.group_label.clone().unwrap_or_default();
+        let lang = self.appearance.language;
+        let tint = self.selected();
+        let muted = self.muted_text();
+        let header = move |name: &SharedString| {
+            let value = if name.is_empty() {
+                lang.text("Без значения", "No value")
+            } else {
+                name.as_ref()
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(tint)
+                .px_2()
+                .h(px(30.))
+                .w_full()
+                .flex_none()
+                .child(div().w(px(15.)).flex_none())
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(if kanban {
+                            value.to_owned()
+                        } else {
+                            format!("{property}  ·  {value}")
+                        }),
+                )
+                .child(div().flex_none().text_sm().text_color(muted).child("0"))
+        };
+        if table.kanban
+            && labels.len() <= 128
+            && let Presentation::Cards { width, .. } = table.presentation
+        {
+            return Some(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .w_full()
+                    .children(labels.iter().enumerate().map(|(index, name)| {
+                        let head = header(name).w(px(width));
+                        if let Some(((view, at), choice)) =
+                            lanes.zip(table.empty_group_choice(boundary, index))
+                        {
+                            let title = if name.is_empty() {
+                                lang.text("Без значения", "No value")
+                            } else {
+                                name.as_ref()
+                            };
+                            let header = self.column_move_target(
+                                head.id(("empty-lane", choice)),
+                                view,
+                                at,
+                                choice,
+                                title,
+                                cx,
+                            );
+                            if table.can_create_in_lane(choice, &self.workspace) {
+                                let board = (view, at);
+                                let head = header.child(self.card_button(
+                                    board,
+                                    choice,
+                                    kanban::CreateAt::Header,
+                                    cx,
+                                ));
+                                let lane = div()
+                                    .id(("empty-kanban-column", choice))
+                                    .flex()
+                                    .flex_col()
+                                    .flex_none()
+                                    .w(px(width))
+                                    .gap_2()
+                                    .child(head)
+                                    .child(self.card_button(
+                                        board,
+                                        choice,
+                                        kanban::CreateAt::Bottom,
+                                        cx,
+                                    ));
+                                kanban::drop_zone(lane, board, choice, self, cx).into_any_element()
+                            } else {
+                                header.into_any_element()
+                            }
+                        } else {
+                            head.into_any_element()
+                        }
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if labels.len() <= 16 {
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .flex_none()
+                    .children(labels.iter().map(header))
+                    .into_any_element(),
+            );
+        }
+        Some(
+            uniform_list(
+                ("base-empty-groups", boundary),
+                labels.len(),
+                cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+                    range
+                        .filter_map(|i| labels.get(i).map(&header))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .w_full()
+            .h(px(300.))
+            .flex_none()
+            .into_any_element(),
+        )
+    }
+}

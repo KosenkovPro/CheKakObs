@@ -101,7 +101,12 @@ impl Desk {
         let key = event.keystroke.key.as_str();
         let input = edit.input.read(cx).value();
         let current = f.name(&input).to_owned();
-        if key == "space" && mods.control && !mods.shift && !mods.alt {
+        if matches!(key, "space" | " ")
+            && crate::hotkeys::primary(mods)
+            && !(mods.control && mods.platform)
+            && !mods.shift
+            && !mods.alt
+        {
             f.menu
                 .refresh(&f.expression, cols, &f.catalog, &current, true, cx);
         } else {
@@ -138,6 +143,59 @@ impl Desk {
         cx.stop_propagation();
         cx.notify();
         true
+    }
+
+    pub(super) fn completion_button(
+        &self,
+        edit: &Edit,
+        f: &Editor,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let stage = Arc::downgrade(&edit.stage);
+        let expression = f.expression.clone();
+        let hover = self.chrome_hover();
+        let label = self.appearance.language.text("Подсказки", "Suggestions");
+        div()
+            .id("formula-complete")
+            .role(Role::Button)
+            .aria_label(label)
+            .cursor_pointer()
+            .rounded_sm()
+            .px_2()
+            .py_1()
+            .text_sm()
+            .bg(self.selected())
+            .hover(move |d| d.bg(hover))
+            .child(label)
+            .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                cx.stop_propagation();
+                w.prevent_default();
+            })
+            .on_click(cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                let Some(edit) = s.base.as_mut().and_then(|v| v.edit.as_mut()) else {
+                    return;
+                };
+                if edit.plan.is_some() || !stage.ptr_eq(&Arc::downgrade(&edit.stage)) {
+                    return;
+                }
+                let (Some(f), Some(cols)) = (&mut edit.formula, &edit.columns) else {
+                    return;
+                };
+                if f.remove
+                    || f.rename.is_some()
+                    || f.expression != expression
+                    || expression.read(cx).is_composing()
+                    || edit.input.read(cx).is_composing()
+                {
+                    return;
+                }
+                expression.update(cx, |field, cx| field.focus(w, cx));
+                let current = f.name(&edit.input.read(cx).value()).to_owned();
+                f.menu
+                    .refresh(&expression, cols, &f.catalog, &current, true, cx);
+                cx.notify();
+            }))
     }
 
     pub(super) fn completion_menu(&self, f: &Editor, cx: &Context<Self>) -> Option<Div> {

@@ -10,15 +10,13 @@ pub(super) fn field_history_key(
     if !input.read(cx).focus_handle(cx).is_focused(w) || input.read(cx).is_composing() {
         return false;
     }
-    let undo = match hotkeys::chord(&e.keystroke).as_deref() {
-        Some("Ctrl+Z") => true,
-        Some("Ctrl+Y" | "Ctrl+Shift+Z") => false,
-        _ => return false,
+    let Some(redo) = hotkeys::history_redo(&e.keystroke) else {
+        return false;
     };
     cx.stop_propagation();
     w.prevent_default();
     if !e.is_held {
-        input.update(cx, |q, cx| q.replay_field_step(undo, w, cx));
+        input.update(cx, |q, cx| q.replay_field_step(!redo, w, cx));
     }
     true
 }

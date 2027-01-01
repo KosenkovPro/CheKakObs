@@ -85,6 +85,18 @@ impl Desk {
         let max_controls_y = f32::from(p.controls.max_offset().y);
         let marks = self.tag_bookmarks();
         let mark_stamp = marks.as_ref().map(|m| m.stamp());
+        let form = self.tag_edit.as_ref().filter(|e| e.window == window);
+        let edit = form.map(|e| {
+            let plan = e.plan.as_deref();
+            let input = e.input.read(cx);
+            json!({"id":format!("{:?}",e.input.entity_id()),"source":e.source,
+                "mode":if e.recovery {"recovery"} else if e.moving {"move"} else {"rename"},
+                "input":(input.value().len()<=4096).then(||input.value().to_string()),
+                "composing":input.is_composing(),"busy":e.busy,"writing":e.writing,"error":e.error,
+                "target":plan.map(|p|p.target()),"planToken":e.review.as_ref().map(|r|r.plan_token()),
+                "merge":plan.is_some_and(|p|p.merging()),"files":plan.map(|p|p.files().len()),
+                "reviewedPages":e.reviewed,"fieldPages":e.review.as_ref().map(|r|r.pages().len()),"canvasCount":plan.map(|p|p.canvases().len())})
+        });
         let token = digest_hex(
             &json!([
                 p.epoch,
@@ -102,6 +114,7 @@ impl Desk {
                 term,
                 self.workspace.search_enabled,
                 mark_stamp,
+                edit,
                 a["view"]
             ])
             .to_string(),
@@ -117,8 +130,44 @@ impl Desk {
         let filter_busy = p.filter.input.as_ref().is_some_and(|q| {
             q.read(cx).is_composing() || q.read(cx).value().as_ref() != p.filter.query
         });
+        let current_fields = || {
+            let e = form.ok_or(INVALID)?;
+            let index = e.reviewed;
+            let (path, text) = e
+                .review
+                .as_ref()
+                .and_then(|r| r.pages().get(index))
+                .ok_or(INVALID)?;
+            let stamp = digest_hex(&json!([token, index, path, text]).to_string());
+            Ok::<_, &'static str>((index, path, text, stamp))
+        };
         if name == "desktop_tags" {
             let section = a["section"].as_str().unwrap_or("rows");
+            if section == "renameFields" {
+                check_parameters(a, &["view", "section"])?;
+                if a["token"] != token {
+                    return Err(STALE);
+                }
+                let (index, path, text, stamp) = current_fields()?;
+                return Ok(TagResult::Reply(
+                    json!({"token":token,"form":edit,"index":index,"path":path,"text":text,"pageToken":stamp}),
+                ));
+            }
+            if section == "renameFiles" {
+                check_parameters(a, &["view", "section", "offset", "itemOffset", "limit"])?;
+                let plan = form.and_then(|e| e.plan.as_ref()).ok_or(INVALID)?;
+                let count = plan.files().len();
+                if a["token"] != token || offset > count {
+                    return Err(STALE);
+                }
+                let files = plan
+                    .files()
+                    .map(|(path, row, n)| json!({"path":path,"canvas":self.v.is_board(path),"firstLine":row+1,"count":n}));
+                let (items, next) = record_page(a, offset, count, files.skip(offset).take(limit))?;
+                return Ok(TagResult::Reply(
+                    json!({"token":token,"form":edit,"total":count,"items":items,"nextOffset":next}),
+                ));
+            }
             if section != "rows" {
                 if a["token"] != token || panel.loading || filter_busy {
                     return Err(STALE);
@@ -182,7 +231,7 @@ impl Desk {
                 "controlsScrollY":controls_y,"maxControlsScrollY":max_controls_y,
                 "token":token,"cursor":p.cursor,"pageStep":step,"scrollY":scroll_y,"maxScrollY":max_scroll_y,"style":style,"loading":panel.loading,"skippedFiles":panel.catalog.skipped,"tree":p.tree,"filter":(p.filter.query.len()<=8192).then_some(&p.filter.query),
                 "sort":if p.frequency{"count"}else{"name"},"descending":p.frequency!=p.reverse,
-                "canBookmark":marks.is_some(),
+                "canBookmark":marks.is_some(),"form":edit,
                 "searchEnabled":self.workspace.search_enabled,"query":(term.len()<=8192).then_some(term),
                 "items":items,"total":total,"more":total<p.rows.len(),"unfoldedRows":p.rows.len(),"nextOffset":next
             })));
@@ -191,6 +240,77 @@ impl Desk {
             return Err("Finish current operation first");
         }
         let op = a["operation"].as_str().ok_or(INVALID)?;
+        if matches!(
+            op,
+            "rename" | "move" | "recoverTags" | "reviewFields" | "applyRename" | "cancelRename"
+        ) {
+            if self
+                .tag_edit
+                .as_ref()
+                .is_some_and(|e| e.writing || e.window != window || e.input.read(cx).is_composing())
+            {
+                return Err("Finish the tag form in its window");
+            }
+            match op {
+                "cancelRename" => {
+                    check_parameters(a, &["view"])?;
+                    self.tag_edit = None;
+                }
+                "reviewFields" => {
+                    check_parameters(a, &["view", "reviewed", "pageToken"])?;
+                    let (index, _, _, stamp) = current_fields()?;
+                    if a["reviewed"] != true || a["pageToken"] != stamp {
+                        return Err(STALE);
+                    }
+                    let plan = form.and_then(|e| e.plan.clone()).ok_or(INVALID)?;
+                    self.tag_edit
+                        .as_mut()
+                        .ok_or(INVALID)?
+                        .confirm_page(&plan, index)?;
+                    cx.notify();
+                }
+                "applyRename" => {
+                    check_parameters(a, &["view", "reviewed", "merge", "planToken"])?;
+                    let plan = form.and_then(|e| e.plan.clone()).ok_or(INVALID)?;
+                    let review = form.and_then(|e| e.review.as_ref()).ok_or(INVALID)?;
+                    if a["reviewed"] != true || a["planToken"] != review.plan_token() {
+                        return Err(STALE);
+                    }
+                    self.commit_tag_edit(plan, a["merge"] == true, cx)?;
+                }
+                "recoverTags" => {
+                    check_parameters(a, &["view"])?;
+                    self.begin_tag_edit(window, String::new(), false, None, w, cx);
+                }
+                _ => {
+                    check_parameters(a, &["view", "index", "target"])?;
+                    if panel.loading || filter_busy {
+                        return Err(STALE);
+                    }
+                    let index = a["index"]
+                        .as_u64()
+                        .filter(|i| *i < total as u64)
+                        .ok_or(INVALID)? as usize;
+                    let source = p.rows[index].name.clone();
+                    let initial = a
+                        .get("target")
+                        .map(|v| {
+                            v.as_str()
+                                .filter(|s| s.len() <= 1024 && !s.chars().any(char::is_control))
+                                .map(str::to_owned)
+                                .ok_or(INVALID)
+                        })
+                        .transpose()?;
+                    let preview = initial.is_some();
+                    self.begin_tag_edit(window, source, op == "move", initial, w, cx);
+                    if preview {
+                        self.preview_tag_edit(cx);
+                    }
+                }
+            }
+            cx.notify();
+            return Ok(TagResult::Reply(json!({"operation":op,"dispatched":true})));
+        }
         let indexed = matches!(
             op,
             "branch"

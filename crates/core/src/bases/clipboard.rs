@@ -202,6 +202,80 @@ impl Table {
         })
     }
 
+    /// One record per group, including collapsed groups. This is separate
+    /// from data export so ordinary CSV rows always correspond to real files.
+    pub fn summary_csv(
+        &self,
+        separator: CsvSeparator,
+        formats: &[super::CellFormat],
+    ) -> Result<CsvExport, &'static str> {
+        if self.summaries.is_empty()
+            || self.presentation != super::Presentation::Table
+            || (!formats.is_empty() && formats.len() != self.headers.len())
+        {
+            return Err("Missing Base summaries or invalid formats");
+        }
+        let columns = self
+            .summary_rules
+            .iter()
+            .enumerate()
+            .filter_map(|(i, rule)| rule.as_ref().map(|(name, _)| (i, name)))
+            .collect::<Vec<_>>();
+        if columns.is_empty() {
+            return Err("Missing Base summary columns");
+        }
+        let mut data = String::from("\u{feff}");
+        let mut first_record = true;
+        let mut field = |first: bool, value: &str| {
+            if !first {
+                data.push(separator.symbol());
+            } else if !first_record {
+                data.push_str("\r\n");
+            }
+            first_record = false;
+            write_field(&mut data, value, true)
+        };
+        let grouped = self.group_label.is_some();
+        if let Some(label) = &self.group_label {
+            field(true, label)?;
+        }
+        for (i, &(col, name)) in columns.iter().enumerate() {
+            field(
+                !grouped && i == 0,
+                &format!("{} · {name}", self.headers[col]),
+            )?;
+        }
+        for (&start, cells) in &self.summaries {
+            if grouped {
+                let row = self.rows.get(start);
+                let text =
+                    row.and_then(|r| self.group_display(r, *formats.get(self.group_column?)?));
+                field(
+                    true,
+                    text.as_deref()
+                        .or_else(|| row?.group.as_deref())
+                        .unwrap_or_default(),
+                )?;
+            }
+            for (i, &(col, _)) in columns.iter().enumerate() {
+                let cell = cells.get(col).ok_or("Missing Base summary cell")?;
+                let display = formats
+                    .get(col)
+                    .and_then(|&f| self.summary_override(col, cell, f));
+                let value = display
+                    .as_deref()
+                    .or_else(|| self.summary_value(col, cell))
+                    .ok_or("Invalid Base summary cell")?;
+                field(!grouped && i == 0, value)?;
+            }
+        }
+        Ok(CsvExport {
+            data,
+            rows: self.summaries.len(),
+            columns: columns.len() + usize::from(grouped),
+        })
+    }
+
     fn encode_delimited<'a>(
         &self,
         records: impl Iterator<Item = &'a Vec<String>>,
@@ -211,11 +285,6 @@ impl Table {
     ) -> Result<String, &'static str> {
         let csv = separator.is_some();
         let delimiter = separator.map_or('\t', CsvSeparator::symbol);
-        let (limit, too_large) = if csv {
-            (64 * 1024 * 1024, "CSV exceeds 64 MiB")
-        } else {
-            (MAX_BYTES, "Base result exceeds 4 MiB")
-        };
         let mut out = if csv {
             String::from("\u{feff}")
         } else {
@@ -234,22 +303,32 @@ impl Table {
                 }
                 let formatted = display(i, *columns.start() + j);
                 let value = formatted.as_deref().unwrap_or(value.as_str());
-                if value.len() > limit.saturating_sub(out.len()) {
-                    return Err(too_large);
-                }
-                if value.contains('\0') {
-                    return Err("Base cell contains NUL");
-                }
-                // Quote even empty cells to keep a final single-column blank row.
-                let quote = csv || value.is_empty() || value.contains(['\t', '\n', '\r', '"']);
-                write_spreadsheet_cell(&mut out, value, quote);
-                if out.len() > limit {
-                    return Err(too_large);
-                }
+                write_field(&mut out, value, csv)?;
             }
         }
         Ok(out)
     }
+}
+
+fn write_field(out: &mut String, value: &str, csv: bool) -> Result<(), &'static str> {
+    let (limit, too_large) = if csv {
+        (64 * 1024 * 1024, "CSV exceeds 64 MiB")
+    } else {
+        (MAX_BYTES, "Base result exceeds 4 MiB")
+    };
+    if value.len() > limit.saturating_sub(out.len()) {
+        return Err(too_large);
+    }
+    if value.contains('\0') {
+        return Err("Base cell contains NUL");
+    }
+    // Quote even empty cells to keep a final single-column blank row.
+    let quote = csv || value.is_empty() || value.contains(['\t', '\n', '\r', '"']);
+    write_spreadsheet_cell(out, value, quote);
+    if out.len() > limit {
+        return Err(too_large);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

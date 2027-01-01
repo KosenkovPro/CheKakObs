@@ -275,12 +275,8 @@ impl Vault {
         {
             return Err("Снимок недоступен или изменился".into());
         }
-        let mut raw = String::new();
-        fs::File::open(&s.file)
-            .map_err(err)?
-            .take(LIMIT as u64 + 1)
-            .read_to_string(&mut raw)
-            .map_err(err)?;
+        let (bytes, _pin) = crate::access::read_pinned(&s.file, LIMIT as u64)?;
+        let raw = String::from_utf8(bytes).map_err(err)?;
         if raw.len() > LIMIT
             || raw.len() as u64 != s.bytes
             || self.revision(&s.origin, raw.as_bytes()) != s.hash
@@ -487,6 +483,15 @@ impl Vault {
             impact,
         })
     }
+    pub(crate) fn archived_canvas_fields(&self, path: &str, raw: &str) -> Result<String> {
+        let inspected = self.inspect_canvas(path, raw)?;
+        let mut fields = String::new();
+        for field in inspected.extra {
+            let _ = writeln!(fields, "{}", field.describe("Canvas"));
+        }
+        Ok(fields)
+    }
+
     fn inspect_canvas<'a>(&self, path: &str, raw: &'a str) -> Result<Inspection<'a>> {
         let board = self.decode_board(path, raw.as_bytes())?;
         if board.nodes.len() > 3000
@@ -563,21 +568,29 @@ impl Vault {
             crate::DocumentKind::Canvas
         };
         let mut inverse = None;
-        let next = self.write_document(path, rev, None, kind, |current| {
-            if let (Some(target), Some((lock, _))) = (mention, claim.as_ref()) {
-                target.check(self, path)?;
-                lock.verify(&self.checked(&target.path)?)?;
-            }
-            if let Some(s) = snapshot
-                && self.checked_snapshot(s)? != replacement
-            {
-                return Err("Снимок изменился".into());
-            }
-            if current != replacement {
-                inverse = Some(std::sync::Arc::<str>::from(current));
-            }
-            Ok(replacement.to_owned())
-        })?;
+        let next = self.write_document_guarded(
+            path,
+            rev,
+            None,
+            kind,
+            |current| {
+                if let Some(s) = snapshot
+                    && self.checked_snapshot(s)? != replacement
+                {
+                    return Err("Снимок изменился".into());
+                }
+                if current != replacement {
+                    inverse = Some(std::sync::Arc::<str>::from(current));
+                }
+                Ok(replacement.to_owned())
+            },
+            |_| {
+                if let (Some(target), Some(pin)) = (mention, claim.as_ref()) {
+                    pin.verify(self, path, [target.address.as_str()])?;
+                }
+                Ok(())
+            },
+        )?;
         Ok(inverse.map(|previous| CanvasStep {
             current_path: path.into(),
             content: *blake3::hash(replacement.as_bytes()).as_bytes(),

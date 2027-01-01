@@ -143,8 +143,8 @@ impl Popout {
                 Cmd::Backlinks => incoming.map_or_else(|| label.to_owned(), |c| c.tooltip(lang)),
                 Cmd::Outgoing => lang
                     .text(
-                        "Исходящие ссылки в сохранённой заметке",
-                        "Outgoing links in saved note",
+                        "Исходящие ссылки в текущем тексте",
+                        "Outgoing links in current text",
                     )
                     .to_owned(),
                 _ => label.to_owned(),
@@ -242,6 +242,11 @@ impl Popout {
                     );
                 }
                 if d.workspace.outgoing {
+                    let mirror = match target {
+                        Target::Blank(i) => d.linked_tab(h, i).and_then(|l| l.editor()),
+                        Target::Editor(_) => None,
+                    };
+                    let editor = mirror.as_ref().unwrap_or(&t.e).read(cx);
                     row = row.child(
                         command(
                             "window-outgoing",
@@ -251,7 +256,7 @@ impl Popout {
                         .flex()
                         .gap_1()
                         .child(d.glyph(Icon::Outgoing, 15.))
-                        .child(t.n.links.len().to_string()),
+                        .child(self.outgoing_count.badge(editor)),
                     );
                 }
             }
@@ -409,7 +414,7 @@ impl Popout {
             cx,
         );
         Ok(
-            json!({"shown":d.appearance.status,"message":message.chars().take(512).collect::<String>(),
+            json!({"index":d.index_snapshot(),"style":d.status_style().describe(),"shown":d.appearance.status,"message":message.chars().take(512).collect::<String>(),
             "window":format!("{:?}",h.window_id()),"note":{"path":t.n.path,"save":d.save_snapshot(t,cx),"mode":mode,
             "livePreview":d.note_live(t),"liveOverride":t.live_override,"editorDefault":if d.workspace.live{"live"}else{"source"},"composing":composing,
             "conflict":t.conflict.is_some(),"saving":saving,"draft":t.draft.is_some(),
@@ -417,7 +422,7 @@ impl Popout {
                 self.readers.get(&id).filter(|r| r.current_for(t,cx))
                     .and_then(|r|crate::status::viewport_snapshot(editor,Some(&r.scroll)))
             } else {None},
-            "cursor":cursor,"tableSelection":cells,"counts":counts,"outgoingSaved":t.n.links.len(),
+            "cursor":cursor,"tableSelection":cells,"counts":counts,"outgoingSaved":t.n.links.len(),"outgoingCurrent":self.outgoing_count.get(editor),
             "backlinksReport":d.status_backlinks(t).map(|c| c.snapshot()),
             "modeVisible":d.appearance.status && !ordered.iter().any(|t| t.conflict.is_some()),
             "primaryVisible":details && width>=px(610.) && cursor.is_some() && editor.selection_summary().0>1,

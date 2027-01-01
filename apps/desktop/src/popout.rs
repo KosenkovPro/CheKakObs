@@ -23,7 +23,7 @@ pub(crate) fn tab_viewport(
 }
 mod block_choice;
 mod files;
-pub(super) use files::{TreeDelivery, files_dragging, transfer_menu};
+pub(super) use files::{ExplorerDrag, TreeDelivery, files_dragging, transfer_menu};
 mod marks;
 pub(super) fn restore_bookmark_focus(w: &mut Window, cx: &mut App) {
     w.defer(cx, |w, cx| {
@@ -100,6 +100,7 @@ pub(super) struct WindowLayout {
 // A document has exactly one EditorState, one checkpoint and one writer.
 // The main surface displays a linked reading view while the editor is away.
 pub(super) struct Popout {
+    pane_width: crate::fonts::PaneWidth,
     desk: WeakEntity<Desk>,
     owner: AnyWindowHandle,
     id: Option<EntityId>,
@@ -123,6 +124,7 @@ pub(super) struct Popout {
     mark_cursor: bookmarks::Cursor,
     link_focus: Option<EntityId>,
     linked_status: words::LinkedStatus,
+    outgoing_count: words::OutgoingCount,
     palette: Option<palette::Palette>,
     link_choice: Option<links::Choice>,
     block_choice: Option<block_choice::Pending>,
@@ -400,6 +402,14 @@ pub(super) fn window_input(w: &Window, cx: &App) -> Option<Entity<InputState>> {
 
 impl Desk {
     pub(crate) fn guard_window_fields(&mut self, cx: &mut Context<Self>) -> bool {
+        self.guard_window_fields_for(false, cx)
+    }
+
+    pub(crate) fn guard_window_fields_for(
+        &mut self,
+        ending_session: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.guard_property_input(cx)
             || !self.guard_base_blocks(None, cx)
             || !self.guard_file_edit(cx)
@@ -407,22 +417,48 @@ impl Desk {
         {
             return false;
         }
+        let lang = self.appearance.language;
         for h in &self.popouts {
-            let blocked = h.update(cx, |_, win, cx| {
-                let Ok(view) = Root::read(win, cx).view().clone().downcast::<Popout>() else {
-                    return false;
-                };
-                if view.update(cx, |p, cx| p.guard_field_close(cx)) {
-                    return false;
+            let checked = h.update(cx, |_, win, cx| {
+                let view = Root::read(win, cx)
+                    .view()
+                    .clone()
+                    .downcast::<Popout>()
+                    .ok()?;
+                let result = view.update(cx, |p, cx| {
+                    if ending_session && p.blank_composing(cx) {
+                        return Err(lang.text(
+                            "Завершите ввод в отдельном окне",
+                            "Finish composing text in the other window",
+                        ));
+                    }
+                    if !p.guard_field_close(cx) {
+                        return Err(lang.text(
+                            "Завершите редактирование свойства в отдельном окне",
+                            "Finish editing the property in the other window",
+                        ));
+                    }
+                    Ok(())
+                });
+                if result.is_err() {
+                    win.activate_window();
                 }
-                win.activate_window();
-                true
+                Some(result)
             });
-            if matches!(blocked, Ok(true)) {
-                self.status = "Завершите редактирование свойства в отдельном окне".into();
-                cx.notify();
-                return false;
-            }
+            // An operation initiated by a popout may already hold its window.
+            // Session exit must account for every window before discarding it.
+            let message = match checked.ok().flatten() {
+                Some(Ok(())) => continue,
+                Some(Err(message)) => message,
+                None if !ending_session => continue,
+                None => lang.text(
+                    "Не удалось проверить отдельное окно. Повторите попытку",
+                    "Could not check the other window. Try again",
+                ),
+            };
+            self.status = message.into();
+            cx.notify();
+            return false;
         }
         true
     }
@@ -482,7 +518,7 @@ impl Desk {
                 cx,
             );
         } else {
-            let note = self.v.read(path)?;
+            let note = self.read_note_for_tab(path)?;
             let tab = self.new_window_tab(note, w, cx);
             let id = tab.e.entity_id();
             self.dismiss_picker(w, cx);
@@ -509,7 +545,7 @@ impl Desk {
         let editor = if let Some(t) = self.tabs.iter().find(|t| t.n.path == path) {
             t.e.entity_id()
         } else {
-            let note = match self.v.read(&path) {
+            let note = match self.read_note_for_tab(&path) {
                 Ok(n) => n,
                 Err(e) => {
                     self.status = e;
@@ -1068,7 +1104,7 @@ impl Desk {
         let mut pending = Vec::new();
         for &path in &ordered {
             if !indices.contains_key(path) {
-                match self.v.read(path) {
+                match self.read_note_for_tab(path) {
                     Ok(n) => {
                         indices.insert(path.clone(), self.tabs.len() + pending.len());
                         pending.push(n);
@@ -1447,6 +1483,7 @@ impl Desk {
         strip.restore_anchor(strip_position);
         let lease = std::rc::Rc::downgrade(&self.window_openings);
         let graph_editor = self.graph_editor.clone();
+        let cli_focus = self.cli_focus.clone();
         let (mark_selected, mark_scroll) = bookmarks::Cursor::restored(
             search
                 .as_ref()
@@ -1455,6 +1492,7 @@ impl Desk {
         );
         let pending = cx.open_window(options, move |win, app| {
             let view = app.new(|cx| {
+                cli_focus.track(win, cx);
                 cx.on_release(|p: &mut Popout, cx| {
                     p.stack_labels
                         .prepare(Default::default(), Default::default(), cx);
@@ -1489,11 +1527,14 @@ impl Desk {
                 })
                 .detach();
                 Popout {
+                    pane_width: Default::default(),
                     blank: blanks::Start::new(win, cx),
                     input_language: vault::UiLanguage::Ru,
                     file_focus: cx.focus_handle(),
                     files: files::Explorer::new(search.as_ref()),
-                    last_left: None,
+                    last_left: search
+                        .as_ref()
+                        .and_then(vault::WindowSearch::navigation_key),
                     marks: search.as_ref().is_some_and(|s| s.bookmarks_visible),
                     search: search::Panel::new(win, cx, search),
                     mark_scroll,
@@ -1503,6 +1544,7 @@ impl Desk {
                     },
                     link_focus: None,
                     linked_status: Default::default(),
+                    outgoing_count: Default::default(),
                     picture: None,
                     embed_press: None,
                     history_press: Default::default(),
@@ -1883,6 +1925,25 @@ impl Popout {
 
     fn compare(&self, target: &conflict::ConflictTarget, w: &Window, cx: &mut Context<Self>) {
         if self.blank.input.read(cx).is_composing() || !target.in_window(w.window_handle()) {
+            return;
+        }
+        self.show_comparison(target, cx);
+    }
+
+    fn compare_status(
+        &self,
+        target: &conflict::ConflictTarget,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.blank_composing(cx)
+            || !self
+                .desk
+                .read_with(cx, |desk, _| {
+                    target.visible_in_window(desk, w.window_handle())
+                })
+                .unwrap_or(false)
+        {
             return;
         }
         self.show_comparison(target, cx);
@@ -2295,7 +2356,7 @@ impl Render for Popout {
                 return div()
                     .relative()
                     .size_full()
-                    .font_family(crate::fonts::ui())
+                    .map(crate::fonts::ui_style)
                     .text_color(s.normal_text())
                     .track_focus(&self.slide_focus)
                     .capture_key_down(cx.listener(|p, e: &KeyDownEvent, w, cx| {
@@ -2430,6 +2491,17 @@ impl Render for Popout {
             |p| &mut p.linked_status,
             cx,
         );
+        let d = parent.read(cx);
+        let displayed = match &linked {
+            Some(link) => d.link_source(link.source),
+            None if blank.is_none() => d.window_tab(h),
+            None => None,
+        };
+        let sample = displayed
+            .filter(|_| d.appearance.status && d.workspace.outgoing)
+            .and_then(|t| words::LinkInput::capture(t, linked_editor.as_ref(), cx));
+        self.outgoing_count
+            .sync(sample, |p| &mut p.outgoing_count, cx);
         let show_counts = blank.is_none() && counts_enabled;
         let sample = id.filter(|_| show_counts).and_then(|id| {
             let r = self.readers.get(&id)?;
@@ -2667,20 +2739,44 @@ impl Render for Popout {
             w.set_window_title(&title);
             self.title = title;
         }
-        let font = crate::fonts::note(s.appearance.mono);
-        let size = px(s.appearance.font as f32);
+        let fixed = s.appearance.mono;
+        let note_width = s.note_width(s.note_metrics(w), &self.pane_width);
+        let size = px(s.appearance.note_font() as f32);
         let hover = s.selected();
-        let conflict = t
-            .filter(|t| blank.is_none() && t.conflict.is_some())
-            .or_else(|| ordered.iter().copied().find(|t| t.conflict.is_some()));
+        let mut conflicts = ordered
+            .iter()
+            .copied()
+            .filter(|tab| tab.conflict.is_some())
+            .collect::<Vec<_>>();
+        if let Some(row) = s.window_rows.get(&h.window_id()) {
+            for link in row.links.values() {
+                if let Some(tab) = s.link_source(link.source)
+                    && tab.conflict.is_some()
+                    && !conflicts
+                        .iter()
+                        .any(|other| other.e.entity_id() == link.source)
+                {
+                    conflicts.push(tab);
+                }
+            }
+        }
+        let conflict = linked
+            .as_ref()
+            .and_then(|link| s.link_source(link.source))
+            .or(t.filter(|_| blank.is_none()))
+            .filter(|tab| tab.conflict.is_some())
+            .or_else(|| conflicts.first().copied());
         if self.reader_find.as_ref().is_some_and(|f| {
             blank.is_some() || id != Some(f.owner) || !self.readers.contains_key(&f.owner)
         }) {
             self.reader_find = None;
         }
         let reader = id.and_then(|id| self.readers.get(&id));
-        let status =
-            self.status_message(s, linked_active, blank.is_some(), t, &ordered, reader, cx);
+        let status = conflict
+            .and_then(|tab| tab.conflict.clone())
+            .unwrap_or_else(|| {
+                self.status_message(s, linked_active, blank.is_some(), t, &ordered, reader, cx)
+            });
         let surface = s
             .workspace
             .sync_scroll
@@ -3188,7 +3284,7 @@ impl Render for Popout {
         .size_full()
         .flex()
         .flex_col()
-        .font_family(crate::fonts::ui())
+        .map(crate::fonts::ui_style)
         .text_sm()
         .bg(s.tab_surface())
         .text_color(s.normal_text())
@@ -3377,7 +3473,9 @@ impl Render for Popout {
             if completing && s.desk.update(cx, |d,cx| d.wiki_key(e,w,cx)).unwrap_or(false) {
                 return;
             }
-            if !completing && s.desk.update(cx, |d,cx| d.vim_key(true,e,w,cx)).unwrap_or(false) {
+            let mut close=None;
+            if !completing && s.desk.update(cx, |d,cx| d.vim_key(Some(&mut close),e,w,cx)).unwrap_or(false) {
+                if let Some(id)=close{s.close_note_tab(id,w,cx);}
                 cx.notify();
                 return;
             }
@@ -3428,7 +3526,7 @@ impl Render for Popout {
             if linked_active
                 && hotkeys::chord(&e.keystroke).as_deref() == Some("Ctrl+F")
                 && s.desk
-                    .read_with(cx, |d, _| d.resolve_shortcut("Ctrl+F").is_none())
+                    .read_with(cx, |d, _| d.shortcut_free("Ctrl+F"))
                     .unwrap_or(false)
             {
                 cx.stop_propagation();
@@ -3444,7 +3542,7 @@ impl Render for Popout {
                 }
                 if hotkeys::chord(&e.keystroke).as_deref() == Some("Ctrl+F")
                     && s.desk
-                        .read_with(cx, |d, _| d.resolve_shortcut("Ctrl+F").is_none())
+                        .read_with(cx, |d, _| d.shortcut_free("Ctrl+F"))
                         .unwrap_or(false)
                 {
                     cx.stop_propagation();
@@ -3680,7 +3778,7 @@ impl Render for Popout {
                             d.child(self.start_page(s, cx))
                         })
                         .when_some(linked.as_ref(), |d, link| {
-                            d.child(self.linked_body(link, linked_editor.as_ref(), h, s, cx))
+                            d.child(self.linked_body(note_width, link, linked_editor.as_ref(), h, s, cx))
                         })
                         .when_some(t.filter(|_| blank.is_none()), |d, t| {
                             let id = t.e.entity_id();
@@ -3698,9 +3796,7 @@ impl Render for Popout {
                                     .flex_col()
                                     .items_center()
                                     .w_full()
-                                    .px_3()
-                                    .pb_4()
-                                    .pt_1()
+                                    .when(s.workspace.header, |d| d.pt_1())
                                     .flex_1()
                                     .min_h_0()
                                     .when(s.workspace.header, |d| {
@@ -3712,8 +3808,10 @@ impl Render for Popout {
                                                 .w_full()
                                                 .h(px(36.))
                                                 .mb_2()
+                                                .px_3()
                                                 .child(self.travel_button(true, s, cx))
                                                 .child(self.travel_button(false, s, cx))
+                                                .map(|bar| s.file_bar(bar))
                                                 .child(path.trail())
                                                 .when(s.workspace.properties, |b| {
                                                     b.child(tool("window-fields", Icon::PropertyList,
@@ -3759,226 +3857,229 @@ impl Render for Popout {
                                                 .child(tab_menu()),
                                         )
                                     })
-                                    .when(s.workspace.show_title(), |d| {
-                                        d.child(self.title_row(s, &path, id, w, cx))
-                                    })
-                                    .when(reading, |b| {
-                                        b.child(
-                                            div()
-                                                .flex_1()
-                                                .min_h_0()
-                                                .w_full()
-                                                .text_size(size)
-                                                .when_some(s.appearance.note_line_height(), |d, h| d.line_height(relative(h)))
-                                                .font_family(font)
-                                                .when(s.workspace.readable, |b| {
-                                                    b.max_w(px(s.workspace.readable_width() as f32))
-                                                })
-                                                .when(s.appearance.font_wheel, |d| d.relative().child(crate::font_wheel::capture(self.desk.clone(), Some(self.owner))))
-                                                .child(self.reader_view(s, id, block_panels, cx)),
-                                        )
-                                    })
-                                    .when(!reading, |b| {
-                                        b.child(
-                                            div()
-                                                .w_full()
-                                                .when(s.workspace.readable, |d| {
-                                                    d.max_w(px(s.workspace.readable_width() as f32))
-                                                })
-                                                .flex_1()
-                                                .min_h_0()
-                                                .font_family(font)
-                                                .text_size(size)
-                                                .when_some(s.appearance.note_line_height(), |d, h| d.line_height(relative(h)))
-                                                .id(("live-window", id))
-                                                .when(s.appearance.font_wheel, |d| d.relative().child(crate::font_wheel::capture(self.desk.clone(), Some(self.owner))))
-                                                .capture_key_down(cx.listener(move |p, ev: &KeyDownEvent, w, cx| {
-                                                    if let Some(key) = live_table::cell_key(ev)
-                                                        && p.id == Some(id) && !p.readers.contains_key(&id)
-                                                        && p.desk.update(cx, |d,cx| {
-                                                            d.live_for(id) && d.window_tab(w.window_handle()).is_some_and(|t|
-                                                                t.e.entity_id()==id && t.surface().move_table_selection(key,w,cx))
-                                                        }).unwrap_or(false) {
-                                                        return;
-                                                    }
-                                                    if live::CardCommand::shortcut(ev) && p.id == Some(id) && !p.readers.contains_key(&id)
-                                                        && p.desk.update(cx, |d,cx| {
-                                                            d.window_tab(w.window_handle()).is_some_and(|t|
-                                                                t.e.entity_id()==id && t.surface().keyboard_card_menu(d,ev,w,cx))
-                                                        }).unwrap_or(false) {
-                                                        cx.stop_propagation();
-                                                        w.prevent_default();
-                                                    }
-                                                }))
-                                                .on_action(cx.listener(move |p, command: &live::CardCommand, w, cx| {
-                                                    if p.id != Some(id) || p.readers.contains_key(&id) || p.field_sheet.is_some() || p.palette.is_some() || p.picture.is_some() || p.link_choice.is_some() {return;}
-                                                    let hit = p.desk.read_with(cx, |d,cx| {
-                                                        d.window_tab(w.window_handle())?.surface().card_command(d,command,cx)
-                                                    });
-                                                    if let Ok(Some((page,action))) = hit {
-                                                        p.activate_window_hit(id,live::WindowHit::Card(page,action),w,cx);
-                                                    } else {
-                                                        p.format_error = Some(lang.text("Команда недоступна. Откройте меню вложения заново", "Command unavailable. Reopen the attachment menu").into());
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .on_action(cx.listener(move |p, action: &editor_menu::Run, w, cx| {
-                                                    if p.id != Some(id) || p.readers.contains_key(&id) || p.field_sheet.is_some() || p.palette.is_some() || p.picture.is_some() || p.link_choice.is_some() {
-                                                        return;
-                                                    }
-                                                    let _ = p.desk.update(cx, |d, cx| {
-                                                        if d.window_tab(w.window_handle()).is_some_and(|t| t.e.entity_id() == id) {
-                                                            p.format_error = d.run_editor_menu(id, action, w, cx).err();
-                                                        }
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                                .on_hover(cx.listener(move |p, over: &bool, _, cx| {
-                                                    if !*over {
-                                                        let _ = p.desk.update(cx, |d, cx| d.hover_list(id, None, cx));
-                                                    }
-                                                }))
-                                                .capture_any_mouse_down(cx.listener(
-                                                    move |p, ev: &MouseDownEvent, w, cx| {
-                                                        p.embed_down(id, ev, w, cx)
-                                                    },
-                                                ))
-                                                .capture_any_mouse_up(cx.listener(
-                                                    move |p, ev: &MouseUpEvent, w, cx| {
-                                                        p.embed_up(id, ev, w, cx)
-                                                    },
-                                                ))
-                                                .on_mouse_move(cx.listener(
-                                                    move |p, e: &MouseMoveEvent, w, cx| {
-                                                        let _ = p.desk.update(cx, |d, cx| d.hover_list(id, Some(e.position), cx));
-                                                        p.preview_link(id, e, w, cx)
-                                                    },
-                                                ))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(
-                                                        move |s, ev: &MouseDownEvent, w, cx| {
-                                                            let _ =
-                                                                s.desk.read_with(cx, |d, cx| {
-                                                                    if let Some(t) = d
-                                                                        .window_tab(
-                                                                            w.window_handle(),
-                                                                        )
-                                                                        .filter(|t| {
-                                                                            t.e.entity_id() == id
-                                                                        })
-                                                                    {
-                                                                        t.live_press(ev, cx)
-                                                                    }
-                                                                });
-                                                        },
-                                                    ),
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |s, ev: &ClickEvent, w, cx| {
-                                                        let Some(hit) = s
-                                                            .desk
-                                                            .read_with(cx, |d, cx| {
-                                                                d.window_tab(w.window_handle())
-                                                                    .filter(|t| {
-                                                                        t.e.entity_id() == id
-                                                                    })
-                                                                    .and_then(|t| {
-                                                                        t.live_hit(ev, cx)
-                                                                    })
-                                                            })
-                                                            .ok()
-                                                            .flatten()
-                                                        else {
-                                                            return;
-                                                        };
-                                                        cx.stop_propagation();
-                                                        match hit {
-                                                            live::Hit::Tag(name, toggle) => {
-                                                                s.search_tag(&name, toggle, w, cx);
-                                                            }
-                                                            live::Hit::Link(cmd) => {
-                                                                s.route_link(cmd, w, cx)
-                                                            }
-                                                            live::Hit::Footnote(at, range) => {
-                                                                let _ =
-                                                                    s.desk.update(cx, |d, cx| {
-                                                                        d.follow_editor_marker(
-                                                                            id, at, range, w, cx,
-                                                                        )
-                                                                    });
-                                                            }
-                                                            live::Hit::Task(mark) => {
-                                                                let _ =
-                                                                    s.desk.update(cx, |d, cx| {
-                                                                        s.format_error = d
-                                                                            .toggle_live(
-                                                                                id, mark, w, cx,
-                                                                            )
-                                                                            .err();
-                                                                    });
-                                                                cx.notify();
-                                                            }
-                                                        }
-                                                    },
-                                                ))
-                                                .child(
-                                                    Editor::new(&t.e)
-                                                        .context_menu(editor_menu::builder(self.desk.clone(), id))
-                                                        .size_full()
-                                                        .appearance(false)
-                                                        .bordered(false)
-                                                        .font_family(font)
+                                    .child(
+                                        self.pane_width.measure(crate::note_path::file_body(&s.appearance, s.workspace.header), s)
+                                            .when(s.workspace.show_title(), |d| {
+                                                d.child(self.title_row(s, &path, note_width, id, w, cx))
+                                            })
+                                            .when(reading, |b| {
+                                                b.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_h_0()
+                                                        .w_full()
                                                         .text_size(size)
                                                         .when_some(s.appearance.note_line_height(), |d, h| d.line_height(relative(h)))
-                                                        .aria_label(lang.text("Текст заметки", "Note text")),
+                                                        .map(crate::fonts::note_style(fixed))
+                                                        .when(s.workspace.readable, |b| {
+                                                            b.max_w(note_width)
+                                                        })
+                                                        .when(s.appearance.font_wheel, |d| d.relative().child(crate::font_wheel::capture(self.desk.clone(), Some(self.owner))))
+                                                        .child(self.reader_view(s, id, block_panels, cx)),
                                                 )
-                                                .map(|body| crate::drop_text::target(body, t.e.clone(), self.desk.clone(), s.accent()))
-                                                .when(
-                                                    s.note_live(t)
-                                                        && s.workspace.live_property_display() == vault::PropertyDisplay::Visible
-                                                        && t.live.1.property_rows.get() > 0,
-                                                    |body| {
-                                                        body.relative().child(
-                                                            div()
-                                                                .absolute()
-                                                                .inset_0()
-                                                                .overflow_hidden()
-                                                                .child(
-                                                                    self.inline_fields(t, s, cx),
-                                                                ),
-                                                        )
-                                                    },
-                                                )
-                                                .when(
-                                                    s.note_live(t)
-                                                        && self.field_sheet.is_none()
-                                                        && self.palette.is_none()
-                                                        && self.blank.quick.is_none()
-                                                        && self.link_choice.is_none(),
-                                                    |body| {
-                                                        let view = cx.weak_entity();
-                                                        body.relative().child(
-                                                            live::grips::editor_layer(
-                                                                id,
-                                                                self.desk.clone(),
-                                                                Some(h),
-                                                                move |message, cx| {
+                                            })
+                                            .when(!reading, |b| {
+                                                b.child(
+                                                    div()
+                                                        .w_full()
+                                                        .when(s.workspace.readable, |d| {
+                                                            d.max_w(note_width)
+                                                        })
+                                                        .flex_1()
+                                                        .min_h_0()
+                                                        .map(crate::fonts::note_style(fixed))
+                                                        .text_size(size)
+                                                        .when_some(s.appearance.note_line_height(), |d, h| d.line_height(relative(h)))
+                                                        .id(("live-window", id))
+                                                        .when(s.appearance.font_wheel, |d| d.relative().child(crate::font_wheel::capture(self.desk.clone(), Some(self.owner))))
+                                                        .capture_key_down(cx.listener(move |p, ev: &KeyDownEvent, w, cx| {
+                                                            if let Some(key) = live_table::cell_key(ev)
+                                                                && p.id == Some(id) && !p.readers.contains_key(&id)
+                                                                && p.desk.update(cx, |d,cx| {
+                                                                    d.live_for(id) && d.window_tab(w.window_handle()).is_some_and(|t|
+                                                                        t.e.entity_id()==id && t.surface().move_table_selection(key,w,cx))
+                                                                }).unwrap_or(false) {
+                                                                return;
+                                                            }
+                                                            if live::CardCommand::shortcut(ev) && p.id == Some(id) && !p.readers.contains_key(&id)
+                                                                && p.desk.update(cx, |d,cx| {
+                                                                    d.window_tab(w.window_handle()).is_some_and(|t|
+                                                                        t.e.entity_id()==id && t.surface().keyboard_card_menu(d,ev,w,cx))
+                                                                }).unwrap_or(false) {
+                                                                cx.stop_propagation();
+                                                                w.prevent_default();
+                                                            }
+                                                        }))
+                                                        .on_action(cx.listener(move |p, command: &live::CardCommand, w, cx| {
+                                                            if p.id != Some(id) || p.readers.contains_key(&id) || p.field_sheet.is_some() || p.palette.is_some() || p.picture.is_some() || p.link_choice.is_some() {return;}
+                                                            let hit = p.desk.read_with(cx, |d,cx| {
+                                                                d.window_tab(w.window_handle())?.surface().card_command(d,command,cx)
+                                                            });
+                                                            if let Ok(Some((page,action))) = hit {
+                                                                p.activate_window_hit(id,live::WindowHit::Card(page,action),w,cx);
+                                                            } else {
+                                                                p.format_error = Some(lang.text("Команда недоступна. Откройте меню вложения заново", "Command unavailable. Reopen the attachment menu").into());
+                                                                cx.notify();
+                                                            }
+                                                        }))
+                                                        .on_action(cx.listener(move |p, action: &editor_menu::Run, w, cx| {
+                                                            if p.id != Some(id) || p.readers.contains_key(&id) || p.field_sheet.is_some() || p.palette.is_some() || p.picture.is_some() || p.link_choice.is_some() {
+                                                                return;
+                                                            }
+                                                            let _ = p.desk.update(cx, |d, cx| {
+                                                                if d.window_tab(w.window_handle()).is_some_and(|t| t.e.entity_id() == id) {
+                                                                    p.format_error = d.run_editor_menu(id, action, w, cx).err();
+                                                                }
+                                                            });
+                                                            cx.notify();
+                                                        }))
+                                                        .on_hover(cx.listener(move |p, over: &bool, _, cx| {
+                                                            if !*over {
+                                                                let _ = p.desk.update(cx, |d, cx| d.hover_list(id, None, cx));
+                                                            }
+                                                        }))
+                                                        .capture_any_mouse_down(cx.listener(
+                                                            move |p, ev: &MouseDownEvent, w, cx| {
+                                                                p.embed_down(id, ev, w, cx)
+                                                            },
+                                                        ))
+                                                        .capture_any_mouse_up(cx.listener(
+                                                            move |p, ev: &MouseUpEvent, w, cx| {
+                                                                p.embed_up(id, ev, w, cx)
+                                                            },
+                                                        ))
+                                                        .on_mouse_move(cx.listener(
+                                                            move |p, e: &MouseMoveEvent, w, cx| {
+                                                                let _ = p.desk.update(cx, |d, cx| d.hover_list(id, Some(e.position), cx));
+                                                                p.preview_link(id, e, w, cx)
+                                                            },
+                                                        ))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |s, ev: &MouseDownEvent, w, cx| {
                                                                     let _ =
-                                                                        view.update(cx, |p, cx| {
-                                                                            if p.id == Some(id) {
-                                                                                p.format_error =
-                                                                                    message;
-                                                                                cx.notify();
+                                                                        s.desk.read_with(cx, |d, cx| {
+                                                                            if let Some(t) = d
+                                                                                .window_tab(
+                                                                                    w.window_handle(),
+                                                                                )
+                                                                                .filter(|t| {
+                                                                                    t.e.entity_id() == id
+                                                                                })
+                                                                            {
+                                                                                t.live_press(ev, cx)
                                                                             }
                                                                         });
                                                                 },
                                                             ),
                                                         )
-                                                    },
-                                                ),
-                                        )
-                                    }),
+                                                        .on_click(cx.listener(
+                                                            move |s, ev: &ClickEvent, w, cx| {
+                                                                let Some(hit) = s
+                                                                    .desk
+                                                                    .read_with(cx, |d, cx| {
+                                                                        d.window_tab(w.window_handle())
+                                                                            .filter(|t| {
+                                                                                t.e.entity_id() == id
+                                                                            })
+                                                                            .and_then(|t| {
+                                                                                t.live_hit(ev, cx)
+                                                                            })
+                                                                    })
+                                                                    .ok()
+                                                                    .flatten()
+                                                                else {
+                                                                    return;
+                                                                };
+                                                                cx.stop_propagation();
+                                                                match hit {
+                                                                    live::Hit::Tag(name, toggle) => {
+                                                                        s.search_tag(&name, toggle, w, cx);
+                                                                    }
+                                                                    live::Hit::Link(cmd) => {
+                                                                        s.route_link(cmd, w, cx)
+                                                                    }
+                                                                    live::Hit::Footnote(at, range) => {
+                                                                        let _ =
+                                                                            s.desk.update(cx, |d, cx| {
+                                                                                d.follow_editor_marker(
+                                                                                    id, at, range, w, cx,
+                                                                                )
+                                                                            });
+                                                                    }
+                                                                    live::Hit::Task(mark) => {
+                                                                        let _ =
+                                                                            s.desk.update(cx, |d, cx| {
+                                                                                s.format_error = d
+                                                                                    .toggle_live(
+                                                                                        id, mark, w, cx,
+                                                                                    )
+                                                                                    .err();
+                                                                            });
+                                                                        cx.notify();
+                                                                    }
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            Editor::new(&t.e)
+                                                                .context_menu(editor_menu::builder(self.desk.clone(), id))
+                                                                .size_full()
+                                                                .appearance(false)
+                                                                .bordered(false)
+                                                                .map(crate::fonts::note_style(fixed))
+                                                                .text_size(size)
+                                                                .when_some(s.appearance.note_line_height(), |d, h| d.line_height(relative(h)))
+                                                                .aria_label(lang.text("Текст заметки", "Note text")),
+                                                        )
+                                                        .map(|body| crate::drop_text::target(body, t.e.clone(), self.desk.clone(), s.accent()))
+                                                        .when(
+                                                            s.note_live(t)
+                                                                && s.workspace.live_property_display() == vault::PropertyDisplay::Visible
+                                                                && t.live.1.property_rows.get() > 0,
+                                                            |body| {
+                                                                body.relative().child(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .inset_0()
+                                                                        .overflow_hidden()
+                                                                        .child(
+                                                                            self.inline_fields(t, s, cx),
+                                                                        ),
+                                                                )
+                                                            },
+                                                        )
+                                                        .when(
+                                                            s.note_live(t)
+                                                                && self.field_sheet.is_none()
+                                                                && self.palette.is_none()
+                                                                && self.blank.quick.is_none()
+                                                                && self.link_choice.is_none(),
+                                                            |body| {
+                                                                let view = cx.weak_entity();
+                                                                body.relative().child(
+                                                                    live::grips::editor_layer(
+                                                                        id,
+                                                                        self.desk.clone(),
+                                                                        Some(h),
+                                                                        move |message, cx| {
+                                                                            let _ =
+                                                                                view.update(cx, |p, cx| {
+                                                                                    if p.id == Some(id) {
+                                                                                        p.format_error =
+                                                                                            message;
+                                                                                        cx.notify();
+                                                                                    }
+                                                                                });
+                                                                        },
+                                                                    ),
+                                                                )
+                                                            },
+                                                        ),
+                                                )
+                                            }),
+                                    ),
                             )
                         }),
                 )
@@ -3987,12 +4088,11 @@ impl Render for Popout {
         )
         .children(links)
         .when(s.audio.busy(), |d| d.child(self.recording_bar(s, h, cx)))
+        .children(s.vim_prompt(t))
         .child(
-            div()
-                .bg(s.panel())
+            s.status_style().layout(div()
                 .px_4()
                 .py_1()
-                .text_color(s.accent())
                 .flex()
                 .items_center()
                 .gap_2()
@@ -4003,6 +4103,7 @@ impl Render for Popout {
                             "window-record",
                             lang.text("● Запись", "● Recording"),
                             Cmd::StartRecording,
+                            (s,h),
                             cx,
                         ))
                     },
@@ -4023,13 +4124,13 @@ impl Render for Popout {
                 .when_some(conflict, |d, tab| {
                     let target = s.conflict_target(tab);
                     let window = cx.weak_entity();
-                    let chooser = s.conflict_chooser(ordered.iter().copied(), move |target,w,cx| {
-                        let _ = window.update(cx, |p,cx| p.compare(target,w,cx));
+                    let chooser = s.conflict_chooser(conflicts.iter().copied(), move |target,w,cx| {
+                        let _ = window.update(cx, |p,cx| p.compare_status(target,w,cx));
                     });
                     let label = if s.review.is_some() {
                         lang.text("К открытому сравнению", "Return to comparison").to_string()
                     } else {
-                        format!("{} · {}", lang.text("Сравнить версии", "Compare versions"), tab.n.path)
+                        format!("{} · {}", target.label(lang), tab.n.path)
                     };
                     let button = div()
                         .id("popout-compare")
@@ -4043,13 +4144,14 @@ impl Render for Popout {
                         .bg(hover)
                         .cursor_pointer()
                         .hover(|d| d.underline())
-                        .on_click(cx.listener(move |p, _, w, cx| p.compare(&target, w, cx)))
+                        .on_click(cx.listener(move |p, _, w, cx| p.compare_status(&target, w, cx)))
                         .child(label);
                     #[cfg(all(test, windows))]
                     let button = smoke::toolbar_point(button, 188530);
                     d.child(button).children(chooser)
                 })
                 .child(div().flex_1().min_w_0().truncate().child(status))
+                .when(conflict.is_none(),|bar|bar.children(s.index_indicator(self.desk.clone(),w)))
                 .when(
                     s.appearance.status && conflict.is_none() && (blank.is_none() || linked_active),
                     |d| d.child(self.window_status_controls(s, w, cx)),
@@ -4064,7 +4166,7 @@ impl Render for Popout {
                 )
                 .when(linked_active && counts_enabled, |d| {
                     d.child(self.linked_status.label(s.appearance.language, compact_counts))
-                }),
+                })),
         )
         .children(s.hover_card_in(Some(h), Some(self.owner), w, cx))
         .when_some(completion, |d,p| d.child(s.wiki_view_for(p,w,cx,Self::accept_completion,Self::turn_completion)))

@@ -19,7 +19,9 @@ pub(super) struct Row {
 }
 impl Row {
     pub fn matches(&self, query: &str) -> bool {
-        self.title.to_lowercase().contains(query) || self.id.to_lowercase().contains(query)
+        self.title.to_lowercase().contains(query)
+            || self.id.to_lowercase().contains(query)
+            || (self.kind == "command" && hotkeys::import::matches_source(&self.id, query, false))
     }
 }
 
@@ -153,6 +155,9 @@ impl Desk {
             {
                 let enabled = available(&r.action);
                 let mut item = json!({"kind":r.kind,"id":r.id,"title":r.title,"enabled":enabled,"pinIndex":r.pin,"recentIndex":r.recent,"canRaise":r.raise.is_some(),"canLower":r.lower.is_some()});
+                if r.kind == "command" {
+                    item["importIds"] = json!(hotkeys::import::import_ids(&r.id));
+                }
                 if let Cmd::Extension(_, command) = &r.action {
                     item["builtin"] = json!(command.action);
                     if enabled {
@@ -249,6 +254,28 @@ impl Desk {
         if a["token"] != self.palette_token(&rows) {
             return Err("Palette changed. Refresh desktop_palette.");
         }
+        if matches!(
+            a["operation"].as_str(),
+            Some("previewImport" | "applyImport")
+        ) {
+            if a.get("kind").is_some() || a.get("id").is_some() {
+                return Err("Omit kind and id for palette import");
+            }
+            let source = a["source"]
+                .as_str()
+                .ok_or("Supply command-palette.json text")?;
+            let plan = PinImport::build(self, source)?;
+            if a["operation"] == "previewImport" {
+                return Ok(plan.report(self.appearance.language));
+            }
+            if a["reviewed"] != true || a["previewToken"] != plan.token {
+                return Err("Review the current palette import first");
+            }
+            let count = plan.commands.len();
+            self.change_setting(ImportPins(Arc::new(plan)), w, cx)
+                .map_err(|_| "Could not apply pins. Refresh desktop_palette and preview again.")?;
+            return Ok(json!({"saved":true,"added":count}));
+        }
         let change = if a["operation"] == "clearRecent" {
             if a.get("kind").is_some() || a.get("id").is_some() {
                 return Err("Omit kind and id to clear all recent commands");
@@ -276,4 +303,163 @@ impl Desk {
 
 fn shortcut_token(token: &str, context: &str, id: &str) -> String {
     digest_hex(&json!([token, context, id]).to_string())
+}
+
+// Only resolved built-ins survive review. Never retain the clipboard or
+// turn a plugin identifier into an executable command.
+pub(crate) struct PinImport {
+    palette: String,
+    token: String,
+    commands: Vec<hotkeys::Command>,
+    unknown: usize,
+    repeated: usize,
+    existing: usize,
+}
+
+impl PinImport {
+    fn build(d: &Desk, source: &str) -> Result<Self, &'static str> {
+        #[derive(serde::Deserialize)]
+        struct Input {
+            #[serde(rename = "pinnedCommands")]
+            pins: Vec<String>,
+        }
+        let invalid = "Expected command-palette.json with pinnedCommands (up to 512 IDs, 64 KiB)";
+        if source.len() > 65536 {
+            return Err(invalid);
+        }
+        let input: Input =
+            serde_json::from_str(source.trim_start_matches('\u{feff}')).map_err(|_| invalid)?;
+        if input.pins.len() > 512 {
+            return Err(invalid);
+        }
+        let palette = d.palette_token(&d.palette_settings());
+        let mut commands = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let (mut unknown, mut repeated, mut existing) = (0, 0, 0);
+        for id in input.pins {
+            let Some(cmd) = hotkeys::import::builtin(&id) else {
+                unknown += 1;
+                continue;
+            };
+            if !seen.insert(cmd.id) {
+                repeated += 1;
+            } else if d.workspace.pinned_commands.iter().any(|key| key == cmd.id) {
+                existing += 1;
+            } else {
+                commands.push(cmd);
+            }
+        }
+        let token = digest_hex(
+            &json!([
+                palette,
+                digest_hex(source),
+                commands.iter().map(|c| c.id).collect::<Vec<_>>()
+            ])
+            .to_string(),
+        );
+        Ok(Self {
+            palette,
+            token,
+            commands,
+            unknown,
+            repeated,
+            existing,
+        })
+    }
+
+    fn report(&self, lang: vault::UiLanguage) -> Value {
+        let added = self
+            .commands
+            .iter()
+            .map(|cmd| json!({"id":cmd.id,"title":cmd.title_in(lang)}))
+            .collect::<Vec<_>>();
+        json!({"previewToken":self.token,"canApply":!added.is_empty(),"add":added,
+            "unknown":self.unknown,"duplicates":self.repeated,"alreadyPinned":self.existing})
+    }
+
+    pub(super) fn append(&self, d: &Desk, p: &mut vault::Workspace) -> vault::Result<()> {
+        if self.commands.is_empty() || self.palette != d.palette_token(&d.palette_settings()) {
+            return Err(d
+                .appearance
+                .language
+                .text(
+                    "Повторите предпросмотр закреплений",
+                    "Preview pinned commands again",
+                )
+                .into());
+        }
+        p.pinned_commands
+            .extend(self.commands.iter().map(|c| c.id.to_owned()));
+        Ok(())
+    }
+}
+
+impl Preferences {
+    pub(super) fn paste_palette_pins(&mut self, cx: &mut Context<Self>) {
+        let Some(desk) = self.desk.upgrade() else {
+            return;
+        };
+        let raw = cx
+            .read_from_clipboard()
+            .and_then(|i| i.text())
+            .unwrap_or_default();
+        match PinImport::build(desk.read(cx), &raw) {
+            Ok(plan) => self.pin_import = Some(Arc::new(plan)),
+            Err(_) => self.error = self.language.text(
+                "Нужен command-palette.json с массивом pinnedCommands до 512 команд и размером до 64 КиБ",
+                "Expected command-palette.json with pinnedCommands (up to 512 IDs, 64 KiB)"
+            ).into(),
+        }
+    }
+
+    pub(super) fn pin_import_panel(&self, cx: &Context<Self>) -> Div {
+        let lang = self.language;
+        let panel = div().flex().flex_col().items_start().gap_2().py_2();
+        let Some(plan) = &self.pin_import else {
+            return panel.child(
+                self.button(
+                    39001,
+                    lang.text(
+                        "Вставить command-palette.json из буфера обмена…",
+                        "Paste command-palette.json from clipboard…",
+                    )
+                    .into(),
+                    PreviewPins,
+                    cx,
+                ),
+            );
+        };
+        let mut panel = panel.child(format!(
+            "{} · {}   {} · {}   {} · {}   {} · {}",
+            lang.text("Добавить", "Add"),
+            plan.commands.len(),
+            lang.text("Уже закреплено", "Already pinned"),
+            plan.existing,
+            lang.text("Повторы", "Duplicates"),
+            plan.repeated,
+            lang.text("Неизвестные", "Unknown"),
+            plan.unknown
+        ));
+        for cmd in &plan.commands {
+            panel = panel.child(format!("{} · {}", cmd.title_in(lang), cmd.id));
+        }
+        let mut actions = div().flex().gap_2().flex_wrap();
+        if !plan.commands.is_empty() {
+            actions = actions.child(
+                self.button(
+                    39002,
+                    lang.text("Добавить в конец списка", "Append to pinned commands")
+                        .into(),
+                    ImportPins(plan.clone()),
+                    cx,
+                ),
+            );
+        }
+        panel.child(actions.child(self.button(
+            39003,
+            lang.text("Отмена", "Cancel").into(),
+            CancelPins,
+            cx,
+        )))
+    }
 }

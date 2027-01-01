@@ -19,11 +19,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let opening = if self.v.contains_note(&path) || matches!(opening, SearchOpen::Place(_)) {
-            opening
-        } else {
-            SearchOpen::Current
-        };
+        if opening == SearchOpen::Duplicate && !self.can_open_document_tab(&path) {
+            return;
+        }
         if let (Some(host), Some(id)) = (host, owner)
             && self.rail_by_id(id).is_some()
         {

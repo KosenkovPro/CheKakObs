@@ -24,10 +24,7 @@ impl Desk {
             return None;
         }
         if !old.multiple.is_empty() {
-            let ranges = old.literal_ranges(before, rows, &self.selection_hidden(rows))?;
-            let mut selected = Selection::default();
-            selected.project_ranges(ranges, after, next, &self.selection_hidden(next))?;
-            return Some(selected);
+            return old.for_move(self, before, rows)?.restore(self, after, next);
         }
         let (anchor, head) = old
             .cells
@@ -46,7 +43,8 @@ impl Desk {
                 || a.text != b.text
                 || selectable(a) != selectable(b)
                 || prefix(a) != prefix(b)
-                || a.table.as_ref().map(|t| &t.cells) != b.table.as_ref().map(|t| &t.cells)
+                || a.table.as_ref().map(transfer::TableSnapshot::capture)
+                    != b.table.as_ref().map(transfer::TableSnapshot::capture)
             {
                 return None;
             }

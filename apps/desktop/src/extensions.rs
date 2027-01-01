@@ -193,8 +193,7 @@ pub(crate) fn remove_package(p: &mut vault::Workspace, i: usize) {
 }
 
 pub(crate) fn command_id(pack: &str, command: &Command) -> String {
-    // Both API 1 identifiers exclude colons.
-    format!("package:{pack}:{}", command.id)
+    command.binding_id(pack)
 }
 
 pub(crate) fn command(p: &vault::Workspace, key: &str) -> Option<Cmd> {
@@ -214,6 +213,32 @@ impl Desk {
                 && self.move_progress.is_none())
             .then_some(action);
         }
+        let available = match action {
+            Cmd::GoBack => self.active_web_history(true).unwrap_or_else(|| {
+                !self.back.is_empty() || self.pdf_command_enabled("history-back")
+            }),
+            Cmd::GoForward => self.active_web_history(false).unwrap_or_else(|| {
+                !self.ahead.is_empty() || self.pdf_command_enabled("history-forward")
+            }),
+            Cmd::Reopen => !self.closed.is_empty(),
+            Cmd::Cycle(_) => {
+                let tabs = self.file_row(self.group_tabs().len()).keys().len();
+                tabs > 1
+                    || tabs
+                        + self
+                            .graph_tabs()
+                            .filter(|g| {
+                                Arc::ptr_eq(&self.graph_owner(g), &self.main_links[0].group)
+                            })
+                            .take(2)
+                            .count()
+                        > 1
+            }
+            _ => true,
+        };
+        if !available {
+            return None;
+        }
         if matches!(action, Cmd::VisitMark(_)) {
             self.workspace.search_enabled.then_some(action)
         } else {
@@ -226,6 +251,18 @@ impl Desk {
                     | Cmd::DailyDate
                     | Cmd::Graph(false)
                     | Cmd::AllProperties
+                    | Cmd::RandomNote
+                    | Cmd::Layouts
+                    | Cmd::FilesPane
+                    | Cmd::FindTabs
+                    | Cmd::RecentTabs
+                    | Cmd::GoBack
+                    | Cmd::GoForward
+                    | Cmd::Cycle(_)
+                    | Cmd::NewTab
+                    | Cmd::Reopen
+                    | Cmd::FindInNote(false)
+                    | Cmd::Read
             ) && self.tabs.get(self.active).is_none()
             {
                 return None;
@@ -259,6 +296,23 @@ impl Desk {
             Action::GlobalGraph {} => Cmd::Graph(false),
             Action::AllProperties {} => Cmd::AllProperties,
             Action::Tags {} => Cmd::Tags,
+            Action::Templates {} => Cmd::Templates,
+            Action::RandomNote {} => Cmd::RandomNote,
+            Action::Slides {} => Cmd::Slides,
+            Action::FileExplorer {} => Cmd::FilesPane,
+            Action::FindTabs {} => Cmd::FindTabs,
+            Action::RecentTabs {} => Cmd::RecentTabs,
+            Action::FindInView {} => Cmd::FindInNote(false),
+            Action::ToggleReading {} => Cmd::Read,
+            Action::GoBack {} => Cmd::GoBack,
+            Action::GoForward {} => Cmd::GoForward,
+            Action::NextTab {} => Cmd::Cycle(true),
+            Action::PreviousTab {} => Cmd::Cycle(false),
+            Action::ReopenTab {} => Cmd::Reopen,
+            Action::NewTab {} => Cmd::NewTab,
+            Action::UnlinkedMentions {} => Cmd::Unlinked,
+            Action::History {} => Cmd::History,
+            Action::Workspaces {} => Cmd::Layouts,
             Action::Outline {} => Cmd::Outline,
             Action::Backlinks {} => Cmd::Backlinks,
             Action::Outgoing {} => Cmd::Outgoing,

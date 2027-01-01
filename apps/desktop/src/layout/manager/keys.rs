@@ -71,11 +71,11 @@ impl Desk {
         }
         let key = e.keystroke.key.as_str();
         let mods = e.keystroke.modifiers;
-        let command = (mods.control || mods.platform) && !mods.alt && !mods.shift;
+        let command = crate::hotkeys::primary(mods) && !mods.alt && !mods.shift;
         let alt = mods.alt && !mods.control && !mods.platform && !mods.shift;
         let plain = !mods.alt && !mods.control && !mods.platform && !mods.shift;
         let browsing = m.editing.is_none();
-        let reviewing = m.editing.as_ref().is_some_and(|e| !e.op.needs_name());
+        let reviewing = m.editing.as_ref().is_some_and(|e| !e.needs_name());
         if (alt && (!browsing || matches!(key, "pageup" | "pagedown"))
             || plain && (reviewing || !browsing && matches!(key, "pageup" | "pagedown")))
             && m.scroll_page(key)
@@ -86,7 +86,7 @@ impl Desk {
             return;
         }
         let finding = browsing && m.filter.read(cx).focus_handle(cx).is_focused(w);
-        let focus = browsing && key == "f" && command;
+        let focus = browsing && crate::hotkeys::chord(&e.keystroke).as_deref() == Some("Ctrl+F");
         let tab = browsing && key == "tab" && !mods.control && !mods.platform && !mods.alt;
         let step = finding && plain && matches!(key, "up" | "down" | "pageup" | "pagedown");
         let display_number = (finding && alt && m.expanded.is_some() && key.len() == 1)
@@ -183,7 +183,7 @@ impl Desk {
                 "left" => m.choose(next, None),
                 _ => m.choose(next, (index == next).then(|| m.expanded.clone()).flatten()),
             }
-        } else if m.editing.as_ref().is_none_or(|e| e.op.needs_name()) {
+        } else if m.editing.as_ref().is_none_or(|e| e.needs_name()) {
             if plain {
                 self.manage(Cmd::SaveLayout, w, cx);
             }

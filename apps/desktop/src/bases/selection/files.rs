@@ -50,8 +50,8 @@ impl FileRequest {
         let (paths, geometry, cells) = if let Some((path, id)) = &self.detached {
             let child = d
                 .files_out
-                .get(path)
-                .filter(|link| link.window == self.source && link.view.entity_id() == *id)
+                .window(path, self.source)
+                .filter(|link| link.view.entity_id() == *id)
                 .ok_or(stale)?
                 .view
                 .clone();

@@ -322,28 +322,90 @@ impl Page {
     }
 }
 
+impl Page {
+    pub(super) fn can_find_page(&self) -> bool {
+        #[cfg(unix)]
+        if self.visual.extracting || (self.visual.active() && !self.visual.ready) {
+            return false;
+        }
+        self.video.is_none()
+            && self.loaded
+            && !self.suspended
+            && !self.opening
+            && !self.reader_pending
+            && (self.text.is_some() || self.browser.is_some())
+    }
+
+    // WebView2 and WebKit return text asynchronously. Never focus a different page
+    // after a navigation, a tab switch, or a move between windows.
+    pub(super) fn focus_find_after_read(&self, host: AnyWindowHandle, cx: &mut Context<Desk>) {
+        let key = Rc::downgrade(&self.life);
+        let generation = self.generation;
+        let desk = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = host.update(cx, |_, w, cx| {
+                let _ = desk.update(cx, |d, cx| {
+                    let Some(i) = d.web.locate(&key) else { return };
+                    let page = &d.web.items[i];
+                    if page.generation != generation
+                        || !page.reader_visible()
+                        || page.host.unwrap_or(d.settings_owner) != host
+                        || (page.host.is_none() && d.web.active != Some(i))
+                        || d.mcp_dialog_open()
+                        || d.jump_busy(cx)
+                    {
+                        return;
+                    }
+                    d.open_web_find_field(i, w, cx);
+                });
+            });
+        });
+    }
+}
+
 impl Desk {
-    pub(crate) fn active_web_reader(&self) -> Option<usize> {
+    pub(super) fn web_find_chord(&self, chord: &str) -> bool {
+        match self.resolve_shortcut(chord) {
+            Some(Cmd::FindInNote(false)) => true,
+            None => chord == "Ctrl+F" && self.shortcut_free(chord),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn active_web_find_page(&self) -> Option<usize> {
         let i = self.web.active?;
         let p = self.web.items.get(i)?;
-        (self.workspace.web && p.host.is_none() && p.text.is_some()).then_some(i)
+        (self.workspace.web && p.host.is_none() && p.can_find_page()).then_some(i)
     }
 
     pub(crate) fn start_web_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(i) = self.active_web_reader() else {
-            return;
-        };
-        if self.web.items[i].find.is_none() {
-            self.view_focus.focus(w, cx);
+        if let Some(i) = self.active_web_find_page() {
+            self.page_op(i, Op::Find, w, cx);
         }
-        let _ = self.web.items[i].find_action(
-            Action::Open,
-            None,
-            cx.weak_entity(),
-            self.appearance.language,
-            w,
-            cx,
-        );
+    }
+
+    pub(super) fn open_web_find_field(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let page = &mut self.web.items[i];
+        if !page.can_find_page() || page.text.is_none() {
+            return;
+        }
+        #[cfg(unix)]
+        if page.visual.active() {
+            // A new visual session may have opened since capture completed.
+            return;
+        }
+        let owner = cx.weak_entity();
+        let lang = self.appearance.language;
+        if let Some(host) = page.host.filter(|h| *h != w.window_handle()) {
+            let _ = host.update(cx, |_, child, cx| {
+                page.find_action(Action::Open, None, owner, lang, child, cx)
+            });
+        } else {
+            if page.host.is_none() && page.find.is_none() {
+                self.view_focus.focus(w, cx);
+            }
+            let _ = page.find_action(Action::Open, None, owner, lang, w, cx);
+        }
         cx.notify();
     }
 
@@ -356,7 +418,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> bool {
         let p = &self.web.items[i];
-        if p.text.is_none() {
+        if !p.can_find_page() {
             return false;
         }
         let focused = p
@@ -374,19 +436,16 @@ impl Desk {
             return true;
         }
         let k = &e.keystroke;
-        let open = hotkeys::chord(k).is_some_and(|chord| match self.resolve_shortcut(&chord) {
-            Some(Cmd::FindInNote(false)) => true,
-            None => chord == "Ctrl+F",
-            _ => false,
-        });
+        let open = hotkeys::chord(k).is_some_and(|chord| self.web_find_chord(&chord));
+        if !p.reader_visible() && !open {
+            return false;
+        }
         let action = if open {
             Action::Open
         } else if p.find.is_some() {
             match k.key.as_str() {
                 "escape" => Action::Close,
-                "enter" if focused && (k.modifiers.control || k.modifiers.platform) => {
-                    Action::Select
-                }
+                "enter" if focused && crate::hotkeys::primary(k.modifiers) => Action::Select,
                 "enter" if focused => {
                     if k.modifiers.shift {
                         Action::Previous
@@ -409,6 +468,10 @@ impl Desk {
         cx.stop_propagation();
         w.prevent_default();
         if !e.is_held || matches!(action, Action::Next | Action::Previous) {
+            if open {
+                self.page_op(i, Op::Find, w, cx);
+                return true;
+            }
             let _ = self.web.items[i].find_action(
                 action,
                 None,

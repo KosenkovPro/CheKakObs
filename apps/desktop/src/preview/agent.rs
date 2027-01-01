@@ -5,13 +5,17 @@ use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 
 fn describe(desk: &Desk, destination: &Destination, available: bool) -> Value {
-    use crate::search_panel::SearchPlace;
+    use crate::search_panel::SearchOpen;
     let mut value = match destination {
         Destination::Canvas(board::thumbnail::Hit::Node(index)) => {
             json!({"kind":"canvasNode","index":index})
         }
         Destination::Canvas(board::thumbnail::Hit::Edge(index)) => {
             json!({"kind":"canvasEdge","index":index})
+        }
+        Destination::Target(PreviewTarget::Media(path, time)) => {
+            let (start, end) = time.milliseconds();
+            json!({"kind":"media","path":path,"startMs":start,"endMs":end})
         }
         Destination::Target(PreviewTarget::PdfPage(path, page)) => {
             json!({"kind":"pdf","path":path,"page":page})
@@ -28,16 +32,19 @@ fn describe(desk: &Desk, destination: &Destination, available: bool) -> Value {
         Destination::Target(PreviewTarget::Link(from, link)) => {
             json!({"kind":"link","from":from,"link":link})
         }
-        Destination::Resolved(path, fragment) => {
+        Destination::Resolved(path, fragment)
+        | Destination::Target(PreviewTarget::Fragment(path, fragment)) => {
             json!({"kind":"resolved","path":path,"fragment":fragment})
         }
         Destination::Web { url, .. } => json!({"kind":"web","url":url}),
         Destination::Tag(tag) => json!({"kind":"tag","tag":tag}),
     };
+    value["canOpenTab"] =
+        json!(available && destination.supports_place(desk, SearchOpen::Duplicate));
     value["canSplit"] =
-        json!(available && destination.supports_place(desk, SearchPlace::Split { down: false }));
+        json!(available && destination.supports_place(desk, SearchOpen::split(false)));
     value["canOpenWindow"] =
-        json!(available && destination.supports_place(desk, SearchPlace::Window));
+        json!(available && destination.supports_place(desk, SearchOpen::WINDOW));
     value
 }
 
@@ -49,10 +56,20 @@ impl Desk {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> Reply {
+        let pos = self.agent_preview_position(w, cx)?;
+        self.preview_visit_at(target, window, pos, cx)
+    }
+
+    pub(crate) fn preview_visit_at(
+        &mut self,
+        target: PreviewTarget,
+        window: Option<AnyWindowHandle>,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Reply {
         if !self.workspace.page_preview || self.file_host.is_some() {
             return Err("Enable page preview and finish file operations");
         }
-        let pos = self.agent_preview_position(w, cx)?;
         self.begin_hover(target, pos, None, None, false, cx);
         let h = self.hover.as_mut().ok_or("Preview unavailable")?;
         h.visit_window = window;
@@ -167,6 +184,8 @@ impl Desk {
                         });
                         let (items, next) = record_page(a, offset, total, records)?;
                         answer["canvas"] = canvas.summary.clone();
+                        answer["canvas"]["canOpenTab"] =
+                            json!(self.can_open_document_tab(&data.path));
                         answer["canvas"]["canSplit"] = json!(self.can_split_quick_file(&data.path));
                         answer["canvas"]["canOpenWindow"] = json!(
                             self.workspace.canvas && !self.file_openings.contains_key(&data.path)
@@ -175,7 +194,18 @@ impl Desk {
                         answer["total"] = json!(total);
                         answer["nextOffset"] = json!(next);
                     }
-                    if let Some((_, [width, height])) = &data.picture {
+                    if let Some(media) = &data.media {
+                        let (start, end) = media.time.milliseconds();
+                        answer["media"] = json!({
+                            "kind":if media.video {"video"} else {"audio"},
+                            "bytes":media.bytes, "durationMs":media.duration_ms, "startMs":start, "endMs":end,
+                            "sampleRate":media.sample_rate, "waveformMs":media.waveform_ms,
+                            "peaks":media.peaks,
+                            "framePending":h.frame_pending,
+                            "frame":data.picture.as_ref().map(|(_, [width,height])| json!({"width":width,"height":height,"requestedMs":start})),
+
+                        });
+                    } else if let Some((_, [width, height])) = &data.picture {
                         answer["image"] =
                             json!({"width":width,"height":height,"description":data.text});
                     } else {
@@ -192,6 +222,11 @@ impl Desk {
                                 "skipped":base.skipped,"incompleteYaml":base.incomplete_yaml,
                                 "incompleteBacklinks":base.incomplete_backlinks,"savedData":true});
                             let total = data.pages.indices().count();
+                            if base.presentation == "kanban" {
+                                let start = data.pages.indices().next().unwrap_or_default();
+                                answer["base"]["emptyLanes"] =
+                                    base.empty_lanes.page(start, start + total, base.total);
+                            }
                             if offset > total {
                                 return Err("Invalid base preview offset");
                             }
@@ -271,8 +306,10 @@ impl Desk {
             "column",
             "formula",
             "modified",
+            "tab",
             "window",
             "split",
+            "below",
             "kind",
             "collapsed",
             "nested",
@@ -287,7 +324,9 @@ impl Desk {
                         "follow" | "peek" | "copyCellText" | "copyCode" | "copyFormula" | "fold"
                     ),
                     "kind" | "collapsed" | "nested" => op == "fold",
-                    "split" | "window" => matches!(op, "open" | "follow" | "openCard" | "openEdge"),
+                    "tab" | "split" | "below" | "window" => {
+                        matches!(op, "open" | "follow" | "openCard" | "openEdge")
+                    }
                     "reviewedUrl" => op == "follow",
                     "nodeId" => op == "openCard",
                     "edgeId" => op == "openEdge",
@@ -397,13 +436,8 @@ impl Desk {
                 if a.get("x").is_none() && a.get("y").is_none() {
                     return Err("Supply x or y for scrolling");
                 }
-                if a.get("x").is_some()
-                    && !data
-                        .base
-                        .as_ref()
-                        .is_some_and(|b| matches!(b.style, vault::bases::Presentation::Table))
-                {
-                    return Err("Horizontal scrolling requires a base table");
+                if a.get("x").is_some() && !data.base.as_ref().is_some_and(|b| b.horizontal()) {
+                    return Err("Horizontal scrolling requires a table or kanban");
                 }
                 let x = if a.get("x").is_some() {
                     -px(number("x")? as f32).min(max.x)
@@ -488,8 +522,10 @@ impl Desk {
         }
         let pop = a["window"] == true;
         let split = a["split"] == true;
-        if pop && split {
-            return Err("Choose split or window");
+        let below = a["below"] == true;
+        let tab = a["tab"] == true;
+        if [tab, pop, split, below].into_iter().filter(|v| *v).count() > 1 {
+            return Err("Choose one of tab, split, below or window");
         }
         let mods = Modifiers {
             control: pop || split || a["modified"] == true,
@@ -497,14 +533,21 @@ impl Desk {
             alt: pop || split,
             ..Default::default()
         };
-        if let Some(place) = card::preview_place(mods)
+        let place = if tab {
+            Some(crate::search_panel::SearchOpen::Duplicate)
+        } else if below {
+            Some(crate::search_panel::SearchOpen::split(true))
+        } else {
+            dest.gesture(mods)
+        };
+        if let Some(place) = place
             && !dest.supports_place(self, place)
         {
             return Err("Preview destination unavailable for that pane");
         }
         let nav = Navigation::new(h, host);
         // Release the Desk borrow before the same callback used by the title and links.
-        w.defer(cx, move |w, cx| nav.visit(dest, mods, w, cx));
+        w.defer(cx, move |w, cx| nav.visit_at(dest, mods, place, w, cx));
         Ok(json!({"dispatched":true}))
     }
 }

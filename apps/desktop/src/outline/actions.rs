@@ -9,6 +9,21 @@ pub(super) const ACTIONS: &[(&str, &str, &str)] = &[
         "Copy heading link",
     ),
     (
+        "copyWiki",
+        "Копировать вики-ссылку на заголовок",
+        "Copy heading wikilink",
+    ),
+    (
+        "copyMarkdown",
+        "Копировать Markdown-ссылку на заголовок",
+        "Copy Markdown heading link",
+    ),
+    (
+        "copyObsidianUri",
+        "Копировать URI раздела Obsidian",
+        "Copy Obsidian section URI",
+    ),
+    (
         "copyUri",
         "Копировать URI раздела CheKakObs",
         "Copy CheKakObs section URI",
@@ -94,6 +109,42 @@ pub(crate) struct Target {
     pub(super) owner: EntityId,
     pub(super) token: Arc<()>,
     pub(super) window: Option<AnyWindowHandle>,
+}
+
+impl Tree {
+    // Folded and filtered descendants must constrain both menus and drag targets.
+    pub(crate) fn max_section_level(&self, i: usize) -> usize {
+        let root = &self.headings[i];
+        let mut max = 6;
+        for h in self.headings[i..].iter().take_while(|h| h.row < root.end) {
+            let cap = if h.underline.is_some_and(|row| row > h.row + 1) {
+                2
+            } else {
+                6
+            };
+            max = max.min(cap + root.level - h.level);
+        }
+        max
+    }
+}
+
+pub(super) fn level_menus(
+    tree: &Tree,
+    i: usize,
+    lang: vault::UiLanguage,
+) -> [(bool, &'static str, usize); 2] {
+    let max = tree.max_section_level(i);
+    [
+        (false, lang.text("Уровень заголовка", "Heading level"), 6),
+        (
+            true,
+            lang.text(
+                "Уровень раздела с подразделами",
+                "Section and subsection levels",
+            ),
+            max,
+        ),
+    ]
 }
 
 impl Target {
@@ -205,21 +256,20 @@ impl Target {
         };
         let current = tree.headings[i].level;
         let lang = d.appearance.language;
-        let target = self.clone();
-        let desk = desk.clone();
-        menu.submenu(
-            lang.text("Уровень заголовка", "Heading level"),
-            w,
-            cx,
-            move |mut sub, _, _| {
-                for level in 1..=6 {
+        let mut menu = menu;
+        for (section, heading, max) in level_menus(tree, i, lang) {
+            let target = self.clone();
+            let desk = desk.clone();
+            menu = menu.submenu(heading, w, cx, move |mut sub, _, _| {
+                for level in 1..=max {
                     let check = if level == current { "✓  " } else { "" };
                     let title = format!("{check}{} {level}", lang.text("Заголовок", "Heading"));
                     let target = target.clone();
                     let desk = desk.clone();
                     sub = sub.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
                         let _ = desk.update(cx, |d, cx| {
-                            if let Err(message) = target.set_level(d, row, level, w, cx) {
+                            if let Err(message) = target.set_level(d, row, (level, section), w, cx)
+                            {
                                 d.status = message;
                                 cx.notify();
                             }
@@ -227,15 +277,16 @@ impl Target {
                     }));
                 }
                 sub
-            },
-        )
+            });
+        }
+        menu
     }
 
     pub(super) fn set_level(
         &self,
         d: &mut Desk,
         row: usize,
-        level: usize,
+        (level, section): (usize, bool),
         w: &mut Window,
         cx: &mut Context<Desk>,
     ) -> vault::Result<bool> {
@@ -269,7 +320,11 @@ impl Target {
         if tree.headings[i].level == level {
             return Ok(false);
         }
-        d.format_outline_heading(self.owner, row, style, w, cx)?;
+        if section {
+            d.outline_section(self.owner, row, SectionAction::SetLevel(level), w, cx)?;
+        } else {
+            d.format_outline_heading(self.owner, row, style, w, cx)?;
+        }
         Ok(true)
     }
 
@@ -328,20 +383,27 @@ impl Target {
             .map_err(|_| "Заголовок не найден")?;
         let heading = &tree.headings[i];
         let value = match op {
-            "copyLink" | "copyEmbed" | "copyUri" => {
+            "copyLink" | "copyWiki" | "copyMarkdown" | "copyEmbed" | "copyUri"
+            | "copyObsidianUri" => {
                 let text = text.to_string();
                 let mark = vault::Bookmark::heading(&t.n.path, &text, row)?;
                 if mark.row(&text)? as usize != row {
                     return Err("Ссылка ведёт к другому заголовку".into());
                 }
-                if op == "copyUri" {
+                if matches!(op, "copyUri" | "copyObsidianUri") {
                     if t.opening || t.conflict.is_some() || t.e.read(cx).is_composing() {
                         return Err("Завершите ввод и проверьте состояние заметки".into());
                     }
-                    return d.v.saved_fragment_uri(&mark, &text);
+                    return d
+                        .v
+                        .saved_fragment_uri_for(&mark, &text, op == "copyObsidianUri");
                 }
-                let link =
-                    d.v.clipboard_fragment(&mark, &text, d.workspace.links.markdown)?;
+                let markdown = match op {
+                    "copyMarkdown" => true,
+                    "copyWiki" => false,
+                    _ => d.workspace.links.markdown,
+                };
+                let link = d.v.clipboard_fragment(&mark, &text, markdown)?;
                 if op == "copyEmbed" {
                     format!("!{link}")
                 } else {

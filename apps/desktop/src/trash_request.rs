@@ -1,5 +1,6 @@
 use super::*;
 mod attachment;
+mod batch;
 mod tree_copy;
 pub(super) use attachment::AttachmentRequest;
 
@@ -8,6 +9,7 @@ enum Source {
     Note(EntityId, ropey::Rope),
     Attachment(AttachmentRequest),
     Tree(tree_copy::Request),
+    Batch(batch::Request),
 }
 
 #[derive(Clone)]
@@ -45,6 +47,12 @@ impl TrashRequest {
     }
 
     pub(super) fn current(&self, d: &Desk, cx: &App) -> bool {
+        if let Some(batch) = self.batch() {
+            return batch.ready(d)
+                && !d.mcp_background_busy()
+                && !d.jump_busy(cx)
+                && !cx.has_active_drag();
+        }
         if let Some(tree) = self.tree_copy() {
             return tree.plan.as_ref().is_some_and(Result::is_ok)
                 && d.workspace.files_enabled
@@ -99,6 +107,14 @@ impl Desk {
     }
 
     pub(super) fn confirm_note_trash(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self
+            .deleting
+            .as_ref()
+            .and_then(TrashRequest::batch)
+            .is_some()
+        {
+            return self.confirm_batch_trash(cx);
+        }
         if self
             .deleting
             .as_ref()

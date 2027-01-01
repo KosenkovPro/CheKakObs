@@ -87,6 +87,7 @@ pub(super) fn bind(
     cx: &Context<Desk>,
 ) -> AnyElement {
     let lang = d.appearance.language;
+    let can_delete = yaml::can_delete_field(fields, &fields[index].key);
     let field = &fields[index];
     let key = field.key.clone();
     let row = field.row;
@@ -146,9 +147,9 @@ pub(super) fn bind(
                     lang.text("Открыть ссылку", "Open link")
                 };
                 menu = menu.item(entry(label, follow(false, false)));
-                if link.kind == vault::FileKind::Note {
+                if crate::navigation::LinkOpen::supports_tab(link.kind) {
                     menu = menu.item(entry(
-                        lang.text("Открыть ссылку в новой вкладке", "Open link in new tab"),
+                        lang.text("Открыть ссылку во вкладке", "Open link in tab"),
                         follow(true, false),
                     ));
                 }
@@ -163,6 +164,10 @@ pub(super) fn bind(
                                 ..Default::default()
                             },
                         )),
+                    ));
+                    menu = menu.item(entry(
+                        lang.text("Открыть ссылку снизу", "Open link below"),
+                        Event::Navigate(Navigation::Below(link.clone())),
                     ));
                 }
                 if crate::navigation::LinkOpen::supports_window(link.kind) {
@@ -291,7 +296,7 @@ pub(super) fn bind(
                     });
                 }
                 match item {
-                    None => {
+                    None if can_delete => {
                         menu = menu.item(entry(
                             lang.text("Удалить свойство…", "Delete property…"),
                             edit(Op::Delete),
@@ -309,11 +314,23 @@ pub(super) fn bind(
             menu.separator()
                 .item(entry(
                     lang.text("Показать в YAML", "Show in YAML"),
-                    Event::Source(row, false),
+                    Event::Source(row, SearchOpen::Current),
                 ))
                 .item(entry(
                     lang.text("Показать в новой вкладке", "Show in new tab"),
-                    Event::Source(row, true),
+                    Event::Source(row, SearchOpen::Duplicate),
+                ))
+                .item(entry(
+                    lang.text("Показать YAML справа", "Show YAML to the right"),
+                    Event::Source(row, SearchOpen::split(false)),
+                ))
+                .item(entry(
+                    lang.text("Показать YAML снизу", "Show YAML below"),
+                    Event::Source(row, SearchOpen::split(true)),
+                ))
+                .item(entry(
+                    lang.text("Показать YAML в новом окне", "Show YAML in new window"),
+                    Event::Source(row, SearchOpen::WINDOW),
                 ))
         })
         .into_any_element()

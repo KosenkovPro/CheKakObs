@@ -120,13 +120,33 @@ impl Popout {
         {
             return Err("Focus the requested tab first");
         }
+        let reading =
+            matches!(target, palette::Target::Editor(id) if self.readers.contains_key(&id));
         if name == "desktop_bookmarks" {
-            return d.read_bookmarks(a, &self.mark_cursor, &self.mark_scroll, self.marks, w, cx);
+            let mut out =
+                d.read_bookmarks(a, &self.mark_cursor, &self.mark_scroll, self.marks, w, cx)?;
+            if reading && let Some(obj) = out.as_object_mut() {
+                obj.remove("cursor");
+            }
+            return Ok(out);
+        }
+        if reading && matches!(a["operation"].as_str(), Some("heading" | "block")) {
+            return Err("Switch to editing first");
         }
         let op = a["operation"].as_str().ok_or("Missing operation")?;
         if matches!(
             op,
-            "file" | "folder" | "group" | "edit" | "remove" | "set" | "apply" | "cancel"
+            "file"
+                | "folder"
+                | "heading"
+                | "block"
+                | "tabs"
+                | "group"
+                | "edit"
+                | "remove"
+                | "set"
+                | "apply"
+                | "cancel"
         ) {
             return desk.update(cx, |d, cx| d.mcp_bookmarks(name, a, w, cx));
         }
@@ -306,7 +326,11 @@ impl Popout {
                                 || d.v.is_base(&path)
                                 || d.v.local_media(&path).is_some() =>
                         {
-                            d.open_quick_file(&path, true, main, cx)
+                            if duplicate {
+                                d.open_document_tab(&path, main, cx)
+                            } else {
+                                d.open_quick_file(&path, true, main, cx)
+                            }
                         }
                         MarkItem::File(_) => Err(d
                             .appearance
@@ -610,7 +634,7 @@ impl Desk {
             let hit = position(&t.e.read(cx).value())?;
             self.window_match(h, t.e.entity_id(), Some(hit), duplicate, cx)
         } else {
-            let note = self.v.read(path)?;
+            let note = self.read_note_for_tab(path)?;
             let hit = position(&note.text)?;
             self.open_window_source(h, note, hit, main, cx)
         }

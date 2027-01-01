@@ -1,6 +1,31 @@
 use super::*;
 use crate::reading::{callout_color, callout_icons, colors, task_box};
 
+// Render each paragraph against the original UTF-8 byte coordinates of the
+// card. Keep single line breaks, leading/trailing whitespace and link offsets.
+fn paragraph_runs(text: &str, part: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut start = part.start;
+    let mut offset = start;
+    let mut prior_end = None;
+    let mut gap = false;
+    for line in text[part.clone()].split_inclusive('\n') {
+        if line.trim().is_empty() {
+            gap = true;
+        } else {
+            if gap && let Some(end) = prior_end {
+                runs.push(start..end);
+                start = offset;
+            }
+            gap = false;
+            prior_end = Some(offset + line.trim_end_matches(['\r', '\n']).len());
+        }
+        offset += line.len();
+    }
+    runs.push(start..part.end);
+    runs
+}
+
 pub(super) type CardFolds =
     std::collections::HashMap<String, ([u8; 32], std::collections::BTreeMap<usize, bool>)>;
 
@@ -171,7 +196,7 @@ impl View {
 }
 use vault::{
     ColumnAlignment,
-    board::{CardPreview, CardStyle},
+    board::{CardFold, CardPreview, CardStyle},
 };
 
 impl Desk {
@@ -216,7 +241,7 @@ impl Desk {
                         div()
                             .min_w_0()
                             .max_w_full()
-                            .font_family(crate::fonts::mono())
+                            .map(crate::fonts::code_style)
                             .child(run(range.clone()))
                             .into_any_element()
                     } else if matched {
@@ -390,10 +415,32 @@ impl Desk {
         cx: &Context<Self>,
     ) -> AnyElement {
         let render = |range| self.card_text(view, node, &preview.line, range, cx);
-        if preview.blocks.is_empty() {
-            return render(0..preview.text.len());
-        }
         let scale = view.scale().min(4.);
+        let gap = crate::reading::lists::paragraph_gap(colors::tasks(self.appearance.light), 16.);
+        let prose = |part: std::ops::Range<usize>| {
+            if let Some(gap) = gap
+                && preview.line.text[part.clone()].contains('\n')
+            {
+                let runs = paragraph_runs(&preview.line.text, part.clone());
+                if runs.len() > 1 {
+                    let extra = (runs.len() - 1) as f32 * (23. + gap) * scale;
+                    let content = div()
+                        .min_w_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(gap * scale))
+                        .children(runs.into_iter().map(|range| {
+                            div().min_w_0().w_full().flex_none().child(render(range))
+                        }));
+                    return (content.into_any_element(), extra);
+                }
+            }
+            (render(part), 0.)
+        };
+        if preview.blocks.is_empty() {
+            return prose(0..preview.text.len()).0;
+        }
         let selected = view
             .selected_node
             .is_some_and(|i| view.data.nodes.get(i).is_some_and(|n| n.id == node.id))
@@ -419,6 +466,12 @@ impl Desk {
         // below its lower edge, even if none of the cells wrap.
         let light = self.appearance.light;
         let em = 16. * scale;
+        let list_style = colors::tasks(light);
+        let list_gutter = preview
+            .blocks
+            .iter()
+            .any(|b| b.list_fold().is_some())
+            .then(|| list_style.folding_offset(16.).unwrap_or(17.).max(12.) * scale);
         for (index, block) in preview.visible_blocks() {
             // Excerpts retain their original block IDs for search, gestures
             // and folding. Render each exactly once in its owning cell.
@@ -459,55 +512,75 @@ impl Desk {
                     .when(header, |el| el.pt(px(5. * scale)))
                     .when(last, |el| el.pb(px(5. * scale)));
             }
+            let fold_button = |icon: Div, collapsed: bool, kind: CardFold| {
+                let id = node.id.clone();
+                let bounds = view.bounds.clone();
+                let generation = view.generation.clone();
+                let lang = self.appearance.language;
+                let label = match (&kind, collapsed) {
+                    (CardFold::List, true) => {
+                        lang.text("Развернуть пункт списка", "Expand list item")
+                    }
+                    (CardFold::List, false) => {
+                        lang.text("Свернуть пункт списка", "Collapse list item")
+                    }
+                    (CardFold::Heading(_), true) => {
+                        lang.text("Развернуть раздел", "Expand section")
+                    }
+                    (CardFold::Heading(_), false) => {
+                        lang.text("Свернуть раздел", "Collapse section")
+                    }
+                    (CardFold::Callout(_), true) => {
+                        lang.text("Развернуть выноску", "Expand callout")
+                    }
+                    (CardFold::Callout(_), false) => {
+                        lang.text("Свернуть выноску", "Collapse callout")
+                    }
+                };
+                let expected = (kind, collapsed);
+                let source = preview.fold_source;
+                div()
+                    .id(SharedString::from(format!("canvas-fold-{index}-{id}")))
+                    .role(Role::Button)
+                    .aria_label(format!(
+                        "{label} · {}",
+                        preview.text[block.text.start + block.marker..block.text.end]
+                            .chars()
+                            .take(100)
+                            .collect::<String>()
+                    ))
+                    .flex()
+                    .items_center()
+                    .flex_none()
+                    .cursor_pointer()
+                    .child(icon)
+                    .child(if collapsed { "›" } else { "⌄" })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(v) = s.board.as_mut().filter(|v| {
+                            std::rc::Rc::ptr_eq(&v.bounds, &bounds)
+                                && Arc::ptr_eq(&v.generation, &generation)
+                                && v.previews.get(&id).is_some_and(|card| {
+                                    card.fold_source == source
+                                        && card.visible_blocks().any(|(i, b)| {
+                                            i == index
+                                                && b.fold_control().as_ref() == Some(&expected)
+                                        })
+                                })
+                        }) {
+                            v.set_card_fold(&id, index, !collapsed);
+                            cx.notify();
+                        }
+                    }))
+            };
             match &block.style {
                 CardStyle::Callout(c) => {
                     let mut icon = callout_icons::element(c, light, tint, em);
                     if let Some(collapsed) = c.fold {
-                        let id = node.id.clone();
-                        let bounds = view.bounds.clone();
-                        let generation = view.generation.clone();
-                        let lang = self.appearance.language;
-                        let label = if collapsed {
-                            lang.text("Развернуть выноску", "Expand callout")
-                        } else {
-                            lang.text("Свернуть выноску", "Collapse callout")
-                        };
-                        let button = div()
-                            .id(SharedString::from(format!("canvas-fold-{index}-{id}")))
-                            .role(Role::Button)
-                            .aria_label(format!(
-                                "{label} · {}",
-                                preview.text[body.clone()]
-                                    .chars()
-                                    .take(100)
-                                    .collect::<String>()
-                            ))
-                            .flex()
-                            .items_center()
-                            .flex_none()
-                            .cursor_pointer()
-                            .child(icon)
-                            .child(if collapsed { "›" } else { "⌄" })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(v) = s
-                                    .board
-                                    .as_mut()
-                                    .filter(|v| {
-                                        std::rc::Rc::ptr_eq(&v.bounds, &bounds)
-                                            && Arc::ptr_eq(&v.generation, &generation)
-                                            && v.previews.get(&id).is_some_and(|card| {
-                                                card.visible_blocks().any(|(i, b)| i == index
-                                                    && matches!(&b.style, CardStyle::Callout(c) if c.fold == Some(collapsed)))
-                                            })
-                                    })
-                                {
-                                    v.set_card_fold(&id, index, !collapsed);
-                                    cx.notify();
-                                }
-                            }));
+                        let button =
+                            fold_button(icon, collapsed, CardFold::Callout(c.identifier.clone()));
                         icon = div().flex_none().child(button);
                     }
                     item = item
@@ -594,16 +667,42 @@ impl Desk {
                         _ => 17.,
                     };
                     let style = crate::reading::colors::tasks(light);
+                    if let Some(gap) = crate::reading::lists::heading_gap(style, 16.) {
+                        top += gap * scale;
+                        item = item.mt(px(gap * scale));
+                    }
                     let size = style.heading_size(*level, 16.).unwrap_or(size);
-                    line_height = size + 7.;
+                    line_height = style
+                        .heading_line_height(*level, size)
+                        .map_or(size + 7., |ratio| size * ratio);
                     item = crate::reading::lists::heading_text(item, style, *level, 16., size)
                         .text_size(px(size * scale))
-                        .line_height(px(line_height * scale))
-                        .child(render(body));
+                        .line_height(px(line_height * scale));
+                    if let Some((kind @ CardFold::Heading(_), closed)) = block.fold_control() {
+                        let width = style.folding_offset(16.).unwrap_or(17.).max(12.) * scale;
+                        let toggle = fold_button(div(), closed, kind)
+                            .justify_center()
+                            .w(px(width))
+                            .h(px(line_height * scale))
+                            .text_size(px(em))
+                            .text_color(colors::list_marker(light, closed));
+                        item = item
+                            .flex()
+                            .items_start()
+                            .child(toggle)
+                            .child(div().min_w_0().flex_1().child(render(body)));
+                    } else {
+                        item = item.child(render(body));
+                    }
                 }
                 CardStyle::Code(code) => {
-                    let content = if code.info.diagram {
-                        render(block.text.clone())
+                    let preview_only = self.workspace.bases
+                        && view.inline_base_ready(block)
+                        && view.preview_mark(&node.id, block.text.clone()).is_none();
+                    let content = if preview_only {
+                        None
+                    } else if code.info.diagram {
+                        Some(render(block.text.clone()))
                     } else {
                         let text = block.displayed(&preview.text);
                         let mark = view.preview_mark(
@@ -631,7 +730,7 @@ impl Desk {
                                 }),
                             ));
                         view.track_preview(&label, mark);
-                        label.into_any_element()
+                        Some(label.into_any_element())
                     };
                     item = item
                         .bg(colors::color(light, "--code-background", shade))
@@ -641,17 +740,27 @@ impl Desk {
                         .rounded_sm()
                         .p(px(6. * scale))
                         .child(self.card_code_header(view, node, index, code, cx))
-                        .child(view.code_body(
-                            node,
-                            index,
-                            block.displayed(&preview.text),
-                            content,
-                            cx,
-                        ));
+                        .when_some(content, |item, content| {
+                            item.child(view.code_body(
+                                node,
+                                index,
+                                block.displayed(&preview.text),
+                                content,
+                                cx,
+                            ))
+                        });
                 }
                 CardStyle::Paragraph | CardStyle::Illustrated => {
                     if body.is_empty() {
                         item = item.h(px(line_height * scale));
+                    } else if matches!(block.style, CardStyle::Paragraph)
+                        && owner.is_none()
+                        && block.list_depth == 0
+                        && block.quote_depth == 0
+                    {
+                        let (content, extra) = prose(body);
+                        item = item.child(content);
+                        top += extra;
                     } else {
                         item = item.child(render(body));
                     }
@@ -742,7 +851,85 @@ impl Desk {
             let levels = preview
                 .excerpt_at(&block.text)
                 .map_or(0, |e| e.depth.saturating_sub(outer));
-            let indent = |mut row: Div| {
+            let task = matches!(block.style, CardStyle::Task { .. });
+            let spacing = if block.list_depth > 0 && (block.list_marker.is_some() || task) {
+                crate::reading::lists::spacing(list_style, 16.) * scale
+            } else {
+                0.
+            };
+            top += spacing;
+            let indent = |mut row: Div, first: bool| {
+                if block.list_depth > 0 {
+                    let step = crate::reading::lists::step(list_style, 16., 23.) * scale;
+                    let depth = block.list_depth.saturating_sub(1).min(16);
+                    let mut group = div()
+                        .flex()
+                        .flex_none()
+                        .min_w_0()
+                        .w_full()
+                        .items_start()
+                        .pl(px(step * depth as f32))
+                        .when(first && spacing > 0., |el| el.mt(px(spacing)));
+                    if self.workspace.show_indent_guides() && depth > 0 && step > 0. {
+                        let ink = colors::color(
+                            light,
+                            "--indentation-guide-color",
+                            rgba(if light { 0x00000022 } else { 0xffffff24 }),
+                        );
+                        group = group.relative().child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, w, _| {
+                                    for i in 0..depth {
+                                        let x = bounds.left()
+                                            + px(
+                                                list_gutter.unwrap_or(0.) + step * (i as f32 + 0.5)
+                                            );
+                                        w.paint_quad(fill(
+                                            Bounds::new(
+                                                point(x, bounds.top()),
+                                                size(px(scale.max(1.)), bounds.size.height),
+                                            ),
+                                            ink,
+                                        ));
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        );
+                    }
+                    if let Some(width) = list_gutter {
+                        let mut gutter = div().flex_none().flex().justify_center().w(px(width));
+                        if first && let Some(closed) = block.list_fold() {
+                            gutter = gutter.child(
+                                fold_button(div(), closed, CardFold::List)
+                                    .justify_center()
+                                    .w_full()
+                                    .h(px(23. * scale))
+                                    .text_color(colors::list_marker(light, closed)),
+                            );
+                        }
+                        group = group.child(gutter);
+                    }
+                    if !task || !first {
+                        let layout = vault::ReadingLayout {
+                            list_depth: block.list_depth,
+                            marker: if first { block.list_marker } else { None },
+                            folded: block.list_fold() == Some(true),
+                            ..Default::default()
+                        };
+                        group = group.child(crate::reading::lists::scaled_marker(
+                            layout, light, 16, scale,
+                        ));
+                    }
+                    row = group.child(div().flex_1().min_w_0().child(row));
+                }
+                if block.quote_depth > 0 {
+                    let mut style = colors::quote(light, 16., self.accent());
+                    style.width *= scale;
+                    row = style.wrap(row, block.quote_depth, scale);
+                }
                 for _ in 0..levels {
                     row = div()
                         .min_w_0()
@@ -755,7 +942,7 @@ impl Desk {
                 }
                 row
             };
-            stack = stack.child(indent(item));
+            stack = stack.child(indent(item, true));
             if matches!(block.style, CardStyle::Table { .. }) {
                 continue;
             }
@@ -767,11 +954,27 @@ impl Desk {
                     self.canvas_document(view, node, index, slot, object, scale, cx)
                 {
                     let button = self.document_button(view, node, index, slot, object, element, cx);
-                    stack = stack.child(indent(div().min_w_0().w_full().flex_none().child(button)));
+                    stack = stack.child(indent(
+                        div().min_w_0().w_full().flex_none().child(button),
+                        false,
+                    ));
                     top += h;
                 }
             }
         }
         stack.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn paragraph_runs_keep_absolute_card_offsets() {
+        let text = "вне\n\nпервая\nещё\n\n \nвторая 🧭\n\n";
+        let start = text.find("первая").unwrap();
+        let runs = super::paragraph_runs(text, start..text.len());
+        assert_eq!(runs.len(), 2);
+        assert_eq!(&text[runs[0].clone()], "первая\nещё");
+        assert_eq!(&text[runs[1].clone()], "вторая 🧭\n\n");
     }
 }

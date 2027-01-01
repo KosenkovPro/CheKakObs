@@ -30,7 +30,21 @@ enum Filter {
     Marks,
     All,
 }
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct History {
+    input: EntityId,
+    revision: u64,
+    index: usize,
+    results_start: usize,
+    selected: Option<PdfHit>,
+    manual: Option<vault::PdfTextSelection>,
+    color: Option<u32>,
+}
+
 pub(crate) struct Find {
+    jumped: bool,
+    suppress_pending_jump: bool,
+    restored_page: Rc<Cell<Option<u32>>>,
     options: vault::PdfSearch,
     expanded: bool,
     results_open: bool,
@@ -39,6 +53,7 @@ pub(crate) struct Find {
     revision: u64,
     pub(crate) input: Entity<InputState>,
     pages: Arc<Vec<PdfText>>,
+    direct: Option<(u32, Arc<PdfText>)>,
     stamp: Stamp,
     pub(crate) error: Option<String>,
     pub(crate) hits: Vec<PdfHit>,
@@ -69,6 +84,23 @@ fn load(v: &Vault, path: &str, cancel: impl Fn() -> bool) -> vault::Result<(Stam
     Ok((stamp, pages))
 }
 impl Find {
+    pub(super) fn searching(&self) -> bool {
+        self.direct.is_none()
+    }
+    fn layer(&self, page: u32) -> Option<&PdfText> {
+        if let Some((number, layer)) = &self.direct {
+            return (*number == page).then_some(layer.as_ref());
+        }
+        self.pages.get(page.checked_sub(1)? as usize)
+    }
+
+    pub(super) fn finish_direct(&mut self, page: u32, pos: Point<Pixels>) {
+        if !self.searching() && self.anchor.is_some() && self.current(page).is_some() {
+            self.drag(page, pos, false);
+            self.finish_drag();
+        }
+    }
+
     #[cfg(all(test, windows))]
     pub(crate) fn test_position(&self, i: usize) -> Point<Pixels> {
         let b = self.bounds.get();
@@ -96,6 +128,42 @@ impl Find {
             );
         }
     }
+    pub(super) fn history(&self) -> Option<History> {
+        if self.pending || self.anchor.is_some() {
+            return None;
+        }
+        Some(History {
+            input: self.input.entity_id(),
+            revision: self.revision,
+            index: self.index,
+            results_start: self.results_start,
+            selected: self.selected.clone(),
+            manual: self.manual.clone(),
+            color: self.imported_color,
+        })
+    }
+
+    pub(super) fn same_search(&self, saved: &History) -> bool {
+        saved.input == self.input.entity_id() && saved.revision == self.revision
+    }
+
+    pub(super) fn restore_history(&mut self, page: u32, saved: Option<History>) {
+        // Restoring a viewport takes precedence over centring a search hit.
+        self.restored_page.set(Some(page));
+        self.suppress_pending_jump = self.pending;
+        if let Some(saved) = saved
+            && self.same_search(&saved)
+            && !self.pending
+        {
+            self.index = saved.index;
+            self.results_start = saved.results_start;
+            self.selected = saved.selected;
+            self.manual = saved.manual;
+            self.imported_color = saved.color;
+            self.anchor = None;
+        }
+    }
+
     pub(super) fn select(&mut self, t: &mut PdfTarget, delta: isize) {
         if self.hits.is_empty() {
             return;
@@ -103,6 +171,7 @@ impl Find {
         self.index = (self.index as isize + delta).rem_euclid(self.hits.len() as isize) as usize;
         self.results_start = self.index / results::ROWS * results::ROWS;
         t.page = self.hits[self.index].page;
+        self.restored_page.set(None);
         self.shown.set(None);
         self.selected = None;
         self.manual = None;
@@ -114,18 +183,22 @@ impl Find {
             .or_else(|| self.hits.get(self.index))
             .filter(|h| h.page == page)
     }
+    pub(super) fn selection_ready(&self) -> bool {
+        !self.pending && self.anchor.is_none()
+    }
     pub(super) fn selection_points(&self, page: u32) -> Option<[u32; 4]> {
         if self.pending || self.anchor.is_some() {
             return None;
         }
         let hit = self.current(page)?;
-        self.pages
-            .get(page.checked_sub(1)? as usize)?
-            .selection_points(hit.range.clone())
+        self.layer(page)?.selection_points(hit.range.clone())
     }
     pub(super) fn selected_rect(&self, page: u32) -> Option<[u16; 4]> {
+        if self.pending || self.anchor.is_some() {
+            return None;
+        }
         let range = self.current(page)?.range.clone();
-        let marks = self.pages.get(page.checked_sub(1)? as usize)?.rects(range);
+        let marks = self.layer(page)?.rects(range);
         marks.into_iter().reduce(|a, b| {
             [
                 a[0].min(b[0]),
@@ -136,8 +209,7 @@ impl Find {
         })
     }
     pub(super) fn text(&self, page: u32) -> Option<&str> {
-        self.pages
-            .get(page as usize - 1)?
+        self.layer(page)?
             .text
             .get(self.current(page)?.range.clone())
             .map(str::trim)
@@ -165,6 +237,7 @@ impl Find {
         } else {
             target.page = page;
         }
+        self.restored_page.set(None);
         self.shown.set(None);
     }
 
@@ -173,13 +246,13 @@ impl Find {
             return;
         }
         self.manual = self.selected.as_ref().and_then(|hit| {
-            let layer = self.pages.get(hit.page as usize - 1)?;
+            let layer = self.layer(hit.page)?;
             vault::PdfTextSelection::capture(hit, layer, self.stamp)
         });
     }
 
     fn drag(&mut self, page: u32, pos: Point<Pixels>, start: bool) {
-        if self.pages.is_empty() {
+        if self.layer(page).is_none() {
             return;
         }
         if start {
@@ -199,7 +272,7 @@ impl Find {
         let p = pos - b.origin;
         let x = (p.x / b.size.width * 65535.) as u16;
         let y = (p.y / b.size.height * 65535.) as u16;
-        let Some(range) = self.pages.get(page as usize - 1).and_then(|p| p.at(x, y)) else {
+        let Some(range) = self.layer(page).and_then(|p| p.at(x, y)) else {
             return;
         };
         if start {
@@ -224,19 +297,43 @@ impl Find {
         self.anchored_zoom.set(true);
     }
 
+    fn selection_contains(&self, page: u32, pos: Point<Pixels>) -> bool {
+        let Some(hit) = self.current(page) else {
+            return false;
+        };
+        let b = self.bounds.get();
+        if !self.selection_ready()
+            || b.size.width <= px(0.)
+            || b.size.height <= px(0.)
+            || !b.contains(&pos)
+        {
+            return false;
+        }
+        let p = pos - b.origin;
+        let x = (p.x / b.size.width * 65535.) as u16;
+        let y = (p.y / b.size.height * 65535.) as u16;
+        self.layer(page).is_some_and(|layer| {
+            layer
+                .rects(hit.range.clone())
+                .into_iter()
+                .any(|[l, t, r, b]| l <= x && x <= r && t <= y && y <= b)
+        })
+    }
+
     pub(super) fn overlay(
         &self,
         page: u32,
         ratio: f32,
         scroll: ScrollHandle,
         cx: &Context<Desk>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let bounds = self.bounds.clone();
         let shown = self.shown.clone();
         let anchored = self.anchored_zoom.clone();
+        let restored = self.restored_page.clone();
         let mut target = None;
         let mut marks = vec![];
-        if let Some(layer) = self.pages.get(page as usize - 1) {
+        if let Some(layer) = self.layer(page) {
             for hit in self.visible_hits(page) {
                 let color = if self.selected.as_ref() == Some(hit) {
                     self.imported_color
@@ -254,6 +351,7 @@ impl Find {
             }
         }
         let id = self.input.entity_id();
+        let owner = cx.weak_entity();
         let finish =
             move |s: &mut Desk, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Desk>| {
                 if let Some(f) = &mut s.pdf.find
@@ -283,6 +381,7 @@ impl Find {
                     if s.pdf.active.as_ref().is_some_and(|t| t.page == page)
                         && let Some(f) = &mut s.pdf.find
                         && f.input.entity_id() == id
+                        && f.searching()
                     {
                         s.view_focus.focus(w, cx);
                         f.drag(page, e.position, true);
@@ -324,7 +423,8 @@ impl Find {
                         let previous = shown.replace(Some(geometry));
                         let keep =
                             anchored.replace(false) && previous.is_some_and(|g| g.page == page);
-                        if !keep
+                        if restored.take() != Some(page)
+                            && !keep
                             && previous != Some(geometry)
                             && let Some(rect) = target
                         {
@@ -358,6 +458,53 @@ impl Find {
                 )
                 .size_full(),
             )
+            .id(("pdf-selection-menu", page as usize))
+            .context_menu(move |mut menu, w, cx| {
+                let Some(entity) = owner.upgrade() else {
+                    return menu;
+                };
+                let desk = entity.read(cx);
+                let Some(find) = desk.pdf.find.as_ref().filter(|f| f.input.entity_id() == id)
+                else {
+                    return menu;
+                };
+                if !desk.pdf.active.as_ref().is_some_and(|t| t.page == page)
+                    || !find.selection_contains(page, w.mouse_position())
+                {
+                    return menu;
+                }
+                let lang = desk.appearance.language;
+                for (action, label) in [
+                    ("copy-text", lang.text("Копировать", "Copy")),
+                    ("quote", lang.text("Копировать как цитату", "Copy as quote")),
+                    (
+                        "selection-link",
+                        lang.text("Копировать ссылку на выделение", "Copy link to selection"),
+                    ),
+                ] {
+                    if !desk.pdf_command_enabled(action) {
+                        continue;
+                    }
+                    let owner = owner.clone();
+                    let selection = find.current(page).cloned();
+                    let revision = find.revision;
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                        let _ = owner.update(cx, |s, cx| {
+                            if s.pdf.active.as_ref().is_some_and(|t| t.page == page)
+                                && s.pdf.find.as_ref().is_some_and(|f| {
+                                    f.input.entity_id() == id
+                                        && f.revision == revision
+                                        && f.selection_ready()
+                                        && f.current(page) == selection.as_ref()
+                                })
+                            {
+                                s.run_pdf_command(action, w, cx);
+                            }
+                        });
+                    }));
+                }
+                menu
+            })
     }
 }
 impl Desk {
@@ -371,9 +518,67 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.init_text_layer(imported, manual, None, w, cx)
+    }
+
+    pub(super) fn start_pdf_drag(
+        &mut self,
+        fit: Bounds<Pixels>,
+        pos: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = &self.pdf.active else { return };
+        let page = t.page;
+        let Some(entry) = self.pdf.cache.get(&key(t)) else {
+            return;
+        };
+        let Some(layer) = entry
+            .result
+            .as_ref()
+            .ok()
+            .and_then(|p| p.preview_text.as_ref())
+        else {
+            return;
+        };
+        let stamp = entry.stamp;
+        if stamp.is_none() {
+            return;
+        }
+        let delta = pos - fit.origin;
+        let x = (delta.x / fit.size.width * 65535.) as u16;
+        let y = (delta.y / fit.size.height * 65535.) as u16;
+        if layer.layer.at(x, y).is_none() {
+            self.pdf.find = None;
+            cx.notify();
+            return;
+        }
+        let layer = layer.layer.clone();
+        self.pdf.find = None;
+        self.init_text_layer(None, None, Some((page, layer)), w, cx);
+        if let Some(f) = &mut self.pdf.find {
+            f.stamp = stamp;
+            f.bounds.set(fit);
+            f.drag(page, pos, true);
+            f.restored_page.set(Some(page));
+            self.view_focus.focus(w, cx);
+            cx.notify();
+        }
+    }
+
+    fn init_text_layer(
+        &mut self,
+        imported: Option<(u32, [u32; 4])>,
+        manual: Option<vault::PdfTextSelection>,
+        direct: Option<(u32, Arc<PdfText>)>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(t) = &self.pdf.active else { return };
         self.pdf.region = None;
-        if let Some(f) = &self.pdf.find {
+        if let Some(f) = &self.pdf.find
+            && f.searching()
+        {
             f.input.update(cx, |i, cx| i.focus(w, cx));
             return;
         }
@@ -390,13 +595,18 @@ impl Desk {
                 }
             },
         );
-        if imported.is_none() && manual.is_none() {
+        if direct.is_none() && imported.is_none() && manual.is_none() {
             input.update(cx, |i, cx| i.focus(w, cx));
         }
         self.pdf.message.clear();
         let request = Arc::new(());
         let work = Arc::downgrade(&request);
+        let searching = direct.is_none();
         self.pdf.find = Some(Find {
+            direct,
+            jumped: false,
+            suppress_pending_jump: false,
+            restored_page: Default::default(),
             _request: request,
             match_request: Arc::new(()),
             input: input.clone(),
@@ -419,9 +629,12 @@ impl Desk {
             bounds: Default::default(),
             shown: Default::default(),
             anchored_zoom: Default::default(),
-            pending: true,
+            pending: searching,
             _events: events,
         });
+        if !searching {
+            return;
+        }
         let v = self.v.clone();
         let task = cx
             .background_executor()
@@ -443,6 +656,9 @@ impl Desk {
                             && input.read(cx).value().is_empty()
                         {
                             f.selected = saved.restore(&f.pages, stamp);
+                            if f.suppress_pending_jump {
+                                f.restored_page.set(s.pdf.active.as_ref().map(|t| t.page));
+                            }
                             if f.selected.is_none() {
                                 f.manual = None;
                                 s.pdf.message =
@@ -469,6 +685,13 @@ impl Desk {
                             if let Some(range) = range {
                                 f.imported_color = s.pdf.active.as_ref().and_then(|t| t.color);
                                 f.selected = Some(PdfHit { page, range });
+                                // A history restore already supplied the viewport.
+                                // Preserve it even if the first frame preceded text extraction.
+                                if f.suppress_pending_jump {
+                                    f.restored_page.set(s.pdf.active.as_ref().map(|t| t.page));
+                                } else {
+                                    f.restored_page.set(None);
+                                }
                                 f.shown.set(None);
                                 s.pdf.message =
                                     "Выделение восстановлено приблизительно. Проверьте текст"
@@ -479,7 +702,11 @@ impl Desk {
                                         .into();
                             }
                         } else {
-                            s.match_pdf(cx)
+                            let suppress = f.suppress_pending_jump;
+                            s.match_pdf(cx);
+                            if let Some(find) = &mut s.pdf.find {
+                                find.suppress_pending_jump = suppress && find.pending;
+                            }
                         }
                     }
                     Err(e) => f.error = Some(e),
@@ -496,6 +723,7 @@ impl Desk {
 
     fn refresh_pdf_matches(&mut self, keep_hit: bool, cx: &mut Context<Self>) {
         let Some(f) = &mut self.pdf.find else { return };
+        f.suppress_pending_jump = false;
         if keep_hit {
             if let Some(hit) = f.hits.get(f.index) {
                 f.resume_hit = Some((hit.page, hit.range.start));
@@ -521,6 +749,7 @@ impl Desk {
         let input = f.input.clone();
         let query = input.read(cx).value();
         if query.trim().is_empty() {
+            f.jumped = false;
             f.pending = false;
             return;
         }
@@ -549,15 +778,26 @@ impl Desk {
                 return;
             };
             let _ = this.update(cx, |s, cx| {
+                let Some(f) = s.pdf.find.as_ref() else { return };
+                if f.input != input || f.revision != revision || input.read(cx).value() != query {
+                    return;
+                }
+                if !hits.is_empty() && !f.jumped && !f.suppress_pending_jump {
+                    s.pdf.record_jump();
+                }
                 if let Some(f) = &mut s.pdf.find
-                    && f.input == input
-                    && f.revision == revision
-                    && input.read(cx).value() == query
                     && let Some(t) = &mut s.pdf.active
                 {
                     f.index = options::resume_index(&hits, f.resume_hit.take());
                     f.hits = hits;
                     f.pending = false;
+                    if std::mem::take(&mut f.suppress_pending_jump) {
+                        f.results_start = f.index / results::ROWS * results::ROWS;
+                        f.restored_page.set(Some(t.page));
+                        cx.notify();
+                        return;
+                    }
+                    f.jumped |= !f.hits.is_empty();
                     let page = t.page;
                     f.select(t, 0);
                     if page != t.page {
@@ -719,6 +959,7 @@ impl Desk {
                 "selection-embed",
                 lang.text("Вложить выделение", "Embed selection"),
             ),
+            ("selection-uri", lang.text("URI выделения", "Selection URI")),
             ("area", lang.text("Ссылка на область", "Link to region")),
             ("close-find", "×"),
         ]
@@ -738,6 +979,12 @@ impl Desk {
                     .hover(|d| d.bg(rgb(0x454451)))
                     .role(Role::Button)
                     .aria_label(label)
+                    .when(action == "quote", |d| d.tooltip(move |w,cx| {
+                        gpui_component::tooltip::Tooltip::new(lang.text(
+                            "Скопировать цитату со ссылкой на выделение, область или страницу PDF",
+                            "Copy a quote linked to the selection, its bounding box or the PDF page",
+                        )).build(w,cx)
+                    }))
                     .when(action.starts_with("selection-"), |d| d.tooltip(move |w,cx| {
                         gpui_component::tooltip::Tooltip::new(lang.text("Скопировать ссылку с выделением. В других программах границы текста могут отличаться.", "Copy a link to this selection. Text boundaries may differ in other apps.")).build(w,cx)
                     }))
@@ -787,18 +1034,11 @@ impl Desk {
 
 impl Find {
     pub(super) fn has_page_text(&self, page: u32) -> bool {
-        self.stamp.is_some()
-            && self
-                .pages
-                .get(page.saturating_sub(1) as usize)
-                .is_some_and(|p| !p.text.trim().is_empty())
+        self.stamp.is_some() && self.layer(page).is_some_and(|p| !p.text.trim().is_empty())
     }
     pub(super) fn page_text(&self, path: &str, page: u32) -> Result<(&str, String), &'static str> {
         let stamp = self.stamp.ok_or("Wait for the PDF text layer")?;
-        let layer = self
-            .pages
-            .get(page as usize - 1)
-            .ok_or("PDF page unavailable")?;
+        let layer = self.layer(page).ok_or("PDF page unavailable")?;
         let token =
             crate::mcp_session::digest_hex(&format!("{path}\0{page}\0{stamp:?}\0{}", layer.text));
         Ok((&layer.text, token))
@@ -832,12 +1072,13 @@ impl Find {
             page,
             range: left..right,
         };
-        let layer = &self.pages[page as usize - 1];
+        let layer = self.layer(page).ok_or("PDF page unavailable")?;
         let saved = vault::PdfTextSelection::capture(&hit, layer, self.stamp)
             .ok_or("Choose visible PDF text")?;
         self.manual = Some(saved);
         self.selected = Some(hit);
         self.imported_color = None;
+        self.restored_page.set(None);
         self.shown.set(None);
         Ok(())
     }
@@ -846,7 +1087,7 @@ impl Find {
         let page = target.page;
         let query = self.input.read(cx).value();
         let selection = self.current(page).and_then(|hit| {
-            let text = &self.pages.get(page as usize - 1)?.text;
+            let text = &self.layer(page)?.text;
             let start = text.get(..hit.range.start)?.chars().count();
             let end = start + text.get(hit.range.clone())?.chars().count();
             let kind = if self.selected.is_none() {
@@ -860,7 +1101,7 @@ impl Find {
             };
             Some(serde_json::json!({"kind":kind,"start":start,"end":end,"linkPoints":self.selection_points(page)}))
         });
-        serde_json::json!({"selection":selection,"selectionPage":self.selection_page(),"query":query.chars().take(512).collect::<String>(),"queryTruncated":query.chars().nth(512).is_some(),
+        serde_json::json!({"searchOpen":self.searching(),"selection":selection,"selectionPage":self.selection_page(),"query":query.chars().take(512).collect::<String>(),"queryTruncated":query.chars().nth(512).is_some(),
             "pending":self.pending,"error":self.error,"matches":self.hits.len(),"resultsOpen":self.results_open && !self.hits.is_empty(),"resultsOffset":self.results_start,"resultsPageSize":results::ROWS,"index":self.hits.get(self.index).map(|_|self.index),
             "hasSelection":self.text(page).is_some(),"caseSensitive":self.options.case_sensitive,"wholeWords":self.options.whole_words,
             "diacritics":self.options.diacritics,"highlightAll":self.highlight_all,

@@ -46,14 +46,26 @@ impl CellFormat {
 
     pub fn display(self, row: &Row, column: usize) -> Option<String> {
         let raw = row.cells.get(column)?;
+        if self == Self::Original {
+            return None;
+        }
+        if self == Self::Checkbox {
+            return Some(if row.checkbox(column)? { "☑" } else { "☐" }.to_owned());
+        }
+        if matches!(self, Self::Date | Self::DateTime) && row.link_cells.contains_key(&column) {
+            return None;
+        }
+        self.format_scalar(raw, *row.scalars.get(column)?)
+    }
+
+    fn format_scalar(self, raw: &str, scalar: Scalar) -> Option<String> {
         match self {
-            Self::Original => None,
-            Self::Checkbox => Some(if row.checkbox(column)? { "☑" } else { "☐" }.to_owned()),
+            Self::Original | Self::Checkbox => None,
             Self::Date | Self::DateTime => {
-                if raw.len() > 128 || row.link_cells.contains_key(&column) {
+                if raw.len() > 128 {
                     return None;
                 }
-                let ms = row.scalars.get(column)?.date(raw)?;
+                let ms = scalar.date(raw)?;
                 let local = jiff::Timestamp::from_millisecond(ms)
                     .ok()?
                     .to_zoned(jiff::tz::TimeZone::system());
@@ -66,7 +78,7 @@ impl CellFormat {
             }
             Self::Grouped => {
                 // Preserve digits even when the JSON integer is wider than f64 precision.
-                let Scalar::Number(_) = row.scalars.get(column)? else {
+                let Scalar::Number(_) = scalar else {
                     return None;
                 };
                 let digits = raw.strip_prefix('-').unwrap_or(raw);
@@ -88,7 +100,7 @@ impl CellFormat {
                 Some(out)
             }
             Self::Integer | Self::Decimal | Self::Percent => {
-                let n = row.cell_number(column)?;
+                let n = scalar.number()?;
                 let value = if self == Self::Percent { n * 100. } else { n };
                 if !value.is_finite() || value.abs() >= 9_007_199_254_740_992. {
                     return None;
@@ -109,6 +121,65 @@ impl CellFormat {
     }
 }
 
+impl super::Table {
+    pub fn group_column(&self) -> Option<usize> {
+        self.group_column
+    }
+
+    pub fn group_display(&self, row: &Row, format: CellFormat) -> Option<String> {
+        let column = self.group_column?;
+        let raw = row.group.as_deref()?;
+        if !row.group_icons.is_empty()
+            || !row.group_html.is_empty()
+            || row.cells.get(column)? != raw
+        {
+            return None;
+        }
+        format.display(row, column)
+    }
+
+    pub(super) fn summary_value<'a>(&self, column: usize, cell: &'a str) -> Option<&'a str> {
+        let (name, _) = self.summary_rules.get(column)?.as_ref()?;
+        cell.strip_prefix(name.as_str())?.strip_prefix(" · ")
+    }
+
+    pub(super) fn summary_override(
+        &self,
+        column: usize,
+        cell: &str,
+        format: CellFormat,
+    ) -> Option<String> {
+        if format == CellFormat::Original {
+            return None;
+        }
+        let (name, custom) = self.summary_rules.get(column)?.as_ref()?;
+        if *custom {
+            return None;
+        }
+        let raw = self.summary_value(column, cell)?;
+        let scalar = match name.as_str() {
+            "Earliest" | "Latest" => Scalar::Text,
+            "Sum" | "Average" | "Median" | "Stddev" | "Min" | "Max" | "Range" => {
+                Scalar::Number(raw.parse().ok()?)
+            }
+            // Counts are quantities even when the underlying column is a percentage.
+            "Empty" | "Filled" | "Unique" | "Checked" | "Unchecked"
+                if format == CellFormat::Grouped =>
+            {
+                Scalar::Number(raw.parse().ok()?)
+            }
+            _ => return None,
+        };
+        format.format_scalar(raw, scalar).filter(|s| s != raw)
+    }
+
+    pub fn summary_display(&self, column: usize, cell: &str, format: CellFormat) -> Option<String> {
+        let text = self.summary_override(column, cell, format)?;
+        let (name, _) = self.summary_rules.get(column)?.as_ref()?;
+        Some(format!("{name} · {text}"))
+    }
+}
+
 // Workspace data only. Bind numeric slots to the complete definition, including
 // the order of its views. Never store cell values or property names in layouts.
 use super::{CsvSeparator, Document, Presentation};
@@ -119,6 +190,8 @@ use serde::{Deserialize, Serialize};
 pub struct SavedDisplay {
     pub(super) revision: String,
     pub(super) views: Vec<ViewDisplay>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) positions: Vec<(usize, super::Position)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +214,12 @@ impl SavedDisplay {
     pub(crate) fn valid(&self) -> bool {
         self.revision.len() == 64
             && self.revision.bytes().all(|b| b.is_ascii_hexdigit())
-            && (1..=128).contains(&self.views.len())
+            && (!self.views.is_empty() || !self.positions.is_empty())
+            && self.views.len() <= 128
+            && self.positions.len() <= 8
+            && self.positions.iter().enumerate().all(|(i, (k, p))| {
+                *k < 128 && p.valid() && !self.positions[..i].iter().any(|(other, _)| other == k)
+            })
             && self
                 .views
                 .windows(2)
@@ -189,12 +267,23 @@ impl Document {
         if *index != state.view || *index >= 128 {
             return;
         }
-        let mut views = state
+        let (mut views, mut positions) = state
             .display
             .take()
             .filter(|saved| saved.revision == self.display_revision)
-            .map(|saved| saved.views)
+            .map(|saved| (saved.views, saved.positions))
             .unwrap_or_default();
+        positions.retain(|(i, _)| i != index);
+        if let Some(position) = state
+            .position
+            .as_ref()
+            .filter(|p| p.revision == self.revision && p.valid())
+        {
+            if positions.len() >= 8 {
+                positions.remove(0);
+            }
+            positions.push((*index, position.clone()));
+        }
         views.retain(|v| v.index != *index);
         let mut current = ViewDisplay {
             index: *index,
@@ -214,12 +303,27 @@ impl Document {
             views.push(current);
             views.sort_unstable_by_key(|v| v.index);
         }
-        if !views.is_empty() {
+        if !views.is_empty() || !positions.is_empty() {
             state.display = Some(SavedDisplay {
                 revision: self.display_revision.clone(),
                 views,
+                positions,
             });
         }
+    }
+
+    /// Only a view of the same definition may resume an inactive position.
+    /// The caller still restores the range against the rendered row identities.
+    pub fn remembered_position(&self, saved: &SavedDisplay) -> Option<super::Position> {
+        let (_, index) = self.origin.as_ref()?;
+        if saved.revision != self.display_revision || !saved.valid() {
+            return None;
+        }
+        saved
+            .positions
+            .iter()
+            .find(|(i, p)| i == index && p.revision == self.revision)
+            .map(|(_, p)| p.clone())
     }
 
     pub fn restored_display<'a>(

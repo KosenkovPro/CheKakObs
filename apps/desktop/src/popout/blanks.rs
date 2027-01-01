@@ -429,7 +429,7 @@ impl Popout {
             && let Some(id) = self.blank.quick
             && let Some(t) = d.link_source(id)
         {
-            recent.retain(|p| *p != t.n.path);
+            picker::QuickContext::prioritize_active(&mut recent, &t.n.path);
         }
         self.blank.cancel_enter();
         self.blank.token = Arc::new(());
@@ -541,7 +541,7 @@ impl Popout {
                         return;
                     }
                     // A queued Enter must not select a transient alias match.
-                    if !done && s.blank.enter.is_some() {
+                    if !done && (s.blank.enter.is_some() || hits.is_empty()) {
                         return;
                     }
                     if done && hits.is_empty() && offset > 0 {
@@ -595,21 +595,17 @@ impl Popout {
                             state.hits.get(selected).map(|h| h.path.as_str()),
                         );
                     }
-                    if done
-                        && let Some(enter) = state.enter.take()
-                        && let Some(target) = state.hits.get(selected).map(|h| h.path.clone())
-                    {
+                    if done && let Some(enter) = state.enter.take() {
+                        let target = state.hits.get(selected).map(|h| h.path.clone());
                         let stamp = token.clone();
                         let intent = Arc::downgrade(&state.intent);
                         enter.dispatch(cx, move |p, _, local, w, cx| {
                             if intent.ptr_eq(&Arc::downgrade(&p.blank.intent))
                                 && stamp.ptr_eq(&Arc::downgrade(&p.blank.token))
-                                && p.blank
-                                    .hits
-                                    .get(p.blank.selected)
-                                    .is_some_and(|h| h.path == target)
+                                && p.blank.hits.get(p.blank.selected).map(|h| &h.path)
+                                    == target.as_ref()
                             {
-                                p.submit_note(Some(target), false, local, w, cx);
+                                p.accept_quick_result(local, w, cx);
                             }
                         });
                     }
@@ -965,6 +961,23 @@ impl Popout {
             {
                 return Err("Quick Switcher changed. Refresh desktop_quick");
             }
+            if target == QuickTarget::FileMenu {
+                let file = path.as_deref().ok_or("Select a file first")?;
+                let opened = d.window_file_menu(file, Some(h), main, cx);
+                let _ = weak.update(cx, |p, cx| {
+                    p.blank.error = (!opened).then(|| {
+                        d.appearance
+                            .language
+                            .text(
+                                "Завершите действие в главном окне",
+                                "Finish the action in the main window",
+                            )
+                            .into()
+                    });
+                    cx.notify();
+                });
+                return Ok(None);
+            }
             let linked_slot = slot.is_some_and(|i| d.linked_tab(h, i).is_some());
             let local = target != QuickTarget::Current;
             if let Some(file) = path.as_deref().filter(|file| {
@@ -988,7 +1001,7 @@ impl Popout {
                         d.note_in_split(file, target == QuickTarget::Down, main, cx)
                             .map(|_| main.activate_window())
                     }
-                } else if let Some(down) = target.split_direction() {
+                } else if target == QuickTarget::Tab || target.split_direction().is_some() {
                     if d.picker.is_some() {
                         Err(d
                             .appearance
@@ -998,8 +1011,10 @@ impl Popout {
                                 "Finish the action in the main window",
                             )
                             .into())
-                    } else {
+                    } else if let Some(down) = target.split_direction() {
                         d.quick_file_split(file, down, main, cx)
+                    } else {
+                        d.quick_document_tab(file, main, cx)
                     }
                 } else {
                     d.open_quick_file(file, local, main, cx)
@@ -1069,7 +1084,11 @@ impl Popout {
                         Ok(name)
                     }),
                 None => Arc::make_mut(&mut d.v)
-                    .untitled_in(&d.workspace.new_note_folder, origin.as_deref())
+                    .untitled_localized(
+                        &d.workspace.new_note_folder,
+                        origin.as_deref(),
+                        d.appearance.language,
+                    )
                     .inspect(|_| d.refresh(cx)),
             };
             let written = result
@@ -1144,6 +1163,40 @@ impl Popout {
         }))
     }
 
+    fn create_quick_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.desk.upgrade() else {
+            return;
+        };
+        let d = owner.read(cx);
+        let origin = self
+            .blank
+            .quick
+            .and_then(|id| d.link_source(id))
+            .map(|t| t.n.path.as_str());
+        match d.quick_candidate(&self.blank.input.read(cx).value(), origin) {
+            Ok(path) => self.queue_submission(None, true, Some(path), QuickTarget::Tab, w, cx),
+            Err(error) => {
+                self.blank.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn accept_quick_result(&mut self, local: QuickTarget, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(hit) = self.blank.hits.get(self.blank.selected) {
+            self.submit_note(Some(hit.path.clone()), false, local, w, cx);
+        } else if local == QuickTarget::Current
+            && self.blank.hits.is_empty()
+            && !self.blank.pending
+            && self.blank.offset == 0
+            && self.blank.error.is_none()
+            && !self.blank.query.trim().is_empty()
+            && self.blank.input.read(cx).value().as_ref() == self.blank.query
+        {
+            self.create_quick_note(w, cx);
+        }
+    }
+
     pub(super) fn blank_key(
         &mut self,
         e: &KeyDownEvent,
@@ -1162,6 +1215,24 @@ impl Popout {
         }
         let n = self.blank.hits.len();
         match e.keystroke.key.as_str() {
+            "right"
+                if !e.keystroke.modifiers.modified()
+                    && !self.blank.pending
+                    && self.blank.input.read(cx).focus_handle(cx).is_focused(w)
+                    && self.blank.input.read(cx).selected_range()
+                        == (self.blank.query.len()..self.blank.query.len())
+                    && self.blank.selected < n =>
+            {
+                if !e.is_held {
+                    self.submit_note(
+                        Some(self.blank.hits[self.blank.selected].path.clone()),
+                        false,
+                        QuickTarget::FileMenu,
+                        w,
+                        cx,
+                    );
+                }
+            }
             "pageup" | "pagedown"
                 if e.keystroke.modifiers.control || e.keystroke.modifiers.platform =>
             {
@@ -1171,24 +1242,7 @@ impl Popout {
             }
             "enter" if QuickTarget::create_chord(e.keystroke.modifiers) => {
                 if !e.is_held {
-                    let Some(owner) = self.desk.upgrade() else {
-                        return true;
-                    };
-                    let d = owner.read(cx);
-                    let origin = self
-                        .blank
-                        .quick
-                        .and_then(|id| d.link_source(id))
-                        .map(|t| t.n.path.as_str());
-                    match d.quick_candidate(&self.blank.input.read(cx).value(), origin) {
-                        Ok(path) => {
-                            self.queue_submission(None, true, Some(path), QuickTarget::Tab, w, cx)
-                        }
-                        Err(error) => {
-                            self.blank.error = Some(error);
-                            cx.notify();
-                        }
-                    }
+                    self.create_quick_note(w, cx);
                 }
             }
             "enter" => {
@@ -1201,8 +1255,8 @@ impl Popout {
                     if self.blank.pending {
                         self.blank.enter =
                             Some(sidebar::Enter::new(&self.blank.input, local, w, cx));
-                    } else if let Some(hit) = self.blank.hits.get(self.blank.selected) {
-                        self.submit_note(Some(hit.path.clone()), false, local, w, cx);
+                    } else {
+                        self.accept_quick_result(local, w, cx);
                     }
                 }
             }
@@ -1589,7 +1643,20 @@ impl Popout {
                 })
                 .when(!self.blank.pending, |row| {
                     let Some(hit) = self.blank.hits.get(self.blank.selected) else {return row};
-                    row.child(d.quick_result_actions(&hit.path, true, |action,button| {
+                    let menu_path = hit.path.clone();
+                    let menu_token = Arc::downgrade(&self.blank.token);
+                    row.child(div().id("window-file-menu").role(Role::Button).tab_index(0)
+                        .cursor_pointer().text_color(d.accent()).focus_visible(|el|el.underline())
+                        .child(lang.text("→  Меню файла в главном окне", "→  File menu in main window"))
+                        .on_mouse_down(MouseButton::Left, |_,w,_| w.prevent_default())
+                        .on_click(cx.listener(move |s,_,w,cx| {
+                            cx.stop_propagation();
+                            if menu_token.upgrade().is_some() && s.blank.hits.get(s.blank.selected).is_some_and(|h|h.path == menu_path) {
+                                s.blank.cancel_enter();
+                                s.submit_note(Some(menu_path.clone()), false, QuickTarget::FileMenu, w, cx);
+                            }
+                        })))
+                    .child(d.quick_result_actions(&hit.path, true, |action,button| {
                         let path = hit.path.clone();
                         let token = Arc::downgrade(&self.blank.token);
                         button.on_click(cx.listener(move|s,_,w,cx|{
@@ -1614,13 +1681,15 @@ impl Popout {
                     }))
                 })
                 .child(div().text_xs().py_2().child(hotkeys::display_chord(if self.blank.hits.is_empty() {
-                    if !can_create { lang.text("Esc  Закрыть", "Esc  Close") } else { lang.text("Shift+Enter  Создать заметку    Esc  Закрыть", "Shift+Enter  Create note    Esc  Close") }
+                    if !can_create { lang.text("Esc  Закрыть", "Esc  Close") } else if !self.blank.pending && self.blank.error.is_none() { lang.text("Enter  Создать заметку    Esc  Закрыть", "Enter  Create note    Esc  Close") } else { lang.text("Shift+Enter  Создать заметку    Esc  Закрыть", "Shift+Enter  Create note    Esc  Close") }
                 } else if self.blank.hits.get(self.blank.selected).is_some_and(|h| d.v.is_other_file(&h.path)) {
                     lang.text("Enter  Показать в файловом менеджере    Esc  Закрыть", "Enter  Show in file manager    Esc  Close")
+                } else if self.blank.hits.get(self.blank.selected).is_some_and(|h| !d.v.contains_note(&h.path) && d.can_open_document_tab(&h.path)) {
+                    lang.text("Enter  Открыть    Ctrl+Enter  Вкладка в главном окне    Esc  Закрыть", "Enter  Open    Ctrl+Enter  Tab in main window    Esc  Close")
                 } else if file && can_create {
-                    lang.text("Enter  Открыть файл    Ctrl+Enter  Отдельное окно    Shift+Enter  Создать", "Enter  Open file    Ctrl+Enter  New window    Shift+Enter  Create")
+                    lang.text("Enter  Открыть файл    Alt+Enter  Отдельное окно    Shift+Enter  Создать", "Enter  Open file    Alt+Enter  New window    Shift+Enter  Create")
                 } else if file {
-                    lang.text("Enter  Открыть файл    Ctrl+Enter  Отдельное окно    Esc  Закрыть", "Enter  Open file    Ctrl+Enter  New window    Esc  Close")
+                    lang.text("Enter  Открыть файл    Alt+Enter  Отдельное окно    Esc  Закрыть", "Enter  Open file    Alt+Enter  New window    Esc  Close")
                 } else if !can_create && overlay {
                     lang.text("Enter  Открыть    Ctrl+Enter  Новая вкладка    Esc  Закрыть", "Enter  Open    Ctrl+Enter  New tab    Esc  Close")
                 } else if !can_create {

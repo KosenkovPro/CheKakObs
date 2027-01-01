@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeSet;
 pub(crate) mod layout;
 mod navigation;
-pub(crate) use self::navigation::Navigation;
+pub(crate) use self::navigation::{Navigation, TypeAhead, open_key, primary, selection_key};
 
 // Shared by the two virtualized explorers. Keep one row in common between pages.
 pub(crate) fn page_step(scroll: &UniformListScrollHandle, row_height: f32) -> usize {
@@ -172,7 +172,100 @@ pub(super) fn selectable(v: &Vault, path: &str, collapsed: &BTreeSet<String>) ->
                     .any(|(i, _)| collapsed.contains(&path[..=i])))
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TrashTarget<'a> {
+    Folder(&'a str),
+    File(&'a str),
+    Group(&'a str),
+}
+
+pub(crate) fn trash_hint(lang: vault::UiLanguage) -> &'static str {
+    lang.text(
+        "Выберите одну видимую папку или видимые файлы",
+        "Select one visible folder or visible files",
+    )
+}
+
+pub(crate) fn trash_key(key: &str, m: Modifiers) -> bool {
+    !m.alt
+        && !m.shift
+        && !m.control
+        && ((!m.platform && key == "delete")
+            || (cfg!(target_os = "macos") && m.platform && key == "backspace"))
+}
+
+pub(crate) fn rename_hint(lang: vault::UiLanguage) -> &'static str {
+    lang.text(
+        "Выберите видимые файлы или папки для переименования или переноса",
+        "Select visible files or folders to rename or move",
+    )
+}
+
 impl Selection {
+    pub(crate) fn can_move_group(
+        &self,
+        d: &Desk,
+        rows: &[String],
+        collapsed: &BTreeSet<String>,
+    ) -> bool {
+        self.files.len() > 1
+            && d.can_move_tree()
+            && self.files.iter().all(|path| {
+                (d.v.contains_note(path) || d.v.movable_entry(path))
+                    && selectable(&d.v, path, collapsed)
+            })
+            && rows.iter().filter(|p| self.files.contains(*p)).count() == self.files.len()
+    }
+
+    // A keyboard move follows the selection even when the cursor was moved
+    // independently. The first selected row is in display order, not path order.
+    pub(crate) fn rename_target<'a>(
+        &self,
+        rows: &'a [String],
+        cursor: Option<&str>,
+    ) -> Option<&'a str> {
+        if self.files.is_empty() {
+            let path = cursor?;
+            return rows.iter().find(|r| *r == path).map(String::as_str);
+        }
+        let mut selected = rows.iter().filter(|r| self.files.contains(*r));
+        let first = selected.next()?;
+        let mut target = first;
+        let mut visible = 1;
+        for row in selected {
+            if Some(row.as_str()) == cursor {
+                target = row;
+            }
+            visible += 1;
+        }
+        (visible == self.files.len()).then_some(target.as_str())
+    }
+
+    // A missing cursor must never silently become the first row after a refresh.
+    // Use the entire selection or decline, even if only one member disappeared.
+    pub(crate) fn trash_target<'a>(
+        &self,
+        rows: &'a [String],
+        cursor: Option<&str>,
+    ) -> Option<TrashTarget<'a>> {
+        if self.files.len() > 1 {
+            let path = self.group_target(rows, cursor)?;
+            if self.files.iter().any(|p| p.ends_with('/'))
+                || rows.iter().filter(|r| self.files.contains(*r)).count() != self.files.len()
+            {
+                return None;
+            }
+            return Some(TrashTarget::Group(path));
+        }
+        let target = self.files.first().map(String::as_str).or(cursor)?;
+        let path = rows.iter().find(|r| *r == target)?.as_str();
+        Some(if path.ends_with('/') {
+            TrashTarget::Folder(path)
+        } else {
+            TrashTarget::File(path)
+        })
+    }
+
     pub(crate) fn group_target<'a>(
         &self,
         rows: &'a [String],
@@ -315,7 +408,7 @@ impl Selection {
     ) -> bool {
         self.pending_first_row = false;
         self.revealed_folder = None;
-        let toggle = m.alt || m.control || m.platform;
+        let toggle = m.alt || crate::hotkeys::primary(m);
         if !toggle && !m.shift {
             self.files.clear();
             self.anchor = Some(path.into());
@@ -389,6 +482,37 @@ struct Session {
 }
 impl Global for Session {}
 impl FileDrag {
+    pub(super) fn note_paths(
+        &self,
+        desk: &Desk,
+        w: &Window,
+        cx: &Context<Desk>,
+    ) -> Option<Vec<String>> {
+        let session = cx.try_global::<Session>()?;
+        let rows = session.rows.upgrade()?;
+        if session.owner != w.window_handle()
+            || session.desk.entity_id() != cx.entity_id()
+            || !desk.accept_tree_transfer(self)
+            || !desk.left
+            || desk.bookmarks
+            || desk.main_search_visible(w, cx)
+            || !desk.tree_rows_current()
+            || !std::rc::Rc::ptr_eq(&rows, &desk.paths)
+            || !session.paths.contains(&self.source)
+            || session.paths.len() != self.count
+            || self.count > 256
+            || (self.count > 1 && session.paths != desk.selection.files)
+        {
+            return None;
+        }
+        Some(
+            ordered_paths(&rows, &session.paths)?
+                .into_iter()
+                .cloned()
+                .collect(),
+        )
+    }
+
     pub(super) fn begin(&self, desk: WeakEntity<Desk>, w: &Window, cx: &mut App) -> Entity<Self> {
         let preview = cx.new(|_| self.clone());
         let paths = if self.count > 1 {
@@ -473,7 +597,14 @@ pub(crate) fn canvas_paths(
 #[derive(Clone)]
 pub(crate) enum TreeAim {
     Pointer(Point<Pixels>),
-    Canvas { path: String, revision: String },
+    Insert {
+        cursor: drop_text::links::CursorTarget,
+        embed: bool,
+    },
+    Canvas {
+        path: String,
+        revision: String,
+    },
     Editor,
 }
 pub(super) fn outside(event: &MouseUpEvent, w: &mut Window, cx: &mut App) {
@@ -497,8 +628,19 @@ pub(super) fn outside(event: &MouseUpEvent, w: &mut Window, cx: &mut App) {
     let Some((target, screen)) = tabs::tree_hit(w, event.position, cx) else {
         return;
     };
+    let inserted = drop_text::links::across(
+        &desk,
+        owner,
+        (target, screen),
+        event.modifiers.alt,
+        |d, cx| drag.note_paths(d, w, cx),
+        cx,
+    );
     cx.stop_active_drag(w);
     cx.stop_propagation();
+    if inserted {
+        return;
+    }
     cx.defer(move |cx| {
         let _ = owner.update(cx, |_, main, cx| {
             let _ = desk.update(cx, |s, cx| {
@@ -751,6 +893,59 @@ mod tests {
         assert!(!old.matches(&v, &folds));
         assert_eq!(v.tree(&folds, 0), ["A/", "A/two.md"]);
     }
+    #[test]
+    fn rename_requires_current_rows_and_follows_selection_order() {
+        let rows = ["z.md", "Folder/", "a.md"].map(str::to_owned);
+        let mut s = Selection::default();
+        assert_eq!(s.rename_target(&rows, None), None);
+        assert_eq!(s.rename_target(&rows, Some("gone.md")), None);
+        assert_eq!(s.rename_target(&rows, Some("Folder/")), Some("Folder/"));
+        s.files.insert("z.md".into());
+        assert_eq!(s.rename_target(&rows, Some("a.md")), Some("z.md"));
+        s.files.insert("a.md".into());
+        assert_eq!(s.rename_target(&rows, Some("Folder/")), Some("z.md"));
+        assert_eq!(s.rename_target(&rows, Some("a.md")), Some("a.md"));
+        assert_eq!(s.rename_target(&rows[..2], Some("z.md")), None);
+    }
+
+    #[test]
+    fn trash_uses_only_visible_selected_entries() {
+        use super::{TrashTarget::*, trash_key};
+        let rows = ["Docs/", "one.md", "two.md"].map(str::to_owned);
+        let mut s = Selection::default();
+        assert_eq!(s.trash_target(&rows, None), None);
+        assert_eq!(s.trash_target(&rows, Some("gone.md")), None);
+        assert_eq!(s.trash_target(&rows, Some("Docs/")), Some(Folder("Docs/")));
+        s.files.insert("Docs/".into());
+        assert_eq!(s.trash_target(&rows, Some("two.md")), Some(Folder("Docs/")));
+        s.files.insert("one.md".into());
+        assert_eq!(s.trash_target(&rows, Some("one.md")), None);
+        s.files.remove("Docs/");
+        assert_eq!(s.trash_target(&rows, None), Some(File("one.md")));
+        s.files.insert("two.md".into());
+        assert_eq!(s.trash_target(&rows[..2], Some("one.md")), None);
+        assert_eq!(s.trash_target(&rows, Some("two.md")), Some(Group("two.md")));
+        assert!(trash_key("delete", Modifiers::default()));
+        assert!(!trash_key("backspace", Modifiers::default()));
+        assert!(!trash_key(
+            "delete",
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(
+            trash_key(
+                "backspace",
+                Modifiers {
+                    platform: true,
+                    ..Default::default()
+                }
+            ),
+            cfg!(target_os = "macos")
+        );
+    }
+
     #[test]
     fn tree_selection_modifiers_pages_and_pruning() {
         let dir = tempfile::tempdir().unwrap();

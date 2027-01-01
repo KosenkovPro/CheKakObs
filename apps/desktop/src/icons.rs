@@ -10,6 +10,8 @@ pub(super) enum Icon {
     CodeBlock,
     Filter,
     GroupRows,
+    SelectRows,
+    SelectColumns,
     ColumnWidth,
     Sum,
     Formula,
@@ -160,6 +162,16 @@ impl Desk {
                         (10, 13),
                         (2, 4),
                     ]],
+                    SelectRows => &[
+                        &[(3, 4), (21, 4)],
+                        &[(3, 9), (21, 9), (21, 15), (3, 15), (3, 9)],
+                        &[(3, 20), (21, 20)],
+                    ],
+                    SelectColumns => &[
+                        &[(4, 3), (4, 21)],
+                        &[(9, 3), (15, 3), (15, 21), (9, 21), (9, 3)],
+                        &[(20, 3), (20, 21)],
+                    ],
                     GroupRows => &[
                         &[(3, 3), (21, 3), (21, 10), (3, 10), (3, 3)],
                         &[(3, 14), (21, 14), (21, 21), (3, 21), (3, 14)],
@@ -714,7 +726,7 @@ impl Desk {
         let zoom_target = group_tools.clone();
         let label = label.map(|mut text| {
             if group_tools.is_some() {
-                text.push_str(if self.group_zoomed() {
+                text.push_str(&crate::hotkeys::display_chord(if self.group_zoomed() {
                     lang.text(
                         "\nCtrl+щелчок · показать все группы",
                         "\nCtrl+click · show all groups",
@@ -724,7 +736,7 @@ impl Desk {
                         "\nCtrl+щелчок · развернуть группу",
                         "\nCtrl+click · maximize group",
                     )
-                });
+                }));
                 text.push_str(lang.text(
                     "\nПравая кнопка · меню группы",
                     "\nRight-click · group menu",
@@ -738,7 +750,7 @@ impl Desk {
                 .track_focus(handle)
                 .focus_visible(move |b| b.border_1().border_color(accent))
         });
-        #[cfg(all(test, windows))]
+        #[cfg(test)]
         let button = button.when(
             matches!(id, 6 | 12 | 13 | 187000 | 80062..=80064 | 90997),
             |d| smoke::toolbar_point(d, id),
@@ -810,7 +822,7 @@ impl Desk {
                 {
                     navigation::step_in_place(s, target, back, cx);
                 } else if matches!(action, Cmd::FindTabs) && s.split.is_some() {
-                    if event.modifiers().control {
+                    if crate::hotkeys::primary(event.modifiers()) {
                         if let Some(group) = zoom_target.as_ref().and_then(|g| g.upgrade()) {
                             if s.group_zoomed() && Arc::ptr_eq(&group, &s.main_links[0].group) {
                                 if tab_search::Views::guard_tabs(s, cx).is_ok() {

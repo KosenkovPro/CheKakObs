@@ -40,8 +40,42 @@ fn main() {
         usvg::Tree::from_data(include_bytes!("app-icon.svg"), &usvg::Options::default()).unwrap();
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     match std::env::var("CARGO_CFG_TARGET_OS").unwrap().as_str() {
-        "windows" => windows_icon(&tree, &out),
+        "windows" => {
+            windows_icon(&tree, &out);
+            let source = "src/web/portable/mf_reader.cpp";
+            println!("cargo:rerun-if-changed={source}");
+            cc::Build::new()
+                .cpp(true)
+                .std("c++17")
+                .file(source)
+                .compile("ck_mf_reader");
+            for lib in ["mfuuid", "ole32", "uuid"] {
+                println!("cargo:rustc-link-lib={lib}");
+            }
+        }
         "macos" => {
+            let source = "src/web/portable/av_reader.m";
+            let web_find = "src/web/visual/child/find.m";
+            println!("cargo:rerun-if-changed={source}");
+            println!("cargo:rerun-if-changed={web_find}");
+            cc::Build::new()
+                .file(source)
+                .file(web_find)
+                .flag("-fobjc-arc")
+                .flag("-fblocks")
+                .flag("-Wno-deprecated-declarations")
+                .compile("ck_av_reader");
+            for framework in [
+                "Foundation",
+                "AppKit",
+                "AVFoundation",
+                "CoreMedia",
+                "CoreVideo",
+                "CoreGraphics",
+                "AudioToolbox",
+            ] {
+                println!("cargo:rustc-link-lib=framework={framework}");
+            }
             let folder = out.join("CheKakObs.iconset");
             fs::create_dir_all(&folder).unwrap();
             for size in [16, 32, 128, 256, 512] {

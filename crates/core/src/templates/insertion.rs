@@ -13,11 +13,21 @@ use std::{
 pub(super) use variables::expand_header;
 
 pub struct TemplateInsertion {
+    stamp: jiff::Zoned,
     pub path: String,
     pub revision: String,
     pub edit: FormatEdit,
     pub preview: Option<String>,
     pub body: String,
+}
+
+impl TemplateInsertion {
+    pub fn reviewed_at(&self) -> String {
+        self.stamp.to_string()
+    }
+    pub fn ensure_current(&self) -> Result<()> {
+        super::ensure_review_time(&self.stamp)
+    }
 }
 
 struct Header<'a> {
@@ -37,8 +47,10 @@ fn header(text: &str) -> Result<Option<Header<'_>>> {
     for line in text[4..].split_inclusive('\n') {
         if matches!(line.trim_end_matches('\n'), "---" | "...") {
             let raw = &text[..close + line.len()];
-            let fields = properties::fields(raw)?;
-            let values = if fields.is_empty() {
+            let fields = properties::panel_fields(raw)?;
+            let values = if properties::values_only(&fields) {
+                properties::property_values(raw)?
+            } else if fields.is_empty() {
                 BTreeMap::new()
             } else {
                 let mut options = serde_saphyr::Options::default();
@@ -74,7 +86,19 @@ fn same(a: &Field, b: &Field) -> bool {
             .all(|(a, b)| a.kind == b.kind && a.text == b.text)
 }
 
+pub(crate) fn merge_template_header(old: &str, incoming: &str) -> Result<String> {
+    let incoming = header(incoming)?.ok_or("Проверьте YAML шаблона")?;
+    if old.is_empty() {
+        return Ok(incoming.raw.to_owned());
+    }
+    let old = header(old)?.ok_or("Проверьте YAML заметки")?;
+    merge(&old, &incoming)
+}
+
 fn merge(old: &Header<'_>, incoming: &Header<'_>) -> Result<String> {
+    if properties::values_only(&old.fields) || properties::values_only(&incoming.fields) {
+        return properties::merge_header(old.raw, incoming.raw);
+    }
     let mut expected_yaml = old.values.clone();
     let mut expected: BTreeMap<_, _> = old
         .fields
@@ -342,8 +366,10 @@ impl Vault {
         let order = ordered(src, selections)?;
         let first = selections[order[0]].0.start;
         let template = self.template_note(journal, path, target)?;
-        let text = journal.expand(&template.text, target, super::now()?)?;
+        let stamp = super::clock()?;
+        let text = journal.expand(&template.text, target, super::DisplayTime::Exact(&stamp))?;
         let mut plan = TemplateInsertion {
+            stamp,
             path: path.into(),
             revision: template.rev,
             preview: None,

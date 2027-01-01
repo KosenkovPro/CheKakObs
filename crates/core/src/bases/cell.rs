@@ -8,7 +8,31 @@ pub use range::{PasteArea, RangeHistory, RangeMode, RangeOutcome, RangePlan};
 
 impl Table {
     pub fn note_key(&self, column: usize) -> Option<&str> {
-        let name = self.property_name(column)?;
+        Self::editable_property(self.column_key(column)?)
+    }
+
+    pub fn kanban_key(&self) -> Option<&str> {
+        if !self.kanban {
+            return None;
+        }
+        Self::editable_property(self.group_property.as_deref()?)
+    }
+
+    fn editable_property(column: &str) -> Option<&str> {
+        let key = super::property_name(column)?;
+        if !key.contains('.') {
+            return Self::editable_key(key);
+        }
+        (column.starts_with("note.")
+            && key.len() <= 1024
+            && key.matches('.').count() <= 16
+            && key
+                .split('.')
+                .all(|part| Self::editable_key(part).is_some()))
+        .then_some(key)
+    }
+
+    fn editable_key(name: &str) -> Option<&str> {
         (!name.is_empty()
             && name.trim() == name
             && name
@@ -22,6 +46,8 @@ pub struct CellDraft {
     pub note: Note,
     pub key: String,
     pub field: Option<Field>,
+    pub values_only: bool,
+    pub can_remove_property: bool,
     base: String,
     revision: String,
 }
@@ -124,7 +150,7 @@ impl CellDraft {
         }
         let mut next = text.clone();
         next.replace_range(span.clone(), &token);
-        let fields = properties::fields(&next)?;
+        let fields = properties::panel_fields(&next)?;
         let result = fields
             .iter()
             .find(|f| f.key == self.key)
@@ -160,6 +186,45 @@ impl Document {
         let revision = self.file_revision().ok_or("Откройте файл базы")?;
         self.range_request(base, revision, row, column)
     }
+    pub fn kanban_request(
+        &self,
+        base: &str,
+        row: usize,
+        target: usize,
+    ) -> Result<(CellRequest, Value)> {
+        let revision = self.file_revision().ok_or("Откройте файл базы")?;
+        let request = self.lane_request(base, revision, row, target)?;
+        if request.1.is_array() {
+            return Err("Для списка откройте просмотр правки диапазона".into());
+        }
+        Ok(request)
+    }
+    fn lane_request(
+        &self,
+        base: &str,
+        revision: &str,
+        row: usize,
+        target: usize,
+    ) -> Result<(CellRequest, Value)> {
+        let table = self.table.as_ref().map_err(Clone::clone)?;
+        let key = table
+            .kanban_key()
+            .ok_or("Колонка доступна только для чтения")?;
+        let source = table
+            .row_group_choice(row)
+            .ok_or("Исходная группа недоступна")?;
+        if source == target {
+            return Err("Карточка уже в этой колонке".into());
+        }
+        let value = self.lane_value(target)?;
+        if value.is_object() {
+            return Err("Для переноса выберите простое значение свойства".into());
+        }
+        Ok((
+            self.property_request(base, revision, row, key)?,
+            value.clone(),
+        ))
+    }
     fn range_request(
         &self,
         base: &str,
@@ -171,6 +236,16 @@ impl Document {
         let key = table
             .note_key(column)
             .ok_or("Вычисляемое поле доступно только для чтения")?;
+        self.property_request(base, revision, row, key)
+    }
+    fn property_request(
+        &self,
+        base: &str,
+        revision: &str,
+        row: usize,
+        key: &str,
+    ) -> Result<CellRequest> {
+        let table = self.table.as_ref().map_err(Clone::clone)?;
         let item = table.rows.get(row).ok_or("Строка недоступна")?;
         Ok(CellRequest {
             base: base.into(),
@@ -182,14 +257,14 @@ impl Document {
     }
 }
 impl Vault {
-    fn range_source_changed(&self, path: &str, revision: &str) -> bool {
+    pub(super) fn range_source_changed(&self, path: &str, revision: &str) -> bool {
         if self.contains_note(path) {
             self.changed(path, revision)
         } else {
             self.base_changed(path, revision)
         }
     }
-    fn range_revision(&self, path: &str, doc: &Document) -> Result<String> {
+    pub(super) fn range_revision(&self, path: &str, doc: &Document) -> Result<String> {
         if let Some(rev) = doc.file_revision() {
             if !self.is_base(path) {
                 return Err("Проверьте файл базы".into());
@@ -233,7 +308,16 @@ impl Vault {
         if !watch.matches_row(self, path) || self.changed(path, &note.rev) {
             return Err("Свойства заметки изменились. Обновите базу".into());
         }
-        let field = properties::fields(&note.text)?.into_iter().find(|f| {
+        let fields = properties::panel_fields(&note.text)?;
+        let values_only = properties::values_only(&fields);
+        let can_remove_property = properties::can_delete_field(&fields, &key);
+        if let Some((parent, _)) = key.rsplit_once('.') {
+            let prefix = format!("{parent}.");
+            if !values_only || !fields.iter().any(|f| f.key.starts_with(&prefix)) {
+                return Err("В заметке нет группы для вложенного свойства".into());
+            }
+        }
+        let field = fields.into_iter().find(|f| {
             f.key.eq_ignore_ascii_case(&key) || f.key.to_lowercase() == key.to_lowercase()
         });
         if let Some(f) = &field
@@ -245,6 +329,8 @@ impl Vault {
             note,
             key,
             field,
+            values_only,
+            can_remove_property,
             base,
             revision,
         })

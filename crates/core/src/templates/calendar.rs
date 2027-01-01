@@ -228,14 +228,141 @@ pub(super) struct Pattern {
     locale: DateLocale,
 }
 const TOKENS: &[&str] = &[
-    "YYYY", "YY", "GGGG", "GG", "gggg", "gg", "MMMM", "MMM", "MM", "Mo", "M", "DDDo", "DDDD",
-    "DDD", "DD", "Do", "D", "dddd", "ddd", "dd", "do", "d", "E", "e", "ww", "wo", "w", "WW", "Wo",
-    "W", "Qo", "Q", "HH", "H", "hh", "h", "kk", "k", "mm", "m", "ss", "s", "SSS", "SS", "S", "A",
-    "a", "LTS", "LT", "LLLL", "LLL", "LL", "L", "llll", "lll", "ll", "l",
+    "YYYYYY",
+    "YYYYY",
+    "YYYY",
+    "YY",
+    "Y",
+    "GGGGG",
+    "GGGG",
+    "GG",
+    "ggggg",
+    "gggg",
+    "gg",
+    "MMMM",
+    "MMM",
+    "MM",
+    "Mo",
+    "M",
+    "DDDo",
+    "DDDD",
+    "DDD",
+    "DD",
+    "Do",
+    "D",
+    "dddd",
+    "ddd",
+    "dd",
+    "do",
+    "d",
+    "E",
+    "e",
+    "ww",
+    "wo",
+    "w",
+    "WW",
+    "Wo",
+    "W",
+    "Qo",
+    "Q",
+    "HH",
+    "H",
+    "hh",
+    "h",
+    "kk",
+    "k",
+    "mm",
+    "m",
+    "ss",
+    "s",
+    "SSSSSSSSS",
+    "SSSSSSSS",
+    "SSSSSSS",
+    "SSSSSS",
+    "SSSSS",
+    "SSSS",
+    "SSS",
+    "SS",
+    "S",
+    "A",
+    "a",
+    "LTS",
+    "LT",
+    "LLLL",
+    "LLL",
+    "LL",
+    "L",
+    "llll",
+    "lll",
+    "ll",
+    "l",
 ];
+
+// Only text expansion accepts instant-dependent fields. File-name patterns
+// must remain reversible without knowing the original offset.
+#[derive(Clone, Copy)]
+pub(crate) enum DisplayTime<'a> {
+    Local(DateTime),
+    Exact(&'a jiff::Zoned),
+}
+
+impl From<DateTime> for DisplayTime<'_> {
+    fn from(at: DateTime) -> Self {
+        Self::Local(at)
+    }
+}
+
+impl DisplayTime<'_> {
+    pub(super) fn format(self, fmt: &str, locale: DateLocale) -> Result<String> {
+        let pattern = Pattern::parse_inner(fmt, locale, false, Some(self))?;
+        Ok(pattern.format(self.datetime()))
+    }
+
+    pub(super) fn datetime(self) -> DateTime {
+        match self {
+            Self::Local(at) => at,
+            Self::Exact(at) => at.datetime(),
+        }
+    }
+
+    fn instant_field(self, token: &str) -> Result<String> {
+        let resolved;
+        let at = match self {
+            Self::Exact(at) => at,
+            Self::Local(dt) => {
+                resolved = jiff::tz::TimeZone::try_system()
+                    .map_err(super::err)?
+                    .to_ambiguous_zoned(dt)
+                    .unambiguous()
+                    .map_err(super::err)?;
+                &resolved
+            }
+        };
+        let ms = at.timestamp().as_millisecond();
+        Ok(match token {
+            "x" => ms.to_string(),
+            "X" => ms.div_euclid(1000).to_string(),
+            _ => {
+                let minutes = at.offset().seconds() / 60;
+                let sign = if minutes < 0 { '-' } else { '+' };
+                let sep = if token == "Z" { ":" } else { "" };
+                let m = minutes.unsigned_abs();
+                format!("{sign}{:02}{sep}{:02}", m / 60, m % 60)
+            }
+        })
+    }
+}
 
 impl Pattern {
     pub fn parse(input: &str, locale: DateLocale, daily: bool) -> Result<Self> {
+        Self::parse_inner(input, locale, daily, None)
+    }
+    fn parse_inner(
+        input: &str,
+        locale: DateLocale,
+        daily: bool,
+        display: Option<DisplayTime<'_>>,
+    ) -> Result<Self> {
         if input.trim().is_empty() || input.len() > 256 || input.chars().any(char::is_control) {
             return Err("Проверьте длину и символы формата".into());
         }
@@ -243,16 +370,16 @@ impl Pattern {
             parts: Vec::new(),
             locale,
         };
-        p.read(input)?;
+        p.read(input, display)?;
         if daily {
             if p.step_millis().is_some_and(|ms| ms < 86_400_000) || p.has(&["a", "A"]) {
                 return Err("Имя ежедневной заметки не должно зависеть от времени".into());
             }
-            if !(p.has(&["YYYY", "YY"])
+            if !(p.has(&["YYYYYY", "YYYYY", "YYYY", "YY", "Y"])
                 && (p.has(&["DDD", "DDDD", "DDDo"])
                     || (p.has(&["M", "MM", "MMM", "MMMM", "Mo"]) && p.has(&["D", "DD", "Do"])))
-                || ((p.has(&["GG", "GGGG"]) && p.has(&["W", "WW", "Wo"]))
-                    || (p.has(&["gg", "gggg"]) && p.has(&["w", "ww", "wo"])))
+                || ((p.has(&["GG", "GGGG", "GGGGG"]) && p.has(&["W", "WW", "Wo"]))
+                    || (p.has(&["gg", "gggg", "ggggg"]) && p.has(&["w", "ww", "wo"])))
                     && p.has(&["E", "e", "d", "do", "dd", "ddd", "dddd"]))
             {
                 return Err(
@@ -263,7 +390,7 @@ impl Pattern {
         }
         Ok(p)
     }
-    fn read(&mut self, mut input: &str) -> Result<()> {
+    fn read(&mut self, mut input: &str, display: Option<DisplayTime<'_>>) -> Result<()> {
         let mut after_day = false;
         while !input.is_empty() {
             if let Some(s) = input.strip_prefix('[') {
@@ -272,9 +399,33 @@ impl Pattern {
                     .ok_or("Не закрыта скобка в формате даты")?;
                 self.parts.push(Part::Literal(literal.into()));
                 input = tail;
+            } else if display.is_some()
+                && let Some(s) = input.strip_prefix('\\')
+            {
+                // In text only, escape one complete format token or Unicode character.
+                let first = s
+                    .chars()
+                    .next()
+                    .ok_or("Незавершённое экранирование в формате даты")?;
+                let width = TOKENS
+                    .iter()
+                    .chain(["ZZ", "Z", "X", "x"].iter())
+                    .find(|t| s.starts_with(**t))
+                    .map_or(first.len_utf8(), |t| t.len());
+                self.parts.push(Part::Literal(s[..width].into()));
+                input = &s[width..];
+                after_day = false;
+            } else if let Some(at) = display
+                && let Some(t) = ["ZZ", "Z", "X", "x"]
+                    .into_iter()
+                    .find(|t| input.starts_with(*t))
+            {
+                self.parts.push(Part::Literal(at.instant_field(t)?));
+                input = &input[t.len()..];
+                after_day = false;
             } else if let Some(&t) = TOKENS.iter().find(|t| input.starts_with(**t)) {
                 if let Some(expanded) = self.locale.shorthand(t) {
-                    self.read(expanded)?;
+                    self.read(expanded, display)?;
                 } else {
                     self.parts.push(Part::Token(t, after_day));
                 }
@@ -302,7 +453,11 @@ impl Pattern {
             .any(|p| matches!(p,Part::Token(t,_) if set.contains(t)))
     }
     pub fn step_millis(&self) -> Option<i64> {
-        if self.has(&["SSS"]) {
+        if self
+            .parts
+            .iter()
+            .any(|part| matches!(part, Part::Token(t, _) if t.starts_with("SSS")))
+        {
             Some(1)
         } else if self.has(&["SS"]) {
             Some(10)
@@ -338,9 +493,9 @@ impl Pattern {
                 Part::Token(t, g) => (*t, *g),
             };
             let n: i16 = match t {
-                "YYYY" | "YY" => at.year(),
-                "GGGG" | "GG" => iso.year(),
-                "gggg" | "gg" => local.0,
+                "YYYYYY" | "YYYYY" | "YYYY" | "YY" | "Y" => at.year(),
+                "GGGGG" | "GGGG" | "GG" => iso.year(),
+                "ggggg" | "gggg" | "gg" => local.0,
                 "M" | "MM" | "Mo" => at.month().into(),
                 "MMM" | "MMMM" => {
                     out.push_str(loc.month(at.month() as usize - 1, t == "MMM", genitive));
@@ -369,8 +524,9 @@ impl Pattern {
                 }
                 "m" | "mm" => at.minute().into(),
                 "s" | "ss" => at.second().into(),
-                "S" | "SS" | "SSS" => {
-                    out.push_str(&format!("{:03}", at.millisecond())[..t.len()]);
+                _ if t.starts_with('S') => {
+                    // Moment has millisecond precision even for longer fractions.
+                    out.push_str(&format!("{:03}000000", at.millisecond())[..t.len()]);
                     continue;
                 }
                 "A" | "a" => {
@@ -394,7 +550,9 @@ impl Pattern {
                 _ => unreachable!(),
             };
             match t {
-                "YYYY" | "GGGG" | "gggg" => write!(out, "{n:04}").unwrap(),
+                "YYYYYY" => write!(out, "{n:+07}").unwrap(),
+                "YYYYY" | "GGGGG" | "ggggg" => write!(out, "{n:05}").unwrap(),
+                "Y" | "YYYY" | "GGGG" | "gggg" => write!(out, "{n:04}").unwrap(),
                 "YY" | "GG" | "gg" => write!(out, "{:02}", n.rem_euclid(100)).unwrap(),
                 "DDDD" => write!(out, "{n:03}").unwrap(),
                 _ if t.ends_with('o') => out.push_str(&loc.ordinal(n, t)),
@@ -502,9 +660,18 @@ impl Daily {
                                 }
                             }
                         }
+                        "YYYYYY" => {
+                            if let Some(label) = rest.get(..7)
+                                && label.starts_with('+')
+                                && label[1..].bytes().all(|b| b.is_ascii_digit())
+                            {
+                                accept(7);
+                            }
+                        }
                         t => {
                             let (min, max) = match t {
-                                "YYYY" | "GGGG" | "gggg" => (4, 4),
+                                "YYYYY" | "GGGGG" | "ggggg" => (5, 5),
+                                "Y" | "YYYY" | "GGGG" | "gggg" => (4, 4),
                                 "YY" | "GG" | "gg" | "MM" | "DD" | "WW" | "ww" => (2, 2),
                                 "DDDD" => (3, 3),
                                 "DDD" | "DDDo" => (1, 3),
@@ -561,10 +728,10 @@ impl Daily {
             };
             let short = || number().map(|n| if n <= 68 { 2000 + n } else { 1900 + n });
             match *t {
-                "YYYY" => year = number(),
+                "Y" | "YYYY" | "YYYYY" | "YYYYYY" => year = number(),
                 "YY" if year.is_none() => year = short(),
-                "GGGG" => iso = number(),
-                "gggg" => local_year = number(),
+                "GGGG" | "GGGGG" => iso = number(),
+                "gggg" | "ggggg" => local_year = number(),
                 "gg" if local_year.is_none() => local_year = short(),
                 "w" | "ww" | "wo" => local_week = number(),
                 "GG" if iso.is_none() => iso = short(),
@@ -618,5 +785,51 @@ impl Daily {
         // Repeated fields, folder names, ordinal suffixes and weekdays must
         // all describe the same calendar day.
         (self.pattern.format(date.at(0, 0, 0, 0)) == file).then_some(date)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_years_round_trip_at_week_boundary() {
+        let date = Date::new(2021, 1, 1).unwrap();
+        for (fmt, expected) in [
+            ("Y-MM-DD", "2021-01-01"),
+            ("YYYYY-DDDD", "02021-001"),
+            ("YYYYYY/MM/DD", "+002021/01/01"),
+            ("GGGGG-[W]WW-E", "02020-W53-5"),
+            ("ggggg-[w]ww-e", "02021-w01-5"),
+        ] {
+            let daily = Daily::new(fmt, DateLocale::En).unwrap();
+            assert_eq!(
+                daily.verified_name(date.at(0, 0, 0, 0)).as_deref(),
+                Some(expected)
+            );
+            assert_eq!(daily.date(expected).unwrap(), Some(date));
+        }
+    }
+
+    #[test]
+    fn text_escapes_and_millisecond_precision() {
+        let at = Date::new(2026, 1, 2).unwrap().at(8, 9, 10, 123_456_789);
+        let text = DisplayTime::Local(at);
+        assert_eq!(
+            text.format(
+                r"\YYYY \ZZ \[DD\] \📝 S SS SSS SSSS SSSSSSSSS",
+                DateLocale::En
+            )
+            .unwrap(),
+            "YYYY ZZ [02] 📝 1 12 123 1230 123000000"
+        );
+        assert!(text.format("YYYY\\", DateLocale::Ru).is_err());
+        assert_eq!(
+            Pattern::parse("SSSSSS", DateLocale::Ru, false)
+                .unwrap()
+                .step_millis(),
+            Some(1)
+        );
+        assert!(Daily::new("YYYY-MM-DD-SSSS", DateLocale::En).is_err());
     }
 }

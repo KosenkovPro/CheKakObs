@@ -51,6 +51,9 @@ impl Desk {
         let old = self.appearance.light;
         resolve_theme(&mut self.appearance, appearance);
         if old != self.appearance.light {
+            crate::fonts::configure(&self.appearance);
+            crate::reading::colors::configure(&self.appearance.theme_colors, self.appearance.light);
+            self.appearance_revision = self.appearance_revision.wrapping_add(1);
             self.sync_child_appearance(cx);
             theme(self.appearance.light, cx);
             self.refresh_theme_editors(cx);
@@ -60,7 +63,7 @@ impl Desk {
 
     // Detached files and graphs own a separate Desk. Propagate only visual
     // preferences so their independent editor and workspace state stay intact.
-    pub(super) fn sync_child_appearance(&self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_child_appearance(&self, cx: &mut Context<Self>) {
         for view in self
             .files_out
             .values()
@@ -70,6 +73,8 @@ impl Desk {
             view.update(cx, |child, cx| {
                 if child.appearance != self.appearance {
                     child.appearance.clone_from(&self.appearance);
+                    child.appearance_revision = child.appearance_revision.wrapping_add(1);
+                    child.refresh_theme_editors(cx);
                     cx.notify();
                 }
             });

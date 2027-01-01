@@ -224,7 +224,18 @@ impl Vault {
         fragment: &str,
         markdown: bool,
     ) -> Result<String> {
+        self.clipboard_pdf_caption(path, fragment, markdown, None)
+    }
+
+    pub fn clipboard_pdf_caption(
+        &self,
+        path: &str,
+        fragment: &str,
+        markdown: bool,
+        caption: Option<&str>,
+    ) -> Result<String> {
         if self.local_media(path) != Some(LocalMedia::Pdf)
+            || caption.is_some_and(|s| s.contains(['[', ']', '|', '\r', '\n']))
             || !fragment.starts_with("#page=")
             || fragment.contains(['|', '[', ']', '\r', '\n'])
         {
@@ -234,8 +245,18 @@ impl Vault {
         let mut link = self.clipboard_file_links(&[path], markdown)?;
         let end = if markdown { ")" } else { "]]" };
         let invalid = "Не удалось проверить ссылку на PDF";
+        let label = caption.filter(|s| !s.is_empty());
+        if markdown && let Some(label) = label {
+            let close = link.find("](").ok_or(invalid)?;
+            link.replace_range(1..close, label);
+        }
+        let mut suffix = encode_trail(fragment.split('#'), markdown);
+        if !markdown && let Some(label) = label {
+            suffix.push('|');
+            suffix.push_str(label);
+        }
         let at = link.strip_suffix(end).ok_or(invalid)?.len();
-        link.insert_str(at, &encode_trail(fragment.split('#'), markdown));
+        link.insert_str(at, &suffix);
         if graph::inline_links(&link).any(|(span, _, raw)| {
             span == (0..link.len())
                 && self.pdf_target("", raw).and_then(|v| v.ok()).as_ref() == Some(&target)
@@ -404,14 +425,14 @@ impl Vault {
         } else {
             (0, headings.len(), 0)
         };
-        let query = filter.trim().to_lowercase();
+        let query = references::heading_key(filter.trim());
         let mut include = vec![query.is_empty(); end];
         if !query.is_empty() {
             let mut branch = Vec::new();
             for (i, h) in headings[..end].iter().enumerate().skip(start) {
                 branch.truncate(h.depth.saturating_sub(depth));
                 branch.push(i);
-                if h.title.to_lowercase().contains(&query) {
+                if references::heading_key(&h.title).contains(&query) {
                     for &index in &branch {
                         include[index] = true;
                     }
@@ -442,7 +463,7 @@ impl Vault {
         let mut symbols = std::collections::HashMap::<String, usize>::new();
         let mut intern = |text: &str| {
             let next = symbols.len();
-            *symbols.entry(text.to_lowercase()).or_insert(next)
+            *symbols.entry(references::heading_key(text)).or_insert(next)
         };
         let mut titles = Vec::<(usize, usize)>::new();
         let mut prior = std::collections::HashMap::<usize, Vec<usize>>::new();

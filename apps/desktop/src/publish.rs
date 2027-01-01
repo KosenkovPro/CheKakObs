@@ -2,7 +2,9 @@ use super::*;
 mod agent;
 mod network;
 mod pdf;
+mod print_fonts;
 pub(crate) use self::pdf::PdfSettings;
+pub(crate) use print_fonts::PrintDocument;
 use vault::publish::{Edition, FileState, Plan};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
@@ -29,6 +31,15 @@ impl Filter {
         }
     }
 }
+enum EditionSource {
+    Upload(vault::launch::PublicationEdit),
+    Site(Option<String>),
+    Note {
+        path: String,
+        revision: Option<String>,
+    },
+}
+
 struct SiteForm {
     title: Entity<InputState>,
     options: vault::publish::Site,
@@ -36,9 +47,12 @@ struct SiteForm {
 }
 pub(super) struct Panel {
     pdf: PdfSettings,
+    proof: Option<pdf::Proof>,
+    file_title: bool,
+    print_css: Option<String>,
     network: Option<network::Form>,
     site: Option<SiteForm>,
-    note: Option<String>,
+    pub(super) note: Option<String>,
     token: Arc<()>,
     pub input: Entity<InputState>,
     _subscription: Subscription,
@@ -140,9 +154,9 @@ impl Desk {
         };
         if p.busy
             || (pdf
-                && (!cfg!(windows)
-                    || p.note.is_none()
-                    || !p.visual.as_ref().is_some_and(|view| view.printable())))
+                && (p.note.is_none()
+                    || (p.proof.is_none()
+                        && !p.visual.as_ref().is_some_and(|view| view.printable()))))
         {
             return;
         }
@@ -179,8 +193,12 @@ impl Desk {
                         p.busy = false;
                         if let Some(file) = file {
                             if pdf {
-                                #[cfg(windows)]
-                                d.save_note_pdf(file.path().to_owned(), w, cx);
+                                if let Some(proof) = &p.proof {
+                                    let data = proof.data.clone();
+                                    d.save_edition(file.path(), Some(data.as_slice()), w, cx);
+                                } else {
+                                    d.generate_note_pdf(Some(file.path().to_owned()), w, cx);
+                                }
                             } else {
                                 d.save_publish(file.path(), w, cx);
                             }
@@ -195,7 +213,7 @@ impl Desk {
         if !self.enabled(&Cmd::Publish) || !self.sync(w, cx) {
             return;
         }
-        self.start_edition(None, w, cx)
+        self.start_edition(EditionSource::Site(None), w, cx)
     }
     pub(super) fn begin_note_export(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.enabled(&Cmd::ExportNote) {
@@ -216,20 +234,94 @@ impl Desk {
         }) else {
             return;
         };
-        self.start_edition(Some((t.n.path.clone(), t.n.rev.clone())), w, cx)
+        self.start_edition(
+            EditionSource::Note {
+                path: t.n.path.clone(),
+                revision: Some(t.n.rev.clone()),
+            },
+            w,
+            cx,
+        )
     }
-    fn start_edition(
+
+    pub(crate) fn prepare_tree_edition(
         &mut self,
-        note: Option<(String, String)>,
+        path: &str,
+        site: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> chekakobs_mcp::Reply {
+        if self.publish.is_some()
+            || self.review.is_some()
+            || self.jump_busy(cx)
+            || self.mcp_dialog_open()
+            || !self.tree_note_target(path)
+            || (site && !self.enabled(&Cmd::Publish))
+        {
+            return Err("Finish the current operation and check the selected note");
+        }
+        if site {
+            if !self.sync(w, cx) {
+                return Err("Save pending changes before preparing the publication");
+            }
+            self.start_edition(EditionSource::Site(Some(path.to_owned())), w, cx);
+        } else if let Some((id, _)) = self.tree_editor(path) {
+            self.export_editor(id, w, cx);
+        } else {
+            // Read a closed note in the background without replacing the active tab.
+            self.start_edition(
+                EditionSource::Note {
+                    path: path.to_owned(),
+                    revision: None,
+                },
+                w,
+                cx,
+            );
+        }
+        if self.publish.is_none() {
+            return Err("Cannot prepare the note. Finish editing and refresh desktop_tree");
+        }
+        Ok(
+            serde_json::json!({"state":"pending","path":path,"localExport":!site,"networkStarted":false}),
+        )
+    }
+
+    pub(crate) fn launch_publication(
+        &mut self,
+        edit: vault::launch::PublicationEdit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.publish.is_some()
+            || self.review.is_some()
+            || self.jump_busy(cx)
+            || self.mcp_dialog_open()
+            || !self.enabled(&Cmd::Publish)
+            || !self.sync(w, cx)
+        {
+            return Err(self.appearance.language.text(
+                "Завершите текущую операцию, сохраните заметки и проверьте настройки публикации",
+                "Finish the current operation, save your notes and check the publish settings",
+            ).into());
+        }
+        self.start_edition(EditionSource::Upload(edit), w, cx);
+        Ok(())
+    }
+
+    fn start_edition(&mut self, source: EditionSource, w: &mut Window, cx: &mut Context<Self>) {
+        let (note, requested, upload) = match source {
+            EditionSource::Note { path, revision } => (Some((path, revision)), None, None),
+            EditionSource::Site(path) => (None, path, None),
+            EditionSource::Upload(edit) => (None, None, Some(edit)),
+        };
         let input = cx.new(|cx| {
-            InputState::new(w, cx).placeholder(
-                self.appearance
-                    .language
-                    .text("Поиск по пути или состоянию", "Search by path or status"),
-            )
+            InputState::new(w, cx)
+                .default_value(requested.clone().unwrap_or_default())
+                .placeholder(
+                    self.appearance
+                        .language
+                        .text("Поиск по пути или состоянию", "Search by path or status"),
+                )
         });
         let subscription = cx.observe(&input, |s, _, cx| {
             if let Some(p) = &mut s.publish {
@@ -240,6 +332,9 @@ impl Desk {
         let token = Arc::new(());
         self.publish = Some(Panel {
             pdf: PdfSettings::default(),
+            proof: None,
+            file_title: true,
+            print_css: None,
             network: None,
             site: None,
             note: note.as_ref().map(|(path, _)| path.clone()),
@@ -263,10 +358,12 @@ impl Desk {
             let v = self.v.clone();
             let window = w.window_handle();
             let task = cx.background_executor().spawn(async move {
-                v.note_export(&path, &revision).and_then(|plan| {
-                    let edition = plan.review(&v)?;
-                    Ok((plan, edition))
-                })
+                let plan = match revision {
+                    Some(revision) => v.note_export(&path, &revision),
+                    None => v.saved_note_export(&path),
+                }?;
+                let edition = plan.review(&v)?;
+                Ok::<_, String>((plan, edition))
             });
             cx.spawn(async move |this, cx| {
                 let result = task.await;
@@ -295,9 +392,16 @@ impl Desk {
         }
         input.update(cx, |q, cx| q.focus(w, cx));
         let v = self.v.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { v.publication() });
+        let task = cx.background_executor().spawn(async move {
+            let mut plan = v.publication()?;
+            if let Some(edit) = upload {
+                plan.stage_publication(edit)?;
+            }
+            let included = requested
+                .as_ref()
+                .is_none_or(|path| plan.include_note(path));
+            Ok::<_, String>((plan, included))
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -306,7 +410,20 @@ impl Desk {
                 {
                     p.busy = false;
                     match result {
-                        Ok(plan) => p.plan = Some(Arc::new(plan)),
+                        Ok((plan,included)) => {
+                            let review = plan.reviewing_upload();
+                            p.plan = Some(Arc::new(plan));
+                            if review {
+                                s.review_publish(cx);
+                                return;
+                            }
+                            if !included {
+                                p.error = s.appearance.language.text(
+                                    "Заметка не включена. Проверьте свойство publish, правила папок и доступ к файлу.",
+                                    "Note not included. Check the publish property, folder rules and file access.",
+                                ).into();
+                            }
+                        }
                         Err(e) => p.error = e,
                     }
                     cx.notify()
@@ -375,6 +492,27 @@ impl Desk {
         cx.notify();
     }
     pub(super) fn review_publish(&mut self, cx: &mut Context<Self>) {
+        self.refresh_edition(None, cx);
+    }
+
+    fn set_export_title(&mut self, enabled: bool, w: &Window, cx: &mut Context<Self>) {
+        let Some(p) = self.publish.as_mut() else {
+            return;
+        };
+        if p.busy
+            || p.note.is_none()
+            || p.edition.is_none()
+            || p.file_title == enabled
+            || p.visual.as_ref().is_some_and(|view| !view.printable())
+        {
+            return;
+        }
+        let reopen = p.visual.is_some().then(|| w.window_handle());
+        p.file_title = enabled;
+        self.refresh_edition(reopen, cx);
+    }
+
+    fn refresh_edition(&mut self, reopen: Option<AnyWindowHandle>, cx: &mut Context<Self>) {
         let Some(p) = &mut self.publish else { return };
         if p.busy {
             return;
@@ -403,20 +541,24 @@ impl Desk {
         p.error.clear();
         let token = p.token.clone();
         let v = self.v.clone();
+        let file_title = p.file_title;
+        let version = p.review_version;
         let task = cx
             .background_executor()
-            .spawn(async move { plan.review(&v) });
+            .spawn(async move { plan.review_with_file_title(&v, file_title) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 if let Some(p) = &mut s.publish
                     && Arc::ptr_eq(&p.token, &token)
+                    && p.review_version == version
+                    && p.busy
                 {
                     p.busy = false;
                     match result {
                         Ok(edition) => {
                             p.text_page = 0;
-                            p.changes = false;
+                            p.changes = p.plan.as_ref().is_some_and(|plan| plan.reviewing_upload());
                             p.edition = Some(Arc::new(edition));
                         }
                         Err(e) => p.error = e,
@@ -424,19 +566,47 @@ impl Desk {
                     cx.notify()
                 }
             });
+            if let Some(window) = reopen {
+                let _ = window.update(cx, |_, w, cx| {
+                    let _ = this.update(cx, |s, cx| {
+                        if s.publish.as_ref().is_some_and(|p| {
+                            Arc::ptr_eq(&p.token, &token)
+                                && p.review_version == version
+                                && p.edition.is_some()
+                                && p.visual.is_none()
+                                && !p.busy
+                        }) {
+                            s.toggle_site(w, cx);
+                        }
+                    });
+                });
+            }
         })
         .detach();
         cx.notify()
     }
-    #[cfg(windows)]
-    fn save_note_pdf(&mut self, file: std::path::PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+    fn generate_note_pdf(
+        &mut self,
+        file: Option<std::path::PathBuf>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(panel) = &mut self.publish else {
             return;
         };
         let (Some(view), Some(edition)) = (&panel.visual, panel.edition.clone()) else {
             return;
         };
-        let rx = match view.pdf(panel.pdf) {
+        if panel.busy
+            || panel.note.is_none()
+            || !view.printable()
+            || edition.strict_line_breaks() != self.workspace.strict_line_breaks
+        {
+            return;
+        }
+        let settings = panel.pdf;
+        panel.error.clear();
+        let rx = match view.pdf(settings) {
             Ok(rx) => rx,
             Err(error) => {
                 panel.error = error;
@@ -461,8 +631,8 @@ impl Desk {
             let result = rx.recv().await.unwrap_or_else(|_| {
                 Err(lang
                     .text(
-                        "WebView2 не вернул PDF. Повторите экспорт",
-                        "WebView2 did not return a PDF. Export again.",
+                        "Не удалось получить PDF. Повторите экспорт",
+                        "No PDF was returned. Export again.",
                     )
                     .into())
             });
@@ -477,7 +647,15 @@ impl Desk {
                     };
                     p.busy = false;
                     match result {
-                        Ok(data) => d.save_edition(&file, Some(&data), w, cx),
+                        Ok(_) if p.pdf != settings => {
+                            p.error = lang
+                                .text("Параметры PDF изменились", "PDF settings changed")
+                                .into();
+                        }
+                        Ok(data) => match file {
+                            Some(file) => d.save_edition(&file, Some(&data), w, cx),
+                            None => d.render_pdf_proof(Arc::new(data), 1, cx),
+                        },
                         Err(error) => p.error = error,
                     }
                     cx.notify();
@@ -573,7 +751,7 @@ impl Desk {
                 .hover(|b| b.bg(self.accent()))
                 .child(label)
         };
-        let visual = p.visual.is_some();
+        let visual = p.visual.is_some() || p.proof.is_some();
         let single = p.note.is_some();
         let mut actions = div().flex().flex_wrap().gap_2().items_center();
         let mut body = div()
@@ -611,13 +789,52 @@ impl Desk {
         );
         if p.busy {
             body = body.child(if p.edition.is_some() {
-                lang.text(
-                    "Сохранение копии вне хранилища…",
-                    "Saving a copy outside the vault…",
-                )
+                lang.text("Подготовка документа…", "Preparing document…")
             } else {
                 lang.text("Проверяем файлы…", "Checking files…")
             })
+        } else if let Some(proof) = &p.proof {
+            header = div().child(format!(
+                "PDF · {} / {} · {} · {} · {}%",
+                proof.page,
+                proof.count,
+                proof.paper_label(),
+                proof.sheet_label(lang),
+                proof.scale_percent()
+            ));
+            body = div()
+                .id("pdf-proof")
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(proof.image.clone())
+                        .object_fit(ObjectFit::Contain)
+                        .size_full(),
+                );
+            if proof.page > 1 {
+                actions = actions.child(
+                    button("proof-prev", lang.text("Назад", "Previous"))
+                        .on_click(cx.listener(|s, _, _, cx| s.turn_pdf_proof(false, cx))),
+                );
+            }
+            if proof.page < proof.count {
+                actions = actions.child(
+                    button("proof-next", lang.text("Далее", "Next"))
+                        .on_click(cx.listener(|s, _, _, cx| s.turn_pdf_proof(true, cx))),
+                );
+            }
+            actions = actions
+                .child(
+                    button("proof-return", lang.text("Параметры PDF", "PDF settings"))
+                        .on_click(cx.listener(|s, _, w, cx| s.leave_pdf_proof(w, cx))),
+                )
+                .child(
+                    button("proof-save", lang.text("Сохранить PDF…", "Save PDF…"))
+                        .on_click(cx.listener(|s, _, w, cx| s.prompt_publish_file(true, w, cx))),
+                );
         } else if let Some(e) = &p.edition {
             header = header
                 .child(format!(
@@ -637,6 +854,69 @@ impl Desk {
                 .child(
                     if single {lang.text("Локальная копия без свойств и комментариев. Для PDF откройте предпросмотр. Сохраняйте копию вне хранилища.", "Local copy without properties or comments. Open the preview for PDF. Save outside the vault.")} else {lang.text("Сохранится новый HTML вне хранилища. Старые копии останутся без изменений.", "Save a new HTML file outside the vault. Existing copies will stay unchanged.")},
                 );
+            if e.note_embeds + e.linked_embeds > 0 {
+                header = header.child(format!(
+                    "{} {} · {} {}",
+                    lang.text(
+                        "Встроено заметок и фрагментов",
+                        "Embedded notes and fragments"
+                    ),
+                    e.note_embeds,
+                    lang.text("Оставлено ссылками", "Kept as links"),
+                    e.linked_embeds
+                ));
+            }
+            if single && p.visual.as_ref().is_none_or(|view| view.printable()) {
+                let enabled = p.file_title;
+                let label = if enabled {
+                    lang.text("Скрыть имя файла в заголовке", "Hide file name as title")
+                } else {
+                    lang.text(
+                        "Добавить имя файла как заголовок",
+                        "Include file name as title",
+                    )
+                };
+                let token = p.token.clone();
+                let version = p.review_version;
+                header = header.child(
+                    button("edition-file-title", label)
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .aria_label(label)
+                        .focus_visible(|b| b.underline())
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if s.publish.as_ref().is_some_and(|p| {
+                                Arc::ptr_eq(&token, &p.token) && p.review_version == version
+                            }) {
+                                s.set_export_title(!enabled, w, cx);
+                            }
+                        })),
+                );
+                let fonts = p.print_css.is_some();
+                let label = if fonts {
+                    lang.text(
+                        "Вернуть стандартные шрифты печати",
+                        "Use default print fonts",
+                    )
+                } else {
+                    lang.text("Печатать шрифтами заметки", "Print with note fonts")
+                };
+                let token = p.token.clone();
+                header = header.child(
+                    button("edition-print-fonts", label)
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .aria_label(label)
+                        .focus_visible(|b| b.underline())
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if s.publish.as_ref().is_some_and(|p| {
+                                Arc::ptr_eq(&token, &p.token) && p.review_version == version
+                            }) {
+                                s.set_print_fonts(!fonts, w, cx);
+                            }
+                        })),
+                );
+            }
             if e.tag_count > 0 {
                 header = header.child(format!(
                     "{} · {}",
@@ -692,6 +972,12 @@ impl Desk {
                 );
             }
             if !visual {
+                if p.plan.as_ref().is_some_and(|plan| plan.reviewing_upload()) {
+                    body = body.child(div().text_sm().child(lang.text(
+                        "Сравнение с последней отправкой. Публикация заменит весь сайт. Проверьте все изменения.",
+                        "Compared with the last upload. Publishing replaces the entire site. Review all changes.",
+                    )));
+                }
                 let text = if p.changes { &e.changes } else { &e.preview };
                 let pages = text.len().div_ceil(TEXT_PAGE).max(1);
                 let current = p.text_page.min(pages - 1);
@@ -739,7 +1025,7 @@ impl Desk {
                         .flex_1()
                         .child(site.view());
                     #[cfg(not(windows))]
-                    {
+                    if site.separate() {
                         actions = actions.child(
                             button("edition-focus", lang.text("Показать окно", "Show window"))
                                 .on_click(cx.listener(|d, _, _, cx| {
@@ -755,9 +1041,14 @@ impl Desk {
                     if site.printable()
                         && e.strict_line_breaks() == self.workspace.strict_line_breaks
                     {
-                        #[cfg(windows)]
                         if single {
                             header = header.child(self.pdf_controls(p, cx));
+                            actions = actions.child(
+                                button("edition-proof", lang.text("Просмотр PDF", "Preview PDF"))
+                                    .on_click(
+                                        cx.listener(|s, _, w, cx| s.generate_note_pdf(None, w, cx)),
+                                    ),
+                            );
                             actions = actions.child(
                                 button("edition-pdf", lang.text("Сохранить PDF…", "Save PDF…"))
                                     .on_click(cx.listener(|s, _, w, cx| {
@@ -1039,6 +1330,48 @@ impl Desk {
                 .child(Input::new(&p.input));
             }
             if !p.exceptions && !p.folders {
+                let visible_selected = rows
+                    .iter()
+                    .skip(offset)
+                    .take(100)
+                    .filter(|row| row.2 == Some(true))
+                    .count();
+                let hidden = count.saturating_sub(visible_selected);
+                if hidden > 0 {
+                    header = header.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(format!(
+                                "{} · {hidden}",
+                                lang.text(
+                                    "Выбрано вне этой страницы",
+                                    "Selected outside this page"
+                                )
+                            ))
+                            .child(
+                                button(
+                                    "site-show-selection",
+                                    lang.text("Показать выбранные", "Show selection"),
+                                )
+                                .on_click(cx.listener(
+                                    |s, _, w, cx| {
+                                        if let Some(p) = s.publish.as_mut()
+                                            && !p.busy
+                                            && p.edition.is_none()
+                                        {
+                                            p.filter = Filter::Selected;
+                                            p.offset = 0;
+                                            p.input.update(cx, |q, cx| q.set_value("", w, cx));
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
+                    );
+                }
                 let mut tabs = div().flex().flex_wrap().gap_1().text_sm();
                 for (id, label, filter) in [
                     ("site-any", lang.text("Все", "All"), Filter::All),

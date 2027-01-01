@@ -341,6 +341,40 @@ impl Desk {
         })
     }
 
+    pub(super) fn plan_summary_name(
+        &self,
+        at: Location,
+        name: &str,
+        new: Option<&str>,
+        cx: &App,
+    ) -> vault::Result<DefinitionPlan> {
+        let (view, owner, token) = self.definition_target(at, cx)?;
+        let doc = view
+            .data
+            .as_ref()
+            .and_then(|d| d.as_ref().ok())
+            .ok_or("Обновите базу")?;
+        let patch = self.v.plan_embedded_summary_name(
+            &view.path,
+            doc,
+            view.index,
+            name,
+            new,
+            &owner.route,
+        )?;
+        Ok(DefinitionPlan {
+            patch: Arc::new(patch),
+            index: view.index,
+            shared_summary: new.map(str::to_owned),
+            formula_row: None,
+            owner,
+            key: name.to_owned(),
+            generation: Arc::downgrade(&view.generation),
+            at: at.ok_or("Нет блока")?,
+            token,
+        })
+    }
+
     pub(super) fn plan_column_summary(
         &self,
         at: Location,
@@ -387,6 +421,11 @@ impl Desk {
             return Err("Use embedRow without tsv");
         }
         let value = || a["value"].as_str().ok_or("Supply value");
+        if (a.get("groupFrom").is_some() || a.get("groupTo").is_some())
+            && a["mode"] != "setGrouping"
+        {
+            return Err("Moving a group requires setGrouping");
+        }
         if a.get("displayNamesJson").is_some() && a["mode"] != "setColumns" {
             return Err("displayNamesJson requires setColumns");
         }
@@ -564,14 +603,15 @@ impl Desk {
             let (view, _, _) = self
                 .definition_target(at, cx)
                 .map_err(|_| "Refresh the block")?;
-            let mut next = view
+            let doc = view
                 .data
                 .as_ref()
                 .and_then(|d| d.as_ref().ok())
-                .ok_or("Refresh the table")?
+                .ok_or("Refresh the table")?;
+            let mut next = doc
                 .grouping_at(view.index)
                 .map_err(|_| "Cannot read saved grouping")?;
-            crate::bases::mcp::update_grouping(&mut next, a, false)?;
+            crate::bases::mcp::update_grouping(&mut next, doc.group_choices(), a, false)?;
             self.plan_view_grouping(at, &next, cx)
                 .map_err(|_| "Check saved grouping, property, unique scalar values and row limit")?
         } else if ["descending", "orderJson", "rowLimit", "clearLimit"]
@@ -610,6 +650,23 @@ impl Desk {
             self.plan_view_columns(at,&keys,dirs.as_ref(),&crate::bases::mcp::display_names(a)?,cx).map_err(|_|"Check saved view, unique property keys, limits and summaries on hidden columns")?
         } else if a.get("keys").is_some() || a.get("descendingKeys").is_some() {
             return Err("keys require setColumns or setSort");
+        } else if matches!(a["mode"].as_str(), Some("renameSummary" | "removeSummary")) {
+            let rename = a["mode"] == "renameSummary";
+            if a.as_object().is_none_or(|obj| {
+                obj.keys().any(|k| {
+                    !(matches!(
+                        k.as_str(),
+                        "mode" | "path" | "token" | "embedRow" | "ownerRevision" | "property"
+                    ) || rename && k == "value")
+                })
+            }) {
+                return Err("Supply only property and, for renameSummary, value");
+            }
+            let name = a["property"]
+                .as_str()
+                .ok_or("Supply exact name from summaryDefinitions in property")?;
+            self.plan_summary_name(at, name, if rename { Some(value()?) } else { None }, cx)
+                .map_err(|_| "Check saved block, summary name, uses and YAML structure")?
         } else if a["mode"] == "setSummary" {
             let value = value()?;
             let definition = match (a.get("expression"), a.get("create")) {

@@ -60,7 +60,7 @@ impl Desk {
             return false;
         }
 
-        let mut next = if undo {
+        let next = if undo {
             *g.before_reset.take().unwrap()
         } else {
             let mut previous = g.state(false, cx);
@@ -69,6 +69,19 @@ impl Desk {
             g.before_reset = Some(Box::new(previous));
             Self::initial_graph(None, false)
         };
+        self.install_graph_settings(next, w, cx)
+    }
+
+    pub(super) fn install_graph_settings(
+        &mut self,
+        mut next: vault::GraphState,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(g) = self.graph.as_mut() else {
+            return false;
+        };
+        g.import = None;
         next.options.local = g.options.local.take();
         next.options.pins = std::mem::take(&mut g.options.pins);
         let group_focused = g

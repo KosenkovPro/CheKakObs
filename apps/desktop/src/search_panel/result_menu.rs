@@ -10,36 +10,49 @@ pub(crate) enum ResultAction {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MatchPart {
     Text,
+    Paragraph,
     Section,
     Embed,
     Block,
     BlockEmbed,
     SectionUri,
     BlockUri,
+    ObsidianSectionUri,
+    ObsidianBlockUri,
 }
 
 impl MatchPart {
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::Text => "fullMatch",
+            Self::Paragraph => "fullParagraph",
             Self::Section => "sectionLink",
             Self::Embed => "sectionEmbed",
             Self::Block => "blockLink",
             Self::BlockEmbed => "blockEmbed",
             Self::SectionUri => "sectionUri",
             Self::BlockUri => "blockUri",
+            Self::ObsidianSectionUri => "obsidianSectionUri",
+            Self::ObsidianBlockUri => "obsidianBlockUri",
         }
+    }
+
+    pub(crate) fn needs_note(self) -> bool {
+        !matches!(self, Self::Text | Self::Paragraph)
     }
 
     pub(crate) fn parse(part: &str) -> Option<Self> {
         match part {
             "fullMatch" => Some(Self::Text),
+            "fullParagraph" => Some(Self::Paragraph),
             "sectionLink" => Some(Self::Section),
             "sectionEmbed" => Some(Self::Embed),
             "blockLink" => Some(Self::Block),
             "blockEmbed" => Some(Self::BlockEmbed),
             "sectionUri" => Some(Self::SectionUri),
             "blockUri" => Some(Self::BlockUri),
+            "obsidianSectionUri" => Some(Self::ObsidianSectionUri),
+            "obsidianBlockUri" => Some(Self::ObsidianBlockUri),
             _ => None,
         }
     }
@@ -76,6 +89,7 @@ pub(crate) fn copy_result(
 #[derive(Default)]
 pub(crate) struct ResultSource {
     vault: std::sync::Weak<Vault>,
+    tab: Option<&'static str>,
     split: bool,
     window: bool,
 }
@@ -84,6 +98,7 @@ impl Desk {
     pub(crate) fn result_source(&self, path: &str) -> ResultSource {
         ResultSource {
             vault: Arc::downgrade(&self.v),
+            tab: self.document_tab_behavior(path),
             split: self.can_split_document(path),
             window: self.tree_window_available(path),
         }
@@ -127,9 +142,13 @@ impl ResultSource {
             lang.text("Открыть", "Open"),
             Open(SearchOpen::Current),
         ))];
-        if note {
+        if let Some(behavior) = self.tab {
             items.push(Action((
-                lang.text("Открыть в новой вкладке", "Open in new tab"),
+                if behavior == "new" {
+                    lang.text("Открыть в новой вкладке", "Open in new tab")
+                } else {
+                    lang.text("Открыть во вкладке", "Open in tab")
+                },
                 Open(SearchOpen::Duplicate),
             )));
         }
@@ -160,6 +179,10 @@ impl ResultSource {
             items.push(Action((
                 lang.text("Скопировать совпадение целиком", "Copy full match"),
                 Checked(MatchPart::Text),
+            )));
+            items.push(Action((
+                lang.text("Скопировать абзац целиком", "Copy full paragraph"),
+                Checked(MatchPart::Paragraph),
             )));
             if note {
                 let links = [
@@ -192,6 +215,14 @@ impl ResultSource {
                     (
                         lang.text("URI блока CheKakObs", "CheKakObs block URI"),
                         MatchPart::BlockUri,
+                    ),
+                    (
+                        lang.text("URI раздела Obsidian", "Obsidian section URI"),
+                        MatchPart::ObsidianSectionUri,
+                    ),
+                    (
+                        lang.text("URI блока Obsidian", "Obsidian block URI"),
+                        MatchPart::ObsidianBlockUri,
                     ),
                 ]
                 .into_iter()

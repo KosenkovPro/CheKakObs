@@ -13,25 +13,74 @@ impl Default for Generation {
         Self(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 }
-fn merge_labels(m: &vault::pair::Merge, block: usize) -> [(&'static str, bool); 2] {
+use vault::comparison::BlockChoice;
+fn merge_labels(
+    m: &vault::pair::Merge,
+    block: usize,
+    lang: vault::UiLanguage,
+) -> impl Iterator<Item = (&'static str, BlockChoice)> {
+    let both = m.can_combine(block);
     [
         (
             if m.empty_side(block, false) {
-                "Местная · без фрагмента"
+                lang.text("Местная · без фрагмента", "Local · remove fragment")
             } else {
-                "Местная"
+                lang.text("Местная", "Local")
             },
-            false,
+            BlockChoice::Local,
         ),
         (
             if m.empty_side(block, true) {
-                "Вторая · без фрагмента"
+                lang.text("Вторая · без фрагмента", "Peer · remove fragment")
             } else {
-                "Вторая"
+                lang.text("Вторая", "Peer")
             },
-            true,
+            BlockChoice::Disk,
+        ),
+        (
+            lang.text("Обе · сначала местная", "Both · local first"),
+            BlockChoice::LocalThenDisk,
+        ),
+        (
+            lang.text("Обе · сначала вторая", "Both · peer first"),
+            BlockChoice::DiskThenLocal,
         ),
     ]
+    .into_iter()
+    .take(if both { 4 } else { 2 })
+    .chain(m.can_merge_line(block).then_some((
+        lang.text("Объединить построчно", "Merge line by line"),
+        BlockChoice::Inline,
+    )))
+}
+
+fn pending_navigation(
+    pending: &vault::pair::PendingMerge,
+    ancestor: bool,
+    lang: vault::UiLanguage,
+) -> impl Iterator<Item = (usize, &'static str, &'static str)> {
+    [
+        (
+            750017,
+            "nextPeerEdit",
+            lang.text("К правке второй папки", "Next peer edit"),
+            pending.peer_only,
+        ),
+        (
+            750018,
+            "nextUncertain",
+            lang.text("К пересечению", "Next overlap"),
+            if ancestor { pending.uncertain } else { 0 },
+        ),
+        (
+            750019,
+            "nextOmission",
+            lang.text("К пропуску текста", "Next omission"),
+            pending.omissions,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(id, op, label, count)| (count > 0).then_some((id, op, label)))
 }
 
 struct PathSearch {
@@ -134,12 +183,40 @@ impl Panel {
                         7 => r.manual(),
                         8 => r.paused(),
                         9 => r.movement().is_some(),
+                        10 => r.selected_pending_merge(),
                         _ => true,
                     }
                 }
             })
             .collect()
     }
+    fn show_undecided(&mut self, w: &mut Window, cx: &mut Context<Desk>) {
+        if self.busy
+            || self.detail.is_some()
+            || self.history_page.is_some()
+            || !self.plan.as_ref().is_some_and(|plan| {
+                plan.rows()
+                    .iter()
+                    .any(vault::pair::Row::selected_pending_merge)
+            })
+        {
+            return;
+        }
+        if let Some(search) = &self.search {
+            if search.input.read(cx).is_composing() {
+                return;
+            }
+            search
+                .input
+                .update(cx, |f, cx| f.set_value(String::new(), w, cx));
+        }
+        self.review = false;
+        self.filter = 10;
+        self.offset = 0;
+        self.message.clear();
+        cx.notify();
+    }
+
     fn pause_matches(&mut self, pause: bool, cx: &App) {
         if self.busy
             || self.review
@@ -211,15 +288,24 @@ impl Panel {
     fn merge_action(&mut self, action: &str) {
         let Some(m) = &mut self.merge else { return };
         let focus = match action {
-            "nextPending" => {
-                let start = self.section.map(|i| i + 1).unwrap_or_else(|| {
-                    m.lines()
-                        .iter()
-                        .skip(self.page * 80)
-                        .find_map(|line| line.block)
-                        .unwrap_or(0)
-                });
-                m.next_pending(start)
+            "nextPending" | "nextPeerEdit" | "nextUncertain" | "nextOmission" => {
+                let start = if self.result.is_some() {
+                    0
+                } else {
+                    self.section.map(|i| i + 1).unwrap_or_else(|| {
+                        m.lines()
+                            .iter()
+                            .skip(self.page * 80)
+                            .find_map(|line| line.block)
+                            .unwrap_or(0)
+                    })
+                };
+                match action {
+                    "nextPeerEdit" => m.next_peer_edit(start),
+                    "nextUncertain" => m.next_uncertain(start),
+                    "nextOmission" => m.next_omission(start),
+                    _ => m.next_pending(start),
+                }
             }
             "autoMerge" => {
                 m.choose_independent();
@@ -237,6 +323,7 @@ impl Panel {
             _ => return,
         };
         if let Some(block) = focus {
+            self.result = None;
             self.section = Some(block);
             self.page = 0;
         }
@@ -307,6 +394,7 @@ pub(super) struct Panel {
     offset: usize,
 }
 enum Pick {
+    Retry,
     Side(Option<usize>),
     Pause(bool),
     Move,
@@ -366,11 +454,55 @@ impl Desk {
         cx.notify();
     }
 
+    fn watch_sync_state(&mut self, cx: &mut Context<Self>) {
+        self.pair_state = self.v.sync_state().ok();
+        self.pair_state_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let Ok(Some(vault)) =
+                    this.read_with(cx, |s, _| s.pairing.as_ref().map(|_| s.v.clone()))
+                else {
+                    break;
+                };
+                let before = this.read_with(cx, |s, _| s.pair_state).ok();
+                let next = cx
+                    .background_executor()
+                    .spawn(async move { vault.sync_state().ok() })
+                    .await;
+                if this
+                    .update(cx, |s, cx| {
+                        if Some(s.pair_state) == before && s.pair_state != next {
+                            s.pair_state = next;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn set_pair_pause(
+        &mut self,
+        state: vault::pair::SyncState,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let result = self.v.set_sync_paused(state, !state.paused);
+        self.pair_state = self.v.sync_state().ok();
+        cx.notify();
+        result.map(|_| ())
+    }
+
     pub(super) fn begin_pair(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.wait_for_recovery(cx) || !self.enabled(&Cmd::Pair) || !self.sync(w, cx) {
             return;
         }
         self.view_focus.focus(w, cx);
+        self.watch_sync_state(cx);
         if self.background_pair().is_some() {
             let mut panel = self.pair_background.take().unwrap().panel;
             panel.generation = Generation::default();
@@ -611,6 +743,10 @@ impl Desk {
         match what {
             Pick::Move => {
                 p.message = match plan.stage_move(i) {
+                    Ok(()) if plan.rows()[i].movement().is_some_and(|h| h.copied) => self.appearance.language.text(
+                        "Обе новые копии совпадают. Проверьте удаление старого файла перед применением.",
+                        "Both new copies match. Review removal of the old file before applying.",
+                    ).into(),
                     Ok(()) if plan.rows()[i].attachment() => self.appearance.language.text(
                         "Проверьте перенос вложения. Перед удалением старого файла его копия сохранится в истории восстановления.",
                         "Review the attachment move. A recovery copy will be saved before removing the old file.",
@@ -626,6 +762,19 @@ impl Desk {
                 }
             }
             Pick::Side(source) => plan.choose(i, source),
+            Pick::Retry => {
+                if plan.retry_row(i) {
+                    p.generation = Generation::default();
+                    p.message = self
+                        .appearance
+                        .language
+                        .text(
+                            "Повтор добавлен в план. Проверьте направление перед записью.",
+                            "Retry added to the plan. Review the direction before applying.",
+                        )
+                        .into();
+                }
+            }
             Pick::Pause(paused) => {
                 if plan.set_paused(i, paused) {
                     p.generation = Generation::default();
@@ -693,8 +842,23 @@ impl Desk {
     }
 
     pub(super) fn compare_pair(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.open_pair_comparison(i, false, cx)
+    }
+
+    fn open_pair_comparison(&mut self, i: usize, pending: bool, cx: &mut Context<Self>) {
         let Some(p) = &mut self.pairing else { return };
-        if p.busy || p.review || p.detail.is_some() || p.history_page.is_some() {
+        if p.busy
+            || (p.review && !pending)
+            || p.detail.is_some()
+            || p.history_page.is_some()
+            || p.path_input().is_some_and(|f| f.read(cx).is_composing())
+            || (pending
+                && !p
+                    .plan
+                    .as_ref()
+                    .and_then(|v| v.rows().get(i))
+                    .is_some_and(vault::pair::Row::selected_pending_merge))
+        {
             return;
         }
         let Some(plan) = p.plan.take() else { return };
@@ -722,7 +886,30 @@ impl Desk {
                 p.busy = false;
                 p.plan = Some(plan);
                 match result {
-                    Ok((path, values, prepared)) => {
+                    Ok((path, values, mut prepared)) => {
+                        if pending {
+                            let lang = s.appearance.language;
+                            let unavailable = lang.text(
+                                "Обновите план и проверьте выбор заново",
+                                "Refresh the plan and review the choices again",
+                            );
+                            let restored =
+                                prepared.take().unwrap_or_else(|| Err(unavailable.into()));
+                            match restored {
+                                Ok(merge) if merge.restored() && merge.remaining() > 0 => {
+                                    // Re-enter editing only after both source revisions and
+                                    // the original block layout have been revalidated.
+                                    p.review = false;
+                                    p.section = merge.next_pending(0);
+                                    p.merge = Some(merge);
+                                }
+                                other => {
+                                    p.message = other.err().unwrap_or_else(|| unavailable.into());
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                        }
                         p.page = 0;
                         p.index = i;
                         p.detail = Some((path, values));
@@ -787,6 +974,14 @@ impl Desk {
             cx.notify();
             return;
         }
+        let progress = match self.v.sync_transfer() {
+            Ok(progress) => Arc::new(progress),
+            Err(error) => {
+                p.message = error;
+                cx.notify();
+                return;
+            }
+        };
         let Some(plan) = p.plan.take() else { return };
         p.busy = true;
         p.generation = Generation::default();
@@ -794,7 +989,6 @@ impl Desk {
         p.review = false;
         p.message.clear();
         let token = p.token.clone();
-        let progress = Arc::new(Progress::default());
         p.progress = Some(progress.clone());
         Self::watch_pair(progress.clone(), cx);
         let local = self.v.clone();
@@ -915,6 +1109,7 @@ impl Desk {
                 .hover(|b| b.bg(self.accent()).text_color(rgb(0xffffff)))
                 .child(label)
         };
+        let lang = self.appearance.language;
         let mut actions = div().flex().flex_wrap().gap_2().items_center();
         let mut body = div()
             .id((
@@ -943,6 +1138,43 @@ impl Desk {
             .min_h_0()
             .overflow_y_scroll();
         let mut header = div().flex().flex_col().gap_1();
+        if let Some(state) = self.pair_state {
+            let label = if state.paused {
+                lang.text("Возобновить передачу", "Resume transfers")
+            } else {
+                lang.text("Приостановить передачу", "Pause transfers")
+            };
+            header = header.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(
+                        button(9_000_041, label, state.paused)
+                            .role(Role::Button)
+                            .aria_label(label)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if let Err(error) = s.set_pair_pause(state, cx)
+                                    && let Some(panel) = &mut s.pairing
+                                {
+                                    panel.message = error;
+                                }
+                            })),
+                    )
+                    .when(state.paused, |row| {
+                        row.child(lang.text(
+                            "Пауза между файлами. Сравнение доступно.",
+                            "Paused between files. Comparison is available.",
+                        ))
+                    }),
+            );
+        } else {
+            header = header.child(lang.text(
+                "Состояние передачи недоступно",
+                "Transfer state unavailable",
+            ));
+        }
         if let Some(peer) = &p.peer {
             header = header.child(div().text_sm().child(format!(
                 "Местная · {}    ⇄    Вторая · {}",
@@ -1279,9 +1511,9 @@ impl Desk {
                         .child(format!(
                             "{} · {} · {} {} · {} {}",
                             if entry.side == 0 {
-                                lang.text("Местная", "Local")
+                                lang.text(lang.text("Местная", "Local"), "Local")
                             } else {
-                                lang.text("Вторая", "Peer")
+                                lang.text(lang.text("Вторая", "Peer"), "Peer")
                             },
                             entry.path,
                             lang.text("правок", "edits"),
@@ -1309,48 +1541,110 @@ impl Desk {
                     body = body.child(line);
                 }
             } else if let Some(result) = &p.result {
-                header = header.child(
+                header = header.child(lang.text(
                     "Итоговый текст для обеих папок. Добавление в план ещё не меняет файлы.",
-                );
+                    "Result for both folders. Adding it to the plan leaves the files unchanged.",
+                ));
                 let start = result.floor_char_boundary(p.page * CHUNK);
                 let end = result.floor_char_boundary((p.page + 1) * CHUNK);
                 body = body.child(if result.is_empty() {
-                    "Пустой файл".to_owned()
+                    lang.text("Пустой файл", "Empty file").to_owned()
                 } else {
                     result[start..end].to_owned()
                 });
                 if let Some(m) = &p.merge {
-                    if m.remaining() > 0 {
+                    let pending = m.pending_summary();
+                    if pending.total() > 0 {
                         header = header.child(format!(
-                            "Без явного выбора · {}. Для них оставлен местный текст.",
-                            m.remaining()
+                            "{} · {}",
+                            lang.text(
+                                "Блоки без выбора сохраняют местный текст",
+                                "Undecided blocks keep local text"
+                            ),
+                            pending.total()
                         ));
+                        if m.has_ancestor() {
+                            header = header.child(format!(
+                                "{} · {}   {} · {}   {} · {}",
+                                lang.text("Только местные правки", "Local edits only"),
+                                pending.local_only,
+                                lang.text("Пропущены правки второй папки", "Peer edits omitted"),
+                                pending.peer_only,
+                                lang.text("Пересечения", "Overlaps"),
+                                pending.uncertain
+                            ));
+                        } else {
+                            header = header.child(lang.text(
+                                "Нет общей версии для определения независимых правок.",
+                                "No common version available to identify independent edits.",
+                            ));
+                        }
+                        if pending.omissions > 0 {
+                            header = header.child(format!(
+                                "{} · {}",
+                                lang.text(
+                                    "Из них без текста в результате",
+                                    "Of these, blocks omitted entirely"
+                                ),
+                                pending.omissions
+                            ));
+                        }
+                        let first = (
+                            750010,
+                            "nextPending",
+                            lang.text("К неразобранному", "Review undecided"),
+                        );
+                        for (id, op, label) in std::iter::once(first).chain(pending_navigation(
+                            &pending,
+                            m.has_ancestor(),
+                            lang,
+                        )) {
+                            actions = actions.child(button(id, label, false).on_click(
+                                cx.listener(move |s, _, _, cx| {
+                                    if let Some(p) = &mut s.pairing {
+                                        p.merge_action(op);
+                                        cx.notify();
+                                    }
+                                }),
+                            ));
+                        }
                     }
-                    actions = actions.child(button(750001, "В план", true).on_click(cx.listener(
-                        |s, _, _, cx| {
-                            if let Some(p) = &mut s.pairing {
-                                p.stage();
-                                cx.notify();
-                            }
-                        },
-                    )));
+                    actions = actions.child(
+                        button(750001, lang.text("В план", "Add to plan"), true).on_click(
+                            cx.listener(|s, _, _, cx| {
+                                if let Some(p) = &mut s.pairing {
+                                    p.stage();
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    );
                 }
             } else if let Some(merge) = &p.merge {
                 header = header.child(format!(
-                    "Нажмите на строку, чтобы выбрать её версию фрагмента. Без выбора · {} (остаётся местная версия). Из второй · {}",
-                    merge.remaining(), merge.chosen_count()
+                    "{} · {} · {} · {}",
+                    lang.text("Нажмите на строку для выбора версии блока. Без выбора остаётся местный текст", "Click a row to choose a block version. Undecided blocks keep local text"),
+                    merge.remaining(), lang.text("Из второй", "From peer"), merge.chosen_count()
                 ));
                 if merge.has_ancestor() {
                     let available = merge.auto_count();
                     header = header.child(format!(
-                        "Найдена общая версия в истории. Независимых правок без выбора · {available}. Пересечения требуют ручного выбора."
+                        "{} · {available}. {}",
+                        lang.text(
+                            "Найдена общая версия в истории. Независимых правок без выбора",
+                            "Common version found in history. Undecided independent edits"
+                        ),
+                        lang.text(
+                            "Пересечения требуют ручного выбора.",
+                            "Review overlapping edits manually."
+                        )
                     ));
                 }
                 if merge.restored() {
                     header = header.child(if merge.differs_from_plan() {
-                        "Выбор отличается от плана. Проверьте результат и добавьте его в план для замены."
+                        lang.text("Выбор отличается от плана. Проверьте результат и добавьте его в план для замены.", "Your choices differ from the plan. Review the result and add it to replace the planned version.")
                     } else {
-                        "Восстановлен выбор фрагментов из текущего плана."
+                        lang.text("Восстановлен выбор фрагментов из текущего плана.", "Block choices restored from the current plan.")
                     });
                 }
                 let count = merge.sections();
@@ -1359,36 +1653,46 @@ impl Desk {
                     if let Some(block) = p.section {
                         let origin = merge.section_start(block) / 80;
                         nav = nav
-                            .child(button(750004, "Все отличия", false).on_click(cx.listener(
-                                move |s, _, _, cx| {
-                                    if let Some(p) = &mut s.pairing {
-                                        p.section = None;
-                                        p.page = origin;
-                                        cx.notify();
-                                    }
-                                },
-                            )))
-                            .child(format!("Фрагмент {} из {count}", block + 1));
+                            .child(
+                                button(750004, lang.text("Все отличия", "All differences"), false)
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        if let Some(p) = &mut s.pairing {
+                                            p.section = None;
+                                            p.page = origin;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(format!(
+                                "{} {} {} {count}",
+                                lang.text("Фрагмент", "Block"),
+                                block + 1,
+                                lang.text("из", "of")
+                            ));
                         if merge.has_ancestor() {
                             nav = nav.child(match merge.suggested_peer(block) {
-                                Some(true) => "Изменено во второй папке",
-                                Some(false) => "Изменено в местной папке",
-                                None => "Обе версии изменены",
+                                Some(true) => lang
+                                    .text("Изменено во второй папке", "Changed in the peer folder"),
+                                Some(false) => lang.text(
+                                    "Изменено в местной папке",
+                                    "Changed in the local folder",
+                                ),
+                                None => lang.text("Обе версии изменены", "Both versions changed"),
                             });
                         }
-                        for (label, peer) in merge_labels(merge, block) {
+                        for (label, choice) in merge_labels(merge, block, lang) {
                             nav = nav.child(
                                 button(
-                                    750005 + peer as usize,
+                                    750050 + choice as usize,
                                     label,
-                                    merge.reviewed(block) && merge.chosen(block) == peer,
+                                    merge.choice(block) == Some(choice),
                                 )
                                 .on_click(cx.listener(
                                     move |s, _, _, cx| {
                                         if let Some(p) = &mut s.pairing
                                             && let Some(m) = &mut p.merge
                                         {
-                                            m.choose(block, Some(peer));
+                                            m.select(block, Some(choice));
                                             p.message.clear();
                                             cx.notify();
                                         }
@@ -1397,7 +1701,7 @@ impl Desk {
                             );
                         }
                     } else {
-                        nav = nav.child(format!("Фрагментов · {count}"));
+                        nav = nav.child(format!("{} · {count}", lang.text("Фрагментов", "Blocks")));
                     }
                     let current = merge
                         .lines()
@@ -1407,15 +1711,15 @@ impl Desk {
                     for (id, label, block) in [
                         (
                             750007,
-                            "‹ Предыдущий",
+                            lang.text("‹ Предыдущий", "‹ Previous"),
                             p.section.map_or(count - 1, |i| (i + count - 1) % count),
                         ),
                         (
                             750008,
                             if p.section.is_some() {
-                                "Следующий ›"
+                                lang.text("Следующий ›", "Next ›")
                             } else {
-                                "К фрагменту ›"
+                                lang.text("К фрагменту ›", "Go to block ›")
                             },
                             p.section.map_or(current.unwrap_or(0), |i| (i + 1) % count),
                         ),
@@ -1435,38 +1739,70 @@ impl Desk {
                         )));
                     }
                     if let Some(block) = p.section.filter(|&b| merge.reviewed(b)) {
-                        nav = nav.child(button(750009, "Сбросить выбор", false).on_click(
-                            cx.listener(move |s, _, _, cx| {
-                                if let Some(p) = &mut s.pairing
-                                    && let Some(m) = &mut p.merge
-                                {
-                                    m.choose(block, None);
-                                    p.message.clear();
-                                    cx.notify();
-                                }
-                            }),
-                        ));
+                        nav = nav.child(
+                            button(750009, lang.text("Сбросить выбор", "Reset choice"), false)
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    if let Some(p) = &mut s.pairing
+                                        && let Some(m) = &mut p.merge
+                                    {
+                                        m.choose(block, None);
+                                        p.message.clear();
+                                        cx.notify();
+                                    }
+                                })),
+                        );
                     }
-                    let pending = merge.remaining() > 0;
+                    let summary = merge.pending_summary();
+                    let pending = summary.total() > 0;
                     for (id, label, action, available) in [
                         (
                             750016,
-                            "Выбрать независимые правки",
+                            lang.text("Выбрать независимые правки", "Select independent edits"),
                             "autoMerge",
                             merge.auto_count() > 0,
                         ),
-                        (750010, "К неразобранному", "nextPending", pending),
-                        (750011, "Остальные из местной", "remainingLocal", pending),
-                        (750012, "Остальные из второй", "remainingPeer", pending),
-                        (750013, "Отменить выбор", "undoChoice", merge.can_undo()),
-                        (750014, "Повторить выбор", "redoChoice", merge.can_redo()),
+                        (
+                            750010,
+                            lang.text("К неразобранному", "Next undecided"),
+                            "nextPending",
+                            pending,
+                        ),
+                        (
+                            750011,
+                            lang.text("Остальные из местной", "Use local for the rest"),
+                            "remainingLocal",
+                            pending,
+                        ),
+                        (
+                            750012,
+                            lang.text("Остальные из второй", "Use peer for the rest"),
+                            "remainingPeer",
+                            pending,
+                        ),
+                        (
+                            750013,
+                            lang.text("Отменить выбор", "Undo choice"),
+                            "undoChoice",
+                            merge.can_undo(),
+                        ),
+                        (
+                            750014,
+                            lang.text("Повторить выбор", "Redo choice"),
+                            "redoChoice",
+                            merge.can_redo(),
+                        ),
                         (
                             750015,
-                            "Вернуть выбор из плана",
+                            lang.text("Вернуть выбор из плана", "Restore planned choices"),
                             "restorePlan",
                             merge.differs_from_plan(),
                         ),
-                    ] {
+                    ]
+                    .into_iter()
+                    .chain(
+                        pending_navigation(&summary, merge.has_ancestor(), lang)
+                            .map(|(id, op, label)| (id, label, op, true)),
+                    ) {
                         if available {
                             nav = nav.child(button(id, label, false).on_click(cx.listener(
                                 move |s, _, _, cx| {
@@ -1501,16 +1837,16 @@ impl Desk {
                             .gap_2()
                             .py_1()
                             .text_sm()
-                            .child(format!("Фрагмент {}", block + 1));
-                        for (label, side) in merge_labels(merge, block) {
-                            let selected = merge.reviewed(block) && merge.chosen(block) == side;
+                            .child(format!("{} {}", lang.text("Фрагмент", "Block"), block + 1));
+                        for (label, side) in merge_labels(merge, block, lang) {
+                            let selected = merge.choice(block) == Some(side);
                             choices = choices.child(
-                                button(800000 + 2 * block + side as usize, label, selected)
+                                button(800000 + 5 * block + side as usize, label, selected)
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         if let Some(p) = &mut s.pairing
                                             && let Some(m) = &mut p.merge
                                         {
-                                            m.choose(block, Some(side));
+                                            m.select(block, Some(side));
                                             p.message.clear();
                                             cx.notify();
                                         }
@@ -1519,15 +1855,33 @@ impl Desk {
                         }
                         body = body.child(choices);
                     }
+                    if let Some(block) = index.filter(|_| index != previous)
+                        && let Some(text) = merge.inline_preview(block)
+                    {
+                        body = body.child(self.inline_proposal(
+                            block,
+                            text,
+                            merge.choice(block),
+                            "pair-proposal",
+                        ));
+                    }
                     previous = index;
-                    let chosen =
-                        index.is_some_and(|b| merge.reviewed(b) && merge.chosen(b) == peer);
+                    let chosen = index.is_some_and(|b| match merge.choice(b) {
+                        Some(BlockChoice::Local) => !peer,
+                        Some(BlockChoice::Disk) => peer,
+                        Some(
+                            BlockChoice::LocalThenDisk
+                            | BlockChoice::DiskThenLocal
+                            | BlockChoice::Inline,
+                        ) => true,
+                        None => false,
+                    });
                     let side = if index.is_none() {
                         "  "
                     } else if peer {
-                        "Вторая"
+                        lang.text("Вторая", "Peer")
                     } else {
-                        "Местная"
+                        lang.text("Местная", "Local")
                     };
                     let number = if peer { line.left } else { line.right };
                     let mark = if index.is_some_and(|b| !merge.reviewed(b)) {
@@ -1567,14 +1921,19 @@ impl Desk {
                         row
                     });
                 }
-                actions = actions.child(button(750002, "Проверить результат", true).on_click(
-                    cx.listener(|s, _, _, cx| {
+                actions = actions.child(
+                    button(
+                        750002,
+                        lang.text("Проверить результат", "Review result"),
+                        true,
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
                         if let Some(p) = &mut s.pairing {
                             p.preview();
                             cx.notify();
                         }
-                    }),
-                ));
+                    })),
+                );
             } else {
                 if copies.iter().all(Option::is_some)
                     && p.plan
@@ -1689,22 +2048,24 @@ impl Desk {
                 let recheck = plan.rows().iter().filter(|r| r.needs_recheck()).count();
                 if retained + recheck + p.absent_choices > 0 {
                     header = header.child(format!(
-                        "Сохранён выбор · {retained}. Перепроверить · {recheck} (пропущены). Вне нового списка · {}",
+                        "{} · {retained}   {} · {recheck}   {} · {}",
+                        lang.text("Сохранён выбор", "Choices retained"),
+                        lang.text("Перепроверить (пропущены)", "Recheck (skipped)"),
+                        lang.text("Вне нового списка", "No longer listed"),
                         p.absent_choices
                     ));
                 }
                 header = header.child(format!(
-                    "Совпадают {}  ·  Выбрано {selected}  ·  К удалению {deleted}  ·  Пропуск {}",
+                    "{} {}  ·  {} {selected}  ·  {} {deleted}  ·  {} {}",
+                    lang.text("Совпадают", "Identical"),
                     plan.equal(),
+                    lang.text("Выбрано", "Selected"),
+                    lang.text("К удалению", "To delete"),
+                    lang.text("Пропуск", "Skipped"),
                     plan.rows().len() - selected
                 ));
                 let rows = p.visible_rows(plan, &query);
-                let moves = plan
-                    .rows()
-                    .iter()
-                    .filter(|r| r.movement().is_some())
-                    .count()
-                    / 2;
+                let moves = plan.move_candidates();
                 if moves > 0 {
                     header = header.child(format!("Возможные переносы · {moves}. Содержимое совпадает. Ссылки не переписываются."));
                 }
@@ -1813,31 +2174,74 @@ impl Desk {
                         "Удаление вложений · {archived}. Копии сохранятся в истории восстановления соответствующей папки."
                     ));
                 }
+                let defaults = plan.selected_pending();
+                if defaults.total() > 0 {
+                    header =
+                        header.child(div().text_sm().text_color(self.accent()).child(format!(
+                            "{} · {}   {} · {}   {} · {}   {} · {}",
+                            lang.text(
+                                "В выбранных объединениях без решения",
+                                "Undecided in selected merges"
+                            ),
+                            defaults.total(),
+                            lang.text("Пропущены правки второй папки", "Peer edits omitted"),
+                            defaults.peer_only,
+                            lang.text(
+                                "Пересечения или нет общей версии",
+                                "Overlaps or no common version"
+                            ),
+                            defaults.uncertain,
+                            lang.text("Без текста в результате", "Blocks omitted entirely"),
+                            defaults.omissions
+                        )));
+                    if p.review || p.filter != 10 || !query.empty() {
+                        let generation = p.generation.0;
+                        let label = if query.empty() {
+                            lang.text("Показать все без решения", "Show all undecided")
+                        } else {
+                            lang.text(
+                                "Сбросить поиск и показать все без решения",
+                                "Clear search and show all undecided",
+                            )
+                        };
+                        header = header.child(button(500014, label, false).on_click(cx.listener(
+                            move |s, _, w, cx| {
+                                if let Some(panel) = &mut s.pairing
+                                    && panel.generation.0 == generation
+                                {
+                                    panel.show_undecided(w, cx);
+                                }
+                            },
+                        )));
+                    }
+                }
                 header=header.child(if p.review{
-                    "Проверьте направления. Предыдущие вложения сохраняются в профиле. Совпадающие версии станут основой следующего сравнения."
+                    lang.text("Проверьте направления. Предыдущие вложения сохраняются в профиле. Совпадающие версии станут основой следующего сравнения.", "Check transfer directions. Previous attachments are saved in your profile. Matching versions become the baseline for the next comparison.")
                 }else if p.attachments{
-                    "Для ранее синхронизированных файлов удаление выбирается вручную. Вложения сохраняются в истории восстановления, заметки — в корзине."
+                    lang.text("Для ранее синхронизированных файлов удаление выбирается вручную. Вложения сохраняются в истории восстановления, заметки — в корзине.", "Choose deletions manually for previously synced files. Attachments go to recovery history and notes go to trash.")
                 }else{
-                    "Выберите версию для обеих папок. Выбор отсутствующей заметки отправит вторую копию в корзину. При обновлении сохраняется ручной выбор для неизменённых файлов."
+                    lang.text("Выберите версию для обеих папок. Выбор отсутствующей заметки отправит вторую копию в корзину. При обновлении сохраняется ручной выбор для неизменённых файлов.", "Choose a version for both folders. Choosing a missing note moves the other copy to trash. Refresh retains manual choices for unchanged files.")
                 });
                 if !p.review {
                     let mut tabs = div().flex().flex_wrap().gap_1();
                     for (n, title) in [
-                        "Все",
-                        "Конфликты",
-                        "Вложения",
-                        "Недоступные",
-                        "Выбрано",
-                        "Прерванные",
-                        "Перепроверить",
-                        "Ручной выбор",
-                        "Отложено",
-                        "Переносы",
+                        lang.text("Все", "All"),
+                        lang.text("Конфликты", "Conflicts"),
+                        lang.text("Вложения", "Attachments"),
+                        lang.text("Недоступные", "Unavailable"),
+                        lang.text("Выбрано", "Selected"),
+                        lang.text("Прерванные", "Interrupted"),
+                        lang.text("Перепроверить", "Recheck"),
+                        lang.text("Ручной выбор", "Manual"),
+                        lang.text("Отложено", "Paused"),
+                        lang.text("Переносы", "Moves"),
+                        lang.text("Без решения", "Undecided"),
                     ]
                     .into_iter()
                     .enumerate()
                     {
-                        if (n == 9 && moves == 0 && p.filter != 9)
+                        if (n == 10 && defaults.total() == 0 && p.filter != 10)
+                            || (n == 9 && moves == 0 && p.filter != 9)
                             || (n == 8 && paused == 0 && p.filter != 8)
                             || (n == 2 && !p.attachments)
                             || (n == 5 && interrupted == 0)
@@ -1845,7 +2249,7 @@ impl Desk {
                         {
                             continue;
                         }
-                        tabs = tabs.child(button(500000 + n, title, p.filter == n).on_click(
+                        tabs = tabs.child(button(500100 + n, title, p.filter == n).on_click(
                             cx.listener(move |s, _, _, cx| {
                                 if let Some(panel) = &mut s.pairing {
                                     panel.filter = n;
@@ -1856,8 +2260,16 @@ impl Desk {
                         ));
                     }
                     for (id, label, pause) in [
-                        (500012, "Отложить найденные", true),
-                        (500013, "Вернуть найденные в план", false),
+                        (
+                            500012,
+                            lang.text("Отложить найденные", "Pause matches"),
+                            true,
+                        ),
+                        (
+                            500013,
+                            lang.text("Вернуть найденные в план", "Resume matches"),
+                            false,
+                        ),
                     ] {
                         let count = rows
                             .iter()
@@ -1986,13 +2398,29 @@ impl Desk {
                                     "Trash after verifying the new copy",
                                 )
                             }
+                        } else if hint.copied {
+                            self.appearance.language.text(
+                                "Перенос прерван, обе копии проверены",
+                                "Move interrupted, both copies verified",
+                            )
+                        } else if r.interrupted() {
+                            self.appearance.language.text(
+                                "Перенос прерван до копирования",
+                                "Move interrupted before copying",
+                            )
                         } else {
-                            "Возможный перенос"
+                            self.appearance
+                                .language
+                                .text("Возможный перенос", "Possible move")
                         };
                         let folder = if hint.source == 0 {
-                            "во второй папке"
+                            self.appearance
+                                .language
+                                .text("во второй папке", "in the second folder")
                         } else {
-                            "в местной папке"
+                            self.appearance
+                                .language
+                                .text("в местной папке", "in the local folder")
                         };
                         line = line.child(div().text_sm().child(format!(
                             "{status} {folder} · {} → {}",
@@ -2008,19 +2436,75 @@ impl Desk {
                     }
                     if let Some((blocks, pending)) = r.staged_counts() {
                         line = line.child(div().text_sm().child(format!(
-                            "Фрагментов в плане · {blocks}. Без явного выбора · {pending}"
+                            "{} · {blocks}. {} · {pending}",
+                            lang.text("Фрагментов в плане", "Planned blocks"),
+                            lang.text("Без явного выбора", "Undecided")
                         )));
                     }
                     if r.interrupted() {
+                        let lang = self.appearance.language;
                         let description = match r.resume_from() {
-                            Some(0) => "Можно повторить · местная → вторая",
-                            Some(_) => "Можно повторить · вторая → местная",
-                            None if r.issue().is_some() => "Прервано · файл недоступен",
-                            None => "Прервано · проверьте версии вручную",
+                            Some(0) if r.interrupted_merge() => lang.text(
+                                "Объединённая версия в местной папке · вторая версия не менялась",
+                                "Merged copy in the local folder · peer unchanged",
+                            ),
+                            Some(_) if r.interrupted_merge() => lang.text(
+                                "Объединённая версия во второй папке · местная версия не менялась",
+                                "Merged copy in the peer folder · local unchanged",
+                            ),
+                            Some(0) => lang.text(
+                                "Направление повтора · местная → вторая",
+                                "Retry direction · local → peer",
+                            ),
+                            Some(_) => lang.text(
+                                "Направление повтора · вторая → местная",
+                                "Retry direction · peer → local",
+                            ),
+                            None if r.issue().is_some() => lang.text(
+                                "Прервано · файл недоступен",
+                                "Interrupted · file unavailable",
+                            ),
+                            None if r.move_removal_blocked() => lang.text(
+                                "Новый путь не подтверждён. Удаление недоступно. Проверьте копии и исключения.",
+                                "New path unverified. Removal disabled. Check copies and exclusions.",
+                            ),
+                            None if r.movement().is_some() => lang.text(
+                                "Удаление старого файла требует подтверждения",
+                                "Removing the old file requires confirmation",
+                            ),
+                            None if r.interrupted_merge() => lang.text(
+                                "Объединение прервано · проверьте обе версии",
+                                "Merge interrupted · review both copies",
+                            ),
+                            None => lang.text(
+                                "Прервано · проверьте версии вручную",
+                                "Interrupted · review both copies",
+                            ),
                         };
                         line = line.child(div().text_sm().child(description));
                     }
                     let mut tools = div().flex().flex_wrap().gap_1().items_center().text_sm();
+                    if r.selected_pending_merge() {
+                        let generation = p.generation.0;
+                        let staged = r.staged_token().copied();
+                        let label =
+                            lang.text("Разобрать оставшиеся правки", "Review undecided blocks");
+                        tools = tools.child(button(6_000_000 + i, label, false).on_click(
+                            cx.listener(move |s, _, _, cx| {
+                                if s.pairing.as_ref().is_some_and(|p| {
+                                    p.generation.0 == generation
+                                        && p.plan
+                                            .as_ref()
+                                            .and_then(|v| v.rows().get(i))
+                                            .and_then(|r| r.staged_token())
+                                            .copied()
+                                            == staged
+                                }) {
+                                    s.open_pair_comparison(i, true, cx);
+                                }
+                            }),
+                        ));
+                    }
                     if r.movement().is_some() {
                         let generation = p.generation.0;
                         let label = self
@@ -2058,20 +2542,50 @@ impl Desk {
                             ));
                     }
                     if !p.review && r.issue().is_none() {
-                        if r.movement().is_some() {
+                        if r.can_retry_row() {
                             let generation = p.generation.0;
-                            tools = tools.child(
-                                button(3_000_000 + i, "Запланировать перенос", false).on_click(
-                                    cx.listener(move |s, _, _, cx| {
-                                        if s.pairing
-                                            .as_ref()
-                                            .is_some_and(|p| p.generation.0 == generation)
-                                        {
-                                            s.pick_pair(i, Pick::Move, cx)
-                                        }
-                                    }),
-                                ),
-                            );
+                            let lang = self.appearance.language;
+                            let label = if r.interrupted_merge() {
+                                lang.text("В план · завершить объединение", "Plan merge completion")
+                            } else {
+                                lang.text("В план · повторить", "Plan retry")
+                            };
+                            tools = tools.child(button(5_000_000 + i, label, false).on_click(
+                                cx.listener(move |s, _, _, cx| {
+                                    if s.pairing
+                                        .as_ref()
+                                        .is_some_and(|p| p.generation.0 == generation)
+                                    {
+                                        s.pick_pair(i, Pick::Retry, cx)
+                                    }
+                                }),
+                            ));
+                        }
+                        if let Some(hint) = r.movement() {
+                            let generation = p.generation.0;
+                            let label = if hint.copied {
+                                self.appearance
+                                    .language
+                                    .text("Завершить перенос", "Finish move")
+                            } else if r.interrupted() {
+                                self.appearance
+                                    .language
+                                    .text("Возобновить перенос", "Resume move")
+                            } else {
+                                self.appearance
+                                    .language
+                                    .text("Запланировать перенос", "Stage move")
+                            };
+                            tools = tools.child(button(3_000_000 + i, label, false).on_click(
+                                cx.listener(move |s, _, _, cx| {
+                                    if s.pairing
+                                        .as_ref()
+                                        .is_some_and(|p| p.generation.0 == generation)
+                                    {
+                                        s.pick_pair(i, Pick::Move, cx)
+                                    }
+                                }),
+                            ));
                         }
                         if r.selected() || r.paused() {
                             let pause = !r.paused();
@@ -2180,7 +2694,10 @@ impl Desk {
                             cx.listener(move |s, _, _, cx| s.scan_pair(peer.clone(), cx)),
                         ));
                 }
-                if plan.can_apply() && p.changes() == 0 {
+                if plan.can_apply()
+                    && p.changes() == 0
+                    && (!p.review || self.pair_state.is_some_and(|s| !s.paused))
+                {
                     actions = actions.child(
                         button(
                             4,
@@ -2195,12 +2712,10 @@ impl Desk {
                     )
                 }
             } else if p.peer.is_none() {
-                if cfg!(windows) {
-                    actions = actions.child(
-                        button(9_000_007, "Git", false)
-                            .on_click(cx.listener(|s, _, w, cx| s.open_git(w, cx))),
-                    );
-                }
+                actions = actions.child(
+                    button(9_000_007, "Git", false)
+                        .on_click(cx.listener(|s, _, w, cx| s.open_git(w, cx))),
+                );
                 actions = actions.child(
                     button(9_000_009, "CheKak Sync", false)
                         .on_click(cx.listener(|s, _, w, cx| s.open_hosted(w, cx))),

@@ -27,8 +27,11 @@ impl Query {
     }
 
     pub(super) fn views(&self, doc: &Document) -> Vec<usize> {
-        doc.views
-            .iter()
+        self.view_names(doc.views.iter().map(String::as_str))
+    }
+
+    pub(super) fn view_names<'a>(&self, names: impl Iterator<Item = &'a str>) -> Vec<usize> {
+        names
             .enumerate()
             .filter_map(|(i, name)| {
                 if self.words.is_empty() {

@@ -186,6 +186,7 @@ impl Desk {
                 "templateAvailable":!original.template.is_empty(),"template":if req.mode==PlacementMode::New{&req.template}else{""},
                 "headingLine":req.heading.as_ref().map(|(row,_)|row+1),
                 "headingTitle":req.heading.as_ref().map(|(_,title)|title),
+                "headingBookmarkCount":plan.and_then(Composition::heading_bookmark_count),
                 "previousHeadingTitle":original.heading.as_ref().map(|(_,title)|title),
                 "trashesSource":req.selection.is_none() && req.heading.is_none(),"query":input.value().as_ref(),
                 "suggestedDestination":p.composition_suggestion,

@@ -17,6 +17,209 @@ fn sample(source: &str) -> (tempfile::TempDir, Vault) {
 }
 
 #[test]
+fn patterns_keep_their_type_in_lists_and_conditions() {
+    let (_dir, vault) = sample(
+        r#"filters: 'file.basename == "A"'
+formulas:
+  pick: 'if(note.шт == 2, /a/gi, /z/)'
+  typed: 'formula.pick.isType("regexp")'
+  string: 'formula.pick.isType("string")'
+  raw: 'formula.pick.toString()'
+  changed: '"Aba".replace(formula.pick, "-")'
+  found: '[/a/, /z/].filter(value.matches("abc")).length'
+  distinct: '[/a/, "/a/", /a/].unique().length'
+  indexed: '[/a/, /z/][1].matches("z")'
+views:
+  - type: table
+    order: [formula.typed, formula.string, formula.raw, formula.changed, formula.found, formula.distinct, formula.indexed]
+"#,
+    );
+    let table = vault
+        .base("Таблица.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    assert_eq!(
+        table.rows[0].cells,
+        ["true", "false", "/a/gi", "-b-", "1", "2", "true"]
+    );
+}
+
+#[test]
+fn named_patterns_in_filters_and_calculated_columns() {
+    let (_dir, vault) = sample(
+        r#"filters: 'formula.alias.matches(file.basename)'
+formulas:
+  letter: '/^a$/i'
+  alias: 'formula.letter'
+  digits: '/([0-9]+)/g'
+  numbers: 'formula.digits'
+  matched: 'formula.numbers.matches("x42")'
+  swapped: '"x42y7".replace(formula.numbers, "<$1>")'
+  my delimiter: '/:/'
+  parts: '"a:b:c".split(formula["my delimiter"]).join("|")'
+views:
+  - type: table
+    order: [formula.digits, formula.matched, formula.swapped, formula.parts]
+"#,
+    );
+    let table = vault
+        .base("Таблица.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    assert_eq!(table.rows.len(), 1);
+    assert_eq!(
+        table.rows[0].cells,
+        ["/([0-9]+)/g", "true", "x<42>y<7>", "a|b|c"]
+    );
+}
+
+#[test]
+fn language_change_invalidates_only_localized_formula_views() {
+    let source = r#"formulas:
+  month: 'date("2025-05-27").format("D MMMM")'
+views:
+  - type: table
+    order: [formula.month]
+  - type: table
+    order: [file.name]
+"#;
+    let (_dir, vault) = sample(source);
+    let worker = vault.clone();
+    vault.set_base_language(vault::UiLanguage::En);
+    let dates = worker.base("Таблица.base", 0, || false).unwrap();
+    let names = worker.base("Таблица.base", 1, || false).unwrap();
+    assert_eq!(dates.table.as_ref().unwrap().rows[0].cells[0], "27 May");
+    vault.set_base_language(vault::UiLanguage::Ru);
+    assert!(dates.rows_watch.changed_for_export(&worker, || false));
+    assert!(!names.rows_watch.changed_for_export(&worker, || false));
+    let refreshed = worker.base("Таблица.base", 0, || false).unwrap();
+    assert_eq!(refreshed.table.unwrap().rows[0].cells[0], "27 мая");
+}
+
+#[test]
+fn file_results_and_property_urls_keep_cell_targets_separate_from_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let original = r#"---
+sites:
+  - 'https://EXAMPLE.org/a,b#p'
+  - '[[B#Part|Local]]'
+  - '[Сайт](https://example.org/page?q=a,b)'
+  - '<https://example.org/>'
+ignore:
+  - 'see https://example.org/'
+  - 'https://example.org/ more text'
+  - '![img](https://example.org/image.png)'
+  - '[secret](https://user:pass@example.org/)'
+  - 'javascript:alert(1)'
+  - '[file](file:///tmp/test)'
+---
+[[B#Part]]
+"#;
+    fs::write(root.join("A#1.md"), original).unwrap();
+    fs::write(root.join("B.md"), "# Part").unwrap();
+    fs::write(
+        root.join("Links.base"),
+        r#"filters: 'file.basename == "A#1"'
+formulas:
+  own: 'file'
+  other: 'link("B#Part").asFile()'
+  many: '[file, [formula.other, file("missing")]]'
+  text: 'formula.other.path'
+views:
+  - type: table
+    name: Links
+    order: [note.sites, note.ignore, formula.own, formula.other, formula.many, formula.text]
+"#,
+    )
+    .unwrap();
+    let vault = Vault::open(root).unwrap();
+    let table = vault
+        .base("Links.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    let row = &table.rows[0];
+    let sites = &row.link_cells[&0];
+    assert_eq!(sites.len(), 4);
+    assert_eq!(sites[0].path, "https://example.org/a,b#p");
+    assert_eq!(sites[1].path, "B.md");
+    assert_eq!(sites[1].fragment, "#Part");
+    assert_eq!(sites[2].path, "https://example.org/page?q=a,b");
+    assert_eq!(sites[3].path, "https://example.org/");
+    assert!(sites[0].web && !sites[1].web && sites[2].web && sites[3].web);
+    assert!(!row.link_cells.contains_key(&1));
+    for (col, path) in [(2, "A#1.md"), (3, "B.md")] {
+        let link = &row.link_cells[&col][0];
+        assert!(!link.web && link.available && link.fragment.is_empty());
+        assert_eq!(link.path, path);
+    }
+    assert_eq!(row.link_cells[&4].len(), 2);
+    assert_eq!(row.link_cells[&4][1].path, "B.md");
+    assert!(!row.link_cells.contains_key(&5));
+    let record = row.query_record(0);
+    assert_eq!(record["index"], 0);
+    assert_eq!(record["cellLinks"]["0"][1]["fragment"], "#Part");
+    assert_eq!(record["cellLinks"]["0"][2]["web"], true);
+    assert_eq!(record["cellLinks"]["2"][0]["path"], "A#1.md");
+    assert!(record["propertyPresent"][2].is_null());
+    assert_eq!(fs::read_to_string(root.join("A#1.md")).unwrap(), original);
+}
+
+#[test]
+fn transformed_addresses_keep_exact_file_and_fragment() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("Имя#100%25.md"), "[[B#Part]]\n[[B#^anchor]]").unwrap();
+    fs::write(root.join("B.md"), "# Part\nText ^anchor").unwrap();
+    fs::write(root.join("Links.base"), r##"filters: 'file.basename == "Имя#100%25"'
+formulas:
+  own: 'link(file, "source")'
+  target: 'file.links.filter(value.fragment == "#Part").unique().sort()[0]'
+  renamed: 'link(formula.target, "caption")'
+  incoming: 'formula.target.asFile().backlinks.filter(value.endsWith(".md"))'
+  compatible: 'file.links.contains("B.md#Part") && "B.md#Part" == formula.target && formula.target == formula.renamed'
+  points: 'file.hasLink(formula.target) && formula.incoming[0].linksTo(formula.renamed)'
+  blocks: 'file.links.filter(value.fragment == "#^anchor").map(link(value, "block"))'
+views:
+  - type: table
+    name: Links
+    order: [formula.own, formula.target, formula.renamed, formula.incoming, formula.compatible, formula.points, formula.blocks]
+"##).unwrap();
+    let vault = Vault::open(root).unwrap();
+    let table = vault
+        .base("Links.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    let row = &table.rows[0];
+    assert_eq!(
+        row.cells,
+        [
+            "source",
+            "B.md#Part",
+            "caption",
+            "Имя#100%25.md",
+            "true",
+            "true",
+            "block"
+        ]
+    );
+    for i in [0, 3] {
+        let link = &row.link_cells[&i][0];
+        assert_eq!(link.path, "Имя#100%25.md");
+        assert!(link.available && link.fragment.is_empty());
+    }
+    for (i, part) in [(1, "#Part"), (2, "#Part"), (6, "#^anchor")] {
+        let link = &row.link_cells[&i][0];
+        assert_eq!(link.path, "B.md");
+        assert_eq!(link.fragment, part);
+    }
+}
+
+#[test]
 fn linked_file_formulas_watch_excluded_targets_and_reject_unknown_files() {
     let (dir, vault) = sample(
         r#"filters: 'file.basename == "A"'
@@ -49,6 +252,32 @@ views:
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
     fs::write(&path, original.replace("27", "28")).unwrap();
     assert!(doc.rows_watch.changed_for_export(&vault, || false));
+}
+
+#[test]
+fn integral_precision_and_collection_arguments_in_bases() {
+    let (dir, vault) = sample(
+        r#"filters: 'file.basename == "A"'
+formulas:
+  fixed: 'note.cost.toFixed(note.precision)'
+  rounded: '(-2.5).round()'
+  first: '"Абв".slice(0.0, note.precision)'
+  copy: '"x".repeat(note.precision)'
+views:
+  - type: table
+    name: Numbers
+    order: [formula.fixed, formula.rounded, formula.first, formula.copy]
+"#,
+    );
+    let body = "---\ncost: 1.125\nprecision: 2.0\n---\n";
+    fs::write(dir.path().join("A.md"), body).unwrap();
+    let table = vault
+        .base("Таблица.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    assert_eq!(table.rows[0].cells, ["1.13", "-2", "Аб", "xx"]);
+    assert_eq!(fs::read_to_string(dir.path().join("A.md")).unwrap(), body);
 }
 
 #[test]
@@ -133,6 +362,276 @@ views:
 }
 
 #[test]
+fn manual_list_groups_distinguish_commas_types_and_order() {
+    use serde_json::json;
+    use vault::bases::GroupChoices;
+    let source = r#"filters: 'file.ext == "md"'
+formulas:
+  bucket: 'if(status == "новое", ["А, Б"], ["А", "Б"])'
+views:
+  - type: table
+    name: Lists
+    groupBy: {property: formula.bucket}
+    groupOrder: [["А", "Б"], ["А, Б"]]
+    order: [file.basename]
+"#;
+    let (_dir, v) = sample(source);
+    let path = "Таблица.base";
+    let doc = v.base(path, 0, || false).unwrap();
+    let t = doc.table.as_ref().unwrap();
+    assert_eq!(t.group_range(0), Some(0..2));
+    assert_eq!(t.group_range(2), Some(2..4));
+    assert_eq!(t.group_choices.index(&json!(["А, Б"])), Some(1));
+    assert_eq!(t.group_choices.index(&json!(["Б", "А"])), None);
+    assert_eq!(
+        GroupChoices::invalid_entry(&[json!([2]), json!(["2"]), json!([2.0])]),
+        Some(2)
+    );
+    assert_eq!(GroupChoices::invalid_entry(&[json!([["А"]])]), None);
+    assert_eq!(
+        GroupChoices::invalid_entry(&[
+            json!({"a": [[2]], "b": "x"}),
+            json!({"a": [["2"]], "b": "x"}),
+            json!({"b": "x", "a": [[2.0]]}),
+        ]),
+        Some(2)
+    );
+    assert_eq!(
+        GroupChoices::invalid_entry(&[json!([{"$icon":"star"}])]),
+        Some(0)
+    );
+    let mut group = doc.grouping().unwrap();
+    group.move_rank(doc.group_choices(), 0, 1).unwrap();
+    let plan = v.plan_base_grouping(path, &doc, &group).unwrap();
+    v.apply_base_rename(&plan, true).unwrap();
+    let next = v.base(path, 0, || false).unwrap();
+    assert!(next.grouping().unwrap() == group);
+    assert!(matches!(
+        next.table.unwrap().rows[0].path.as_str(),
+        "A.md" | "B.md"
+    ));
+}
+
+#[test]
+fn nested_kanban_prepares_card_without_writing_it() {
+    let (dir, vault) = sample(
+        r#"filters: 'file.ext == "md"'
+views:
+  - type: kanban
+    groupBy: {property: note.team.meta.labels}
+    groupOrder: [["А, Б", "007", "true"], null]
+    order: [file.basename]
+"#,
+    );
+    let path = "Таблица.base";
+    let doc = vault.base(path, 0, || false).unwrap();
+    let ws = vault::Workspace {
+        properties: true,
+        new_note_folder: "/".into(),
+        ..Default::default()
+    };
+    let plan = vault.plan_kanban_card(path, &doc, 0, &ws).unwrap();
+    let props = vault::properties::property_values(plan.text()).unwrap();
+    assert_eq!(
+        props["team"]["meta"]["labels"],
+        serde_json::json!(["А, Б", "007", "true"])
+    );
+    assert!(!dir.path().join(plan.path()).exists());
+}
+
+#[test]
+fn kanban_list_card_preserves_string_tokens_and_rejects_mixed_values() {
+    let source = r#"filters: 'file.ext == "md"'
+views:
+  - type: kanban
+    name: Lists
+    groupBy: {property: note.labels}
+    groupOrder: [["А, Б", "007", "true"], [1, "x"], null]
+    order: [file.basename]
+"#;
+    let (dir, mut v) = sample(source);
+    let path = "Таблица.base";
+    let doc = v.base(path, 0, || false).unwrap();
+    let ws = vault::Workspace {
+        properties: true,
+        new_note_folder: "/".into(),
+        ..Default::default()
+    };
+    let plan = v.plan_kanban_card(path, &doc, 0, &ws).unwrap();
+    assert!(!dir.path().join(plan.path()).exists());
+    assert!(v.plan_kanban_card(path, &doc, 1, &ws).is_err());
+    assert!(doc.kanban_request(path, 0, 0).is_err());
+    v.create_kanban_card(&plan).unwrap();
+    let next = v.base(path, 0, || false).unwrap().table.unwrap();
+    assert_eq!(next.rows[0].path, plan.path());
+    assert_eq!(next.row_group_choice(0), Some(0));
+}
+
+#[test]
+fn kanban_list_move_reviews_tokens_and_rechecks_revision() {
+    let source = r#"filters: 'file.ext == "md"'
+views:
+  - type: kanban
+    name: Lists
+    groupBy: {property: note.labels}
+    groupOrder: [["А, Б", "old"], ["А", "Б"], null, [1, "x"]]
+    order: [file.basename]
+"#;
+    let path = "Board.base";
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Task.md");
+    let original = "\u{feff}---\r\nlabels: [\"А, Б\", old] # keep\r\nother: yes\r\n---\r\nBody\r\n";
+    fs::write(&file, original).unwrap();
+    fs::write(dir.path().join(path), source).unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let ws = v.workspace().unwrap();
+    let doc = v.base(path, 0, || false).unwrap();
+    assert!(v.plan_kanban_move(path, &doc, 0, 3, &ws).is_err());
+    let plan = v.plan_kanban_move(path, &doc, 0, 1, &ws).unwrap();
+    assert_eq!(plan.change_count(), 1);
+    assert_eq!(plan.changes().next().unwrap().1[0]["key"], "labels");
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    plan.apply(&v, &ws).unwrap();
+    let changed = fs::read_to_string(&file).unwrap();
+    assert!(changed.starts_with("\u{feff}---\r\nlabels: "));
+    assert!(changed.ends_with(" # keep\r\nother: yes\r\n---\r\nBody\r\n"));
+    let v = Vault::open(dir.path()).unwrap();
+    let doc = v.base(path, 0, || false).unwrap();
+    assert_eq!(doc.table.as_ref().unwrap().row_group_choice(0), Some(1));
+    let clear = v.plan_kanban_move(path, &doc, 0, 2, &ws).unwrap();
+    let external = format!("{changed}External\r\n");
+    fs::write(&file, &external).unwrap();
+    assert!(clear.apply(&v, &ws).is_err());
+    assert_eq!(fs::read_to_string(file).unwrap(), external);
+}
+
+#[test]
+fn list_boundaries_survive_group_summaries_sort_and_fold_restore() {
+    let source = r#"filters: 'file.ext == "md"'
+formulas:
+  bucket: 'if(status == "новое", ["А, Б"], ["А", "Б"])'
+views:
+  - type: table
+    name: Lists
+    groupBy: {property: formula.bucket, direction: ASC}
+    order: [file.basename, цена]
+    summaries: {цена: Sum}
+"#;
+    let (_dir, v) = sample(source);
+    let mut t = v.base("Таблица.base", 0, || false).unwrap().table.unwrap();
+    assert_eq!(t.rows[0].group, t.rows[2].group);
+    assert!(!t.rows[0].same_group(&t.rows[2]));
+    assert_eq!(t.group_range(1), Some(0..2));
+    assert_eq!(t.group_range(2), Some(2..4));
+    let mut totals = [t.summaries[&0][1].as_str(), t.summaries[&2][1].as_str()];
+    totals.sort();
+    assert_eq!(totals, ["Sum · 12", "Sum · 16"]);
+    let snapshot = t.capture_folds(false, &[0].into()).unwrap();
+    t.sort(Some(1), true);
+    assert!(t.rows[0].same_group(&t.rows[1]));
+    let reverse = source.replace("ASC", "DESC");
+    let other = v.base_source(reverse, 0, || false).unwrap().table.unwrap();
+    assert_eq!(other.resolve_folds(&snapshot), Some((false, [2].into(), 2)));
+}
+
+#[test]
+fn automatic_list_group_order_uses_values_before_limit_and_respects_manual_order() {
+    let source = r#"filters: 'file.ext == "md"'
+formulas:
+  lane: '[1, цена]'
+views:
+  - type: kanban
+    groupBy: {property: formula.lane, direction: ASC}
+    order: [file.basename]
+    limit: 2
+  - type: table
+    groupBy: {property: formula.lane, direction: DESC}
+    sort: [{property: formula.lane, direction: ASC}]
+    order: [file.basename]
+  - type: kanban
+    groupBy: {property: formula.lane, direction: ASC}
+    groupOrder: [[1,10], [1,8], [1,2]]
+    order: [formula.lane, file.basename]
+"#;
+    let (dir, v) = sample(source);
+    let path = "Таблица.base";
+    let first = v.base(path, 0, || false).unwrap().table.unwrap();
+    assert_eq!(first.rows.len(), 2);
+    assert_eq!(first.rows[0].path, "B.md");
+    assert_eq!(first.rows[1].path, "C.md");
+    assert_eq!(
+        serde_json::json!(first.group_choices.reveal_all(&[]).unwrap()),
+        serde_json::json!([[1, 2], [1, 7], [1, 9], [1, 10]])
+    );
+    let saved = first.capture_folds(false, &[0].into()).unwrap();
+    let mut second = v.base(path, 1, || false).unwrap().table.unwrap();
+    second.sort(Some(0), false);
+    assert_eq!(second.rows[0].path, "A.md");
+    assert_eq!(second.resolve_folds(&saved), Some((false, [3].into(), 1)));
+    let mut manual = v.base(path, 2, || false).unwrap().table.unwrap();
+    manual.sort(Some(0), false);
+    assert_eq!(manual.rows.len(), 2);
+    assert_eq!(manual.rows[0].path, "A.md");
+    assert_eq!(manual.rows[1].path, "B.md");
+    assert_eq!(manual.empty_group_choice(1, 0), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(path)).unwrap(),
+        source
+    );
+}
+
+#[test]
+fn empty_text_list_and_null_are_distinct_kanban_destinations() {
+    let source = r#"filters: 'file.ext == "md"'
+formulas:
+  lane: 'if(file.basename == "A", "", if(file.basename == "B", [], null))'
+views:
+  - type: kanban
+    groupBy: {property: formula.lane, direction: ASC}
+    order: [file.basename]
+  - type: kanban
+    groupBy: {property: formula.lane, direction: DESC}
+    order: [file.basename]
+"#;
+    let (_dir, v) = sample(source);
+    let t = v.base("Таблица.base", 0, || false).unwrap().table.unwrap();
+    let row = |name: &str| t.rows.iter().position(|r| r.cells[0] == name).unwrap();
+    let (a, b, c) = (row("A"), row("B"), row("C"));
+    assert_eq!(t.rows[a].group.as_deref(), Some("\"\""));
+    assert_eq!(t.rows[b].group.as_deref(), Some("[]"));
+    assert_eq!(t.rows[c].group.as_deref(), Some(""));
+    assert!(!t.rows[a].same_group(&t.rows[c]));
+    assert_eq!(t.group_range(c).unwrap().len(), 2);
+    let folds = t.capture_folds(false, &[a].into()).unwrap();
+    let reversed = v.base("Таблица.base", 1, || false).unwrap().table.unwrap();
+    let new_a = reversed.rows.iter().position(|r| r.path == "A.md").unwrap();
+    assert_eq!(
+        reversed.resolve_folds(&folds),
+        Some((false, [new_a].into(), 1))
+    );
+}
+
+#[test]
+fn group_links_by_target_even_when_labels_collide() {
+    let source = r#"filters: 'file.ext == "md"'
+formulas:
+  bucket: 'link(if(status == "новое", "A.md", "B.md"), if(file.basename == "B", "Other", "Same"))'
+views:
+  - type: table
+    name: Links
+    groupBy: {property: formula.bucket}
+    order: [file.basename, formula.bucket]
+"#;
+    let (_dir, v) = sample(source);
+    let t = v.base("Таблица.base", 0, || false).unwrap().table.unwrap();
+    let row = |name: &str| t.rows.iter().find(|r| r.cells[0] == name).unwrap();
+    assert!(row("A").same_group(row("B")));
+    assert_ne!(row("A").cells[1], row("B").cells[1]);
+    assert_eq!(row("A").group, row("C").group);
+    assert!(!row("A").same_group(row("C")));
+}
+
+#[test]
 fn group_by_formula_and_numeric_order_survive_header_click() {
     let source = r#"filters: 'file.ext == "md"'
 formulas:
@@ -198,6 +697,367 @@ fn unknown_functions_invalid_numbers_and_depth_return_source() {
 }
 
 #[test]
+fn fenced_kanban_checks_owner_before_creating_or_moving_a_note() {
+    let source = r#"```base
+filters: 'file.basename == "Task"'
+views:
+  - type: kanban
+    name: Board
+    groupBy: {property: note.status}
+    groupOrder: [Inbox, Done]
+    order: [file.basename]
+```
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = "Plan.md";
+    let task = "---\nstatus: Inbox\n---\nBody";
+    fs::write(dir.path().join(owner), source).unwrap();
+    fs::write(dir.path().join("Task.md"), task).unwrap();
+    let mut v = Vault::open(dir.path()).unwrap();
+    let embed = v
+        .reading(owner)
+        .unwrap()
+        .into_iter()
+        .find_map(|line| line.base)
+        .unwrap();
+    let (_, _, doc) = embed.load(&v, None, || false).unwrap();
+    let ws = v.workspace().unwrap();
+    let plan = v.plan_kanban_move(owner, &doc, 0, 1, &ws).unwrap();
+    assert_eq!(plan.change_count(), 1);
+    assert_eq!(plan.changes().next().unwrap().1[0]["key"], "status");
+    let card = v.plan_kanban_card(owner, &doc, 1, &ws).unwrap();
+    assert_eq!(
+        vault::properties::fields(card.text()).unwrap()[0].values[0].text,
+        "Done"
+    );
+    fs::write(dir.path().join(owner), format!("Changed\n{source}")).unwrap();
+    assert!(plan.apply(&v, &ws).is_err());
+    assert!(v.create_kanban_card(&card).is_err());
+    assert!(!dir.path().join(card.path()).exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("Task.md")).unwrap(),
+        task
+    );
+}
+
+#[test]
+fn kanban_folder_reviews_attachments_and_canvas_against_displayed_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("Inbox")).unwrap();
+    let base = "Files.base";
+    let source = r#"views:
+  - type: kanban
+    name: Files
+    groupBy: {property: file.folder}
+    groupOrder: [Inbox, "/"]
+    order: [file.basename]
+"#;
+    fs::write(root.join(base), source).unwrap();
+    fs::write(root.join("Map.canvas"), r#"{"nodes":[],"edges":[]}"#).unwrap();
+    fs::write(root.join("Scan.pdf"), b"synthetic attachment").unwrap();
+    let v = Vault::open(root).unwrap();
+    let doc = v.base(base, 0, || false).unwrap();
+    let rows = &doc.table.as_ref().unwrap().rows;
+    for path in ["Map.canvas", "Scan.pdf"] {
+        let row = rows.iter().position(|r| r.path == path).unwrap();
+        let request = v.kanban_move_request(base, &doc, row, path, 0).unwrap();
+        let dest = format!("Inbox/{path}");
+        assert_eq!(request.destination(), dest);
+        let rev = request.revision(&v).unwrap();
+        assert_eq!(rev, v.entry_revision(path).unwrap());
+        assert!(v.plan_entry_rename(path, &dest, &rev).is_ok());
+        assert!(root.join(path).exists());
+        assert!(!root.join(&dest).exists());
+        assert!(v.kanban_move_request(base, &doc, row, path, 1).is_err());
+        fs::write(root.join(&dest), "occupied").unwrap();
+        assert!(v.kanban_move_request(base, &doc, row, path, 0).is_err());
+        fs::remove_file(root.join(&dest)).unwrap();
+    }
+    let doc = v.base(base, 0, || false).unwrap();
+    let row = doc
+        .table
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .position(|r| r.path == "Scan.pdf")
+        .unwrap();
+    let request = v
+        .kanban_move_request(base, &doc, row, "Scan.pdf", 0)
+        .unwrap();
+    fs::write(root.join("Scan.pdf"), "changed").unwrap();
+    assert!(request.revision(&v).is_err());
+}
+
+#[test]
+fn kanban_creation_preserves_types_and_rechecks_destination_and_definition() {
+    let source = r#"filters: 'file.ext == "md"'
+views:
+  - type: kanban
+    name: Board
+    groupBy: {property: note.status}
+    groupOrder: ["007", 7, false, null]
+    order: [file.basename]
+  - type: kanban
+    name: Folders
+    groupBy: {property: file.folder}
+    groupOrder: [Inbox, "/", "../outside"]
+    order: [file.basename]
+"#;
+    let (dir, _) = sample(source);
+    fs::create_dir(dir.path().join("Inbox")).unwrap();
+    let mut v = Vault::open(dir.path()).unwrap();
+    let ws = vault::Workspace {
+        properties: true,
+        new_note_folder: "/".into(),
+        ..Default::default()
+    };
+    let path = "Таблица.base";
+    let doc = v.base(path, 0, || false).unwrap();
+    for (index, kind) in [
+        vault::properties::Format::Text,
+        vault::properties::Format::Number,
+        vault::properties::Format::Boolean,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plan = v.plan_kanban_card(path, &doc, index, &ws).unwrap();
+        assert_eq!(
+            vault::properties::fields(plan.text()).unwrap()[0].format(),
+            Some(kind)
+        );
+        assert!(!dir.path().join(plan.path()).exists());
+    }
+    let blank = v.plan_kanban_card(path, &doc, 3, &ws).unwrap();
+    assert!(blank.text().is_empty());
+    assert_eq!(blank.path(), "Без названия.md");
+    let english = v
+        .plan_kanban_card_localized(path, &doc, 3, &ws, vault::UiLanguage::En)
+        .unwrap();
+    assert_eq!(english.path(), "Untitled.md");
+    assert_eq!(english.text(), blank.text());
+    assert!(!dir.path().join(english.path()).exists());
+    assert!(v.plan_kanban_card(path, &doc, 4, &ws).is_err());
+    let folders = v.base(path, 1, || false).unwrap();
+    assert!(v.plan_kanban_card(path, &folders, 2, &ws).is_err());
+    let reserved = dir.path().join("Inbox/Untitled.md");
+    fs::write(&reserved, "Existing").unwrap();
+    let next = v
+        .plan_kanban_card_localized(path, &folders, 0, &ws, vault::UiLanguage::En)
+        .unwrap();
+    assert_eq!(next.path(), "Inbox/Untitled 1.md");
+    assert_eq!(fs::read_to_string(&reserved).unwrap(), "Existing");
+    let first = &folders.table.as_ref().unwrap().rows[0].path;
+    let (to, rev) = v.kanban_move_target(path, &folders, 0, first, 0).unwrap();
+    assert_eq!(to, format!("Inbox/{first}"));
+    assert_eq!(rev, v.read(first).unwrap().rev);
+    assert!(v.kanban_move_target(path, &folders, 0, first, 1).is_err());
+    assert!(v.kanban_move_target(path, &folders, 0, first, 2).is_err());
+    fs::write(dir.path().join(&to), "occupied").unwrap();
+    assert!(v.kanban_move_target(path, &folders, 0, first, 0).is_err());
+    let inbox = v.plan_kanban_card(path, &folders, 0, &ws).unwrap();
+    assert!(inbox.path().starts_with("Inbox/"));
+    v.create_kanban_card(&inbox).unwrap();
+    assert!(v.create_kanban_card(&inbox).is_err());
+    fs::write(dir.path().join(path), format!("{source}\n# changed")).unwrap();
+    assert!(v.create_kanban_card(&blank).is_err());
+    assert!(!dir.path().join(blank.path()).exists());
+}
+
+#[test]
+fn kanban_respects_group_order_and_empty_columns_without_editing_notes() {
+    let source = r#"filters: 'file.ext == "md"'
+views:
+  - type: kanban
+    name: Board
+    groupBy: {property: note.status, direction: ASC}
+    groupOrder: [готово, Future, новое]
+    cardSize: 280
+    order: [file.basename, note.цена]
+  - type: table
+    name: All
+    order: [file.basename]
+"#;
+    let (dir, v) = sample(source);
+    let path = "Таблица.base";
+    let doc = v.base(path, 0, || false).unwrap();
+    assert!(doc.supported_view_kind(0));
+    let table = doc.table.as_ref().unwrap();
+    assert!(table.kanban);
+    assert_eq!(table.rows.len(), 3);
+    assert_eq!(table.rows[0].cells[0], "C");
+    assert_eq!(table.empty_groups_before(1).collect::<Vec<_>>(), ["Future"]);
+    assert_eq!(table.group_range(2), Some(1..3));
+    assert_eq!(table.kanban_key(), Some("status"));
+    assert_eq!(table.row_group_choice(0), Some(0));
+    assert_eq!(table.row_group_choice(2), Some(2));
+    assert!(doc.kanban_request(path, 0, 0).is_err());
+    let future = table.empty_group_choice(1, 0).unwrap();
+    let (request, target) = doc.kanban_request(path, 0, future).unwrap();
+    assert_eq!(target, serde_json::json!("Future"));
+    let draft = v.read_base_cell(request).unwrap();
+    assert_eq!(draft.key, "status");
+    let (span, token) = draft
+        .patch(vault::properties::Action::Value(0), "Future")
+        .unwrap();
+    let mut preview = draft.note.text.clone();
+    preview.replace_range(span, &token);
+    assert_eq!(preview, draft.note.text.replace("готово", "Future"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("C.md")).unwrap(),
+        draft.note.text
+    );
+    assert!(!v.base(path, 1, || false).unwrap().table.unwrap().kanban);
+    let plan = v.plan_base_add_view(path, &doc, "Other", "kanban").unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join(path)).unwrap(), source);
+    v.apply_base_rename(&plan, true).unwrap();
+    let next = v.base(path, 2, || false).unwrap();
+    assert_eq!(next.view_kind(2), Some("kanban"));
+    assert!(next.table.unwrap().kanban);
+}
+
+#[test]
+fn move_manual_groups_preserves_intervening_ranks_and_checks_revision() {
+    use vault::bases::Grouping;
+    let source = r#"filters: 'file.ext == "md"'
+views:
+  - type: table
+    name: Gaps
+    groupBy: {property: status}
+    groupOrder: [новое, Future, готово, ожидание]
+    order: [file.basename]
+"#;
+    let (dir, v) = sample(source);
+    let path = "Таблица.base";
+    let doc = v.base(path, 0, || false).unwrap();
+    let mut group = doc.grouping().unwrap();
+    let values = group.order.as_mut().unwrap();
+    let before = values.clone();
+    assert!(!Grouping::move_value(values, 0, 4));
+    assert!(!Grouping::move_value(values, 1, 1));
+    assert_eq!(*values, before);
+    assert!(Grouping::move_value(values, 0, 3));
+    assert_eq!(
+        serde_json::json!(values),
+        serde_json::json!(["Future", "готово", "ожидание", "новое"])
+    );
+    assert!(Grouping::move_value(values, 3, 0));
+    assert_eq!(*values, before);
+    assert!(Grouping::move_value(values, 1, 3));
+    let plan = v.plan_base_grouping(path, &doc, &group).unwrap();
+    let file = dir.path().join(path);
+    assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    let changed = format!("{source}# changed externally\n");
+    fs::write(&file, &changed).unwrap();
+    assert!(v.apply_base_rename(&plan, true).is_err());
+    assert_eq!(fs::read_to_string(file).unwrap(), changed);
+}
+
+#[test]
+fn kanban_reorder_freezes_complete_automatic_order_with_limit() {
+    let source = r#"filters: 'file.ext == "md"'
+views:
+  - type: kanban
+    name: Cost
+    groupBy: {property: цена, direction: DESC}
+    order: [file.basename]
+    limit: 2
+"#;
+    let (dir, v) = sample(source);
+    let path = "Таблица.base";
+    let doc = v.base(path, 0, || false).unwrap();
+    let mut group = doc.grouping().unwrap();
+    let choices = doc.group_choices().unwrap();
+    let mut partial = choices.clone();
+    partial.incomplete = true;
+    assert!(group.move_rank(Some(&partial), 0, 1).is_err());
+    assert!(group.move_rank(Some(choices), 0, 0).is_err());
+    assert!(group.order.is_none());
+    group.move_rank(Some(choices), 0, 1).unwrap();
+    assert_eq!(
+        serde_json::json!(group.order),
+        serde_json::json!([9, 10, 7, 2])
+    );
+    let plan = v.plan_base_grouping(path, &doc, &group).unwrap();
+    assert_eq!(fs::read_to_string(dir.path().join(path)).unwrap(), source);
+    v.apply_base_rename(&plan, true).unwrap();
+    let next = v.base(path, 0, || false).unwrap();
+    assert!(next.grouping().unwrap() == group);
+    let table = next.table.unwrap();
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.rows[0].path, "D.md");
+    assert_eq!(table.rows[1].path, "A.md");
+}
+
+#[test]
+fn automatic_choices_follow_group_sort_before_row_limit() {
+    let source = r#"filters: 'file.ext == "md"'
+views:
+  - type: table
+    name: Cost
+    groupBy: {property: цена, direction: DESC}
+    order: [file.basename]
+    limit: 1
+"#;
+    let (_dir, v) = sample(source);
+    let doc = v.base("Таблица.base", 0, || false).unwrap();
+    let choices = doc.group_choices().unwrap();
+    let order = choices.reveal_all(&[]).unwrap();
+    assert_eq!(serde_json::json!(order), serde_json::json!([10, 9, 7, 2]));
+    assert_eq!(doc.table.as_ref().unwrap().row_group_choice(0), Some(0));
+    assert_eq!(choices.index(&serde_json::json!(2.0)), Some(3));
+    assert_eq!(choices.index(&serde_json::json!("2")), None);
+    assert_eq!(
+        vault::bases::GroupChoices::invalid_entry(&[
+            serde_json::json!(2),
+            serde_json::json!("2"),
+            serde_json::json!(2.0)
+        ]),
+        Some(2)
+    );
+}
+
+#[test]
+fn empty_group_headers_keep_positions_without_consuming_rows() {
+    let source = r#"filters: 'file.ext == "md"'
+views:
+  - type: table
+    name: Gaps
+    groupBy: {property: status}
+    groupOrder: [First, новое, Middle, готово, Last]
+    order: [file.basename]
+"#;
+    let (_dir, v) = sample(source);
+    let load = |limit: usize| {
+        let yaml = format!("{source}    limit: {limit}\n");
+        v.base_source(yaml, 0, || false).unwrap().table.unwrap()
+    };
+    let mut full = load(10);
+    assert_eq!(full.rows.len(), 3);
+    assert_eq!(full.empty_group_count(), 3);
+    full.sort(Some(0), true);
+    for (i, label) in [(0, "First"), (2, "Middle"), (3, "Last")] {
+        assert_eq!(full.empty_groups_before(i).collect::<Vec<_>>(), [label]);
+    }
+    assert_eq!(full.empty_groups_before(1).len(), 0);
+    assert_eq!(full.manual_group_boundary(2), 2);
+    let limited = load(1);
+    assert_eq!(limited.manual_group_boundary(2), 1);
+    assert_eq!(
+        limited.empty_groups_before(1).collect::<Vec<_>>(),
+        ["Middle", "Last"]
+    );
+    let zero = load(0);
+    assert!(zero.rows.is_empty());
+    assert_eq!(
+        zero.empty_groups_before(0).collect::<Vec<_>>(),
+        ["First", "Middle", "Last"]
+    );
+}
+
+#[test]
 fn explicit_groups_filter_before_limit_and_keep_summaries() {
     let source = r#"filters: 'file.ext == "md"'
 formulas:
@@ -243,7 +1103,37 @@ views:
         t.rows.iter().map(|r| &r.cells[0]).collect::<Vec<_>>(),
         ["D", "A", "B"]
     );
-    assert!(load(1).rows.is_empty());
+    let hidden = load(1);
+    assert!(hidden.rows.is_empty());
+    let choices = &hidden.group_choices;
+    assert!(!choices.incomplete);
+    assert_eq!(choices.values.len(), 3);
+    let status = serde_json::json!("новое");
+    assert_eq!(choices.values[choices.index(&status).unwrap()].1, 2);
+    let empty = serde_json::json!("будущее");
+    let manual = choices
+        .reveal_all(&[empty.clone(), status.clone()])
+        .unwrap();
+    assert_eq!(manual.len(), 4);
+    assert_eq!(&manual[..2], &[empty, status]);
+    let with_empty = source.replace(
+        "groupOrder: []",
+        "groupOrder: [будущее, новое]\n    limit: 1",
+    );
+    let limited = v
+        .base_source(with_empty, 1, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    assert_eq!(limited.rows.len(), 1);
+    assert_eq!(
+        limited.group_choices.values[0],
+        (serde_json::json!("будущее"), 0)
+    );
+    assert_eq!(
+        limited.group_choices.values[1],
+        (serde_json::json!("новое"), 2)
+    );
     assert_eq!(
         load(2).summaries[&0],
         [
@@ -262,6 +1152,61 @@ views:
         fs::read_to_string(d.path().join("Таблица.base")).unwrap(),
         source
     )
+}
+
+#[test]
+fn summary_emptiness_matches_formula_for_invisible_items() {
+    let source = r#"filters: 'file.ext == "md"'
+formulas:
+  items: 'if(file.basename == "A", "", [""])'
+  copy: 'formula.items'
+  distinct: 'formula.items'
+  absent: 'formula.items.isEmpty()'
+views:
+  - type: table
+    order: [formula.items, formula.copy, formula.distinct, formula.absent]
+    summaries: {formula.items: Empty, formula.copy: Filled, formula.distinct: Unique, formula.absent: Checked}
+"#;
+    let (_dir, vault) = sample(source);
+    let table = vault
+        .base("Таблица.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    assert_eq!(
+        table.summaries[&0],
+        ["Empty · 1", "Filled · 3", "Unique · 1", "Checked · 1"]
+    );
+}
+
+#[test]
+fn unique_summary_and_lists_compare_typed_values() {
+    let source = r#"filters: 'file.ext == "md"'
+formulas:
+  spans: '[duration("2M"), duration("1M"), duration("1d"), duration("24h")].unique().sort().join("|")'
+  mixed: '[true, 10, "2", false, 1, 2].sort().join("|")'
+  aliases: 'link("B", file.basename)'
+  targets: 'link(file.basename, "same")'
+  typed: 'if(file.basename == "A", 2, "2")'
+views:
+  - type: table
+    order: [formula.spans, formula.mixed, formula.aliases, formula.targets, formula.typed]
+    summaries: {formula.aliases: Unique, formula.targets: Unique, formula.typed: Unique}
+"#;
+    let (_dir, vault) = sample(source);
+    let table = vault
+        .base("Таблица.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    assert_eq!(table.rows[0].cells[0], "1d|1M|2M");
+    assert_eq!(table.rows[0].cells[1], "1|2|10|false|true|2");
+    assert_eq!(table.summaries[&0][2], "Unique · 1");
+    assert_eq!(
+        table.summaries[&0][3],
+        format!("Unique · {}", table.rows.len())
+    );
+    assert_eq!(table.summaries[&0][4], "Unique · 2");
 }
 
 #[test]
@@ -287,6 +1232,70 @@ views:
     assert_eq!(row.link_cells[&0][0].fragment, "#x");
     assert_eq!(row.link_cells[&0][1].fragment, "#y");
     assert_eq!(row.link_cells[&1][1].path, "https://example.org/b");
+}
+
+#[test]
+fn saved_and_interactive_sort_use_typed_list_keys_even_for_hidden_columns() {
+    let source = r#"filters: 'file.ext == "md"'
+formulas:
+  series: '[1, [цена]]'
+views:
+  - type: table
+    order: [file.name, formula.series]
+    sort: [{property: formula.series, direction: ASC}]
+  - type: table
+    order: [file.name]
+    sort: [{property: formula.series, direction: ASC}]
+"#;
+    let (_dir, vault) = sample(source);
+    for index in 0..2 {
+        let mut table = vault
+            .base("Таблица.base", index, || false)
+            .unwrap()
+            .table
+            .unwrap();
+        let paths =
+            |t: &vault::bases::Table| t.rows.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&table), ["B.md", "C.md", "D.md", "A.md"]);
+        if index == 0 {
+            table.sort(Some(1), true);
+            assert_eq!(paths(&table), ["A.md", "D.md", "C.md", "B.md"]);
+            table.restore_saved_order();
+            assert_eq!(paths(&table), ["B.md", "C.md", "D.md", "A.md"]);
+        }
+    }
+}
+
+#[test]
+fn nested_lists_preserve_types_and_the_first_caption() {
+    let source = r#"filters: 'file.ext == "md"'
+formulas:
+  numbers: '[[10], [2,3], [2], [2,1], [2]].unique().sort().map(value.join(":")).join("|")'
+  links: '[[link("B#y", "first")], [link("B#x", "other")], [link("B#y", "last")]].unique().sort().flat()'
+  dates: '[[duration("24h")], [duration("1d")]].unique().length'
+  aliases: '[link("B#y", file.basename)]'
+  has: '[[link("B#y", "first")]].contains([link("B#y", "other")]).toString()'
+  diff: '([1, [2]] != [1, ["2"]]).toString()'
+views:
+  - type: table
+    order: [formula.numbers, formula.links, formula.dates, formula.aliases, formula.has, formula.diff]
+    summaries: {formula.aliases: Unique}
+"#;
+    let (_dir, vault) = sample(source);
+    let table = vault
+        .base("Таблица.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    let row = &table.rows[0];
+    assert_eq!(row.cells[0], "2|2:1|2:3|10");
+    assert_eq!(row.cells[1], "other, first");
+    assert_eq!(row.link_cells[&1][0].fragment, "#x");
+    assert_eq!(row.link_cells[&1][1].fragment, "#y");
+    assert_eq!(row.cells[2], "1");
+    assert_eq!(table.summaries[&0][3], "Unique · 1");
+    assert_eq!(row.cells[4], "true");
+    assert_eq!(row.cells[5], "true");
 }
 
 #[test]
@@ -477,10 +1486,11 @@ formulas:
   remote: 'image("https://example.org/poster.svg")'
   missing: 'image("../missing.svg")'
   typed: 'formula.art.isType("image")'
+  gallery: '[image(file("poster.svg")), image("https://example.org/image.png"), image(file("poster.svg")), image("https://example.org/image.png"), image(file("poster.svg"))]'
 views:
   - type: table
     name: Table
-    order: [formula.art, formula.pair, formula.remote, formula.missing, formula.typed]
+    order: [formula.art, formula.pair, formula.remote, formula.missing, formula.typed, formula.gallery]
   - type: list
     name: List
     order: [formula.art, formula.pair]
@@ -499,12 +1509,18 @@ views:
             .table
             .unwrap();
         let row = &table.rows[0];
-        assert_eq!(row.image_cells.len(), 2);
+        assert_eq!(row.image_cells.len(), if i == 0 { 4 } else { 2 });
         assert_eq!(row.image_cells[&0], ["poster.svg"]);
         assert_eq!(row.image_cells[&1], ["poster.svg", "poster.svg"]);
         assert_eq!(row.cells[0], "poster.svg");
         if i == 0 {
             assert_eq!(row.cells[2], "https://example.org/poster.svg");
+            assert_eq!(row.image_cells[&2], ["https://example.org/poster.svg"]);
+            let url = "https://example.org/image.png";
+            assert_eq!(
+                row.image_cells[&5],
+                ["poster.svg", url, "poster.svg", url, "poster.svg"]
+            );
             assert_eq!(row.cells[3], "../missing.svg");
             assert_eq!(row.cells[4], "true");
         }
@@ -515,7 +1531,7 @@ views:
 }
 
 #[test]
-fn list_markers_and_card_covers_use_only_local_images() {
+fn list_markers_and_card_covers_distinguish_local_and_remote_images() {
     use vault::bases::{Cover, Marker, Presentation};
     let source = r##"filters: 'file.ext == "md"'
 views:
@@ -575,7 +1591,14 @@ views:
         Some(Cover::Image("обложка.svg".into()))
     );
     assert_eq!(cards.rows[1].cover, Some(Cover::Color(0xac01bd)));
-    assert_eq!(cards.rows[2].cover, Some(Cover::Unavailable));
+    assert_eq!(
+        cards.rows[2].cover,
+        Some(Cover::Remote("https://example.org/a.png".into()))
+    );
+    assert_eq!(
+        cards.rows[2].query_record(2)["cover"],
+        serde_json::json!({"kind":"remote","url":"https://example.org/a.png"})
+    );
     assert_eq!(cards.rows[3].cover, Some(Cover::Unavailable));
     assert_eq!(
         load(2).summaries[&0],
@@ -646,12 +1669,14 @@ fn rename_moves_only_matching_view_positions_to_new_revision() {
         view: 0,
         active: false,
         position: None,
+        view_revision: None,
         view_name: first.saved_view_name().map(str::to_owned),
     };
     plan.migrate_position(&mut closed);
     assert_eq!(closed.view_name.as_deref(), Some("Порт"));
     let mut state = vault::BaseState {
         display: None,
+        view_revision: None,
         view_name: None,
         path: path.into(),
         view: 1,
@@ -663,7 +1688,7 @@ fn rename_moves_only_matching_view_positions_to_new_revision() {
         let mut unrelated = state.clone();
         unrelated.path = name.into();
         unrelated.view = index;
-        plan.migrate_position(&mut unrelated);
+        assert!(!plan.migrate_position(&mut unrelated));
         assert_eq!(unrelated.position, old);
     }
     v.apply_base_rename(&plan, true).unwrap();
@@ -1107,6 +2132,7 @@ views:
         path: "Таблица.base".into(),
         view: 0,
         active: true,
+        view_revision: None,
         view_name: None,
         position: None,
         display: None,
@@ -1207,4 +2233,214 @@ fn written_base_inputs_recheck_filtered_rows_outside_the_rolling_sample() {
             .rows_watch
             .changed_after_writes(&vault, &pending, || false)
     );
+}
+
+#[test]
+fn nested_column_preserves_header_and_other_fields() {
+    let (dir, vault) = sample(
+        r#"filters: 'file.basename == "A"'
+views:
+  - type: table
+    order: [note.team.name, note.team.level]
+"#,
+    );
+    let source = "---\nteam:\n  name: 'Лёд' # keep\n  level: 2\ntags: [проект, тест]\n---\nBody";
+    fs::write(dir.path().join("A.md"), source).unwrap();
+    let doc = vault.base("Таблица.base", 0, || false).unwrap();
+    let table = doc.table.as_ref().unwrap();
+    assert_eq!(table.rows[0].cells, ["Лёд", "2"]);
+    assert_eq!(table.rows[0].property_present(0), Some(true));
+    let cell = vault.base_cell("Таблица.base", &doc, 0, 0).unwrap();
+    assert!(cell.values_only);
+    assert!(cell.removal(None).is_err());
+    let (range, value) = cell
+        .patch(vault::properties::Action::Value(0), "Снег")
+        .unwrap();
+    let mut copy = cell.note.text.clone();
+    copy.replace_range(range, &value);
+    assert_eq!(copy, source.replace("Лёд", "Снег"));
+    let workspace = vault::Workspace::default();
+    let plan = vault
+        .plan_base_range("Таблица.base", &doc, &[0], 0..=1, "Снег	3", &workspace)
+        .unwrap();
+    assert_eq!(plan.change_count(), 2);
+    assert!(
+        vault
+            .plan_base_range_mode(
+                "Таблица.base",
+                &doc,
+                &[0],
+                0..=1,
+                "",
+                &workspace,
+                vault::bases::RangeMode::DeleteProperties
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(dir.path().join("A.md")).unwrap(), source);
+}
+
+#[test]
+fn nested_properties_preserve_plain_dates_and_quoted_text() {
+    let (dir, vault) = sample(
+        r#"filters: 'file.basename == "A"'
+formulas:
+  dueDay: 'note.due.day'
+  startHour: 'note.plan.start.hour'
+  month: 'note.plan.dates[0].month'
+  text: 'note.plan.dates[1].isType("string") && note.caption.isType("string")'
+  linked: 'file("B.md").properties.due.year'
+  readable: '!note.plan.toString().contains("$date") && note.plan.toString().contains("2024-02-20")'
+  interval: '(2 * duration("1h 30m")).toString()'
+  later: '(note.due + "1M -1d").format("YYYY-MM-DD")'
+views:
+  - type: table
+    order: [formula.dueDay, formula.startHour, formula.month, formula.text, formula.linked, formula.interval, formula.later, formula.readable]
+"#,
+    );
+    let source = "\u{feff}---\r\nимя: Дата\r\ndue: 2024-01-31\r\ncaption: '2024-01-31'\r\nplan:\r\n  start: 2024-01-31T14:30\r\n  dates: [2024-02-20, \"2024-02-20\"]\r\n---\r\n";
+    for name in ["A.md", "B.md"] {
+        fs::write(dir.path().join(name), source).unwrap();
+    }
+    let table = vault
+        .base("Таблица.base", 0, || false)
+        .unwrap()
+        .table
+        .unwrap();
+    assert_eq!(
+        table.rows[0].cells,
+        ["31", "14", "2", "true", "2024", "3h", "2024-02-28", "true"]
+    );
+    for name in ["A.md", "B.md"] {
+        assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), source);
+    }
+}
+
+#[test]
+fn nested_objects_use_typed_fields_across_formulas_sort_and_grouping() {
+    let source = r#"filters: 'file.ext == "md"'
+formulas:
+  ranked: 'note.entries.unique().sort().map(value.priority[0]).join("|")'
+  same: '(note.entries[1] == note.entries[2]).toString()'
+  contains: '[note.entries[1]].contains(note.entries[2]).toString()'
+views:
+  - type: table
+    order: [file.name, stats, formula.ranked, formula.same, formula.contains]
+    sort: [{property: stats, direction: ASC}, {property: file.name, direction: ASC}]
+    summaries: {stats: Unique}
+  - type: table
+    order: [file.name]
+    sort: [{property: stats, direction: ASC}, {property: file.name, direction: ASC}]
+  - type: table
+    order: [file.name]
+    groupBy: {property: stats, direction: ASC}
+    sort: [{property: file.name, direction: ASC}]
+"#;
+    let (dir, vault) = sample(source);
+    for (name, stats) in [
+        ("A", "{priority: [10], title: Test}"),
+        ("B", "{priority: [2], title: Test}"),
+        ("C", "{title: Test, priority: [2.0]}"),
+        ("D", "{priority: ['2'], title: Test}"),
+    ] {
+        let text = format!(
+            "---\nstats: {stats}\nentries:\n  - priority: [10]\n    title: Test\n  - priority: [2]\n    title: Test\n  - title: Test\n    priority: [2.0]\n---\n"
+        );
+        fs::write(dir.path().join(format!("{name}.md")), text).unwrap();
+    }
+    let paths = |t: &vault::bases::Table| t.rows.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
+    for view in 0..3 {
+        let mut table = vault
+            .base("Таблица.base", view, || false)
+            .unwrap()
+            .table
+            .unwrap();
+        assert_eq!(paths(&table), ["B.md", "C.md", "A.md", "D.md"]);
+        if view == 0 {
+            assert_eq!(table.rows[0].cells[2..], ["2|10", "true", "true"]);
+            assert_eq!(table.summaries[&0][1], "Unique · 3");
+            table.sort(Some(1), true);
+            assert_eq!(paths(&table), ["D.md", "A.md", "B.md", "C.md"]);
+        }
+        if view == 2 {
+            assert_eq!(table.group_range(0), Some(0..2));
+            assert_eq!(table.group_range(2), Some(2..3));
+            assert_eq!(table.group_range(3), Some(3..4));
+        }
+    }
+    let path = "Таблица.base";
+    let doc = vault.base(path, 2, || false).unwrap();
+    let mut grouping = doc.grouping().unwrap();
+    grouping.move_rank(doc.group_choices(), 2, 0).unwrap();
+    let plan = vault.plan_base_grouping(path, &doc, &grouping).unwrap();
+    vault.apply_base_rename(&plan, true).unwrap();
+    let reopened = vault.base(path, 2, || false).unwrap().table.unwrap();
+    assert_eq!(paths(&reopened), ["D.md", "B.md", "C.md", "A.md"]);
+    assert_eq!(reopened.group_range(1), Some(1..3));
+}
+
+#[test]
+fn object_dates_and_quoted_dates_with_matching_captions_remain_distinct() {
+    let (dir, vault) = sample(
+        r#"filters: 'file.ext == "md"'
+views:
+  - type: table
+    order: [file.name, plan]
+    groupBy: {property: plan, direction: ASC}
+  - type: table
+    order: [plan]
+    summaries: {plan: Unique}
+  - type: table
+    order: [file.name]
+    groupBy: {property: plan, direction: DESC}
+"#,
+    );
+    for (name, date) in [
+        ("A", "2024-01-31"),
+        ("B", "'2024-01-31'"),
+        ("C", "2024-01-31"),
+        ("D", "\"2024-01-31\""),
+    ] {
+        fs::write(
+            dir.path().join(format!("{name}.md")),
+            format!("---\nplan: {{due: {date}}}\n---\n"),
+        )
+        .unwrap();
+    }
+    let load = |i| {
+        vault
+            .base("Таблица.base", i, || false)
+            .unwrap()
+            .table
+            .unwrap()
+    };
+    let table = load(0);
+    assert_eq!(table.rows[0].group, table.rows[2].group);
+    assert_eq!(table.group_range(0), Some(0..2));
+    assert_eq!(table.group_range(2), Some(2..4));
+    let snapshot = table.capture_folds(false, &[0].into()).unwrap();
+    assert_eq!(
+        load(2).resolve_folds(&snapshot),
+        Some((false, [2].into(), 2))
+    );
+    assert_eq!(load(1).summaries[&0][0], "Unique · 2");
+}
+
+#[test]
+fn p3_empty_column_order_preserves_review_and_other_views() {
+    let path = "Таблица.base";
+    let source = "\u{feff}views:\r\n  - type: table\r\n    name: А\r\n    order: [] # поля\r\n    custom: '007'\r\n  - type: list\r\n    name: Б\r\n    order: []\r\n";
+    let (dir, v) = sample(source);
+    let doc = v.base(path, 0, || false).unwrap();
+    let keys = ["file.name".to_owned(), "note.status".to_owned()];
+    let plan = v.plan_base_columns(path, &doc, &keys).unwrap();
+    assert!(!plan.fields().is_empty());
+    let expected = source.replacen("order: []", r#"order: ["file.name","note.status"]"#, 1);
+    assert_eq!(plan.preview(), expected);
+    let file = dir.path().join(path);
+    assert!(v.apply_base_rename(&plan, false).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    v.apply_base_rename(&plan, true).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+    assert!(v.apply_base_rename(&plan, true).is_err());
 }

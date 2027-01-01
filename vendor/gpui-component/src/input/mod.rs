@@ -15,6 +15,7 @@ mod otp_input;
 mod overlay;
 // CheKakObs: access the displayed find panel from editor commands.
 pub use overlay::editor_search_fields;
+pub use gpui_base::input::SearchMatcher;
 pub(crate) mod popovers;
 mod search;
 mod syntax_context;
@@ -44,7 +45,7 @@ pub use gpui_base::input::{
     RangeDecorationStyle, Redo, Replace, Rope, RopeExt, RopeLines, Search, SelectAll, SelectToEnd,
     SelectToEndOfLine, SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStart,
     SelectToStartOfLine, Selection, ShowCharacterPalette, ShowCompletions, ShowDocumentHandler,
-    ShowHover, Spacer, SpacerProvider, TabSize, TextDecoration, TextDecorationCollection,
+    ShowHover, Spacer, SpacerProvider, TabSize, TextDecoration, TextDecorationCollection, UnderlinePattern,
     TextareaState, ToggleCodeActions, Undo, WrappingIndent, highlight_characters,
     highlight_contains, highlight_prefix,
 };

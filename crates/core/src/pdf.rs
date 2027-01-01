@@ -1,6 +1,5 @@
 //! Local PDF links and bounded, read-only snapshots. Page numbers start at one.
 use super::*;
-use std::io::Read;
 
 mod link;
 pub use link::{PdfLink, PdfListPosition, PdfRegion, PdfSidebarState, PdfTextSelection};
@@ -191,6 +190,22 @@ fn highlight_color(value: &str) -> Option<u32> {
 }
 impl Vault {
     /// Resolve a standalone embed using the same link parser as reading mode.
+    pub fn pdf_embed_at(
+        &self,
+        from: &str,
+        raw: &str,
+        span: &std::ops::Range<usize>,
+        row: Option<&crate::MarkdownRow>,
+    ) -> Option<Result<PdfTarget>> {
+        match row {
+            Some(row) if row.contains_span(span) => {
+                self.pdf_embed(from, &crate::references::logical(raw))
+            }
+            Some(_) => None,
+            None => self.pdf_embed(from, raw),
+        }
+    }
+
     pub fn pdf_embed(&self, from: &str, raw: &str) -> Option<Result<PdfTarget>> {
         let source = raw.trim().strip_prefix('!')?;
         let (span, _, target) = graph::visible_links(source, source).next()?;
@@ -231,17 +246,10 @@ impl Vault {
             return Err("PDF больше 64 МиБ".into());
         }
         let file_path = self.search_attachment(path)?;
-        let mut file = fs::File::open(&file_path).map_err(err)?;
-        let id = same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)?;
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .map_err(err)?;
-        if bytes.len() as u64 != before.0
-            || self.pdf_stamp(path) != Some(before)
-            || id != same_file::Handle::from_path(file_path).map_err(err)?
-        {
+        let bytes = access::read_stable_bytes(
+            &file_path, self.open_move_input(&file_path)?, LIMIT, "PDF больше 64 МиБ",
+        )?;
+        if bytes.len() as u64 != before.0 || self.pdf_stamp(path) != Some(before) {
             return Err("Документ изменился при чтении".into());
         }
         if !bytes.starts_with(b"%PDF-") {
@@ -256,11 +264,29 @@ pub struct PdfAnnotation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_page: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_view: Option<crate::PdfDestination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
     pub id: String,
     pub bounds: [f32; 4],
     pub lines: Vec<[f32; 4]>,
     pub color: Option<u32>,
+}
+
+impl PdfAnnotation {
+    pub fn is_direct(&self) -> bool {
+        self.id.starts_with("direct-")
+    }
+
+    pub fn link_fragment(&self, page: u32, geometry: Option<PdfGeometry>) -> Option<String> {
+        if self.is_direct() {
+            geometry?.bounds_fragment(page, self.bounds.map(f64::from))
+        } else {
+            Some(format!("#page={page}&annotation={}", self.id))
+        }
+    }
 }
 
 /// PDF default user space to fractions of the rotated visible page.
@@ -290,22 +316,37 @@ impl PdfGeometry {
             return None;
         }
         let geometry = Self(transform.as_coeffs());
-        use hayro_interpret::hayro_syntax::object::{Array, Dict};
+        use hayro_interpret::hayro_syntax::object::{Array, Dict, MaybeRef, Object};
         let mut marks = Vec::new();
         let mut line_budget = 2048usize;
         let mut comment_bytes = 64 * 1024usize;
         let mut seen = std::collections::HashSet::new();
-        // Inspect only page-local indirect references, without resolving any
-        // actions, file specifications, appearance streams or JavaScript.
+        // Resolve only local page destinations. Never dispatch document actions.
+        let destinations = std::cell::LazyCell::new(|| {
+            let root = doc.xref().get::<Dict>(doc.xref().root_id())?;
+            let index = crate::pdf_outline::Destinations::new(doc, &root).ok()?;
+            Some((root, index))
+        });
         if let Some(list) = page.raw().get::<Array>("Annots") {
-            for item in list.raw_iter().take(2048) {
-                let Some(id) = item.as_obj_ref() else {
-                    continue;
-                };
-                if !seen.insert(id) {
-                    continue;
-                }
-                let Some(dict) = page.xref().get::<Dict>(id.into()) else {
+            for (slot, item) in list.raw_iter().take(2048).enumerate() {
+                let (dict, name) = if let Some(id) = item.as_obj_ref() {
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    let Some(dict) = page.xref().get::<Dict>(id.into()) else {
+                        continue;
+                    };
+                    let name = if id.gen_number == 0 {
+                        format!("{}R", id.obj_number)
+                    } else {
+                        format!("{}R{}", id.obj_number, id.gen_number)
+                    };
+                    (dict, name)
+                } else if let MaybeRef::NotRef(Object::Dict(dict)) = item {
+                    // This slot is only meaningful in this page snapshot. Never
+                    // export it as a persistent PDF object reference.
+                    (dict, format!("direct-{number}-{slot}"))
+                } else {
                     continue;
                 };
                 if dict.get::<i32>("F").unwrap_or(0) & (1 | 2 | 32) != 0 {
@@ -381,11 +422,6 @@ impl PdfGeometry {
                     let channel = |v: f32| (v * 255.).round() as u32;
                     Some((channel(r) << 16) | (channel(g) << 8) | channel(b))
                 });
-                let name = if id.gen_number == 0 {
-                    format!("{}R", id.obj_number)
-                } else {
-                    format!("{}R{}", id.obj_number, id.gen_number)
-                };
                 use hayro_interpret::hayro_syntax::object::{Name, String as PdfString};
                 let subtype = dict.get::<Name>("Subtype");
                 let kind = subtype.as_ref().map(|s| s.as_str()).filter(|s| {
@@ -412,7 +448,7 @@ impl PdfGeometry {
                     )
                 });
                 // A plain preview of markup only. Never inspect form values, rich text,
-                // attachment payloads or link destinations while listing annotations.
+                // attachment payloads or external addresses.
                 let comment = if comment_bytes > 0
                     && kind.is_some()
                     && !matches!(kind, Some("Link" | "Widget" | "Popup" | "FileAttachment"))
@@ -424,8 +460,17 @@ impl PdfGeometry {
                     None
                 };
                 comment_bytes -= comment.as_ref().map_or(0, String::len);
+                let destination = if kind == Some("Link") {
+                    destinations
+                        .as_ref()
+                        .and_then(|(root, index)| index.page(root, &dict))
+                } else {
+                    None
+                };
                 marks.push(PdfAnnotation {
                     kind: kind.map(str::to_owned),
+                    target_page: destination.map(|d| d.0),
+                    target_view: destination.and_then(|d| d.1),
                     comment,
                     id: name,
                     lines,
@@ -444,8 +489,10 @@ impl PdfGeometry {
         (x < u && y < v).then_some([x, y, u, v])
     }
     pub fn region_fragment(self, page: u32, rect: [u16; 4]) -> Option<String> {
+        self.bounds_fragment(page, rect.map(|n| f64::from(n) / 65535.))
+    }
+    fn bounds_fragment(self, page: u32, [l, t, r, b]: [f64; 4]) -> Option<String> {
         use hayro_interpret::kurbo::{Affine, Rect};
-        let [l, t, r, b] = rect.map(|n| f64::from(n) / 65535.);
         let area = Affine::new(self.0)
             .inverse()
             .transform_rect_bbox(Rect::new(l, t, r, b));

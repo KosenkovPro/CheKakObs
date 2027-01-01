@@ -34,6 +34,16 @@ pub(super) struct Journal {
     #[serde(default)]
     pub(super) deleted: BTreeMap<String, String>,
     pub(super) pending: BTreeMap<String, Pending>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    moving: BTreeMap<String, MoveIntent>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveIntent {
+    target: String,
+    digest: String,
+    direction: Direction,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -148,6 +158,7 @@ pub enum Resolution {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Transfer {
+    move_from: Option<String>,
     resolution: Option<Resolution>,
     session: Session,
     pub path: String,
@@ -157,6 +168,10 @@ pub struct Transfer {
 pub const MAX_BATCH: usize = 256;
 pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
 impl Transfer {
+    pub fn verified_copy(&self) -> bool {
+        self.move_from.is_some() && self.file.comparison == Comparison::Equal
+    }
+
     pub fn resolution(&self) -> Option<Resolution> {
         self.resolution
     }
@@ -185,6 +200,10 @@ impl Transfer {
         }
     }
     fn direction(&self) -> Option<Direction> {
+        if self.verified_copy() {
+            // Both sides match. Use the local digest for final verification.
+            return Some(Direction::Upload);
+        }
         if self.file.preserve_as.is_some() {
             return Some(Direction::Download);
         }
@@ -195,6 +214,9 @@ impl Transfer {
     }
 
     pub fn bytes(&self) -> u64 {
+        if self.verified_copy() {
+            return 0;
+        }
         match self.direction() {
             Some(Direction::Upload) => self.file.local_size.unwrap_or_default(),
             _ => self.file.size.unwrap_or_default(),
@@ -239,8 +261,21 @@ impl Inventory {
             };
             let src = &self.files[source];
             let dst = &self.files[dest];
+            // Interrupted first copies are eligible only for their original pair.
+            // Keep the same uniqueness and size checks as a newly detected move.
+            let recorded = old.moving.get(source);
             if src.interrupted
-                || dst.interrupted
+                || recorded.is_some_and(|intent| intent.target != dest || !dst.interrupted)
+                || (dst.interrupted
+                    && !recorded.is_some_and(|intent| {
+                        intent.digest == *digest
+                            && dst.direction() == Some(intent.direction)
+                            && old.pending.get(dest).is_some_and(|p| {
+                                p.direction == intent.direction
+                                    && p.destination.is_none()
+                                    && p.matches(dst)
+                            })
+                    }))
                 || src.local_size.or(src.size) == Some(0)
                 || old.common.get(source) != Some(digest)
                 || old.common.contains_key(dest)
@@ -254,6 +289,75 @@ impl Inventory {
         }
     }
 
+    // A duplicate digest alone cannot distinguish an interrupted move
+    // from two independent copies. Keep the deletion guard even if the
+    // destination disappears, is excluded, or no longer matches.
+    pub(super) fn recover_moves(&mut self, journal: &mut Journal) {
+        use Comparison::*;
+        journal.moving.retain(|source, intent| {
+            let target = &intent.target;
+            let digest = Some(&intent.digest);
+            if source == target
+                || journal.common.get(source) != digest
+                || media::category(source) != media::category(target)
+            {
+                return false;
+            }
+            let Some(old) = self.files.get(source) else {
+                return true;
+            };
+            if matches!(old.comparison, Draft | Unverified) {
+                return true;
+            }
+            let same = match intent.direction {
+                Direction::Upload => {
+                    old.comparison == LocalDeleted && old.remote_digest.as_ref() == digest
+                }
+                Direction::Download => {
+                    old.comparison == RemoteDeleted && old.local_digest.as_ref() == digest
+                }
+            };
+            if !same {
+                return old.comparison == Conflict;
+            }
+            if old.interrupted {
+                return true;
+            }
+            let Some(copy) = self.files.get(target) else {
+                return true;
+            };
+            if matches!(copy.comparison, Draft | Unverified) || copy.interrupted {
+                return true;
+            }
+            if copy.comparison != Equal
+                || copy.local_digest.as_ref() != digest
+                || copy.remote_digest.as_ref() != digest
+                || journal.common.get(target) != digest
+            {
+                return true;
+            }
+            if old.restore_direction().is_some()
+                && copy.etag.is_some()
+                && !self.file_unavailable(target)
+            {
+                self.moves.insert(source.clone(), target.clone());
+            }
+            true
+        });
+        self.recorded_moves = journal.moving.keys().cloned().collect();
+    }
+
+    pub fn move_removal_blocked(&self, source: &str) -> bool {
+        self.recorded_moves.contains(source) && !self.moves.contains_key(source)
+    }
+
+    pub fn move_copied(&self, source: &str) -> bool {
+        self.moves
+            .get(source)
+            .and_then(|path| self.files.get(path))
+            .is_some_and(|file| file.comparison == Comparison::Equal)
+    }
+
     fn file_unavailable(&self, path: &str) -> bool {
         self.files[path]
             .local_size
@@ -262,13 +366,29 @@ impl Inventory {
     }
     pub fn move_plan(&self, path: &str) -> Option<Vec<Transfer>> {
         let target = self.moves.get(path)?;
-        Some(vec![
-            self.transfer(target)?,
-            self.resolve_missing(path, Resolution::Remove)?,
-        ])
+        let mut copy = if self.move_copied(path) {
+            Transfer {
+                move_from: None,
+                resolution: None,
+                session: self.journal.clone()?,
+                path: target.clone(),
+                file: self.files.get(target)?.clone(),
+            }
+        } else {
+            self.transfer(target)?
+        };
+        copy.move_from = Some(path.to_owned());
+        Some(vec![copy, self.missing_transfer(path, Resolution::Remove)?])
     }
 
     pub fn resolve_missing(&self, path: &str, choice: Resolution) -> Option<Transfer> {
+        if choice == Resolution::Remove && self.recorded_moves.contains(path) {
+            return None;
+        }
+        self.missing_transfer(path, choice)
+    }
+
+    fn missing_transfer(&self, path: &str, choice: Resolution) -> Option<Transfer> {
         let file = self.files.get(path)?;
         file.restore_direction()?;
         file.missing_history.as_ref()?;
@@ -278,6 +398,7 @@ impl Inventory {
             return None;
         }
         Some(Transfer {
+            move_from: None,
             resolution: Some(choice),
             session: self.journal.clone()?,
             path: path.to_owned(),
@@ -289,6 +410,7 @@ impl Inventory {
         let file = self.files.get(path)?;
         file.preserve_as.as_ref()?;
         Some(Transfer {
+            move_from: None,
             resolution: None,
             session: self.journal.clone()?,
             path: path.into(),
@@ -299,6 +421,7 @@ impl Inventory {
         let file = self.files.get(path)?;
         file.direction()?;
         Some(Transfer {
+            move_from: None,
             resolution: None,
             session: self.journal.clone()?,
             path: path.into(),
@@ -353,6 +476,7 @@ impl Endpoint {
         progress: &Progress,
     ) -> Result<()> {
         let local = policy.local;
+        let transfer = progress.transfer_guard(local)?;
         let selection = policy.selection;
         if requests.is_empty() || requests.len() > MAX_BATCH {
             return Err(LIMIT.into());
@@ -388,12 +512,38 @@ impl Endpoint {
                 if requests.len() != 1 {
                     return Err(STALE.into());
                 }
-                fresh.resolve_missing(path, choice)
+                if choice == Resolution::Remove && require_copy.is_some() {
+                    // The destination and persisted intent are checked again under
+                    // the session lock immediately before removing the source.
+                    fresh.missing_transfer(path, choice)
+                } else {
+                    if choice == Resolution::Remove && old.moving.contains_key(path) {
+                        return Err(STALE.into());
+                    }
+                    fresh.resolve_missing(path, choice)
+                }
             } else if preserve {
                 if requests.len() != 1 {
                     return Err(STALE.into());
                 }
                 fresh.preserve(path)
+            } else if let Some(from) = &request.move_from {
+                if requests.len() != 1
+                    || request.verified_copy()
+                    || scope.excludes(from)
+                    || has_draft(&v, from)?
+                    || !old.common.contains_key(from)
+                    || old.moving.get(from).is_some_and(|intent| {
+                        intent.target != *path
+                            || Some(intent.direction) != request.direction()
+                            || old.common.get(from) != Some(&intent.digest)
+                    })
+                {
+                    return Err(STALE.into());
+                }
+                fresh
+                    .move_plan(from)
+                    .and_then(|plan| plan.into_iter().next())
             } else {
                 fresh.transfer(path)
             };
@@ -425,12 +575,21 @@ impl Endpoint {
                     return Err(STALE.into());
                 }
                 if request.resolution == Some(Resolution::Remove) {
-                    progress.check()?;
+                    if transfer.stopping() {
+                        return progress.interrupted().map(|_| ());
+                    }
                     progress.update(Phase::Writing, 0, 1, path);
                     let target = require_copy
                         .map(|name| -> Result<_> {
                             let dest = fresh.files.get(name).ok_or(STALE)?;
+                            let intent = old.moving.get(path).ok_or(STALE)?;
                             if name == path
+                                || intent.target != name
+                                || Some(&intent.digest) != source.as_ref()
+                                || intent.direction == direction
+                                || !fresh.move_copied(path)
+                                || fresh.moves.get(path).map(String::as_str) != Some(name)
+                                || old.pending.contains_key(name)
                                 || dest.comparison != Comparison::Equal
                                 || dest.local_digest.as_ref() != source.as_ref()
                                 || media::category(name) != media::category(path)
@@ -453,6 +612,19 @@ impl Endpoint {
             {
                 return Err(STALE.into());
             }
+            if let Some(from) = &request.move_from {
+                if old.common.get(from) != source.as_ref() || old.pending.contains_key(from) {
+                    return Err(STALE.into());
+                }
+                next.moving.insert(
+                    from.clone(),
+                    MoveIntent {
+                        target: path.clone(),
+                        digest: source.clone().ok_or(STALE)?,
+                        direction,
+                    },
+                );
+            }
             next.pending.insert(
                 path.clone(),
                 Pending {
@@ -462,11 +634,11 @@ impl Endpoint {
                 },
             );
         }
-        progress.check()?;
+        transfer.check()?;
         session.store(&old, &next)?;
         let mut collections = fresh.collections.clone();
         for (index, request) in requests.iter().enumerate() {
-            if progress.stopping() {
+            if transfer.stopping() {
                 return progress.interrupted().map(|_| ());
             }
             progress.update(Phase::Writing, index, requests.len(), &request.path);
@@ -739,5 +911,123 @@ impl Endpoint {
             return Err(STALE.into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_recorded_move_can_resume_after_the_copy() {
+        for direction in [Direction::Upload, Direction::Download] {
+            let from = "Old.md";
+            let to = "New.md";
+            let digest = hash(b"content");
+            let mut journal = Journal::default();
+            for name in [from, to] {
+                journal.common.insert(name.into(), digest.clone());
+            }
+            let mut inv = Inventory::default();
+            let copy = File {
+                comparison: Comparison::Equal,
+                local_digest: Some(digest.clone()),
+                remote_digest: Some(digest.clone()),
+                size: Some(7),
+                local_size: Some(7),
+                etag: Some("\"etag\"".into()),
+                ..Default::default()
+            };
+            let mut old = copy.clone();
+            match direction {
+                Direction::Upload => {
+                    old.comparison = Comparison::LocalDeleted;
+                    old.local_digest = None;
+                    old.local_size = None;
+                }
+                Direction::Download => {
+                    old.comparison = Comparison::RemoteDeleted;
+                    old.remote_digest = None;
+                    old.size = None;
+                    old.etag = None;
+                }
+            }
+            old.missing_history = Some(Box::new(journal.missing_history(from)));
+            inv.journal = Some(Session(PathBuf::new(), None));
+            inv.files.insert(from.into(), old);
+            inv.files.insert(to.into(), copy);
+            inv.recover_moves(&mut journal);
+            assert!(inv.move_plan(from).is_none());
+            journal.moving.insert(
+                from.into(),
+                MoveIntent {
+                    target: to.into(),
+                    direction,
+                    digest: digest.clone(),
+                },
+            );
+            let mut restored: Journal =
+                serde_json::from_slice(&serde_json::to_vec(&journal).unwrap()).unwrap();
+            inv.recover_moves(&mut restored);
+            let plan = inv.move_plan(from).unwrap();
+            assert!(plan[0].verified_copy() && plan[0].confirmed_by(&inv));
+            assert_eq!(plan[0].bytes(), 0);
+            assert!(plan[1].resolution() == Some(Resolution::Remove));
+            assert!(inv.transfer(to).is_none());
+            inv.moves.clear();
+            inv.files.get_mut(to).unwrap().remote_digest = Some(hash(b"changed"));
+            inv.recover_moves(&mut restored);
+            assert!(inv.move_plan(from).is_none());
+            assert!(inv.move_removal_blocked(from));
+            assert!(inv.resolve_missing(from, Resolution::Remove).is_none());
+            assert!(inv.resolve_missing(from, Resolution::Restore).is_some());
+            let mut first = inv.files.remove(to).unwrap();
+            restored.common.remove(to);
+            inv.recover_moves(&mut restored);
+            assert!(inv.move_removal_blocked(from));
+            first.interrupted = true;
+            match direction {
+                Direction::Upload => {
+                    first.comparison = Comparison::LocalOnly;
+                    first.remote_digest = None;
+                    first.size = None;
+                    first.etag = None;
+                }
+                Direction::Download => {
+                    first.comparison = Comparison::RemoteOnly;
+                    first.remote_digest = Some(digest.clone());
+                    first.local_digest = None;
+                    first.local_size = None;
+                }
+            }
+            inv.files.insert(to.into(), first.clone());
+            restored.pending.insert(
+                to.into(),
+                Pending {
+                    source: digest.clone(),
+                    direction,
+                    destination: None,
+                },
+            );
+            inv.detect_moves(&restored);
+            inv.recover_moves(&mut restored);
+            let retry = inv.move_plan(from).unwrap();
+            assert!(!retry[0].verified_copy());
+            assert_eq!(retry[0].move_from.as_deref(), Some(from));
+            assert!(inv.resolve_missing(from, Resolution::Remove).is_none());
+            inv.moves.clear();
+            inv.files.insert("Duplicate.md".into(), first);
+            inv.detect_moves(&restored);
+            inv.recover_moves(&mut restored);
+            assert!(inv.move_removal_blocked(from));
+            inv.files.remove("Duplicate.md");
+            restored.pending.get_mut(to).unwrap().source = hash(b"other");
+            inv.detect_moves(&restored);
+            inv.recover_moves(&mut restored);
+            assert!(inv.move_removal_blocked(from));
+            inv.files.get_mut(from).unwrap().comparison = Comparison::Equal;
+            inv.recover_moves(&mut restored);
+            assert!(restored.moving.is_empty());
+        }
     }
 }

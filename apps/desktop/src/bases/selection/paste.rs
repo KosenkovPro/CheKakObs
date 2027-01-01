@@ -300,7 +300,11 @@ impl Desk {
         bar
     }
 
-    pub(super) fn mcp_range_location(&self, a: &Value, cx: &App) -> Result<Location, &'static str> {
+    pub(in crate::bases) fn mcp_range_location(
+        &self,
+        a: &Value,
+        cx: &App,
+    ) -> Result<Location, &'static str> {
         let at = if let Some(row) = a.get("embedRow") {
             let row = row.as_u64().ok_or("Missing embedRow")? as usize;
             let host = std::iter::once(Host::Pane(PaneTarget::Active))
@@ -339,11 +343,61 @@ impl Desk {
         Ok(at)
     }
 
-    pub(crate) fn mcp_embedded_cell_match(
+    pub(crate) fn mcp_range_cell_plan(
         &self,
         a: &Value,
         cx: &App,
     ) -> Result<(PastePlan, Value), &'static str> {
+        if a["operation"] == "moveCard" {
+            mcp_session::check_parameters(
+                a,
+                &[
+                    "embedRow",
+                    "ownerRevision",
+                    "row",
+                    "notePath",
+                    "noteRevision",
+                    "property",
+                    "lane",
+                    "laneJson",
+                ],
+            )?;
+            let at = self.mcp_range_location(a, cx)?;
+            let (view, owner) = self
+                .range_view(at, cx)
+                .map_err(|_| "Refresh the embedded board")?;
+            if at.is_none() {
+                self.mcp_base_context(a)?;
+            }
+            let doc = view
+                .data
+                .as_ref()
+                .and_then(|d| d.as_ref().ok())
+                .ok_or("Board unavailable")?;
+            let row = a["row"].as_u64().ok_or("Missing card row")? as usize;
+            let choice = kanban::expected_lane(doc, a, "lane")?;
+            let plan = self
+                .kanban_lane_plan(at, row, choice, cx)
+                .map_err(|_| "Check card, type and revisions")?;
+            if !plan
+                .patch
+                .targets()
+                .any(|(path, rev)| a["notePath"] == path && a["noteRevision"] == rev)
+                || !plan
+                    .patch
+                    .changes()
+                    .any(|(_, changes)| changes.len() == 1 && changes[0]["key"] == a["property"])
+            {
+                return Err("Card target changed");
+            }
+            let mut review = plan.patch.review();
+            review["request"] = a.clone();
+            if let Some(owner) = owner {
+                review["embed"] = json!({"note":owner.path,"ownerRevision":owner.revision,"row":a["embedRow"],
+                    "from":owner.origin,"route":owner.route.iter().map(|(p,r)|json!({"path":p,"revision":r})).collect::<Vec<_>>()});
+            }
+            return Ok((plan, review));
+        }
         mcp_session::check_parameters(
             a,
             &[
@@ -466,6 +520,8 @@ impl Desk {
             "descendingKeys",
             "descending",
             "orderJson",
+            "groupFrom",
+            "groupTo",
             "rowLimit",
             "clearLimit",
             "commonJson",
@@ -608,7 +664,7 @@ impl Desk {
         }
         if self.term.is_empty()
             && matches!(
-                self.workspace.tree_order.unwrap_or_default(),
+                self.explorer_order(),
                 vault::TreeOrder::Name | vault::TreeOrder::Reverse
             )
         {
@@ -852,7 +908,7 @@ impl Desk {
                 lang.text("Файлы останутся как есть. После архивации откат через эту панель станет недоступен.","Keep all files as they are. Archiving ends recovery through this panel.")
             } else {
                 confirm = lang.text("Вернуть исходные значения", "Restore original values");
-                lang.text("Откат затронет только точные версии после правки диапазона. При конфликтах журнал сохранится.","Only exact versions produced by this edit will be restored. Conflicts keep the journal open.")
+                lang.text("Откат затронет только точные версии после правки диапазона. При конфликтах и черновиках журнал сохранится.","Only exact versions produced by this edit will be restored. Conflicts and drafts keep the journal open.")
             };
             list = list
                 .child(
@@ -865,6 +921,7 @@ impl Desk {
                 let label = match state.as_str() {
                     "original" => lang.text("Исходная версия", "Original"),
                     "applied" => lang.text("Изменения применены", "Edited"),
+                    "draft" => lang.text("Пропуск из-за черновика", "Skipped due to draft"),
                     "conflict" => lang.text("Конфликт", "Conflict"),
                     _ => lang.text("Недоступно", "Unavailable"),
                 };
@@ -951,7 +1008,7 @@ impl Desk {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .font_family(crate::fonts::mono())
+                                    .map(crate::fonts::code_style)
                                     .child(patch[field].to_string()),
                             ),
                     );
@@ -1075,5 +1132,70 @@ impl Desk {
             }))
             .child(bar)
             .child(list)
+    }
+}
+
+impl Desk {
+    fn kanban_lane_plan(
+        &self,
+        at: Location,
+        row: usize,
+        choice: usize,
+        cx: &App,
+    ) -> vault::Result<PastePlan> {
+        let (view, owner) = self.range_view(at, cx)?;
+        if view.source || !view.mcp_idle() || view.selection.is_some() || view.row_writes.pending()
+        {
+            return Err("Обновите доску".into());
+        }
+        let doc = view
+            .data
+            .as_ref()
+            .and_then(|d| d.as_ref().ok())
+            .ok_or("База недоступна")?;
+        let source = if doc.file_revision().is_some() {
+            &view.path
+        } else {
+            &owner.as_ref().ok_or("Откройте блок базы")?.origin
+        };
+        let mut patch = self
+            .v
+            .plan_kanban_move(source, doc, row, choice, &self.workspace)?;
+        if let Some(host) = &owner {
+            for (path, revision) in &host.route {
+                patch.bind_owner(path, revision)?;
+            }
+        }
+        let plan = PastePlan {
+            history: None,
+            path: view.path.clone(),
+            generation: Arc::downgrade(&view.generation),
+            token: view.mcp_token(doc.file_revision().unwrap_or_default()),
+            at,
+            owner,
+            editor: None,
+            patch,
+        };
+        self.check_paste(&plan, cx)?;
+        Ok(plan)
+    }
+
+    pub(in crate::bases) fn preview_lane_move(
+        &mut self,
+        at: Location,
+        row: usize,
+        choice: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.kanban_lane_plan(at, row, choice, cx) {
+            Ok(plan) => {
+                if let Some(v) = self.panel_mut(at, &plan.generation) {
+                    v.paste = Some(plan.open(w, cx));
+                }
+            }
+            Err(error) => self.status = error,
+        }
+        cx.notify();
     }
 }

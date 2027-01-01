@@ -21,6 +21,7 @@ fn describe(d: &Desk, binding: &Binding, title: String, keys: &[&str], custom: b
     };
     json!({"kind":kind,"id":id,"importIds":import_ids,"title":title,
         "editable":binding.editable(&d.workspace),"resetReview":review.as_ref().map(hotkeys::ResetReview::snapshot),
+        "modules":binding.modules(&d.workspace).into_iter().flatten().map(|m|m.setting()).collect::<Vec<_>>(),
         "module":module.map(|m|m.setting()),"moduleDisabled":module.is_some_and(|m|!m.active(&d.workspace)),"keys":keys,"displayKeys":keys.iter().map(|key|hotkeys::display_chord(key)).collect::<Vec<_>>(),"custom":custom,"defaults":defaults,
         "displayDefaults":defaults.iter().map(|key|hotkeys::display_chord(key)).collect::<Vec<_>>(),"token":token})
 }
@@ -28,6 +29,7 @@ fn describe(d: &Desk, binding: &Binding, title: String, keys: &[&str], custom: b
 pub(super) fn page(d: &Desk, args: &Value, offset: usize, limit: usize) -> Reply {
     let query = args["filter"].as_str().unwrap_or("").trim().to_lowercase();
     let conflicts = hotkeys::conflicts(&d.workspace, &d.layouts);
+    let chord = args["chord"].as_str().map(hotkeys::lookup_chord);
     let matches = hotkeys::shortcut_rows(&d.layouts, &d.workspace, d.appearance.language)
         .filter(|(binding, _, keys, custom)| {
             hotkeys::shortcut_in_scope(
@@ -35,7 +37,7 @@ pub(super) fn page(d: &Desk, args: &Value, offset: usize, limit: usize) -> Reply
                     .module(&d.workspace)
                     .is_some_and(|m| !m.active(&d.workspace)),
                 args["category"].as_str().unwrap_or("all"),
-                args["chord"].as_str(),
+                chord.as_deref(),
                 keys,
                 *custom,
                 &conflicts,
@@ -74,7 +76,7 @@ pub(super) fn page(d: &Desk, args: &Value, offset: usize, limit: usize) -> Reply
                 row
             }),
     )?;
-    let chord_info = args["chord"].as_str().map(|key| {
+    let chord_info = chord.as_deref().map(|key| {
         let state = hotkeys::usage(&d.workspace, &d.layouts, key);
         json!({"key":key,"display":hotkeys::display_chord(key),"state":state})
     });

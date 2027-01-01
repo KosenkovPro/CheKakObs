@@ -44,6 +44,7 @@ enum RangeCopy {
 enum Change {
     Start,
     Activate,
+    Links,
     Clear,
     Pick(Cell, bool),
     Rectangle(Cell, Cell),
@@ -79,7 +80,8 @@ impl Selection {
 
 impl View {
     pub(super) fn range_focused(&self, w: &Window, range_key: bool) -> bool {
-        self.paste.as_ref().is_some_and(|plan| plan.focused(w))
+        self.links_focused(w)
+            || self.paste.as_ref().is_some_and(|plan| plan.focused(w))
             || self.inline_search_focused(w)
             || self
                 .resize
@@ -191,6 +193,12 @@ impl View {
         });
     }
 
+    pub(super) fn allows_cell_links(&self, row: usize, col: usize) -> bool {
+        self.selection
+            .as_ref()
+            .is_none_or(|s| s.cursor == (row, col))
+    }
+
     pub(super) fn range_state(&self) -> Option<Value> {
         let s = self.selection.as_ref()?;
         let rows = s.visible.ranks(s.rows()).len();
@@ -202,6 +210,8 @@ impl View {
     }
 
     pub(super) fn clear_row_cursor(&mut self, w: &mut Window, cx: &mut Context<Desk>) {
+        // Unwind the panel first so the selection can restore its own owner.
+        self.dismiss_links(w, cx);
         if let Some(s) = self.selection.take()
             && s.focus.is_focused(w)
             && let Some(back) = s.previous
@@ -350,6 +360,7 @@ impl View {
                 ((first, 0), (last, right))
             }
             Change::Activate
+            | Change::Links
             | Change::Clear
             | Change::Paste(_)
             | Change::Files(_)
@@ -460,6 +471,7 @@ impl View {
             )),
         });
         self.link_page = None;
+        self.link_keys = None;
         cx.notify();
         Ok(())
     }
@@ -663,6 +675,30 @@ impl Desk {
             if let Change::Files(action) = change {
                 if let Err(message) = desk.range_files(at, &generation, action, None, w, cx) {
                     desk.status = message.into();
+                    cx.notify();
+                }
+                return;
+            }
+            if matches!(change, Change::Links) {
+                if let Some((row, col)) = v.selection.as_ref().map(|s| s.cursor) {
+                    if v.checking || !v.mcp_idle() {
+                        return;
+                    }
+                    if v.visible_links(row, col)
+                        .is_some_and(|(_, links)| !links.is_empty())
+                    {
+                        v.show_cell_links(
+                            row,
+                            col,
+                            crate::search_panel::SearchOpen::Current,
+                            w,
+                            cx,
+                        );
+                    } else {
+                        desk.status = lang
+                            .text("В ячейке нет ссылок", "No links in this cell")
+                            .into();
+                    }
                     cx.notify();
                 }
                 return;
@@ -1008,6 +1044,35 @@ impl Desk {
             }
             let copy = self.range_handler(view, at);
             let markdown = self.range_handler(view, at);
+            for (id, icon, hint, change) in [
+                (
+                    "base-select-rows",
+                    Icon::SelectRows,
+                    lang.text(
+                        "Выделить строки целиком · Shift + пробел",
+                        "Select entire rows · Shift + Space",
+                    ),
+                    Change::Rows,
+                ),
+                (
+                    "base-select-columns",
+                    Icon::SelectColumns,
+                    lang.text(
+                        "Выделить столбцы на всех страницах · Ctrl + пробел",
+                        "Select columns across all pages · Ctrl + Space",
+                    ),
+                    Change::Columns,
+                ),
+            ] {
+                let action = self.range_handler(view, at);
+                bar = bar.child(
+                    self.base_icon(div().id(id), icon, hint)
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            cx.stop_propagation();
+                            action(s, change, w, cx)
+                        })),
+                );
+            }
             let all = self.range_handler(view, at);
             let all_hint = lang.text(
                 "Выделить развёрнутые строки на всех страницах",
@@ -1048,8 +1113,8 @@ impl Desk {
                         .child(format!("{count}  ∑"))
                         .tooltip(move |w, cx| {
                             let keys = lang.text(
-                                "Tab · Вперёд. Shift + Tab · Назад. Enter · Открыть ячейку. Ctrl + A · Группа. Ctrl + Shift + стрелка · До края. Shift + пробел · Строки. Ctrl + пробел · Столбцы. Shift + Page Up / Page Down · Расширить по страницам",
-                                "Tab · Next. Shift + Tab · Previous. Enter · Activate cell. Ctrl + A · Group. Ctrl + Shift + arrow · Extend to edge. Shift + Space · Rows. Ctrl + Space · Columns. Shift + Page Up / Page Down · Extend across pages",
+                                "Tab · Вперёд. Shift + Tab · Назад. Enter · Открыть ячейку. Пробел · Ссылки ячейки. Ctrl + A · Группа. Ctrl + Shift + стрелка · До края. Shift + пробел · Строки. Ctrl + пробел · Столбцы. Shift + Page Up / Page Down · Расширить по страницам",
+                                "Tab · Next. Shift + Tab · Previous. Enter · Activate cell. Space · Cell links. Ctrl + A · Group. Ctrl + Shift + arrow · Extend to edge. Shift + Space · Rows. Ctrl + Space · Columns. Shift + Page Up / Page Down · Extend across pages",
                             );
                             gpui_component::tooltip::Tooltip::new(format!("{hint} · {keys}")).build(w, cx)
                         }),
@@ -1185,7 +1250,7 @@ impl Desk {
                 if !e.is_held
                     || !matches!(
                         change,
-                        Change::History(_) | Change::Copy(_) | Change::Paste(_)
+                        Change::History(_) | Change::Copy(_) | Change::Paste(_) | Change::Links
                     )
                 {
                     act(s, change, w, cx)

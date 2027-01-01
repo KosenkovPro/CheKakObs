@@ -1,8 +1,13 @@
 use super::*;
 use vault::{
-    bases::CellDraft,
+    bases::{CellDraft, lane_edit},
     properties::{Action, Format},
 };
+
+pub(super) enum Target {
+    Column(usize),
+    Lane(usize),
+}
 
 pub(super) struct Loading {
     pub(super) path: String,
@@ -171,7 +176,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.begin_base_cell_at(id, row, col, path, None, w, cx)
+        self.begin_base_cell_at(id, row, Target::Column(col), path, None, w, cx)
     }
 
     #[expect(
@@ -182,7 +187,7 @@ impl Desk {
         &mut self,
         id: &std::sync::Weak<()>,
         row: usize,
-        col: usize,
+        target: Target,
         path: &str,
         selected: Option<SearchSelection>,
         w: &mut Window,
@@ -218,9 +223,14 @@ impl Desk {
                 )
                 .to_owned())
         } else {
-            doc.cell_request(&view.path, row, col)
+            match target {
+                Target::Column(col) => doc.cell_request(&view.path, row, col).map(|r| (r, None)),
+                Target::Lane(choice) => doc
+                    .kanban_request(&view.path, row, choice)
+                    .map(|(r, v)| (r, Some(v))),
+            }
         };
-        let request = match request {
+        let (request, lane) = match request {
             Ok(request) => request,
             Err(error) => {
                 self.status = error;
@@ -290,7 +300,7 @@ impl Desk {
                         return;
                     }
                     let result = result.and_then(|draft| {
-                        if let Some((span, _)) = &selected {
+                        if let (Some((span, _)),Target::Column(col)) = (&selected,target) {
                             let value = view.data.as_ref().and_then(|d| d.as_ref().ok())
                                 .and_then(|d| d.table.as_ref().ok()).and_then(|t| t.rows.get(row))
                                 .and_then(|r| r.cells.get(col)).and_then(|text| draft.exact_cell_text(text));
@@ -303,7 +313,7 @@ impl Desk {
                         }
                         Ok(draft)
                     });
-                    s.finish_base_cell(result, selected, w, cx)
+                    s.finish_base_cell(result, selected, lane, w, cx)
                 });
             });
         });
@@ -318,6 +328,7 @@ impl Desk {
         &mut self,
         result: vault::Result<CellDraft>,
         selected: Option<SearchSelection>,
+        lane: Option<serde_json::Value>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -362,6 +373,19 @@ impl Desk {
             Some(f) if f.values.is_empty() => (Action::Append, String::new()),
             Some(f) => (Action::Value(0), f.values[0].text.clone()),
         };
+        let (action, value, step) = if let Some(target) = lane {
+            match lane_edit(&draft, target, self.workspace.property_type(&draft.key)) {
+                Ok(Some((action, value))) => (action, value, Some(Step::Preview)),
+                Ok(None) => (action, value, Some(Step::RemoveProperty)),
+                Err(message) => {
+                    self.status = message;
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            (action, value, None)
+        };
         let lang = self.appearance.language;
         let input = cx.new(|cx| {
             InputState::new(w, cx)
@@ -387,6 +411,9 @@ impl Desk {
             error: None,
             stage: Arc::new(()),
         });
+        if let Some(step) = step {
+            self.cell_step(step, w, cx);
+        }
         cx.notify();
     }
     fn save_base_cell(&mut self, w: &mut Window, cx: &mut Context<Self>) -> vault::Result<Change> {
@@ -727,6 +754,12 @@ impl Desk {
                 lang.text("Свойство", "Property"),
                 draft.key
             )));
+        if draft.values_only {
+            form = form.child(div().text_xs().opacity(0.75).child(lang.text(
+                "Вложенный YAML · последнюю запись группы удалять нельзя",
+                "Nested YAML · keep at least one entry per group",
+            )));
+        }
         if let Some(error) = &cell.error {
             form = form.child(div().text_color(self.accent()).child(error.clone()))
         }
@@ -812,7 +845,7 @@ impl Desk {
                         .id("cell-yaml-review")
                         .w_full()
                         .overflow_x_scroll()
-                        .font_family(crate::fonts::mono())
+                        .map(crate::fonts::code_style)
                         .whitespace_nowrap()
                         .child(format!(
                             "{}\n{before}\n{}\n{after}",
@@ -858,7 +891,8 @@ impl Desk {
                             format!("{} · {}", i + 1, v.text),
                         ));
                     }
-                    form = form.child(list).child(option(
+                    form = form.child(list);
+                    form = form.child(option(
                         6,
                         Action::Append,
                         lang.text("+ Элемент списка", "+ List item").into(),
@@ -970,11 +1004,13 @@ impl Desk {
                         Step::RemoveItem(i),
                     ));
                 }
-                footer = footer.child(button(
-                    17,
-                    lang.text("Удалить свойство…", "Delete property…").into(),
-                    Step::RemoveProperty,
-                ));
+                if draft.can_remove_property {
+                    footer = footer.child(button(
+                        17,
+                        lang.text("Удалить свойство…", "Delete property…").into(),
+                        Step::RemoveProperty,
+                    ));
+                }
             }
         }
         div()
@@ -1041,15 +1077,31 @@ impl Desk {
                 .ok_or("Missing cell index")
         };
         let row = index("row")?;
-        let column = index("column")?;
+        let lane = if a["operation"] == "moveCard" {
+            Some(kanban::expected_lane(doc, a, "lane")?)
+        } else {
+            None
+        };
+        let column = if lane.is_none() { index("column")? } else { 0 };
         let table = doc.table.as_ref().map_err(|_| "Table unavailable")?;
         let target = table.rows.get(row).ok_or("Unknown row")?;
-        if a["notePath"] != target.path || table.note_key(column) != a["property"].as_str() {
+        if a["notePath"] != target.path
+            || (lane.is_none() && table.note_key(column) != a["property"].as_str())
+        {
             return Err("Wrong note or computed column. Refresh desktop_base.");
         }
-        let request = doc
-            .cell_request(path, row, column)
-            .map_err(|_| "Cell unavailable")?;
+        let (request, destination) = if let Some(i) = lane {
+            let (request, value) = doc
+                .kanban_request(path, row, i)
+                .map_err(|_| "Cannot move this card")?;
+            (request, Some(value))
+        } else {
+            (
+                doc.cell_request(path, row, column)
+                    .map_err(|_| "Cell unavailable")?,
+                None,
+            )
+        };
         let draft = self
             .v
             .read_base_cell(request)
@@ -1074,6 +1126,32 @@ impl Desk {
         };
         let mut edited = None;
         let change = match a["operation"].as_str() {
+            Some("moveCard") => {
+                mcp_session::check_parameters(
+                    a,
+                    &[
+                        "row",
+                        "notePath",
+                        "noteRevision",
+                        "property",
+                        "lane",
+                        "laneJson",
+                    ],
+                )?;
+                match lane_edit(
+                    &draft,
+                    destination.ok_or("Missing destination")?,
+                    self.workspace.property_type(&draft.key),
+                )
+                .map_err(|_| "Incompatible lane type")?
+                {
+                    Some((action, input)) => {
+                        edited = Some(input);
+                        Change::Edit(action)
+                    }
+                    None => Change::RemoveProperty,
+                }
+            }
             Some("replaceMatch" | "replaceAllMatches") => {
                 params(&["startByte", "endByte", "matched", "value"])?;
                 let text = target
@@ -1156,7 +1234,7 @@ impl Desk {
             .map_err(|_| "Unsupported YAML change, invalid value or no change")?;
         let (before, after) = properties::preview_yaml(&draft.note.text, span, &replacement);
         draft.verify(&self.v).map_err(|_| "Note or base changed")?;
-        let mut review = serde_json::json!({"request":a,"target":draft.note.path,"property":draft.key,"before":before,"after":after});
+        let mut review = serde_json::json!({"request":a,"target":draft.note.path,"property":draft.key,"valuesOnly":draft.values_only,"before":before,"after":after});
         if let Change::Repeat(hits) = change {
             review["replacementCount"] = hits.count.into();
         }

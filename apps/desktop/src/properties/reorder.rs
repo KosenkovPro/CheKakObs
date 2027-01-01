@@ -171,6 +171,11 @@ impl Drag {
     }
 }
 
+pub(crate) fn has_neighbor(fields: &[yaml::Field], index: usize) -> bool {
+    yaml::can_move_field(fields, index, index.saturating_sub(1))
+        || yaml::can_move_field(fields, index, index.saturating_add(1))
+}
+
 pub(crate) fn movement(
     fields: &[yaml::Field],
     index: usize,
@@ -179,9 +184,7 @@ pub(crate) fn movement(
 ) -> Option<Op> {
     let field = fields.get(index).filter(|f| !f.read_only)?;
     match item {
-        None if index != to && fields.get(to).is_some_and(|f| !f.read_only) => {
-            Some(Op::MoveProperty(to))
-        }
+        None if yaml::can_move_field(fields, index, to) => Some(Op::MoveProperty(to)),
         Some(from)
             if field.list && from != to && from < field.values.len() && to < field.values.len() =>
         {

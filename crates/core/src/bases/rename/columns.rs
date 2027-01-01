@@ -91,7 +91,6 @@ struct Located {
 struct Fields {
     #[serde(default)]
     order: Vec<Spanned<String>>,
-    name: Spanned<String>,
 }
 const UNSAFE: &str = "Не удалось однозначно изменить order с сохранением разметки YAML";
 
@@ -117,39 +116,9 @@ pub(super) fn patch(source: &str, index: usize, keys: &[String], present: bool) 
     } else {
         "\n"
     };
-    let mut result = source.to_owned();
     let Some(first) = view.order.first() else {
-        if present {
-            return Err("Пустой явный список order пока нельзя изменить".into());
-        }
-        let span = token(source, &view.name)?;
-        let prefix = source[..span.start].rsplit('\n').next().unwrap();
-        let key = prefix
-            .trim_end()
-            .strip_suffix(':')
-            .ok_or(UNSAFE)?
-            .trim_end();
-        let pad = key.strip_suffix("name").ok_or(UNSAFE)?;
-        if !pad.trim().is_empty() && pad.trim() != "-" {
-            return Err(UNSAFE.into());
-        }
-        let end = span.end
-            + source[span.end..]
-                .find(['\r', '\n'])
-                .unwrap_or(source.len() - span.end);
-        let suffix = source[span.end..end].trim();
-        if !suffix.is_empty() && !suffix.starts_with('#') {
-            return Err(UNSAFE.into());
-        }
-        let indent = " ".repeat(pad.len());
-        result.insert_str(
-            end,
-            &format!(
-                "{nl}{indent}order: {}",
-                serde_json::to_string(keys).map_err(err)?
-            ),
-        );
-        return Ok(result);
+        let old = if present { serde_json::json!([]) } else { Value::Null };
+        return super::patch::patch("order", source, Some(index), &old, &serde_json::json!(keys));
     };
     let start = token(source, first)?.start;
     let prefix = source[..start].rsplit('\n').next().unwrap();
@@ -190,6 +159,7 @@ pub(super) fn patch(source: &str, index: usize, keys: &[String], present: bool) 
             None => serde_json::to_string(key).map_err(err)?,
         });
     }
+    let mut result = source.to_owned();
     result.replace_range(start..end, &values.join(&sep));
     Ok(result)
 }

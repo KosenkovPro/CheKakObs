@@ -18,9 +18,18 @@ pub(super) const HTML: &str = r#"<!doctype html><meta charset="utf-8">
 <style>body{margin:0;background:#111}video{display:block;width:100vw;height:100vh}</style>
 <video controls playsinline preload="metadata" controlslist="nodownload noremoteplayback" disablepictureinpicture src="https://chekakobs-video.invalid/stream"></video>"#;
 const CHUNK: u64 = 2 * 1024 * 1024;
+#[derive(Clone, Copy, Default)]
+pub(super) struct TrackHints {
+    pub(super) audio: Option<bool>,
+    pub(super) duration: Option<u64>,
+    pub(super) fps: Option<f64>,
+}
+
 pub(super) struct Source {
+    pub(super) hints: TrackHints,
     file: Arc<Mutex<File>>,
     pub(super) time: vault::MediaTime,
+    pub(super) playback: Option<vault::VideoPlayback>,
     bg: gpui::BackgroundExecutor,
     ui: gpui::ForegroundExecutor,
     pending: Rc<Cell<usize>>,
@@ -29,6 +38,7 @@ pub(super) struct Source {
 }
 
 pub(super) struct Prepared {
+    hints: TrackHints,
     file: File,
     total: u64,
     mime: &'static str,
@@ -36,21 +46,38 @@ pub(super) struct Prepared {
 }
 impl Prepared {
     pub(super) fn open(v: &vault::Vault, path: &str) -> std::result::Result<Self, String> {
-        let (file, mime) = v.video_source(path)?;
+        let (mut file, mime) = v.open_video_track(path)?;
         let total = file.metadata().map_err(|e| e.to_string())?.len();
         if total == 0 {
             return Err("Пустой видеофайл".into());
         }
+        // The WebView2 media element may not expose audioTracks. Read
+        // bounded hints on the preparation worker using the same open file.
+        let geometry = vault::VideoGeometry::from_file(&mut file, mime);
+        let hints = TrackHints {
+            audio: geometry.as_ref().and_then(|g| g.has_audio),
+            fps: geometry.and_then(|g| g.fps),
+            duration: vault::VideoGeometry::duration_ms(&mut file, mime),
+        };
+        file.rewind().map_err(|e| e.to_string())?;
         Ok(Self {
+            hints,
             file,
             total,
             mime,
             profile: v.video_profile()?,
         })
     }
-    pub(super) fn attach(self, time: vault::MediaTime, cx: &gpui::App) -> Source {
+    pub(super) fn attach(
+        self,
+        time: vault::MediaTime,
+        playback: Option<vault::VideoPlayback>,
+        cx: &gpui::App,
+    ) -> Source {
         Source {
+            hints: self.hints,
             time,
+            playback,
             file: Arc::new(Mutex::new(self.file)),
             total: self.total,
             mime: self.mime,

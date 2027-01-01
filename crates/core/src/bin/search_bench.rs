@@ -2,7 +2,7 @@
 use std::{path::Path, time::Instant};
 use vault::{SearchIndex, Vault};
 fn main() {
-    println!("files,position,pass,first_us,total_us,reads,skipped,signatures_bytes");
+    println!("files,position,pass,first_us,total_us,reads,skipped,signatures_bytes,reused");
     for n in [100, 10000, 100000] {
         let v = Vault::open(&Path::new("fixtures/generated").join(n.to_string())).unwrap();
         let seed = (0..n).fold(42u32, |seed, _| {
@@ -44,11 +44,12 @@ fn main() {
                 let stats = index.stats();
                 assert_eq!(stats.indexed, n);
                 println!(
-                    "{n},{position},{pass},{},{total},{},{},{}",
+                    "{n},{position},{pass},{},{total},{},{},{},{}",
                     first.map(|t| t.to_string()).unwrap_or_default(),
                     stats.reads,
                     stats.skipped,
-                    stats.signature_bytes
+                    stats.signature_bytes,
+                    stats.reused
                 );
             }
         }

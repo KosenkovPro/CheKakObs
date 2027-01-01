@@ -101,7 +101,7 @@ impl Desk {
     ) -> bool {
         if !matches!(
             e.keystroke.key.as_str(),
-            "up" | "down" | "home" | "end" | "pageup" | "pagedown" | "enter" | "escape"
+            "up" | "down" | "home" | "end" | "pageup" | "pagedown" | "enter" | "escape" | "right"
         ) || !self.view_focus.is_focused(w)
             || self.mcp_dialog_open()
             || self.jump_busy(cx)
@@ -114,7 +114,8 @@ impl Desk {
         }
         let key = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
-        if key == "enter" {
+        let menu = key == "right" && !m.modified() && self.workspace.quick_switcher;
+        if key == "enter" || menu {
             let Some(path) = self
                 .start_selection()
                 .and_then(|i| self.start_documents().nth(i))
@@ -123,7 +124,16 @@ impl Desk {
                 return false;
             };
             if !e.is_held {
-                self.open_start_recent(&path, QuickTarget::from_modifiers(m), w, cx);
+                self.open_start_recent(
+                    &path,
+                    if menu {
+                        QuickTarget::FileMenu
+                    } else {
+                        QuickTarget::from_modifiers(m)
+                    },
+                    w,
+                    cx,
+                );
             }
             return true;
         }
@@ -158,27 +168,25 @@ impl Desk {
             Err(lang
                 .text("Список недавних файлов изменился", "Recent files changed")
                 .to_owned())
+        } else if target == QuickTarget::FileMenu {
+            return self.window_file_menu(path, None, w, cx);
         } else if target == QuickTarget::Views {
             self.quick_views(path, false, w, cx)
+        } else if target == QuickTarget::Tab {
+            self.quick_document_tab(path, w, cx)
         } else if !self.v.contains_note(path) {
             if let Some(down) = target.split_direction() {
                 self.quick_file_split(path, down, w, cx)
             } else {
-                self.open_quick_file(
-                    path,
-                    matches!(target, QuickTarget::Window | QuickTarget::Tab),
-                    w,
-                    cx,
-                )
+                self.open_quick_file(path, target == QuickTarget::Window, w, cx)
             }
         } else {
             match target {
-                QuickTarget::Views => unreachable!(),
+                QuickTarget::FileMenu | QuickTarget::Views | QuickTarget::Tab => unreachable!(),
                 QuickTarget::Current => {
                     self.action(Cmd::Open(path.to_owned()), w, cx);
                     Ok(())
                 }
-                QuickTarget::Tab => self.new_note_tab(path.to_owned(), w, cx),
                 QuickTarget::Right => self.note_to_right(path, w, cx),
                 QuickTarget::Down => self.note_in_split(path, true, w, cx),
                 QuickTarget::Window => self.quick_note_window(path, w, cx),

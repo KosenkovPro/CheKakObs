@@ -69,6 +69,12 @@ impl Vault {
         if cancelled() {
             return None;
         }
+        let mixed = selection.merged_blocks();
+        if mixed > 0 {
+            plan.warnings.insert(0, format!(
+                "Блоков с правками из обеих версий — {mixed}. Проверьте относительные ссылки в них вручную. Их адреса оставлены без изменений."
+            ));
+        }
         Some((
             output,
             RecoveryLinks {

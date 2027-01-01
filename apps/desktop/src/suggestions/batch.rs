@@ -4,6 +4,7 @@ use vault::{LinkFormat, mentions::Mention};
 const STALE: &str = "Обновите список упоминаний и проверьте группу заново";
 
 pub(super) struct Batch {
+    pub(super) filter_focused: bool,
     pub(super) index: usize,
     pub(super) indices: Vec<usize>,
     pub(super) cursor: usize,
@@ -95,6 +96,7 @@ impl Panel {
                     }
                 }
                 self.batch = Some(Batch {
+                    filter_focused: false,
                     index,
                     included: vec![true; indices.len()],
                     indices,
@@ -145,6 +147,9 @@ impl Panel {
                 }
             }
             _ => return Err(STALE.into()),
+        }
+        if let Some(b) = &mut self.batch {
+            b.filter_focused = false;
         }
         self.stamp = Arc::new(());
         self.reveal.set(true);
@@ -205,6 +210,23 @@ impl Desk {
                 "Только точные совпадения без пересечений и других целей",
                 "Exact matches without overlaps or alternative targets only",
             )));
+        view = view.child(
+            div()
+                .px_2()
+                .whitespace_normal()
+                .text_color(self.muted_text())
+                .child(crate::hotkeys::display_chord(if batch.filter_focused {
+                    l.text(
+                        "Tab из фильтра · Вернуться к выбору строк",
+                        "Tab from filter · Return to row selection",
+                    )
+                } else {
+                    l.text(
+                        "Enter · Отметить строку   Shift+Enter · Всю страницу   Esc · Отмена",
+                        "Enter · Toggle row   Shift+Enter · Toggle page   Esc · Cancel",
+                    )
+                })),
+        );
         let count = batch.selected();
         let total = batch.indices.len();
         let visible = batch.visible();
@@ -355,9 +377,10 @@ impl Desk {
             view = view.child(button(
                 98,
                 &format!(
-                    "{} · {}",
+                    "{} · {} · {}",
                     l.text("Связать и сохранить", "Link and save"),
-                    count
+                    count,
+                    crate::hotkeys::display_chord(crate::hotkeys::SAVE_MENTIONS)
                 ),
                 Op::Link(batch.index, panel.stamp(), true),
             ));

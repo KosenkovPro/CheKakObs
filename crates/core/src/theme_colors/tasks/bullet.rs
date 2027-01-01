@@ -1,26 +1,71 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BorderStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+    Inset,
+    Outset,
+    Groove,
+    Ridge,
+}
+
+impl BorderStyle {
+    fn is_solid(&self) -> bool {
+        *self == Self::Solid
+    }
+
+    pub fn css(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::Dashed => "dashed",
+            Self::Dotted => "dotted",
+            Self::Double => "double",
+            Self::Inset => "inset",
+            Self::Outset => "outset",
+            Self::Groove => "groove",
+            Self::Ridge => "ridge",
+        }
+    }
+
+    fn from_css(value: &str) -> Option<Self> {
+        [
+            Self::Solid,
+            Self::Dashed,
+            Self::Dotted,
+            Self::Double,
+            Self::Inset,
+            Self::Outset,
+            Self::Groove,
+            Self::Ridge,
+        ]
+        .into_iter()
+        .find(|style| value.eq_ignore_ascii_case(style.css()))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Border {
+    #[serde(default, skip_serializing_if = "BorderStyle::is_solid")]
+    style: BorderStyle,
     width: Length,
     color: Option<u32>,
 }
 
 impl Border {
-    pub(super) fn parse(text: &str, dark: bool) -> Option<Self> {
+    pub(super) fn parse(key: &str, text: &str, dark: bool) -> Option<Self> {
         let text = text.trim();
         let zero = Length {
             thousandths: 0,
             unit: Unit::Px,
         };
-        if text.eq_ignore_ascii_case("none") || text.eq_ignore_ascii_case("hidden") {
-            return Some(Self {
-                width: zero,
-                color: None,
-            });
-        }
-        let (mut width, mut color, mut solid) = (None, None, false);
+        let (mut width, mut color, mut style) = (None, None, None);
+        let mut hidden = false;
         let mut depth = 0usize;
         let mut start = 0;
         for (i, ch) in text.char_indices().chain([(text.len(), ' ')]) {
@@ -33,11 +78,18 @@ impl Border {
                     if part.is_empty() {
                         continue;
                     }
-                    if part.eq_ignore_ascii_case("solid") {
-                        if solid {
+                    if part.eq_ignore_ascii_case("none") || part.eq_ignore_ascii_case("hidden") {
+                        if hidden || style.is_some() {
                             return None;
                         }
-                        solid = true;
+                        hidden = true;
+                    } else if let Some(line) = BorderStyle::from_css(part) {
+                        if hidden
+                            || style.replace(line).is_some()
+                            || (key == BULLET_BORDER && !line.is_solid())
+                        {
+                            return None;
+                        }
                     } else if let Some(size) = match part.to_ascii_lowercase().as_str() {
                         "thin" => Some(Length {
                             thousandths: 1000,
@@ -51,7 +103,7 @@ impl Border {
                             thousandths: 5000,
                             unit: Unit::Px,
                         }),
-                        _ => Length::parse(BULLET_BORDER, part),
+                        _ => Length::parse(key, part),
                     } {
                         if width.replace(size).is_some() {
                             return None;
@@ -69,10 +121,21 @@ impl Border {
                 _ => {}
             }
         }
-        if depth != 0 || (!solid && width.is_none_or(|v| v.thousandths != 0)) {
+        if depth != 0 || text.is_empty() {
             return None;
         }
+        if hidden
+            || width.is_some_and(|v| v.thousandths == 0)
+            || (style.is_none() && key == FILE_BORDER)
+        {
+            return Some(Self {
+                style: BorderStyle::Solid,
+                width: zero,
+                color: None,
+            });
+        }
         Some(Self {
+            style: style?,
             width: width.unwrap_or(Length {
                 thousandths: 3000,
                 unit: Unit::Px,
@@ -88,7 +151,7 @@ impl Border {
         let color = self
             .color
             .map_or_else(|| "currentColor".to_owned(), |v| format!("#{v:08x}"));
-        format!("{} solid {color}", self.width.css())
+        format!("{} {} {color}", self.width.css(), self.style.css())
     }
 }
 
@@ -110,7 +173,7 @@ fn number(text: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-fn angle(text: &str) -> Option<f64> {
+pub(super) fn angle(text: &str) -> Option<f64> {
     let text = text.trim();
     for (unit, multiplier) in [
         ("deg", 1.),
@@ -188,6 +251,9 @@ impl Transform {
                             Unit::Em => 1,
                             Unit::Rem => 2,
                             Unit::Percent => 3,
+                            Unit::Ch | Unit::Vw | Unit::Vh | Unit::Vmin | Unit::Vmax => {
+                                return None;
+                            }
                         };
                         add(
                             if name == "translatey" { 1 } else { i },
@@ -241,6 +307,18 @@ impl Transform {
 }
 
 impl TaskStyle {
+    pub fn file_border_style(&self) -> Option<BorderStyle> {
+        self.file_border
+            .filter(|b| b.width.thousandths > 0)
+            .map(|b| b.style)
+    }
+
+    pub fn file_header_border(&self) -> Option<(f32, Option<u32>)> {
+        let em = self.file_header().0.unwrap_or(14.);
+        self.file_border
+            .map(|b| (b.width.pixels(em, 16., 0.).clamp(0., 8.), b.color))
+    }
+
     pub fn bullet_border(&self, em: f32, side: f32) -> Option<(f32, Option<u32>)> {
         self.bullet_border
             .map(|b| (b.width.pixels(em, 16., side).clamp(0., side * 0.5), b.color))

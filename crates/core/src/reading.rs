@@ -23,6 +23,7 @@ pub struct ReadingSources {
 pub struct ReadingBuffers {
     folding: Folding,
     drafts: BTreeMap<String, Buffer>,
+    presentation: Option<crate::UiLanguage>,
     strict_line_breaks: bool,
 }
 struct Buffer {
@@ -32,6 +33,13 @@ struct Buffer {
     text: Box<dyn Fn() -> String + Send + Sync>,
 }
 impl ReadingBuffers {
+    pub(crate) fn for_slides(language: crate::UiLanguage) -> Self {
+        Self {
+            presentation: Some(language),
+            ..Self::default()
+        }
+    }
+
     fn paragraphs(&self, rows: Vec<ReadingLine>) -> Vec<ReadingLine> {
         if self.strict_line_breaks || rows.iter().any(|r| r.layout.code_break.is_some()) {
             crate::reading_layout::paragraphs(rows, |_, _, _| {})
@@ -279,12 +287,17 @@ impl<'a> Documents<'a> {
         self.notes
             .entry(path.to_owned())
             .or_insert_with(|| {
-                if let Some(note) = self.buffers.draft(v, path) {
+                let mut note = if let Some(note) = self.buffers.draft(v, path) {
                     self.drafts.insert(path.to_owned());
-                    note.ok().map(Rc::new)
+                    note.ok()?
                 } else {
-                    v.read(path).ok().map(Rc::new)
+                    v.read(path).ok()?
+                };
+                if self.buffers.presentation.is_some() {
+                    note.text = crate::slides::embedded_source(note.text);
+                    note.links.clear();
                 }
+                Some(Rc::new(note))
             })
             .clone()
     }
@@ -494,7 +507,7 @@ fn append_block(
     block: references::Block,
     depth: usize,
     diagram: Option<Figure>,
-) {
+) -> Option<usize> {
     let mut info = LiveCode::from_block(&block, 0, diagram.is_some(), true);
     let mut header = Some(CodeHeader {
         diagram,
@@ -513,8 +526,7 @@ fn append_block(
     };
     loop {
         if rows.len() >= 5000 {
-            truncate_page(rows, row, depth);
-            return;
+            return Some(row);
         }
         let raw = lines.next().unwrap_or_default();
         info.offset = if raw.is_empty() {
@@ -557,13 +569,23 @@ fn append_block(
         info.first = false;
         row += 1;
     }
+    None
 }
 
-fn truncate_page(rows: &mut Vec<ReadingLine>, row: usize, depth: usize) {
+fn truncate_page(rows: &mut Vec<ReadingLine>, row: usize, depth: usize, lang: crate::UiLanguage) {
     if rows.len() == 5000 {
         rows.push(ReadingLine {
             source_row: row as u32,
-            text: "Продолжение доступно в исходнике".into(),
+            layout: crate::ReadingLayout {
+                truncated: true,
+                ..Default::default()
+            },
+            text: lang
+                .text(
+                    "Продолжение доступно в исходнике",
+                    "Continue in the source note",
+                )
+                .into(),
             depth,
             ..Default::default()
         })
@@ -579,7 +601,7 @@ fn yaml_end(text: &str) -> usize {
         .position(|s| matches!(s, "---" | "..."))
         .map_or(text.lines().count(), |n| n + 2)
 }
-fn checkbox(line: &str) -> Option<(usize, char)> {
+pub(crate) fn checkbox(line: &str) -> Option<(usize, char)> {
     static TASK: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^\s*(?:>\s*)*(?:[-*+]|[0-9]{1,9}[.)])\s+\[([^\[\]\p{Cc}])\](?:\s|$)")
             .unwrap()
@@ -680,7 +702,24 @@ impl Vault {
                 "x"
             },
         );
-        n.rev = self.save(&n.path, &n.rev, &n.text)?;
+        n.rev = if editor.is_some() {
+            self.save(&n.path, &n.rev, &n.text)?
+        } else {
+            // A checkbox in an embed may point at a closed note with a
+            // pending recovery draft. No editor owns that draft here.
+            let check = || -> Result<()> {
+                if self.recovery_draft_exists(&n.path)? {
+                    return Err(format!("Проверьте черновик · {}", n.path));
+                }
+                Ok(())
+            };
+            check()?;
+            self.write_document_guarded(
+                &n.path, &n.rev, None, crate::DocumentKind::Note,
+                |old| crate::encode(&n.text, old.starts_with('\u{feff}'), old.contains("\r\n")),
+                |_| check(),
+            )?
+        };
         n.links = crate::links(&n.text);
         Ok((
             Task {
@@ -815,6 +854,7 @@ impl Vault {
         documents: &mut Documents<'_>,
     ) {
         let depth = stack.len();
+        let lang = documents.buffers.presentation.unwrap_or_default();
         let first_row = rows.len();
         stack.push((n.path.clone(), range.start, range.end));
         let (source, comments) = crate::delimiters::project(&n.text);
@@ -834,7 +874,6 @@ impl Vault {
         let defined = crate::defined_links::Defined::parse(&source);
         let links = crate::web_links::clickable(&source, &visible, &defined);
         let headings = references::outline_projected(&source, &comments, Some(links.as_slice()));
-        let mut links = links.filter(|(r, _, _)| r.start >= body_start).peekable();
         let mut structure =
             crate::reading_layout::Structure::new(documents.buffers.strict_line_breaks);
         let mut markup = markup::Markup::parse_with_structure(
@@ -842,6 +881,10 @@ impl Vault {
             body_start,
             Some(&mut structure),
         );
+        markup.continued_links(&source, body_start, &n.path, links.as_slice());
+        let mut links = links
+            .filter(|(r, _, _)| r.start >= body_start && !source[r.clone()].contains('\n'))
+            .peekable();
         // Definitions may live outside a selected heading or block. Number only
         // uses inside this particular transclusion, in first-appearance order.
         let mut notes = crate::footnotes::parse(&source, &visible);
@@ -896,16 +939,35 @@ impl Vault {
                 tables.next();
             }
             let mut media_embed = None;
+            let mut inline_pdfs = Vec::new();
             let mut tokens = markers.remove(&(row as u32)).unwrap_or_default();
             while let Some((r, _, raw)) = links.next_if(|(r, _, _)| r.start < start + line.len()) {
                 if documents.expand_embeds && source[..r.start].ends_with('!') {
                     let span = r.start - 1..r.end;
-                    if !source[..span.start].ends_with('\\')
-                        && visible.get(span.clone()) == Some(&source[span.clone()])
-                        && let Some(result) = self
+                    let unescaped = source[..span.start].bytes().rev()
+                        .take_while(|&b| b == b'\\').count() % 2 == 0;
+                    if !unescaped || visible.get(span.clone()) != Some(&source[span.clone()]) {
+                        continue;
+                    }
+                    let resolved = defined.embed(span.start, &source[span.clone()]);
+                    let embed = resolved.as_deref().unwrap_or(&source[span.clone()]);
+                    let table = tables.peek().filter(|t| t.row == row);
+                    if let Some(result) = self.pdf_embed_at(&n.path, embed, &span, table) {
+                        let label = graph::inline_label(&source[r.clone()], raw);
+                        tokens.push((span, label, Inline::Link {
+                            from: n.path.clone(),
+                            target: if table.is_some() { references::logical(raw) } else { raw.to_owned() },
+                        }));
+                        inline_pdfs.push(result);
+                        continue;
+                    }
+                    if let Some(result) = self
                             .audio_target(&n.path, raw)
                             .map(|p| (p, ""))
-                            .or_else(|| self.video_target(&n.path, raw).map(|p| (p, "Видео · ")))
+                            .or_else(|| {
+                                self.video_target(&n.path, raw)
+                                    .map(|p| (p, lang.text("Видео · ", "Video · ")))
+                            })
                     {
                         let (file, kind) = result;
                         let label =
@@ -930,15 +992,8 @@ impl Vault {
                         ));
                         continue;
                     }
-                    if !source[..span.start].ends_with('\\')
-                        && visible.get(span.clone()) == Some(&source[span.clone()])
-                        && let Some(Ok(picture)) = {
-                            let resolved = defined.embed(span.start, &source[span.clone()]);
-                            let raw = resolved.as_deref().unwrap_or(&source[span.clone()]);
-                            let table = tables.peek().filter(|t| t.row == row);
-                            self.picture_at(&n.path, raw, &span, table)
-                                .or_else(|| self.canvas_picture_at(&n.path, raw, &span, table))
-                        }
+                    if let Some(Ok(picture)) = self.picture_at(&n.path, embed, &span, table)
+                        .or_else(|| self.canvas_picture_at(&n.path, embed, &span, table))
                     {
                         tokens.push((span, "\u{fffc}".into(), Inline::Picture(picture)));
                     }
@@ -997,7 +1052,7 @@ impl Vault {
                 continue;
             }
             if rows.len() >= 5000 {
-                truncate_page(rows, row, depth);
+                truncate_page(rows, row, depth, lang);
                 break;
             }
             let block = blocks.next_if(|b| b.start == row && b.end <= range.end);
@@ -1042,15 +1097,45 @@ impl Vault {
             if let Some(block) = block {
                 block_end = block.end;
                 let first = rows.len();
-                append_block(&n.path, &source, start, rows, block, depth, diagram);
+                if let Some(at) = append_block(&n.path, &source, start, rows, block, depth, diagram)
+                {
+                    truncate_page(rows, at, depth, lang);
+                }
                 for l in &mut rows[first..] {
                     l.parent_callout = quote.parent
                 }
                 continue;
             }
+            // Preserve surrounding text and source offsets. A standalone PDF
+            // takes the existing single-card path below and never runs this closure.
+            let parent = quote.parent;
+            let append_pdfs = |rows: &mut Vec<ReadingLine>| {
+                for result in inline_pdfs {
+                    if rows.len() >= 5000 {
+                        truncate_page(rows, row, depth, lang);
+                        break;
+                    }
+                    let (pdf, text) = match result {
+                        Ok(pdf) => (Some(pdf), String::new()),
+                        Err(message) => (None, message),
+                    };
+                    rows.push(ReadingLine {
+                        pdf_initial: pdf.as_ref().map(|p| p.page),
+                        pdf,
+                        text,
+                        source_row: row as u32,
+                        depth,
+                        parent_callout: parent,
+                        ..Default::default()
+                    });
+                }
+            };
             if let Some(table) = tables.next_if(|t| t.row == row) {
                 if !table.divider() {
-                    rows.push(markdown_rows::render(&source, table, depth, tokens));
+                    let mut rendered = markdown_rows::render(&source, table, depth, tokens);
+                    rendered.parent_callout = quote.parent;
+                    rows.push(rendered);
+                    append_pdfs(rows);
                 }
                 continue;
             }
@@ -1165,7 +1250,10 @@ impl Vault {
             {
                 let short = target.split('|').next().unwrap();
                 if candidates.len() > 1 {
-                    let text = format!("Несколько заметок · {short}");
+                    let text = format!(
+                        "{} · {short}",
+                        lang.text("Несколько заметок", "Multiple notes")
+                    );
                     rows.push(ReadingLine {
                         origin: None,
                         source_map: Vec::new(),
@@ -1203,9 +1291,7 @@ impl Vault {
                 let mut fragment_error = None;
                 let selection = if fragment {
                     child.as_ref().and_then(|c| {
-                        match crate::resolve_fragment(&c.text, target)
-                            .into_range(crate::UiLanguage::Ru)
-                        {
+                        match crate::resolve_fragment(&c.text, target).into_range(lang) {
                             Ok(rows) => Some(rows),
                             Err(reason) => {
                                 fragment_error = Some(reason);
@@ -1231,7 +1317,10 @@ impl Vault {
                 let text = if recursive {
                     format!("↻ {label}")
                 } else if child.is_none() {
-                    format!("Не удалось прочитать · {label}")
+                    format!(
+                        "{} · {label}",
+                        lang.text("Не удалось прочитать", "Could not read")
+                    )
                 } else if let Some(reason) = fragment_error {
                     format!("{reason} · {label}")
                 } else {
@@ -1287,6 +1376,7 @@ impl Vault {
             });
             let heading_level = title.map_or(0, |h| h.level);
             let heading = heading_level > 0;
+            let blank = line.trim().is_empty();
             let atx = title.filter(|h| h.underline.is_none());
             let (prefix, cursor) = if let Some(&(col, done)) = marks.get(&row) {
                 (
@@ -1329,6 +1419,8 @@ impl Vault {
                 origin: None,
                 source_map: output.source_map,
                 layout: crate::ReadingLayout {
+                    paragraph_gap_rows: u32::from(blank),
+                    link_break: markup.link_continues(start + line.len()),
                     heading_rows: title
                         .map(|h| (h.row as u32, (h.underline.unwrap_or(h.row) + 1) as u32)),
                     ..Default::default()
@@ -1352,7 +1444,8 @@ impl Vault {
                 heading,
                 heading_level,
                 embed_warning: false,
-            })
+            });
+            append_pdfs(rows);
         }
         structure.apply(&source, rows, first_row, depth);
         let folding = documents.buffers.folding;
@@ -1360,6 +1453,7 @@ impl Vault {
             let indents = crate::indent_folds::projected(&source, &n.text, folding.tab_size);
             crate::reading_layout::plain_indents(rows, first_row, depth, &indents);
         }
+        crate::reading_layout::paragraph_gaps(&mut rows[first_row..], depth);
         if folding.headings {
             crate::reading_layout::sections(rows, first_row, depth);
         }

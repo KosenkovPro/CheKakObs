@@ -434,3 +434,69 @@ impl Style {
             })
     }
 }
+
+struct EntryTip {
+    path: String,
+    lines: Vec<String>,
+}
+
+impl Render for EntryTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .max_w(px(460.))
+            .whitespace_normal()
+            .child(self.path.clone())
+            .children(
+                self.lines
+                    .iter()
+                    .cloned()
+                    .map(|line| div().text_xs().child(line)),
+            )
+    }
+}
+
+// Build the job only after the hover delay, never while laying out the list.
+pub(crate) fn entry_tip(
+    vault: &std::sync::Weak<Vault>,
+    path: &str,
+    lang: vault::UiLanguage,
+    w: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    let Some(vault) = vault.upgrade() else {
+        return cx.new(|_| EmptyTip).into();
+    };
+    let path = path.to_owned();
+    let content = cx.new(|cx: &mut Context<EntryTip>| {
+        let name = path.clone();
+        let job = cx.background_executor().spawn(async move {
+            vault
+                .explorer_metadata(&name)
+                .ok()
+                .map(|meta| meta.lines(lang))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some(lines) = job.await {
+                let _ = this.update(cx, |tip, cx| {
+                    tip.lines = lines;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        EntryTip {
+            path,
+            lines: Vec::new(),
+        }
+    });
+    gpui_component::tooltip::Tooltip::element(move |_, _| content.clone()).build(w, cx)
+}
+
+pub(crate) struct EmptyTip;
+impl Render for EmptyTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}

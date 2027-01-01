@@ -135,6 +135,102 @@ fn editable_value(
 }
 
 impl Vault {
+    /// Reuse range review, journal and owner checks even for a hidden grouping key.
+    pub fn plan_kanban_move(
+        &self,
+        base: &str,
+        doc: &Document,
+        row: usize,
+        choice: usize,
+        workspace: &Workspace,
+    ) -> Result<RangePlan> {
+        let revision = self.range_revision(base, doc)?;
+        let (request, target) = doc.lane_request(base, &revision, row, choice)?;
+        let draft = self.read_base_cell(request)?;
+        draft.check_closed_note(self)?;
+        let declared = workspace.property_type(&draft.key);
+        let list = draft.field.as_ref().is_some_and(|field| field.list);
+        let (span, token, mode) = if target.is_array() {
+            if declared.is_some_and(|kind| kind != Format::List) {
+                return Err("Проверьте назначенный тип списка".into());
+            }
+            let (span, token) = lists::list_patch(
+                &draft.note.text,
+                &draft.key,
+                draft.field.as_ref(),
+                &target.to_string(),
+                false,
+                draft.values_only,
+            )?
+            .ok_or("Список не изменился")?;
+            (span, token, RangeMode::ReplaceLists)
+        } else if target.is_null() && list {
+            if declared.is_some_and(|kind| kind != Format::List)
+                || draft
+                    .field
+                    .as_ref()
+                    .is_some_and(|f| f.values.iter().any(|v| v.kind != properties::Kind::Text))
+            {
+                return Err("Проверьте типы элементов списка".into());
+            }
+            let (span, token) = draft.removal(None)?;
+            (span, token, RangeMode::DeleteProperties)
+        } else {
+            match lane_edit(&draft, target, declared)? {
+                Some((action, input)) => {
+                    let (span, token) = draft.patch(action, &input)?;
+                    (span, token, RangeMode::Values)
+                }
+                None => {
+                    let (span, token) = draft.removal(None)?;
+                    (span, token, RangeMode::DeleteProperties)
+                }
+            }
+        };
+        let mut next = draft.note.text.clone();
+        let old = next[span.clone()].to_owned();
+        let start = span.start;
+        next.replace_range(span, &token);
+        if next.len() + draft.note.text.len() > 32 * 1024 * 1024
+            || properties::body(&next) != properties::body(&draft.note.text)
+        {
+            return Err("Проверьте размер и текст заметки".into());
+        }
+        let next_rev = self.revision(&draft.note.path, draft.note.encoded(&next)?.as_bytes());
+        let review = serde_json::json!({"key":draft.key,"before":old,"after":token});
+        let undo = Undo {
+            key: draft.key.clone(),
+            start,
+            old,
+            length: token.len(),
+        };
+        Ok(RangePlan {
+            paste_area: None,
+            definition: doc.origin.is_none().then(|| doc.revision.clone()),
+            owners: doc
+                .file_revision()
+                .is_none()
+                .then(|| (base.to_owned(), revision.clone()))
+                .into_iter()
+                .collect(),
+            mode,
+            recovery: None,
+            base: base.into(),
+            revision,
+            keys: vec![(draft.key, declared)],
+            unchanged: vec![],
+            rows: vec![RowPatch {
+                path: draft.note.path,
+                rev: draft.note.rev,
+                next_rev,
+                original: draft.note.text,
+                next,
+                review: vec![review],
+                undo: vec![undo],
+            }],
+        })
+    }
+
     /// Obtain the editable representation from the saved Markdown, never
     /// from a formatted table label or a clipboard export.
     pub fn base_cursor_text(
@@ -355,7 +451,7 @@ impl Vault {
             let draft =
                 self.read_base_cell(doc.range_request(base, &revision, row, *columns.start())?)?;
             draft.check_closed_note(self)?;
-            let fields = properties::fields(&draft.note.text)?;
+            let fields = properties::panel_fields(&draft.note.text)?;
             for (key, declared) in &keys {
                 values.push(fill_value(&fields, key, *declared, &draft.note.path)?);
             }
@@ -378,7 +474,7 @@ impl Vault {
             let across = source_column
                 .map(|col| {
                     let (key, declared) = &keys[col];
-                    fill_value(&properties::fields(&original)?, key, *declared, &path)
+                    fill_value(&properties::panel_fields(&original)?, key, *declared, &path)
                 })
                 .transpose()?;
             let mut review = Vec::new();
@@ -441,7 +537,7 @@ impl Vault {
             // Re-read the complete staged row. Later YAML edits must not
             // alter the source column or any previously filled destination.
             if mode == RangeMode::TypedValues {
-                let fields = properties::fields(&draft.note.text)?;
+                let fields = properties::panel_fields(&draft.note.text)?;
                 let cells = data.as_ref().ok_or("Нет данных")?;
                 let r = i % cells.len();
                 for (j, (key, declared)) in keys.iter().enumerate() {
@@ -455,7 +551,7 @@ impl Vault {
                 }
             }
             if across.is_some() || !values.is_empty() {
-                let fields = properties::fields(&draft.note.text)?;
+                let fields = properties::panel_fields(&draft.note.text)?;
                 for (j, (key, declared)) in keys.iter().enumerate() {
                     let wanted = across.as_ref().unwrap_or_else(|| &values[j]);
                     if &fill_value(&fields, key, *declared, &path)? != wanted {
@@ -538,7 +634,9 @@ impl CellDraft {
         input: &str,
         mode: RangeMode,
     ) -> Result<Option<(usize, String, String)>> {
-        let fields = properties::fields(&self.note.text)?;
+        let fields = properties::panel_fields(&self.note.text)?;
+        self.values_only = properties::values_only(&fields);
+        self.can_remove_property = properties::can_delete_field(&fields, key);
         let mut matching = fields
             .into_iter()
             .filter(|f| f.key.to_lowercase() == key.to_lowercase());
@@ -557,6 +655,9 @@ impl CellDraft {
             return Err("Проверьте назначенный тип свойства".into());
         }
         let kind = actual.or(expected);
+        if key.contains('.') && !self.values_only {
+            return Err("В заметке нет группы для вложенного свойства".into());
+        }
         let (span, token) = if mode == RangeMode::ToggleCheckbox {
             if kind != Some(Format::Boolean) {
                 return Err("Выберите логическое свойство".into());
@@ -590,6 +691,7 @@ impl CellDraft {
                 self.field.as_ref(),
                 input,
                 mode == RangeMode::AppendLists,
+                self.values_only,
             )?
             else {
                 return Ok(None);
@@ -679,6 +781,9 @@ impl RangePlan {
         if let Some(recovery) = &self.recovery {
             return self.recover(v, recovery);
         }
+        if v.pending_tag_rename()?.is_some() {
+            return Err("Сначала завершите восстановление тегов".into());
+        }
         if v.pending_base_range()? {
             return Err("Проверьте прерванную правку диапазона в Bases".into());
         }
@@ -714,6 +819,7 @@ impl RangePlan {
         }
         let journal = self.write_intent(v)?;
         for (i, row) in self.rows.iter().enumerate() {
+            let mut uncertain = false;
             let result = (|| -> Result<()> {
                 if v.range_source_changed(&self.base, &self.revision)
                     || owners
@@ -728,7 +834,7 @@ impl RangePlan {
                     return Err("Исходная строка изменилась".into());
                 }
                 let lock = claims.get_mut(&row.path).ok_or("Нет блокировки заметки")?;
-                v.save_claimed(&row.path, &row.rev, &row.next, lock)?;
+                v.save_journaled(&row.path, &row.rev, &row.next, lock, &mut uncertain)?;
                 if let Some(rev) = owners.get_mut(&row.path) {
                     rev.clone_from(&row.next_rev);
                 }
@@ -736,20 +842,29 @@ impl RangePlan {
             })();
             if let Err(e) = result {
                 let mut failed = Vec::new();
+                if uncertain {
+                    failed.push(row.path.as_str());
+                }
                 for prior in self.rows[..i].iter().rev() {
                     let Some(lock) = claims.get_mut(&prior.path) else {
                         failed.push(prior.path.as_str());
                         continue;
                     };
-                    if v.save_claimed(&prior.path, &prior.next_rev, &prior.original, lock)
-                        .is_err()
+                    if v.save_journaled(
+                        &prior.path,
+                        &prior.next_rev,
+                        &prior.original,
+                        lock,
+                        &mut false,
+                    )
+                    .is_err()
                     {
                         failed.push(prior.path.as_str());
                     }
                 }
                 if !failed.is_empty() {
                     return Err(format!(
-                        "{e} · Не удалось вернуть исходные версии · {}",
+                        "{e} · Проверьте журнал Bases. Возврат не подтверждён · {}",
                         failed.join(", ")
                     ));
                 }

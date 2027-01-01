@@ -491,6 +491,15 @@ impl Popout {
         self.format_error.is_none()
     }
 
+    pub(super) fn card_trail(&self, t: &Tab, cx: &App) -> Option<&reading::TaskTrail> {
+        self.card_history
+            .as_ref()
+            .filter(|h| {
+                h.id == t.e.entity_id() && ropes_are_instances(t.e.read(cx).text(), &h.text)
+            })
+            .map(|h| &h.trail)
+    }
+
     pub(super) fn card_task(
         &mut self,
         id: EntityId,
@@ -519,6 +528,12 @@ impl Popout {
                     || t.opening
                     || t.conflict.is_some()
                     || e.is_composing()
+                    || replay.is_some_and(|redo| {
+                        !self
+                            .card_trail(t, cx)
+                            .and_then(|trail| trail.next(id, redo))
+                            .is_some_and(|step| step.same_snapshot(&task))
+                    })
                     || page.as_ref().is_some_and(|page| !t.has_live_card(page, cx))
                     || d.v.changed(&t.n.path, &t.n.rev)
                 {
@@ -664,7 +679,7 @@ impl Popout {
                     a,
                     cx,
                 )?;
-                if let ResultPage::Open(target) = &result
+                if let ResultPage::Open(target) | ResultPage::PreviewMedia(target) = &result
                     && let Some(live) = &target.live
                     && !live.valid_window(d, h, cx)
                 {
@@ -750,6 +765,19 @@ impl Popout {
                     return Err("Cannot open picture");
                 }
                 return Ok(serde_json::json!({"dispatched":true,"kind":"image"}));
+            }
+            ResultPage::PreviewMedia(target) => {
+                return self
+                    .desk
+                    .update(cx, |d, cx| {
+                        d.preview_visit(
+                            vault::PreviewTarget::Media(target.path, target.time),
+                            Some(h),
+                            w,
+                            cx,
+                        )
+                    })
+                    .map_err(|_| "Owner closed")?;
             }
             ResultPage::Open(target) => target,
         };

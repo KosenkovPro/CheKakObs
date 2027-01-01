@@ -148,7 +148,7 @@ impl Popout {
                 self.search(cx);
             }
             "nextPage" | "previousPage" => self.turn_page(op == "nextPage", cx),
-            "open" | "right" | "down" | "tab" | "window" | "views" => {
+            "open" | "right" | "down" | "tab" | "window" | "views" | "fileMenu" => {
                 self.submit_note(Some(path.into()), false, target(op), w, cx)
             }
             "create" | "new" => {

@@ -100,6 +100,7 @@ struct Pending {
 enum Change {
     Property(Box<property::Plan>),
     Cell(Box<bases::CellPlan>),
+    Card(Box<bases::CardPlan>),
     Range(Box<bases::PastePlan>),
     Embedded(Box<bases::DefinitionPlan>),
     CanvasHistory(board::CanvasHistoryScope, vault::board::CanvasRestore),
@@ -437,6 +438,8 @@ impl Reviews {
                             | "renameFormula"
                             | "removeFormula"
                             | "setSummary"
+                            | "renameSummary"
+                            | "removeSummary"
                             | "moveColumn"
                             | "setColumns"
                             | "setSort"
@@ -454,7 +457,7 @@ impl Reviews {
             {
                 let (plan, review) = d.mcp_embedded_edit(a, cx)?;
                 let field = match a["mode"].as_str() {
-                    Some("setSummary") => "summaryViews",
+                    Some("setSummary" | "renameSummary" | "removeSummary") => "summaryViews",
                     Some(
                         "moveColumn" | "setColumns" | "setSort" | "setGrouping" | "setFilters"
                         | "setAppearance" | "setWidth" | "addView" | "duplicateView" | "renameView"
@@ -467,12 +470,20 @@ impl Reviews {
             } else if name == "desktop_range_plan" {
                 let (plan, review) = d.mcp_plan_paste(a, cx)?;
                 (Change::Range(Box::new(plan)), review)
-            } else if name == "desktop_cell_plan" && a.get("embedRow").is_some() {
-                let (plan, review) = d.mcp_embedded_cell_match(a, cx)?;
+            } else if name == "desktop_cell_plan"
+                && (a.get("embedRow").is_some()
+                    || (a["operation"] == "moveCard" && d.mcp_list_move(a)?))
+            {
+                let (plan, review) = d.mcp_range_cell_plan(a, cx)?;
                 (Change::Range(Box::new(plan)), review)
             } else if name == "desktop_cell_plan" {
                 let (plan, review) = d.mcp_plan_cell(a, cx)?;
                 (Change::Cell(Box::new(plan)), review)
+            } else if name == "desktop_base_plan"
+                && matches!(a["operation"].as_str(), Some("createCard" | "createItem"))
+            {
+                let (plan, review) = d.mcp_plan_card(a, cx)?;
+                (Change::Card(Box::new(plan)), review)
             } else {
                 let (plan, generation, added) = d.mcp_plan_base(a)?;
                 if let Some(check) = plan.link_check() {
@@ -483,6 +494,8 @@ impl Reviews {
                     Some(
                         "filters"
                             | "summary"
+                            | "renameSummary"
+                            | "removeSummary"
                             | "formula"
                             | "removeFormula"
                             | "renameFormula"
@@ -506,8 +519,12 @@ impl Reviews {
                         .collect();
                     let formula = (a["operation"] == "formula")
                         .then(|| format!("formula.{}", a["name"].as_str().unwrap_or_default()));
-                    let summary = (a["operation"] == "summary" && a.get("expression").is_some())
-                        .then(|| a["name"].as_str().unwrap_or_default().to_owned());
+                    let summary = match a["operation"].as_str() {
+                        Some("summary") if a.get("expression").is_some() => a["name"].as_str(),
+                        Some("renameSummary") => a["newName"].as_str(),
+                        _ => None,
+                    }
+                    .map(str::to_owned);
                     self.evaluation = Some(PreviewJob::Table(Evaluation {
                         vault: d.v.clone(),
                         request,
@@ -575,6 +592,13 @@ impl Reviews {
                             json!({"saved":outcome.changed>0,"base":path,"notes":outcome.changed,
                             "archived":outcome.archived,"recoveryPending":!outcome.unresolved.is_empty(),
                             "unresolved":outcome.unresolved,"plan":pending.plan}),
+                        );
+                    }
+                    Change::Card(plan) => {
+                        let note = d.mcp_commit_card(path, *plan, cx)?;
+                        cx.notify();
+                        return Ok(
+                            json!({"saved":true,"created":true,"path":note,"base":path,"plan":pending.plan}),
                         );
                     }
                     Change::Cell(plan) => {

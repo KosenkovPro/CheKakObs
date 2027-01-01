@@ -19,7 +19,16 @@ pub(crate) fn resolve_command(
         return Err("Ribbon buttons belong to the main window. Omit view and workspaceToken");
     }
     let id = args["id"].as_str().ok_or("Missing command ID")?;
-    let cmd = if let Some(c) = hotkeys::COMMANDS.iter().find(|c| c.id == id) {
+    let builtin = hotkeys::import::builtin(id);
+    // Always check the contextual state of the canonical action, including
+    // when the caller uses its imported command ID.
+    if builtin.is_some_and(|command| command.id != id)
+        && (args.get("ribbonToken").is_some() || args.get("tabMenuToken").is_some())
+    {
+        return Err("Use the exact command ID from the ribbon or tab menu");
+    }
+    let id = builtin.map_or(id, |command| command.id);
+    let cmd = if let Some(c) = builtin {
         if args.get("workspaceToken").is_some() {
             return Err("Unexpected workspace token");
         }
@@ -77,7 +86,7 @@ pub(crate) fn command_page(
         if let Cmd::LoadLayout(name) = cmd {
             let id = hotkeys::layout_command_id(&desk.layouts,name);
             let keys = desk.layouts.shortcuts.get(name).map(Vec::as_slice).unwrap_or_default();
-            return json!({"id":id, "module":cmd.owner_module(prefs).map(|m|m.setting()), "workspaceName":name, "workspaceToken":workspace_token(desk,name),
+            return json!({"id":id, "module":cmd.owner_module(prefs).map(|m|m.setting()),"modules":["workspaces"], "workspaceName":name, "workspaceToken":workspace_token(desk,name),
                 "title":format!("{} «{name}»",lang.text("Раскладка · Открыть","Open workspace")),
                 "keys":keys,"displayKeys":hotkeys::display_keys(keys),
                 "conflictKeys":keys.iter().filter(|k|conflicts.contains(k.as_str())).collect::<Vec<_>>(),
@@ -94,6 +103,7 @@ pub(crate) fn command_page(
             "recentIndex":prefs.recent_commands.iter().position(|id| id == c.id),
             "customized":prefs.hotkeys.contains_key(c.id)});
         item["module"] = json!(cmd.owner_module(prefs).map(|m|m.setting()));
+        item["modules"]=json!(cmd.modules(prefs).into_iter().flatten().map(|m|m.setting()).collect::<Vec<_>>());
         item["importIds"] = json!(hotkeys::import::import_ids(c.id));
         if matches!(cmd, Cmd::Store) {
             item["externalUrl"] = json!(crate::STORE_URL);

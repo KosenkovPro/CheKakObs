@@ -62,6 +62,7 @@ pub(super) fn table_record(table: &vault::ReadingRow, text: &str) -> Value {
 
 pub(super) fn layout_fields(row: &mut Value, layout: vault::ReadingLayout, level: usize) {
     row["headingLevel"] = json!(level);
+    row["paragraphGapRows"] = json!(layout.paragraph_gap_rows);
     row["quotes"] = json!(layout.quotes);
     row["listDepth"] = json!(layout.list_depth);
     row["indentColumns"] = json!(layout.indent_columns);
@@ -126,6 +127,7 @@ impl Desk {
         surface: live::Surface<'_>,
         mirror: Option<&live::MirrorCards>,
         window: Option<AnyWindowHandle>,
+        history: Option<&reading::TaskTrail>,
         name: &str,
         a: &Value,
         cx: &mut Context<Self>,
@@ -150,9 +152,18 @@ impl Desk {
         {
             return Err("Wait for embedded paragraphs to refresh");
         }
+        // A linked mirror and a background split do not own the writer's stack.
+        let steps = [false, true].map(|redo| {
+            history
+                .and_then(|trail| trail.next(t.e.entity_id(), redo))
+                .filter(|task| task.path != t.n.path)
+        });
+        let step_for = |task: &vault::Task, redo: bool| {
+            steps[usize::from(redo)].filter(|step| step.same_snapshot(task))
+        };
         // A new immutable page receives a new serial even if its anchors did not move.
         let token = digest_hex(&format!(
-            "{:?}/{:?}/{generation}/{visible:?}/{}",
+            "{:?}/{:?}/{generation}/{visible:?}/{steps:?}/{}",
             (editor.entity_id(), t.e.entity_id(), &t.n.rev),
             window.map(|w| w.window_id()),
             t.n.path
@@ -182,6 +193,10 @@ impl Desk {
                 .take(limit)
                 .map(|(i, card, p, j, r)| {
                     let mut row = row_record(i, card.line, j, r);
+                    if let Some(task) = &r.task {
+                        row["task"]["canUndo"] = json!(step_for(task, false).is_some());
+                        row["task"]["canRedo"] = json!(step_for(task, true).is_some());
+                    }
                     row["pictures"] = json!(r.assets.iter().filter_map(|(_, asset)| match asset {
                         vault::LiveAsset::Picture(p) if self.v.local_media(&p.path) == Some(vault::LocalMedia::Picture) => Some(&p.path),
                         _ => None,
@@ -257,6 +272,7 @@ impl Desk {
             "collapsed",
             "nested",
             "done",
+            "taskHistory",
             "link",
             "target",
             "destination",
@@ -287,7 +303,8 @@ impl Desk {
                 "path" => matches!(op, "task" | "tag" | "footnote" | "source" | "picture"),
                 "marker" => matches!(op, "tag" | "footnote"),
                 "tag" | "toggle" => op == "tag",
-                "done" => op == "task",
+                "done" => op == "task" && a.get("taskHistory").is_none(),
+                "taskHistory" => op == "task",
                 "destination" => op == "follow",
                 _ => matches!(op, "preview" | "follow"),
             };
@@ -485,6 +502,23 @@ impl Desk {
                 .ok_or("Check task row and path")?;
             if !self.current_link_origin(&t.n.path, &task.path, &page.sources, cx) {
                 return Err("Task source changed");
+            }
+            if let Some(direction) = a.get("taskHistory") {
+                let redo = match direction.as_str() {
+                    Some("undo") => false,
+                    Some("redo") => true,
+                    _ => return Err("Choose undo or redo"),
+                };
+                let step = step_for(task, redo)
+                    .ok_or("Not the current history step. Refresh desktop_note_cards")?;
+                return Ok((
+                    json!({"dispatched":true,"taskHistory":direction,"done":!step.done}),
+                    Some(NoteAction::CardTaskHistory(
+                        page.clone(),
+                        step.clone(),
+                        redo,
+                    )),
+                ));
             }
             if task.done == a["done"].as_bool().ok_or("Supply desired done")? {
                 return Ok((json!({"unchanged":true}), None));

@@ -40,6 +40,7 @@ struct Sample {
     key: Key,
     y: f64,
     following: bool,
+    pending: Option<Rc<()>>,
 }
 
 #[derive(Clone, Copy)]
@@ -288,15 +289,20 @@ impl Desk {
                         drivers.push(old.key);
                     }
                 }
+                for (surface, sample) in views.iter().zip(&mut previous.samples) {
+                    sample.y = surface.y(cx);
+                    sample.following = false;
+                }
             } else {
                 cache.borrow_mut().clear();
+                previous.samples.clear();
+                previous.samples.extend(views.iter().map(|v| Sample {
+                    key: v.key(),
+                    y: v.y(cx),
+                    following: false,
+                    pending: None,
+                }));
             }
-            previous.samples.clear();
-            previous.samples.extend(views.iter().map(|v| Sample {
-                key: v.key(),
-                y: v.y(cx),
-                following: false,
-            }));
             if drivers.is_empty() {
                 return;
             }
@@ -310,6 +316,17 @@ impl Desk {
             });
             if drivers.is_empty() {
                 return;
+            }
+            // Window callbacks may run in a different order than wheel events.
+            // Only the latest measured driver of each document may move peers.
+            let ticket = Rc::new(());
+            for (window, entry) in windows.iter_mut() {
+                for sample in &mut entry.samples {
+                    if let Some(key) = drivers.iter().find(|k| k.document == sample.key.document) {
+                        sample.pending =
+                            (*window == id && sample.key == *key).then(|| ticket.clone());
+                    }
+                }
             }
             let last = last.clone();
             let desk = desk.clone();
@@ -359,6 +376,23 @@ impl Desk {
                     let Some(source) = origin.iter().find(|s| s.key() == key) else {
                         continue;
                     };
+                    let Some(sample) = windows
+                        .get_mut(&id)
+                        .and_then(|entry| entry.samples.iter_mut().find(|s| s.key == key))
+                    else {
+                        continue;
+                    };
+                    if !sample
+                        .pending
+                        .as_ref()
+                        .is_some_and(|t| Rc::ptr_eq(t, &ticket))
+                    {
+                        continue;
+                    }
+                    sample.pending = None;
+                    if sample.y != source.y(cx) || source.editor.read(cx).is_composing() {
+                        continue;
+                    }
                     let Some(anchor) = source.anchor(cx) else {
                         continue;
                     };

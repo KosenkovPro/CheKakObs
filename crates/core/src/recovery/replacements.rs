@@ -6,6 +6,7 @@ use super::*;
 #[serde(rename_all = "camelCase")]
 pub enum StagingKind {
     Replace,
+    Exchange,
     Trash,
     Copy,
 }
@@ -15,6 +16,7 @@ impl StagingKind {
         let leaf = relative.rsplit('/').next()?;
         for (prefix, kind) in [
             (".ck-replace-", Self::Replace),
+            (".ck-exchange-", Self::Exchange),
             (".ck-trash-", Self::Trash),
             (".ck-copy-", Self::Copy),
         ] {
@@ -22,7 +24,8 @@ impl StagingKind {
                 continue;
             };
             // Earlier trash and tree copy jobs used tempfile's six character suffix.
-            return ((tail.len() == 16 || (kind != Self::Replace && tail.len() == 6))
+            return ((tail.len() == 16
+                || (matches!(kind, Self::Copy | Self::Trash) && tail.len() == 6))
                 && tail.bytes().all(|b| b.is_ascii_alphanumeric()))
             .then_some(kind);
         }

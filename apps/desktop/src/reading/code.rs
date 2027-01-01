@@ -87,7 +87,7 @@ pub(crate) struct Blocks(Rc<OnceCell<Vec<Option<Rc<Block>>>>>);
 pub(crate) struct Block {
     first: usize,
     unwrapped: Cell<bool>,
-    width: Cell<Option<(&'static str, u8, Pixels)>>,
+    width: Cell<Option<(u64, u8, Pixels)>>,
     scroll: ScrollHandle,
 }
 
@@ -174,7 +174,7 @@ impl Blocks {
         let size = px(15. * scale);
         let height = px((22. * scale).ceil());
         let body = div()
-            .font_family(family)
+            .map(crate::fonts::code_style)
             .text_size(size)
             .line_height(height)
             .min_h(height)
@@ -182,8 +182,9 @@ impl Blocks {
         let Some(block) = self.at(rows, i).filter(|b| b.unwrapped.get()) else {
             return body.into_any_element();
         };
-        let width = if let Some((face, cached_font, width)) = block.width.get()
-            && face == family
+        let generation = crate::fonts::generation();
+        let width = if let Some((cached, cached_font, width)) = block.width.get()
+            && cached == generation
             && cached_font == font
         {
             width
@@ -191,6 +192,7 @@ impl Blocks {
             let system = gpui::WindowTextSystem::new(cx.text_system().clone());
             let base = TextStyle {
                 font_family: family.into(),
+                font_fallbacks: Some(crate::fonts::Family::Code.fallbacks()),
                 ..TextStyle::default()
             };
             let mut width = px(1.);
@@ -205,7 +207,7 @@ impl Blocks {
                     break;
                 }
             }
-            block.width.set(Some((family, font, width)));
+            block.width.set(Some((generation, font, width)));
             width
         };
         div()

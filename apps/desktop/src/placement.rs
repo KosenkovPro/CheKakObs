@@ -1,9 +1,26 @@
 use super::*;
 use vault::Placement;
+#[cfg(unix)]
+mod geometry;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
 pub(crate) use native::drop_placement;
+
+#[cfg(target_os = "macos")]
+pub(super) fn appkit_window(
+    w: &Window,
+    _: objc2::MainThreadMarker,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(w).ok()?;
+    let RawWindowHandle::AppKit(raw) = handle.as_raw() else {
+        return None;
+    };
+    // SAFETY: GPUI lends the NSView on the AppKit thread. window() retains its result.
+    let view = unsafe { raw.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    view.window()
+}
 
 // GPUI posts display changes asynchronously after SetWindowPlacement.
 // On Windows 0.3.0 uses the HMONITOR value as DisplayId. Read it directly
@@ -30,19 +47,61 @@ pub(crate) fn parent_display(w: &Window, cx: &App) -> Option<DisplayId> {
 
 pub(super) fn capture(w: &Window, cx: &App) -> Option<Placement> {
     #[cfg(windows)]
-    let d = {
-        let id = monitor(w)?;
-        cx.displays().into_iter().find(|d| d.id() == id)?
-    };
+    let d = monitor(w).and_then(|id| cx.find_display(id));
     #[cfg(not(windows))]
-    let d = w.display(cx)?;
+    let d = w.display(cx);
+    let Some(d) = d else {
+        return capture_unassigned(w, &screens(None, cx));
+    };
     let legacy = d.uuid().ok().map(|u| u.to_string());
     #[cfg(windows)]
     let legacy = native::monitor_key(d.id()).or(legacy);
-    capture_on(w, d.visible_bounds().origin, legacy)
+    capture_on(w, d.visible_bounds(), legacy, compositor_placed(w))
 }
 
-fn capture_on(w: &Window, origin: Point<Pixels>, display: Option<String>) -> Option<Placement> {
+// Between output removal and the next display event there may be no
+// monitor for this window. Dropping Placement also drops detached file
+// windows from Layout. Keep the restore size without claiming an output.
+fn capture_unassigned(w: &Window, screens: &[Screen]) -> Option<Placement> {
+    let work = choose(screens, None, true)
+        .map(|s| s.work)
+        .unwrap_or_else(|| w.window_bounds().get_bounds());
+    capture_on(w, work, None, true)
+}
+
+pub(crate) fn compositor_placed(w: &Window) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        HasWindowHandle::window_handle(w)
+            .is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = w;
+        false
+    }
+}
+
+// Wayland surface origins are not desktop coordinates. Use a portable
+// centered hint in saved layouts, even when the output starts below zero.
+fn restore_offset(work: Bounds<Pixels>, b: Bounds<Pixels>, managed: bool) -> [i32; 2] {
+    if managed {
+        return [
+            work.size.width - b.size.width,
+            work.size.height - b.size.height,
+        ]
+        .map(|space| (f32::from(space).max(0.) * 0.5).round() as i32);
+    }
+    [b.origin.x - work.origin.x, b.origin.y - work.origin.y].map(|n| f32::from(n).round() as i32)
+}
+
+fn capture_on(
+    w: &Window,
+    work: Bounds<Pixels>,
+    display: Option<String>,
+    managed: bool,
+) -> Option<Placement> {
     let mode = w.window_bounds();
     let b = mode.get_bounds();
     let size = [b.size.width, b.size.height].map(|n| f32::from(n).round() as u32);
@@ -51,9 +110,10 @@ fn capture_on(w: &Window, origin: Point<Pixels>, display: Option<String>) -> Opt
     }
     Some(Placement {
         display,
-        offset: [b.origin.x - origin.x, b.origin.y - origin.y].map(|n| f32::from(n).round() as i32),
+        offset: restore_offset(work, b, managed),
         size,
-        maximized: matches!(mode, WindowBounds::Maximized(_)),
+        maximized: matches!(mode, WindowBounds::Maximized(_))
+            || (cfg!(target_os = "macos") && !w.is_fullscreen() && w.is_maximized()),
     })
 }
 
@@ -99,6 +159,7 @@ fn native_state(w: &Window) -> Option<serde_json::Value> {
             && GetClientRect(hwnd, &mut client) != 0
             && ClientToScreen(hwnd, &mut origin) != 0;
         Some(serde_json::json!({
+            "backend":"win32","coordinates":"desktop",
             "foreground":GetForegroundWindow() == hwnd,
             "keyboardFocus":focus == hwnd || (!focus.is_null() && IsChild(hwnd, focus) != 0),
             "minimized":minimized,
@@ -124,11 +185,17 @@ pub(crate) fn window_state(w: &Window, screens: &[Screen], cx: &App) -> serde_js
     #[cfg(not(windows))]
     let id = parent_display(w, cx);
     let screen = screens.iter().find(|s| Some(s.id) == id);
-    let placement = screen.and_then(|s| capture_on(w, s.work.origin, None));
+    let managed = compositor_placed(w);
+    let placement = match screen {
+        Some(s) => capture_on(w, s.work, None, managed),
+        None => capture_unassigned(w, screens),
+    };
     let viewport = w.viewport_size();
     #[cfg(windows)]
     let native = native_state(w);
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    let native = geometry::state(w, cx);
+    #[cfg(not(any(windows, unix)))]
     let native = None::<serde_json::Value>;
     json!({
         "native":native,
@@ -142,7 +209,10 @@ pub(crate) fn window_state(w: &Window, screens: &[Screen], cx: &App) -> serde_js
         "primary":screen.map(|s| s.primary),
         "allowed":screen.map(|s| s.allowed),
         "workSize":screen.map(|s| [f32::from(s.work.size.width),f32::from(s.work.size.height)]),
-        "restoreOffset":placement.as_ref().map(|p| p.offset),
+        "compositorPlaced":managed,
+        "restoreOffset":placement.as_ref().filter(|_| !managed && screen.is_some()).map(|p| p.offset),
+        "layoutOffsetEstimated":placement.is_some() && (managed || screen.is_none()),
+        "layoutOffset":placement.as_ref().map(|p| p.offset),
         "restoreSize":placement.as_ref().map(|p| p.size),
         "maximized":placement.as_ref().map(|p| p.maximized)
     })
@@ -174,6 +244,7 @@ pub(crate) struct Screen {
     pub primary: bool,
     pub preferred: bool,
     pub current: bool,
+    pub compositor_placed: bool,
     pub work: Bounds<Pixels>,
 }
 
@@ -195,6 +266,7 @@ pub(crate) fn screens(parent: Option<DisplayId>, cx: &App) -> Vec<Screen> {
             primary: Some(d.id()) == primary,
             preferred: Some(d.id()) == parent.or(primary),
             current: Some(d.id()) == parent,
+            compositor_placed: false,
             work: d.visible_bounds(),
         })
         .collect()
@@ -214,6 +286,9 @@ pub(crate) fn choose<'a>(
                 .clone()
                 .find(|s| if startup { s.primary } else { s.preferred })
         })
+        // The parent display may have disappeared between capture and restore.
+        // Display enumeration order is independent of the primary monitor.
+        .or_else(|| allowed.clone().find(|s| s.primary))
         .or_else(|| allowed.next())
 }
 
@@ -242,6 +317,7 @@ impl Screen {
             self.primary,
             self.preferred,
             self.current,
+            self.compositor_placed,
             f32::from(b.origin.x),
             f32::from(b.origin.y),
             f32::from(b.size.width),
@@ -294,6 +370,38 @@ fn fit(work: Bounds<Pixels>, saved: Option<&Placement>, default: [f32; 2]) -> Bo
 mod tests {
     use super::{Placement, fit};
     use gpui::{bounds, point, px, size};
+    #[test]
+    fn compositor_offset_ignores_surface_and_monitor_origins() {
+        let work = bounds(point(px(-1920.), px(-600.)), size(px(1920.), px(1080.)));
+        let surface = bounds(point(px(0.), px(0.)), size(px(800.), px(640.)));
+        assert_eq!(super::restore_offset(work, surface, true), [560, 220]);
+        let moved = bounds(point(px(-1700.), px(-480.)), surface.size);
+        assert_eq!(super::restore_offset(work, moved, true), [560, 220]);
+        assert_eq!(super::restore_offset(work, moved, false), [220, 120]);
+        assert_eq!(super::restore_offset(surface, work, true), [0, 0]);
+    }
+
+    #[test]
+    fn removed_parent_prefers_allowed_primary_over_enumeration_order() {
+        let mut screens = [1, 2].map(|number| super::Screen {
+            id: gpui::DisplayId::new(number as u64),
+            number,
+            uuid: None,
+            legacy_uuid: None,
+            allowed: true,
+            primary: number == 2,
+            preferred: false,
+            current: false,
+            compositor_placed: false,
+            work: bounds(point(px(0.), px(0.)), size(px(1280.), px(720.))),
+        });
+        assert_eq!(super::choose(&screens, None, false).unwrap().number, 2);
+        screens[1].allowed = false;
+        assert_eq!(super::choose(&screens, None, false).unwrap().number, 1);
+        screens[0].allowed = false;
+        assert!(super::choose(&screens, None, false).is_none());
+    }
+
     #[test]
     fn clamps_to_negative_monitor_without_losing_titlebar() {
         let work = bounds(point(px(-1280.), px(-90.)), size(px(1280.), px(720.)));

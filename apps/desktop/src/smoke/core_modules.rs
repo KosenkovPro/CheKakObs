@@ -127,43 +127,7 @@ impl Check {
                 s.change_setting(OutgoingLinks, w, cx).unwrap();
                 s.change_setting(BackLinks, w, cx).unwrap();
                 let before = s.workspace.clone();
-                for setting in [
-                    Recovery,
-                    FilesView,
-                    VaultSearch,
-                    QuickSwitcher,
-                    Workspaces,
-                    GraphView,
-                    BackLinks,
-                    OutgoingLinks,
-                    Bookmarks,
-                    RandomNote,
-                    Outline,
-                    Tags,
-                    PagePreview,
-                    Properties,
-                    Footnotes,
-                    Daily,
-                    Templates,
-                    Composer,
-                    UniqueNote,
-                    Palette,
-                    Slash,
-                    Words,
-                    Bases,
-                    Canvas,
-                    Web,
-                    Slides,
-                    Recorder,
-                    Publish,
-                    Pair,
-                ] {
-                    s.change_setting(setting.clone(), w, cx).unwrap();
-                    assert_ne!(s.workspace, before);
-                    assert_eq!(s.v.workspace().unwrap(), s.workspace);
-                    s.change_setting(setting, w, cx).unwrap();
-                    assert_eq!(s.workspace, before);
-                }
+                super::module_profile::round_trip(&dir, s, w, cx);
                 assert!(s.graph_tab.is_none());
                 assert_eq!(s.v.workspace().unwrap(), before);
                 s.action(

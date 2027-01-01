@@ -1,5 +1,7 @@
-//! Manual, per-note expiry of verified CheKakObs history only.
+//! Per-note expiry of verified CheKakObs history only.
+mod automatic;
 use super::*;
+pub use automatic::ExpirySummary;
 pub(crate) mod rollback;
 use std::time::{Duration, SystemTime};
 
@@ -63,6 +65,8 @@ pub struct HistoryPlan {
     policy: Retention,
     at: SystemTime,
     entries: Vec<Snapshot>,
+    keys: Vec<[u64; 3]>,
+    retained: Option<(Snapshot, [u64; 3])>,
 }
 impl HistoryPlan {
     pub fn entries(&self) -> &[Snapshot] {
@@ -112,14 +116,16 @@ impl Vault {
         }
         Ok(dir)
     }
-    fn check_version(&self, path: &str, s: &Snapshot, file: &Path) -> Result<()> {
-        if !file.symlink_metadata().map_err(err)?.is_file() {
-            return Err(CHANGED.into());
-        }
-        self.check_version_handle(path, s, &fs::File::open(file).map_err(err)?)
+    fn pin_version(&self, path: &str, s: &Snapshot) -> Result<(fs::File, [u64; 3])> {
+        let file = access::pinned_copy(&s.source)?;
+        let key = NoteLock::file_key(&file)?;
+        self.check_version_handle(path, s, &file)?;
+        Ok((file, key))
     }
     fn check_version_handle(&self, path: &str, s: &Snapshot, file: &fs::File) -> Result<()> {
         use std::io::Read;
+        #[cfg(unix)]
+        let before = access::change_stamp(file)?;
         let meta = file.metadata().map_err(err)?;
         if !meta.is_file()
             || meta.modified().map_err(err)? != s.modified
@@ -128,12 +134,15 @@ impl Vault {
         {
             return Err(CHANGED.into());
         }
-        let mut bytes = Vec::new();
-        file.take(s.bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(err)?;
-        if bytes.len() as u64 != s.bytes
-            || self.revision(path, &bytes) != revision_name(s).ok_or(CHANGED)?
+        let mut digest = self.revision_hasher(path);
+        let mut input = file.take(s.bytes.saturating_add(1));
+        digest.update_reader(&mut input).map_err(err)?;
+        #[cfg(unix)]
+        if access::change_stamp(file)? != before {
+            return Err(CHANGED.into());
+        }
+        if input.limit() != 1
+            || digest.finalize().to_hex().as_str() != revision_name(s).ok_or(CHANGED)?
         {
             return Err(CHANGED.into());
         }
@@ -155,7 +164,8 @@ impl Vault {
         let rev = self.read(path)?.rev;
         let dir = self.cleanup_dir(path)?;
         let mut entries = Vec::new();
-        let mut kept = false;
+        let mut keys = Vec::new();
+        let mut retained = None;
         let (items, pending) = self.history_state(path, HistoryQuery::All, || false)?;
         if pending {
             return Err("Сначала восстановите историю после прерванной очистки".into());
@@ -168,13 +178,14 @@ impl Vault {
                 return Err(CHANGED.into());
             }
             let expired = at.duration_since(s.modified).is_ok_and(|age| age >= period);
-            if !kept || expired {
-                self.check_version(path, &s, &s.source)?;
+            if retained.is_none() {
+                let (_, key) = self.pin_version(path, &s)?;
+                retained = Some((s, key));
+            } else if expired {
+                let (_, key) = self.pin_version(path, &s)?;
+                entries.push(s);
+                keys.push(key);
             }
-            if kept && expired {
-                entries.push(s)
-            }
-            kept = true;
         }
         Ok(HistoryPlan {
             dir,
@@ -183,9 +194,20 @@ impl Vault {
             policy,
             at,
             entries,
+            keys,
+            retained,
         })
     }
     pub fn apply_history_cleanup(&self, plan: &HistoryPlan) -> Result<usize> {
+        self.apply_expiry(plan, false, || false)
+    }
+
+    fn apply_expiry(
+        &self,
+        plan: &HistoryPlan,
+        automatic: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<usize> {
         if plan.entries.is_empty() {
             return Ok(0);
         }
@@ -195,9 +217,20 @@ impl Vault {
         }
         let _guard = Self::writer(&plan.dir)?;
         let _settings = Self::writer(&self.state_dir("workspace", &self.root)?)?;
+        if automatic && (cancelled() || self.workspace()?.automatic_expiry() != Some(plan.policy)) {
+            return Err(CHANGED.into());
+        }
         // Freeze the cutoff at preview time. Never widen the confirmed set.
         let current = self.history_plan_at(path, plan.policy, plan.at)?;
-        if plan.rev != current.rev
+        let (keep, key) = plan.retained.as_ref().ok_or(CHANGED)?;
+        let (latest, latest_key) = current.retained.as_ref().ok_or(CHANGED)?;
+        if key != latest_key
+            || !keep.same_entry(latest)
+            || keep.modified != latest.modified
+            || keep.bytes != latest.bytes
+            || plan.keys != current.keys
+            || plan.keys.len() != plan.entries.len()
+            || plan.rev != current.rev
             || plan.dir != current.dir
             || plan.entries.len() != current.entries.len()
             || !plan
@@ -208,11 +241,22 @@ impl Vault {
         {
             return Err(CHANGED.into());
         }
+        // Keep the newest verified version open until the journal is retired.
+        let survivor = access::pinned_copy(&keep.source)?;
+        if NoteLock::file_key(&survivor)? != *key {
+            return Err(CHANGED.into());
+        }
+        #[cfg(unix)]
+        let stamp = access::change_stamp(&survivor)?;
+        self.check_version_handle(path, keep, &survivor)?;
         // Detect unsupported streams, links and busy snapshots before sealing
         // the journal. Each entry is guarded again when actually removed.
         #[cfg(windows)]
         for snapshot in &plan.entries {
             drop(access::draft_handle(&snapshot.source)?);
+        }
+        if cancelled() {
+            return Err(CHANGED.into());
         }
         let stage = tempfile::Builder::new()
             .prefix(".ck-expire-")
@@ -226,13 +270,25 @@ impl Vault {
                 return Err(e);
             }
         };
-        #[cfg(windows)]
         let sealed = self.guard_history_journal(path, &journal)?;
+        #[cfg(unix)]
+        let unchanged = {
+            let expected = access::change_stamp(&sealed)?;
+            move |file: &fs::File, path: &Path| -> Result<()> {
+                access::unique_input(path, file)?;
+                if access::change_stamp(file)? != expected {
+                    return Err(CHANGED.into());
+                }
+                Ok(())
+            }
+        };
         #[cfg(test)]
         trash::interrupt("expiry-sealed");
         let mut count = 0;
-        for s in &plan.entries {
-            if let Err(e) = self.expire_one(plan, s, &stage) {
+        for (s, expected) in plan.entries.iter().zip(&plan.keys) {
+            #[cfg(unix)]
+            unchanged(&sealed, &journal)?;
+            if let Err(e) = self.expire_one(plan, s, expected, &stage) {
                 let _ = fs::remove_dir(&stage);
                 return Err(format!("Очистка прервана. Можно восстановить историю. {e}"));
             }
@@ -242,19 +298,38 @@ impl Vault {
         }
         #[cfg(test)]
         trash::interrupt("expiry-before-commit");
+        let (revision, _note) = self.pinned_review_revision(path)?;
+        #[cfg(unix)]
+        {
+            access::unique_input(&keep.source, &survivor)?;
+            if access::change_stamp(&survivor)? != stamp {
+                return Err(CHANGED.into());
+            }
+        }
+        if self.cleanup_dir(path)? != plan.dir || revision != plan.rev {
+            return Err(CHANGED.into());
+        }
         #[cfg(windows)]
         {
             access::dispose(&sealed)?;
             drop(sealed);
         }
+        #[cfg(unix)]
+        unchanged(&sealed, &journal)?;
         #[cfg(not(windows))]
-        fs::remove_file(journal).map_err(err)?;
+        self.retire_backup(path, &journal, &sealed, false)?;
         #[cfg(test)]
         trash::interrupt("expiry-committed");
         let _ = fs::remove_dir(stage);
         Ok(count)
     }
-    fn expire_one(&self, plan: &HistoryPlan, s: &Snapshot, stage: &Path) -> Result<()> {
+    fn expire_one(
+        &self,
+        plan: &HistoryPlan,
+        s: &Snapshot,
+        expected: &[u64; 3],
+        stage: &Path,
+    ) -> Result<()> {
         if self.cleanup_dir(&plan.path)? != plan.dir || stage.canonicalize().map_err(err)? != stage
         {
             return Err(CHANGED.into());
@@ -266,6 +341,9 @@ impl Vault {
         access::staged_remove(&s.source, &moved, None, |file| {
             #[cfg(test)]
             trash::interrupt("expiry-moved");
+            if NoteLock::file_key(file)? != *expected {
+                return Err(CHANGED.into());
+            }
             self.check_version_handle(&plan.path, s, file)
         })
     }
@@ -350,6 +428,30 @@ mod tests {
         slot.unwrap().clear().unwrap();
         assert_eq!(fs::read(root.path().join(NOTE)).unwrap(), original);
     }
+    #[test]
+    fn reject_identical_replacements_of_retained_and_expiring_versions() {
+        let (_root, v) = fixture();
+        for index in [0, 3] {
+            let plan = v.plan_history_cleanup(NOTE, Retention::Week).unwrap();
+            let versions = v.history(NOTE).unwrap();
+            let s = &versions[index];
+            let mut replacement =
+                tempfile::NamedTempFile::new_in(s.source.parent().unwrap()).unwrap();
+            std::io::copy(&mut fs::File::open(&s.source).unwrap(), &mut replacement).unwrap();
+            let file = replacement.persist(&s.source).unwrap();
+            file.set_modified(s.modified).unwrap();
+            drop(file);
+            let (after, pending) = v.history_state(NOTE, HistoryQuery::All, || false).unwrap();
+            assert!(!pending);
+            assert_eq!(after[index].modified, s.modified);
+            assert!(after[index].same_entry(s));
+            assert_eq!(v.apply_history_cleanup(&plan).unwrap_err(), CHANGED);
+            let (after, pending) = v.history_state(NOTE, HistoryQuery::All, || false).unwrap();
+            assert!(!pending);
+            assert_eq!(after.len(), versions.len());
+        }
+    }
+
     #[test]
     fn stale_selection_note_and_policy_fail_before_removal() {
         let (root, v) = fixture();

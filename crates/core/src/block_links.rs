@@ -216,6 +216,60 @@ pub(crate) fn fresh_id(digest: &str, at: usize, ids: &mut BTreeSet<String>) -> S
     unreachable!()
 }
 
+fn block_line(text: &str, row: u32) -> Result<(usize, &str)> {
+    let at = if row == 0 {
+        0
+    } else {
+        text.match_indices('\n')
+            .nth(row as usize - 1)
+            .ok_or("Строка не найдена")?
+            .0
+            + 1
+    };
+    templates::check_body_position(text, at)?;
+    let line = text[at..].lines().next().ok_or("Выберите непустой блок")?;
+    if line.trim().is_empty() {
+        return Err("Выберите непустой блок".into());
+    }
+    let visible = references::mask_code(text);
+    let base = text.len() - properties::body(text).len();
+    let comments = crate::delimiters::comments(&visible, base);
+    if comments
+        .iter()
+        .any(|r| r.start < at + line.len() && r.end > at)
+    {
+        return Err("Выберите блок вне комментария".into());
+    }
+    Ok((at, line))
+}
+
+impl Bookmark {
+    /// Propose a single ID insertion for a reviewed editor bookmark.
+    /// The caller must compare the original editor snapshot again before applying.
+    pub fn plan_block_id(
+        path: &str,
+        text: &str,
+        first: usize,
+        last: usize,
+    ) -> Result<(Self, usize, String)> {
+        let row = u32::try_from(first).map_err(|_| "Строка не найдена")?;
+        let (at, line) = block_line(text, row)?;
+        if first > last || Self::marked_block(path, text, first, first).is_some() {
+            return Err("Выберите один блок без идентификатора".into());
+        }
+        let anchor = anchor_for_row(text, first, at, line)?;
+        if !anchor.rows.contains(&first) || !anchor.rows.contains(&last) {
+            return Err("Выделите текст в пределах одного блока".into());
+        }
+        let marker = anchor.insertion(text)?;
+        let mark = Self::Block {
+            path: path.into(),
+            id: anchor.fragment[1..].into(),
+        };
+        Ok((mark, anchor.at, marker))
+    }
+}
+
 pub struct ClipboardBlock {
     pub link: String,
     pub insertion: Option<(usize, String)>,
@@ -233,29 +287,7 @@ impl Vault {
         markdown: bool,
         embed: bool,
     ) -> Result<ClipboardBlock> {
-        let at = if row == 0 {
-            0
-        } else {
-            text.match_indices('\n')
-                .nth(row as usize - 1)
-                .ok_or("Строка не найдена")?
-                .0
-                + 1
-        };
-        templates::check_body_position(text, at)?;
-        let line = text[at..].lines().next().ok_or("Выберите непустой блок")?;
-        if line.trim().is_empty() {
-            return Err("Выберите непустой блок".into());
-        }
-        let visible = references::mask_code(text);
-        let base = text.len() - properties::body(text).len();
-        let comments = crate::delimiters::comments(&visible, base);
-        if comments
-            .iter()
-            .any(|r| r.start < at + line.len() && r.end > at)
-        {
-            return Err("Выберите блок вне комментария".into());
-        }
+        let (at, line) = block_line(text, row)?;
         let mut preview = std::borrow::Cow::Borrowed(text);
         let mut insertion = None;
         let marker = Bookmark::block(path, text, row as usize)

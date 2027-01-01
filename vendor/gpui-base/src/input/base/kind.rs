@@ -112,6 +112,14 @@ pub trait InputExtras: Default + 'static {
         0
     }
 
+    /// Patterned underlines on visible text only.
+    fn patterned_decorations(&self, ranges: &[std::ops::Range<usize>]) -> Vec<&TextDecoration> {
+        self.decoration_layers().into_iter().flatten().filter(|d| {
+            d.underline_pattern.is_some()
+                && ranges.iter().any(|r| r.start < d.range.end && d.range.start < r.end)
+        }).collect()
+    }
+
     /// Geometric decorations intersecting visible, non-folded buffer spans.
     fn range_decorations(&self, _ranges: &[std::ops::Range<usize>]) -> Vec<&RangeDecoration> {
         Vec::new()

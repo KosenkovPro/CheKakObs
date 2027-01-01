@@ -63,8 +63,14 @@ impl Popout {
                     && !t.e.read(cx).is_composing()
             });
         let op = form.action;
-        let removal =
-            removal_action(op, form.kind == Some(Format::List)).filter(|_| !form.pending(cx));
+        let removal = removal_action(op, form.kind == Some(Format::List)).filter(|action| {
+            !form.pending(cx)
+                && (*action != Op::Delete
+                    || src
+                        .fields
+                        .as_ref()
+                        .is_ok_and(|fields| yaml::can_delete_field(fields, &form.key)))
+        });
         let kind = form.input_kind(src);
         let state = State {
             path: &src.path,

@@ -29,11 +29,25 @@ fn target(item: &MarkItem) -> Value {
                 path,
                 trail,
                 occurrence,
-            } => json!({"kind":"heading","path":path,"trail":trail,"occurrence":occurrence}),
+                nested,
+            } => {
+                json!({"kind":"heading","path":path,"trail":trail,"occurrence":occurrence,"nested":nested})
+            }
             Bookmark::Block { path, id } => json!({"kind":"block","path":path,"id":id}),
         },
     }
 }
+fn target_module(d: &Desk, item: &MarkItem) -> Option<crate::command_modules::Owner> {
+    use crate::command_modules::Owner;
+    use vault::editor_import::Module;
+    match item {
+        MarkItem::Target(mark) => crate::command_modules::bookmark_target_module(mark),
+        MarkItem::File(path) if d.v.is_board(path) => Some(Owner::Builtin(Module::Canvas)),
+        MarkItem::File(path) if d.v.is_base(path) => Some(Owner::Builtin(Module::Bases)),
+        _ => None,
+    }
+}
+
 fn row_info(i: usize, row: &MarkRow, visible: bool, panel: bool, d: &Desk) -> Value {
     let lang = d.appearance.language;
     let can_reveal = panel
@@ -44,10 +58,71 @@ fn row_info(i: usize, row: &MarkRow, visible: bool, panel: bool, d: &Desk) -> Va
         .iter()
         .map(|(key, _)| *key)
         .collect::<Vec<_>>();
-    json!({"additionalPaneTypes":additional,"index":i,"title":row.title,"label":bookmarks::clipboard::label(row,lang),"copyParts":bookmarks::clipboard::copy_parts(&row.item),"depth":row.depth,"folded":row.folded,"visible":visible,"canReveal":can_reveal,"target":target(&row.item)})
+    let tab_behavior =
+        bookmarks::open::note_path(&row.item).and_then(|path| d.document_tab_behavior(path));
+    let module = target_module(d, &row.item);
+    json!({"targetModule":module.map(|m| m.setting()),
+        "targetModuleEnabled":module.map(|m| m.active(&d.workspace)),
+        "tabBehavior":tab_behavior,"additionalPaneTypes":additional,"index":i,"title":row.title,"label":bookmarks::clipboard::label(row,lang),"copyParts":bookmarks::clipboard::copy_parts(&row.item),"depth":row.depth,"folded":row.folded,"visible":visible,"canReveal":can_reveal,"target":target(&row.item)})
 }
 
 impl Desk {
+    fn cursor_bookmark_snapshot(
+        &self,
+        w: &Window,
+        cx: &App,
+    ) -> Option<(EntityId, Entity<EditorState>, Value)> {
+        let handle = w.window_handle();
+        if !self.has_window(handle) && !self.can_mark_cursor() {
+            return None;
+        }
+        let (t, editor) = self.bookmark_editor(handle, cx)?;
+        let e = editor.read(cx);
+        let line = e.cursor_position().line as usize + 1;
+        let text = e.value();
+        let spans = bookmark_spans(e, &text);
+        let token = digest_hex(
+            &json!([
+                format!("{:p}", Arc::as_ptr(&self.vault_session)),
+                handle.window_id().as_u64(),
+                format!("{:?}", editor.entity_id()),
+                &t.n.path,
+                &t.n.rev,
+                line,
+                spans,
+                digest_hex(&text)
+            ])
+            .to_string(),
+        );
+        Some((
+            t.e.entity_id(),
+            editor,
+            json!({"line":line,"path":t.n.path,"token":token,
+                "selectionCount":spans.len(),
+                "ranges":spans.iter().take(100).map(|(a,b)| [a+1,b+1]).collect::<Vec<_>>(),
+                "rangesTruncated":spans.len()>100}),
+        ))
+    }
+
+    fn bookmark_tabs_snapshot(&self, w: &Window, cx: &App) -> (Vec<MarkItem>, String) {
+        let handle = w.window_handle();
+        let window = self.has_window(handle).then_some(handle);
+        let items = self.group_mark_items(window, cx);
+        let group = window
+            .is_none()
+            .then(|| format!("{:p}", Arc::as_ptr(&self.main_links[0].group)));
+        let token = digest_hex(
+            &json!([
+                format!("{:p}", Arc::as_ptr(&self.vault_session)),
+                handle.window_id().as_u64(),
+                group,
+                &items
+            ])
+            .to_string(),
+        );
+        (items, token)
+    }
+
     fn bookmark_token(&self, snapshot: &bookmarks::Rows, cx: &App) -> String {
         let form = self.mark_edit.as_ref().map(|e| {
             json!([
@@ -55,6 +130,10 @@ impl Desk {
                 e.input.read(cx).value().as_ref(),
                 e.parent,
                 e.removing,
+                e.insertion().map(|plan| (plan.at, &plan.marker)),
+                e.reading_source
+                    .as_ref()
+                    .map(|source| (&source.path, &source.revision)),
                 e.error
             ])
         });
@@ -69,6 +148,13 @@ impl Desk {
                 self.appearance.language,
                 form,
                 moving,
+                ([
+                    vault::editor_import::Module::Files,
+                    vault::editor_import::Module::Search,
+                    vault::editor_import::Module::Graph,
+                    vault::editor_import::Module::Web
+                ]
+                .map(|module| module.current(&self.workspace))),
                 self.document_pane_signature()
             ])
             .to_string(),
@@ -153,11 +239,7 @@ impl Desk {
         } else if a.get("url").is_some() {
             return Err(INVALID);
         }
-        if matches!(&item, MarkItem::Target(Bookmark::Search { .. }))
-            && !self.workspace.search_enabled
-            || matches!(&item, MarkItem::Target(Bookmark::Graph(_))) && !self.workspace.graph
-            || matches!(&item, MarkItem::Target(Bookmark::Link(_))) && !self.workspace.web
-        {
+        if target_module(self, &item).is_some_and(|module| !module.active(&self.workspace)) {
             return Err("Enable the corresponding bookmark target module first");
         }
         if item.group() {
@@ -198,6 +280,17 @@ impl Desk {
         let mut out = json!({"token":token,"panel":visible,"visibleCount":snapshot.rows.len(),
             "moving":self.mark_transfer.as_ref().filter(|d|self.valid_mark_drag(d)).and_then(|d|position(&d.item))});
         out["style"] = crate::tree_style::Style::new(self).describe();
+        if self.mark_edit.is_none() {
+            if a["cursor"] == true
+                && let Some((_, _, cursor)) = self.cursor_bookmark_snapshot(w, cx)
+            {
+                out["cursor"] = cursor;
+            }
+            let (items, token) = self.bookmark_tabs_snapshot(w, cx);
+            if !items.is_empty() {
+                out["tabs"] = json!({"count":items.len(),"token":token});
+            }
+        }
         if visible {
             out["navigation"] = cursor.describe(&snapshot, scroll, self, w, &a["view"]);
         }
@@ -205,6 +298,10 @@ impl Desk {
         if let Some(e) = &self.mark_edit {
             let at = e.key.as_ref().and_then(position);
             let current = e.rows == rows
+                && e.cursor_source.as_ref().is_none_or(|s| s.current(self, cx))
+                && e.reading_source
+                    .as_ref()
+                    .is_none_or(|s| s.current(self, cx))
                 && e.outline
                     .as_ref()
                     .is_none_or(|o| o.source(self, cx).is_some());
@@ -216,6 +313,9 @@ impl Desk {
             }
             let title = e.input.read(cx).value();
             out["form"] = json!({"inWindow":e.in_window(w),"separateWindow":self.has_window(e.window),"modified":e.pending(cx),"mode":if e.removing{"removeGroup"}else if e.items.is_empty(){if at.is_some(){"renameGroup"}else{"newGroup"}}else if at.is_some(){"edit"}else{"add"},
+                "readingSource":e.reading_source.as_ref().map(|s| json!({"path":s.path,"revision":s.revision})),
+                "blockInsertion":e.insertion().map(|plan| json!({"byteOffset":plan.at, "line":plan.line, "text":plan.marker,
+                    "path":e.cursor_source.as_ref().map(|source| &source.path)})),
                 "index":at,"parent":e.parent.and_then(|id|position(&MarkItem::Group(id))),
                 "title":(title.len()<=4096).then_some(title.as_ref()),"error":e.error,"current":current,
                 "composing":e.input.read(cx).is_composing(),"count":removed.map_or(e.items.len(),|(_,n)|n)});
@@ -342,6 +442,8 @@ impl Desk {
         let snapshot = self.check_mark_action(a, cx)?;
         let allowed: &[&str] = match op {
             "file" | "folder" | "group" | "cancel" => &["view"],
+            "heading" | "block" => &["view", "cursorToken"],
+            "tabs" => &["view", "tabsToken"],
             "cancelMove" => &["view"],
             "edit" => &["view", "index"],
             "copy" => &["view", "index", "part"],
@@ -351,7 +453,7 @@ impl Desk {
             "foldAll" => &["view", "folded"],
             "move" => &["view", "index", "before", "inside"],
             "set" => &["view", "title", "parent", "root"],
-            "apply" => &["view", "reviewed", "count"],
+            "apply" => &["view", "reviewed", "count", "insertBlockId"],
             _ => return Err(INVALID),
         };
         check_parameters(a, allowed)?;
@@ -405,6 +507,11 @@ impl Desk {
                     return Ok(json!({"state":"editing"}));
                 }
                 "apply" if a["reviewed"] == true => {
+                    if e.insertion().is_some() != (a["insertBlockId"] == true) {
+                        return Err(
+                            "Review form.blockInsertion and use insertBlockId=true only for the proposed note edit",
+                        );
+                    }
                     if e.removing {
                         if Some(index(a, "count")?) != e.removal_count() {
                             return Err("Confirm the entire group including its descendants");
@@ -455,6 +562,34 @@ impl Desk {
                     key
                 };
                 self.place_marks(vec![target], w, cx);
+                None
+            }
+            "heading" | "block" => {
+                let (writer, editor, cursor) =
+                    self.cursor_bookmark_snapshot(w, cx).ok_or(INVALID)?;
+                if a["cursorToken"] != cursor["token"] {
+                    return Err(
+                        "Cursor or note changed. Refresh desktop_bookmarks with cursor=true",
+                    );
+                }
+                if let Err(message) = self.mark_editor_cursor(writer, editor, op == "block", w, cx)
+                {
+                    return Ok(json!({"state":"error","error":message}));
+                }
+                if self.mark_edit.is_none() {
+                    return Ok(json!({"state":"unchanged"}));
+                }
+                None
+            }
+            "tabs" => {
+                let (items, token) = self.bookmark_tabs_snapshot(w, cx);
+                if items.is_empty() || a["tabsToken"] != token {
+                    return Err("Tab group changed. Refresh desktop_bookmarks");
+                }
+                self.place_marks(items, w, cx);
+                if self.mark_edit.is_none() {
+                    return Ok(json!({"state":"unchanged"}));
+                }
                 None
             }
             "group" => {

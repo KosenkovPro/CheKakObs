@@ -20,13 +20,48 @@ pub(crate) struct InlineBases {
     epoch: Weak<()>,
     source: Weak<Vault>,
 }
+type SavedPosition = (String, usize, String, vault::bases::Position);
+pub(super) struct Unresolved {
+    pub(super) path: String,
+    pub(super) revision: String,
+    pub(super) issue: vault::bases::ViewIssue,
+    pub(super) views: Vec<vault::bases::ViewInfo>,
+}
+
+pub(super) fn unpack_preview(
+    loaded: vault::Result<vault::bases::EmbedPreview>,
+    unresolved: &mut Option<Arc<Unresolved>>,
+) -> vault::Result<(Option<String>, usize, Document)> {
+    use vault::bases::EmbedPreview;
+    loaded.and_then(|preview| match preview {
+        EmbedPreview::Loaded(path, i, doc) => Ok((path, i, *doc)),
+        EmbedPreview::Unresolved {
+            path,
+            revision,
+            issue,
+            views,
+            ..
+        } => {
+            let message = issue.message.clone();
+            *unresolved = Some(Arc::new(Unresolved {
+                path,
+                revision,
+                issue,
+                views,
+            }));
+            Err(message)
+        }
+    })
+}
+
 struct Slot {
+    requested_catalog: Option<(String, String)>,
     def: Embed,
     after_save: Option<(Embed, usize)>,
     selected: Option<usize>,
     view: View,
     pending: bool,
-    saved_position: Option<(String, usize, String, vault::bases::Position)>,
+    saved_positions: Vec<SavedPosition>,
     display_revision: Option<String>,
 }
 impl Slot {
@@ -38,9 +73,10 @@ impl Slot {
         Self {
             def,
             after_save: None,
+            requested_catalog: None,
             selected: None,
             pending: false,
-            saved_position: None,
+            saved_positions: Vec::new(),
             display_revision: None,
             view: View {
                 path,
@@ -61,11 +97,14 @@ impl Slot {
                 interrupted_range: false,
                 history_focus: None,
                 paste: None,
+                item_review: None,
                 summary: None,
                 selection: None,
                 link_page: None,
+                link_keys: None,
                 scroll: ScrollHandle::default(),
                 choices: ScrollHandle::default(),
+                catalog_cursor: None,
                 raw_scroll: ScrollHandle::default(),
                 choice_geometry: Default::default(),
                 cards: Default::default(),
@@ -79,15 +118,20 @@ impl Slot {
                 csv_separator: Default::default(),
                 formatted_csv: Default::default(),
                 formats: Default::default(),
+                pending_tab: None,
+                unresolved: None,
                 embedded_separators: Default::default(),
             },
         }
     }
     fn can_try_first(&self) -> bool {
-        matches!(self.view.data, Some(Err(_)))
+        self.view
+            .unresolved
+            .as_ref()
+            .is_none_or(|u| u.views.first().is_some_and(|v| v.issue.is_none()))
+            && matches!(self.view.data, Some(Err(_)))
             && !self.pending
             && !self.view.checking
-            && self.selected != Some(0)
             && matches!(self.def, Embed::File { ref link, .. } if link.contains('#'))
     }
 
@@ -108,17 +152,36 @@ impl Slot {
             self.view
                 .embedded_separators
                 .insert(self.view.index, self.view.csv_separator);
-            self.saved_position = data.as_ref().ok().and_then(|doc| {
-                Some((
-                    self.view.path.clone(),
-                    self.view.index,
-                    doc.views.get(self.view.index)?.clone(),
-                    self.view.capture_position(doc)?,
-                ))
-            });
+            if let Ok(doc) = data {
+                self.saved_positions
+                    .retain(|(_, index, _, _)| *index != self.view.index);
+                if let Some(position) = self.view.capture_position(doc)
+                    && let Some(name) = doc.views.get(self.view.index)
+                {
+                    if self.saved_positions.len() >= 8 {
+                        self.saved_positions.remove(0);
+                    }
+                    self.saved_positions.push((
+                        self.view.path.clone(),
+                        self.view.index,
+                        name.clone(),
+                        position,
+                    ));
+                }
+            }
         }
-        if selected.is_some_and(|i| i != self.view.index) {
-            self.saved_position = None;
+        if let Some(catalog) = self.view.unresolved.take() {
+            self.view.catalog_cursor = None;
+            self.view.choices = ScrollHandle::default();
+            self.view.choice_geometry = Default::default();
+            self.requested_catalog =
+                selected.map(|_| (catalog.path.clone(), catalog.revision.clone()));
+        } else if let Some(Ok(doc)) = &self.view.data {
+            self.requested_catalog = selected
+                .and_then(|_| doc.file_revision())
+                .map(|r| (self.view.path.clone(), r.to_owned()));
+        } else if selected.is_none() {
+            self.requested_catalog = None;
         }
         self.selected = selected;
         self.pending = false;
@@ -134,6 +197,7 @@ impl Slot {
         self.view.revealing_row = Default::default();
         self.view.selection = None;
         self.view.link_page = None;
+        self.view.link_keys = None;
         self.view.sort = None;
         self.view.scroll = ScrollHandle::default();
         self.view.refresh_images();
@@ -240,6 +304,7 @@ impl InlineBases {
                 *slot = previous;
                 if key != row {
                     slot.view.paste = None;
+                    slot.view.item_review = None;
                     slot.view.summary = None;
                     slot.view.edit = None;
                 }
@@ -285,7 +350,7 @@ impl InlineBases {
 pub(crate) enum WindowAction {
     QueryPanel(String, std::sync::Weak<()>),
     QueryBookmark(String, std::sync::Weak<()>),
-    Base(Option<usize>),
+    Base(usize, String),
     Computed(String),
     BasePlace(String, crate::search_panel::SearchOpen),
     BaseWeb {
@@ -374,7 +439,12 @@ impl Desk {
                     || (!enabled && slot.view.data.is_some())
                     || (changed && matches!(slot.view.data, Some(Err(_))))
                 {
-                    slot.reset(slot.selected)
+                    let selected = match &slot.view.data {
+                        Some(Ok(_)) => slot.selected.map(|_| slot.view.index),
+                        Some(Err(_)) => None,
+                        None => slot.selected,
+                    };
+                    slot.reset(selected)
                 }
             }
         }
@@ -391,13 +461,23 @@ impl Desk {
         let token = Arc::downgrade(&slot.view.generation);
         let def = slot.def.clone();
         let selected = slot.selected;
-        let saved = slot.saved_position.clone();
+        let saved = slot.saved_positions.clone();
         let initial_path = slot.view.path.clone();
+        let requested_catalog = slot.requested_catalog.clone();
         let task = cx.background_executor().spawn(async move {
-            let mut result = def.load(&vault, selected, || token.strong_count() == 0);
+            let cancelled = || token.strong_count() == 0;
+            let loaded = match (selected, requested_catalog) {
+                (Some(i), Some((path, revision))) => {
+                    def.preview_choice(&vault, &path, &revision, i, cancelled)
+                }
+                _ => def.preview(&vault, selected, cancelled),
+            };
+            let mut unresolved = None;
+            let mut result = unpack_preview(loaded, &mut unresolved);
             // Reapply sorting off the UI thread, before resolving a range.
             let restored = result.as_mut().ok().and_then(|(path, index, doc)| {
-                let (old_path, old_index, name, pos) = saved?;
+                let (old_path, old_index, name, pos) =
+                    saved.into_iter().find(|(_, i, _, _)| *i == *index)?;
                 if path.as_ref().unwrap_or(&initial_path) != &old_path
                     || *index != old_index
                     || doc.views.get(*index) != Some(&name)
@@ -409,12 +489,13 @@ impl Desk {
             (
                 token,
                 result,
+                unresolved,
                 restored,
                 vault.pending_base_range().unwrap_or(true),
             )
         });
         cx.spawn(async move |this, cx| {
-            let (token, result, restored, interrupted) = task.await;
+            let (token, result, unresolved, restored, interrupted) = task.await;
             if token.strong_count() == 0 {
                 return;
             }
@@ -437,12 +518,26 @@ impl Desk {
                         cx.notify();
                         return;
                     }
+                    if let Some(catalog) = &unresolved {
+                        slot.view.path.clone_from(&catalog.path);
+                    }
+                    slot.view.unresolved = unresolved;
+                    slot.requested_catalog = None;
+                    if result.is_err() {
+                        slot.selected = None;
+                    }
                     slot.view.interrupted_range = interrupted;
                     let mut range = None;
                     slot.view.data = Some(result.map(|(path, i, doc)| {
+                        let previous = slot
+                            .saved_positions
+                            .iter()
+                            .position(|(_, index, _, _)| *index == i)
+                            .map(|j| slot.saved_positions.remove(j));
                         if slot.display_revision.take().as_deref() != Some(doc.display_revision())
                             || path.as_ref().is_some_and(|p| p != &slot.view.path)
                         {
+                            slot.saved_positions.clear();
                             slot.view.formats.clear();
                             slot.view.formatted_csv.clear();
                             slot.view.embedded_separators.clear();
@@ -457,7 +552,6 @@ impl Desk {
                         if let Some(path) = path {
                             slot.view.path = path
                         }
-                        let previous = slot.saved_position.take();
                         if let Some(pos) = restored {
                             range = slot.view.install_position(pos, &doc);
                         } else if let Some((path, index, name, saved)) = previous
@@ -498,7 +592,7 @@ impl Desk {
         };
         let h = match &v.data {
             None => 72.,
-            Some(Err(_)) => 110.,
+            Some(Err(_)) if v.unresolved.is_none() => 110.,
             _ => 340.,
         };
         let generation = Arc::downgrade(&v.generation);
@@ -514,27 +608,25 @@ impl Desk {
                                 if !handle.is_focused(w) {
                                     return;
                                 }
-                                let mods = e.keystroke.modifiers;
                                 let at = Some((host, row));
-                                if e.keystroke.key == "z"
-                                    && (mods.control || mods.platform)
-                                    && !mods.alt
-                                {
+                                if let Some(redo) = crate::hotkeys::history_redo(&e.keystroke) {
                                     cx.stop_propagation();
                                     w.prevent_default();
                                     if !e.is_held
-                                        && desk
-                                            .panel_mut(at, &generation)
-                                            .is_some_and(|v| v.paste.is_none())
+                                        && desk.panel_mut(at, &generation).is_some_and(|v| {
+                                            v.paste.is_none() && v.item_review.is_none()
+                                        })
                                     {
-                                        desk.preview_history(at, mods.shift, w, cx);
+                                        desk.preview_history(at, redo, w, cx);
                                     }
                                 } else if e.keystroke.key == "escape"
                                     && let Some(view) = desk.panel_mut(at, &generation)
                                 {
                                     cx.stop_propagation();
                                     w.prevent_default();
-                                    if view.paste.take().is_none() {
+                                    if view.item_review.take().is_none()
+                                        && view.paste.take().is_none()
+                                    {
                                         view.history_focus = None;
                                         if matches!(host, Host::Window(_)) {
                                             w.blur(cx);
@@ -570,11 +662,19 @@ impl Desk {
         source: &str,
         cx: &mut Context<Self>,
     ) {
+        let vault = self.v.clone();
         if let Some(slot) = self.host_blocks(pane).and_then(|b| b.slots.get_mut(&row))
             && token.ptr_eq(&Arc::downgrade(&slot.view.generation))
         {
             match &slot.def {
-                Embed::File { .. } => slot.reset(Some(index)),
+                Embed::File { .. } => {
+                    slot.reset(Some(index));
+                    // The save replaced the old revision. Bind to the bytes just written.
+                    slot.requested_catalog = Some((
+                        slot.view.path.clone(),
+                        vault.base_source_revision(&slot.view.path, source),
+                    ));
+                }
                 Embed::Block { from, .. } => {
                     slot.after_save = Some((
                         Embed::Block {
@@ -590,6 +690,161 @@ impl Desk {
             }
             cx.notify();
         }
+    }
+
+    pub(super) fn base_alternatives_key(
+        &mut self,
+        at: Option<Location>,
+        token: &Weak<()>,
+        event: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        if event.keystroke.modifiers.modified()
+            || !matches!(
+                key,
+                "up" | "down" | "home" | "end" | "pageup" | "pagedown" | "enter"
+            )
+        {
+            return false;
+        }
+        let Some((view, _)) = self
+            .watched_bases(true)
+            .find(|(view, _)| token.ptr_eq(&Arc::downgrade(&view.generation)))
+        else {
+            return false;
+        };
+        let Some(catalog) = &view.unresolved else {
+            return false;
+        };
+        let available: Vec<_> = catalog
+            .views
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.issue.is_none().then_some(i))
+            .collect();
+        let Some(last) = available.len().checked_sub(1) else {
+            return false;
+        };
+        let current = view
+            .catalog_cursor
+            .and_then(|i| available.binary_search(&i).ok());
+        w.prevent_default();
+        cx.stop_propagation();
+        if key == "enter" {
+            if let Some(pos) = current
+                && !event.is_held
+            {
+                if let Some(loc) = at {
+                    self.inline_reload(loc, token, Some(available[pos]), cx);
+                } else {
+                    self.choose_tab_view(token, available[pos], w, cx);
+                }
+            }
+            return true;
+        }
+        let step = if key.starts_with("page") { 8 } else { 1 };
+        let next = match key {
+            "home" => 0,
+            "end" => last,
+            "up" | "pageup" => current.map_or(last, |i| i.saturating_sub(step)),
+            _ => current.map_or(0, |i| (i + step).min(last)),
+        };
+        view.catalog_cursor = Some(available[next]);
+        view.choices.scroll_to_item(available[next]);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn unresolved_base_panel(
+        &self,
+        view: &View,
+        at: Option<Location>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let catalog = view.unresolved.as_ref()?;
+        let lang = self.appearance.language;
+        let token = Arc::downgrade(&view.generation);
+        let accent = self.accent();
+        let mut list = div()
+            .id("inline-base-alternatives")
+            .track_scroll(&view.choices)
+            .tab_index(0)
+            .aria_label(lang.text("Выбор представления базы", "Choose a base view"))
+            .focus_visible(move |d| d.border_1().border_color(accent))
+            .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                s.base_alternatives_key(at, &token, e, w, cx);
+            }))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        for (index, info) in catalog.views.iter().enumerate() {
+            let name = info.name.as_deref().unwrap_or("—");
+            let kind = view_style(info.kind.as_deref(), lang).1;
+            let title = format!("#{} · {} · {}", index + 1, name, kind);
+            let line = div().w_full().truncate().px_1().py_1();
+            if let Some(issue) = &info.issue {
+                let detail = view_issue_text(issue, info.kind.as_deref(), lang);
+                let text = format!("{title} · {detail}");
+                list = list.child(
+                    line.id(("inline-invalid-view", index))
+                        .child(text.clone())
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
+                        }),
+                );
+            } else {
+                let key = Arc::downgrade(&view.generation);
+                let tint = self.selected();
+                list = list.child(
+                    line.id(("inline-choose-view", index))
+                        .when(view.catalog_cursor == Some(index), |d| d.bg(tint))
+                        .role(Role::Button)
+                        .aria_label(title.clone())
+                        .text_color(self.accent())
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(tint))
+                        .child(title.clone())
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(title.clone()).build(w, cx)
+                        })
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            cx.stop_propagation();
+                            if let Some(loc) = at {
+                                s.inline_reload(loc, &key, Some(index), cx);
+                            } else {
+                                s.choose_tab_view(&key, index, w, cx);
+                            }
+                        })),
+                );
+            }
+        }
+        let message = view_issue_text(&catalog.issue, None, lang);
+        let hint = if catalog.views.iter().any(|info| info.issue.is_none()) {
+            lang.text(
+                "↑ ↓ · Выбрать     Enter · Открыть",
+                "↑ ↓ · Select     Enter · Open",
+            )
+        } else {
+            lang.text("Нет доступных представлений", "No available views")
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .flex_1()
+                .child(div().flex_none().child(message))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(self.muted_text())
+                        .child(hint),
+                )
+                .child(list),
+        )
     }
 
     pub(super) fn can_try_first(&self, (host, row): Location) -> bool {

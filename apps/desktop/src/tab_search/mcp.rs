@@ -66,18 +66,7 @@ impl Views {
             })
             || self.hits.len() != next.len()
             || self.hits.iter().zip(&next).any(|(a, b)| {
-                !a.same(b)
-                    || a.title != b.title
-                    || a.details != b.details
-                    || a.pinned != b.pinned
-                    || a.video_path != b.video_path
-                    || a.group_number != b.group_number
-                    || a.strip_group != b.strip_group
-                    || a.strip_position != b.strip_position
-                    || a.window_number != b.window_number
-                    || a.document_type() != b.document_type()
-                    || a.linked_path != b.linked_path
-                    || a.conflict != b.conflict
+                a.changed_since(b)
             })
         {
             for hit in &next {
@@ -222,7 +211,11 @@ impl Views {
                 Pick::Blank(_) if h.editor.is_some() => ("linked",h.linked_path.as_deref()),
                 Pick::Blank(_) => ("blank",None),
                 _ if h.place==Place::Graph => ("graph",None),
-                _ => ("web",video),
+                _ => (match page_index.and_then(|i|desk.web.items[i].media_kind()) {
+                    Some(vault::LocalMedia::Picture) => "image",
+                    Some(vault::LocalMedia::Audio) => "audio",
+                    _ => "web",
+                },video),
             };
             let window = match h.place {
                 Place::Window(handle) | Place::Detached(handle) => {
@@ -251,12 +244,46 @@ impl Views {
             let selected = h.selected_in_group(desk);
             let shown = match h.place {
                 Place::Graph => h.editor.map(|id| desk.graph_shown(id)),
-                Place::Web => page_index.map(|i| desk.web.active == Some(i)
-                    || (!desk.group_zoomed() && desk.parked_pages().any(|page| page == i))),
+                Place::Web => page_index.map(|i| desk.displayed_pages().any(|page| page == i)),
                 Place::Main(target) if target != PaneTarget::Active && desk.group_zoomed() => Some(false),
                 _ => selected,
             };
-            let pdf = h.pdf_summary(desk,cx);
+            let dock_groups = match (&h.pick, h.place) {
+                (Pick::File(path), Place::Detached(window))
+                    if desk.files_out.window(path,window).is_some() => {
+                    let origin = h.group.as_ref().and_then(|owner|self.groups.iter().position(|g|g.identity.ptr_eq(owner))).map(|n|n+1);
+                    let available = self.groups.iter().enumerate()
+                        .filter(|(_,g)|desk.file_dock_available(path,window,g.role))
+                        .map(|(i,_)|i+1).collect::<Vec<_>>();
+                    Some(json!({"origin":origin, "available":available}))
+                }
+                _ => None,
+            };
+            let placement = |path: &str, enabled: bool| {
+                let parked = matches!(h.place, Place::Main(_)) && desk.files_out.for_group(path,h.group.as_ref()).is_some();
+                let pending = desk.file_openings.pending(path,h.group.as_ref());
+                let addressable = enabled && !parked && !pending
+                    && (matches!(h.place, Place::Detached(_))
+                        || (h.place == Place::Main(PaneTarget::Active) && selected == Some(true)));
+                (parked, addressable, matches!(h.place,Place::Main(_)) && !parked && !pending && enabled)
+            };
+            let canvas = path.filter(|path| kind == "file" && desk.v.is_board(path)).map(|path| {
+                let (parked, addressable, can_detach) = placement(path, desk.workspace.canvas);
+                json!({"parked":parked,"addressable":addressable,"canDetach":can_detach})
+            });
+            let base = path.filter(|path| kind == "file" && desk.v.is_base(path)).map(|path| {
+                let (parked, addressable, can_detach) = placement(path, desk.workspace.bases);
+                let current = h.base_position(desk, path, cx);
+                json!({"parked":parked,"addressable":addressable,"canDetach":can_detach && desk.pending_base_path()!=Some(path),
+                    "viewIndex":current.as_ref().map(|(i,_)|i),"viewName":current.and_then(|(_,name)|name)})
+            });
+            let mut pdf = h.pdf_summary(desk,cx);
+            if let (Some(path), Some(summary)) = (path, &mut pdf) {
+                let (parked, addressable, can_detach) = placement(path, true);
+                summary["parked"] = json!(parked);
+                summary["addressable"] = json!(addressable);
+                summary["canDetach"] = json!(can_detach);
+            }
             let audio_window = match (&h.pick, h.place) {
                 (Pick::File(path), Place::Detached(_)) => desk.audio_window_info(path),
                 _ => None,
@@ -268,7 +295,7 @@ impl Views {
             };
             let owner = h.editor.filter(|_| matches!(kind, "note" | "linked"));
             let source_closed = owner.map(|id| desk.linked_sources.contains_key(&id));
-            json!({"saveOwner":owner.map(|id|format!("{id:?}")),"sourceClosed":source_closed,"tabLabel":tab_label,"pdf":pdf,"audioWindow":audio_window,"graphTab":graph.map(|g|g.tab_key()),"graphGroup":graph.map(|g|desk.graph_position(g)),"graphPosition":graph.and_then(|g|desk.graph_header_index(g)).map(|n| n+1),"pinned":h.pinned,"conflict":h.conflict,"selectedNote":selected_note,"selectedStart":selected_start,"view":format!("{}-{}",self.revision,i),"kind":kind,"documentType":h.document_type(),"copyFormats":h.copy_formats(desk),"folderQuery":original.in_folder_of(h),"localVideo":video.is_some(),"path":path,"window":window,"windowNumber":h.window_number,"windowQuery":original.in_window_of(h),
+            json!({"saveOwner":owner.map(|id|format!("{id:?}")),"sourceClosed":source_closed,"tabLabel":tab_label,"dockGroups":dock_groups,"canvas":canvas,"base":base,"pdf":pdf,"audioWindow":audio_window,"graphTab":graph.map(|g|g.tab_key()),"graphGroup":graph.map(|g|desk.graph_position(g)),"graphPosition":graph.and_then(|g|desk.graph_header_index(g)).map(|n| n+1),"pinned":h.pinned,"conflict":h.conflict,"selectedNote":selected_note,"selectedStart":selected_start,"view":format!("{}-{}",self.revision,i),"kind":kind,"documentType":h.document_type(),"copyFormats":h.copy_formats(desk),"folderQuery":original.in_folder_of(h),"localVideo":h.media_kind == Some(vault::LocalMedia::Video),"path":path,"window":window,"windowNumber":h.window_number,"windowQuery":original.in_window_of(h),
                 "stripGroup":h.strip_group,"stripPosition":h.strip_position,
                 "group":group,"filterGroup":h.group_number,"selectedInGroup":selected,"visible":shown,"position":position,"remembered":page_index.map(|i|desk.web.items[i].remembered()),"suspended":page_index.map(|i|desk.web.items[i].suspended),"pagePosition":page_index.map(|i| i + 1),"pageGroup":page_slot.map(|v|v.0),"pageGroupPosition":page_slot.map(|v|v.1),"title":h.title.chars().take(512).collect::<String>(),
                 "details":h.details.chars().take(512).collect::<String>()})
@@ -340,7 +367,7 @@ impl Views {
         let from = self
             .resolve(desk, args)?
             .page_index(desk)
-            .ok_or("Select a web or video tab")?;
+            .ok_or("Select a web or media tab")?;
         if let Some(number) = args.get("group") {
             if args.get("before").is_some() || args.get("after").is_some() {
                 return Err("Supply group or an anchor, not both");
@@ -365,7 +392,7 @@ impl Views {
         let anchor = self
             .hit_by_id(id)?
             .page_index(desk)
-            .ok_or("Anchor must be a web or video tab")?;
+            .ok_or("Anchor must be a web or media tab")?;
         if from == anchor {
             return Err("Select a different anchor");
         }
@@ -451,9 +478,11 @@ impl Views {
                     .is_some_and(|s| s.window == Some(h) && s.id.get() == hit.editor)
                 {
                     desk.finish_media_transfer(path, h, cx);
-                } else if !desk.files_out.get(path).is_some_and(|link| {
-                    link.window == h && Some(link.view.entity_id()) == hit.editor
-                }) || !desk.guard_window_fields(cx)
+                } else if !desk
+                    .files_out
+                    .window(path, h)
+                    .is_some_and(|link| Some(link.view.entity_id()) == hit.editor)
+                    || !desk.guard_window_fields(cx)
                     || !desk.dock_file_view(path, h, None, w, cx)
                 {
                     return Err("File changed or cannot return to main window");
@@ -511,6 +540,52 @@ impl Views {
         self.hit_by_id(&args["view"])
     }
 
+    pub(crate) fn document_window(
+        &mut self,
+        desk: &Desk,
+        path: &str,
+        id: &Value,
+        selector: &str,
+    ) -> Result<Option<(AnyWindowHandle, Entity<Desk>)>, &'static str> {
+        let expected = match selector {
+            "pdfView" => desk.v.local_media(path) == Some(vault::LocalMedia::Pdf),
+            "canvasView" => desk.workspace.canvas && desk.v.is_board(path),
+            "baseView" => desk.workspace.bases && desk.v.is_base(path),
+            _ => false,
+        };
+        if self.revision == 0 || !expected {
+            return Err(STALE);
+        }
+        self.refresh(desk);
+        let hit = self.hit_by_id(id)?;
+        if desk.file_openings.pending(path, hit.group.as_ref()) {
+            return Err(STALE);
+        }
+        if !matches!(&hit.pick, Pick::File(p) if p == path) {
+            return Err(STALE);
+        }
+        match hit.place {
+            Place::Main(PaneTarget::Active)
+                if !desk.active_file_parked(path)
+                    && desk.active_file_path().as_deref() == Some(path)
+                    && hit.group.as_ref().is_some_and(|group| {
+                        group.ptr_eq(&Arc::downgrade(&desk.main_links[0].group))
+                    }) =>
+            {
+                Ok(None)
+            }
+            Place::Detached(h) => {
+                let link = desk
+                    .files_out
+                    .window(path, h)
+                    .filter(|l| Some(l.view.entity_id()) == hit.editor)
+                    .ok_or(STALE)?;
+                Ok(Some((link.window, link.view.clone())))
+            }
+            _ => Err("Focus the document view and refresh desktop_views"),
+        }
+    }
+
     fn hit_by_id(&self, id: &Value) -> Result<Hit, &'static str> {
         Ok(self.hits[self.hit_index(id)?].clone())
     }
@@ -533,13 +608,57 @@ impl Hit {
         desk.web.locate(self.web.as_ref()?)
     }
 
+    fn base_position(&self, desk: &Desk, path: &str, cx: &App) -> Option<(usize, Option<String>)> {
+        fn live(view: &bases::View) -> (usize, Option<String>) {
+            (
+                view.index,
+                view.data
+                    .as_ref()
+                    .and_then(|d| d.as_ref().ok())
+                    .and_then(|doc| doc.saved_view_name())
+                    .map(str::to_owned),
+            )
+        }
+        let saved = |s: &vault::BaseState| (s.view, s.view_name.clone());
+        match self.place {
+            Place::Detached(w) => {
+                let link = desk.files_out.window(path, w)?;
+                return link
+                    .view
+                    .read(cx)
+                    .base
+                    .as_ref()
+                    .filter(|v| v.path == path)
+                    .map(live);
+            }
+            Place::Main(PaneTarget::Active) => {
+                if let Some(v) = desk.base.as_ref().filter(|v| v.path == path) {
+                    return Some(live(v));
+                }
+            }
+            Place::Main(group) => {
+                let pane = group.pane(desk)?;
+                if let Some(pane_file::Preview::Base(v)) = &pane.file
+                    && v.path == path
+                {
+                    return Some(live(v));
+                }
+                if let Some(vault::FileView::Base(s)) = pane.state.shared_view(path) {
+                    return Some(saved(s));
+                }
+            }
+            _ => return None,
+        }
+        desk.bases.iter().find(|s| s.path == path).map(saved)
+    }
+
     fn pdf_summary(&self, desk: &Desk, cx: &App) -> Option<Value> {
         let Pick::File(path) = &self.pick else {
             return None;
         };
         match self.place {
             Place::Detached(w) => {
-                let link = desk.files_out.get(path).filter(|link| link.window == w)?;
+                let link = desk.files_out.window(path, w)?;
                 link.view.read(cx).pdf.view_summary(path, None)
             }
             Place::Main(PaneTarget::Active) => desk.pdf.view_summary(path, None),
@@ -775,14 +894,7 @@ impl Views {
         }
         let source = match (hit.place, &hit.pick) {
             (Place::Window(h), Pick::Blank(_) | Pick::Note(_)) => h,
-            (Place::Detached(h), Pick::File(path))
-                if desk
-                    .files_out
-                    .get(path)
-                    .is_some_and(|link| link.window == h) =>
-            {
-                h
-            }
+            (Place::Detached(h), Pick::File(path)) if desk.files_out.window(path, h).is_some() => h,
             _ => return Vec::new(),
         };
         let lang = desk.appearance.language;
@@ -793,6 +905,12 @@ impl Views {
         )];
         if self.groups.len() > 1 {
             for (i, group) in self.groups.iter().enumerate() {
+                if let Pick::File(path) = &hit.pick
+                    && desk.files_out.contains_key(path)
+                    && !desk.file_dock_available(path, source, group.role)
+                {
+                    continue;
+                }
                 choices.push((
                     format!(
                         "{} {} · {}",
@@ -895,7 +1013,7 @@ impl Views {
         let op = args["operation"].as_str().ok_or("Expected operation")?;
         let can_dock_to_group = matches!(hit.place, Place::Window(_))
             || matches!((&hit.place, &hit.pick), (Place::Detached(h), Pick::File(path))
-                if desk.files_out.get(path).is_some_and(|link| link.window == *h));
+                if desk.files_out.window(path,*h).is_some());
         if args.get("group").is_some() && (op != "dock" || args.get("anchor").is_some()) {
             return Err("Use group only with dock and without anchor");
         }
@@ -982,8 +1100,23 @@ impl Views {
                         if !desk.dock_media(path, h, w, cx) {
                             return Err("Cannot return media while the main view is busy");
                         }
+                    } else if let Some((role, _)) = dock_at
+                        && !desk.file_dock_available(path, h, role)
+                    {
+                        return Err(
+                            "Destination already has this document or the source group changed",
+                        );
                     } else if !desk.dock_file_view(path, h, dock_at, w, cx) {
                         return Err("File is not a detachable document or cannot return now");
+                    }
+                } else if op == "detach"
+                    && desk.supports_group_window(path)
+                    && desk.files_out.for_group(path, hit.group.as_ref()).is_none()
+                    && !desk.file_openings.pending(path, hit.group.as_ref())
+                {
+                    let group = hit.group.clone().ok_or(STALE)?;
+                    if !desk.detach_from_strip(path.clone(), group, None, w, cx) {
+                        return Err("Document view changed or unavailable");
                     }
                 } else if op == "detach"
                     && !desk.shared_file(path)
@@ -993,7 +1126,7 @@ impl Views {
                 {
                     desk.detach_file(path.clone(), None, w, cx);
                 } else {
-                    return Err("Choose a single main Canvas, Bases or PDF view to detach");
+                    return Err("Choose a Canvas, PDF or Bases group view to detach");
                 }
             }
             Pick::Note(path) => {

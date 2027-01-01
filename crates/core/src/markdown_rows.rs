@@ -8,11 +8,24 @@ pub struct MarkdownRow {
     pub row: usize,
     pub header: usize,
     pub(crate) incomplete: bool,
+    pub line_start: usize,
+    pub quote_depth: usize,
+    /// Shared gutter in source columns. Only the heading can carry a marker.
+    pub list_columns: usize,
+    list_marker: Option<Box<str>>,
+    /// Editable syntax only. Inter-row gaps retain quote markers.
     pub source: Range<usize>,
     pub cells: Vec<Range<usize>>,
     pub align: Arc<[ColumnAlignment]>,
 }
 impl MarkdownRow {
+    pub fn display_marker(&self) -> Option<&str> {
+        match self.list_marker.as_deref() {
+            Some("-" | "+" | "*") => Some("•"),
+            marker => marker,
+        }
+    }
+
     /// Only complete tables can be edited. A truncated prefix is read-only.
     pub fn complete(&self) -> bool {
         !self.incomplete
@@ -55,6 +68,37 @@ fn cells(line: &str, start: usize) -> Vec<Range<usize>> {
     result
 }
 
+// Only consume the containers identified by the parser. Lazy continuations
+// cannot serve as safe templates for inserting new rows.
+fn quoted_content(mut line: &str, depth: usize) -> Option<&str> {
+    for _ in 0..depth {
+        let marker = line.trim_start_matches(' ');
+        if line.len() - marker.len() > 3 {
+            return None;
+        }
+        line = marker.strip_prefix('>')?;
+        line = line.strip_prefix(' ').unwrap_or(line);
+    }
+    Some(line)
+}
+
+// Start at the parser's header offset. Following rows have indentation
+// instead of list markers. Keep that indentation outside the editable cells.
+fn list_content(line: &str, quotes: usize) -> Option<&str> {
+    let mut rest = line;
+    for _ in 0..quotes {
+        rest = rest.trim_start_matches([' ', '\t']).strip_prefix('>')?;
+    }
+    rest = rest.trim_start_matches([' ', '\t']);
+    (rest.len() < line.len()).then_some(rest)
+}
+
+fn prefix_columns(prefix: &str) -> usize {
+    prefix
+        .bytes()
+        .fold(0, |col, b| col + if b == b'\t' { 4 - col % 4 } else { 1 })
+}
+
 /// Absolute UTF-8 positions in the original document. Never synthesize missing
 /// cells or discard surplus text when a permissive GFM parser accepts a row.
 pub fn markdown_rows(source: &str) -> Vec<MarkdownRow> {
@@ -77,17 +121,29 @@ pub fn markdown_rows(source: &str) -> Vec<MarkdownRow> {
     let mut row = 0;
     let mut pos = 0;
     let mut depth = 0;
+    let mut quotes = 0;
+    let mut items = 0;
     for (event, span) in Parser::new_ext(body, Options::ENABLE_TABLES).into_offset_iter() {
         let align = match event {
             Event::Start(tag) => {
                 depth += 1;
+                match &tag {
+                    Tag::BlockQuote(_) => quotes += 1,
+                    Tag::Item => items += 1,
+                    _ => {}
+                }
                 let Tag::Table(align) = tag else { continue };
-                if depth != 1 || !(1..=64).contains(&align.len()) {
+                if depth != quotes + items * 2 + 1 || !(1..=64).contains(&align.len()) {
                     continue;
                 }
                 Arc::<[ColumnAlignment]>::from(align)
             }
-            Event::End(_) => {
+            Event::End(tag) => {
+                match tag {
+                    pulldown_cmark::TagEnd::BlockQuote(_) => quotes -= 1,
+                    pulldown_cmark::TagEnd::Item => items -= 1,
+                    _ => {}
+                }
                 depth -= 1;
                 continue;
             }
@@ -97,10 +153,55 @@ pub fn markdown_rows(source: &str) -> Vec<MarkdownRow> {
         row += source[pos..begin].bytes().filter(|b| *b == b'\n').count();
         pos = begin;
         let first = result.len();
-        let lines = body[span].lines();
+        let first_byte = if quotes == 0 && items == 0 {
+            begin
+        } else {
+            source[..begin].rfind('\n').map_or(0, |i| i + 1)
+        };
+        let mut list_columns = 0;
+        let mut list_marker = None;
+        if items > 0 {
+            let prefix = &source[first_byte..begin];
+            // The checkbox belongs to the task. Do not let a column edit
+            // turn it into ordinary cell contents or move it to another cell.
+            let heading = source[first_byte..offset + span.end]
+                .lines()
+                .next()
+                .unwrap_or_default();
+            if prefix.is_empty()
+                || crate::reading::checkbox(heading).is_some()
+                || prefix.bytes().filter(|&b| b == b'>').count() != quotes
+                || !prefix.bytes().all(|b| {
+                    matches!(
+                        b,
+                        b' ' | b'\t' | b'>' | b'-' | b'+' | b'*' | b'0'..=b'9' | b'.' | b')'
+                    )
+                })
+            {
+                continue;
+            }
+            let marker = prefix.replace('>', " ");
+            let marker = marker.trim();
+            if !marker.is_empty() {
+                list_marker = Some(marker.into());
+            }
+        }
+        let lines = source[first_byte..offset + span.end].lines();
         let count = lines.clone().count();
         for (i, line) in lines.enumerate() {
+            let line_start = line.as_ptr() as usize - source.as_ptr() as usize;
+            let content = if items == 0 {
+                quoted_content(line, quotes)
+            } else if i == 0 {
+                line.get(begin - first_byte..)
+            } else {
+                list_content(line, quotes)
+            };
+            let Some(line) = content else { break };
             let start = line.as_ptr() as usize - source.as_ptr() as usize;
+            if items > 0 {
+                list_columns = list_columns.max(prefix_columns(&source[line_start..start]));
+            }
             if line.len() > 8192 {
                 break;
             }
@@ -109,6 +210,10 @@ pub fn markdown_rows(source: &str) -> Vec<MarkdownRow> {
                 break;
             }
             result.push(MarkdownRow {
+                line_start,
+                quote_depth: quotes,
+                list_columns: 0,
+                list_marker: list_marker.take(),
                 row: row + i,
                 header: row,
                 incomplete: false,
@@ -116,6 +221,11 @@ pub fn markdown_rows(source: &str) -> Vec<MarkdownRow> {
                 cells,
                 align: align.clone(),
             });
+        }
+        if items > 0 {
+            for line in &mut result[first..] {
+                line.list_columns = list_columns;
+            }
         }
         if result.len() - first < 2 {
             result.truncate(first)
@@ -370,7 +480,12 @@ mod tests {
             "[там](B.md)"
         );
         assert!(markdown_rows("a|b\n--|--\nx|y|z").iter().all(|r| r.row < 2));
-        assert!(markdown_rows("> | a | b |\n> | - | - |").is_empty());
+        let quoted = "> | a | b |\n> | - | - |";
+        let rows = markdown_rows(quoted);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(&quoted[rows[0].cells[0].clone()], " a ");
+        assert_eq!(rows[1].quote_depth, 1);
+        assert_eq!(&quoted[rows[1].line_start..rows[1].source.start], "> ");
     }
     #[test]
     fn markdown_table_limits_and_code_escape() {

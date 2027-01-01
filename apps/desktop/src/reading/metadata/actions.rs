@@ -62,6 +62,7 @@ impl Target {
 #[derive(Clone)]
 pub(crate) struct Activation {
     fields: std::sync::Weak<()>,
+    below: bool,
     page: usize,
     field: usize,
     item: usize,
@@ -87,6 +88,12 @@ impl Activation {
             return None;
         }
         if let Target::Edit(key, op) = self.target {
+            if !matches!(op, Op::Add(_))
+                && vault::properties::values_only(&panel.fields.values)
+                && !panel.fields.values.get(self.field)?.allows_nested_edit(op)
+            {
+                return None;
+            }
             if let Op::Convert(kind) = op {
                 let field = panel.fields.values.get(self.field)?;
                 if field.key != key || field.conversion_target(&d.workspace) != Some(kind) {
@@ -119,7 +126,7 @@ impl Activation {
                 if v.kind != Kind::Boolean || v.text != checked.to_string() {
                     return None;
                 }
-                if m.control || m.platform {
+                if crate::hotkeys::primary(m) {
                     return d
                         .workspace
                         .search_enabled
@@ -155,6 +162,11 @@ impl Activation {
                 Some(Cmd::Link(self.from, url))
             }
             Target::Link(l) if d.v.journal_link_current(&d.workspace.journal, from, &l) => {
+                if self.below {
+                    return d
+                        .can_split_document(&l.path)
+                        .then(|| Cmd::property_below(self.from, l));
+                }
                 Some(Cmd::property_link(self.from, l, m))
             }
             _ => None,
@@ -175,6 +187,7 @@ impl Panel<'_> {
         let target = Target::resolve(d, from, self.fields.values.get(field)?, item)?;
         Some(Activation {
             fields: Arc::downgrade(&self.fields.id),
+            below: false,
             page: self.position().1,
             field,
             item,
@@ -208,6 +221,7 @@ impl Panel<'_> {
         let query = self.fields.values.get(field)?.search_query(item)?;
         Some(Activation {
             fields: Arc::downgrade(&self.fields.id),
+            below: false,
             page: self.position().1,
             field,
             item: item.unwrap_or(0),
@@ -327,6 +341,7 @@ impl Panel<'_> {
             .bind(element, item, move |field, key, op, w, cx| {
                 let click = Activation {
                     fields: fields.clone(),
+                    below: false,
                     page,
                     field,
                     item: if let Op::MoveItem { from, .. } = op {
@@ -362,6 +377,7 @@ impl Panel<'_> {
         };
         Activation {
             fields: Arc::downgrade(&self.fields.id),
+            below: false,
             page: self.position().1,
             field,
             item: if let Op::Value(item) | Op::RemoveItem(item) = op {
@@ -389,10 +405,13 @@ impl Panel<'_> {
         let mut selected = None;
         let mut moving = false;
         let fields = &self.fields.values;
-        let movable_fields = fields.iter().filter(|f| !f.read_only).take(2).count() == 2;
+        let only = vault::properties::values_only(fields);
         if !folded && self.fields.source_lines.is_none() {
             if writable {
-                let mut offer = |field, op| {
+                let mut offer = |field: usize, op| {
+                    if only && !matches!(op, Op::Add(_)) && !fields[field].allows_nested_edit(op) {
+                        return;
+                    }
                     let click = self.edit_action(from, field, op);
                     let operation = click.target.operation();
                     let destination = click.target.destination();
@@ -413,7 +432,9 @@ impl Panel<'_> {
                         );
                     }
                     let movement = match op {
-                        Op::Rename if movable_fields => Some(("moveProperty", fields.len())),
+                        Op::Rename if reorder::has_neighbor(fields, field) => {
+                            Some(("moveProperty", fields.len()))
+                        }
                         Op::Value(_) if fields[field].list && fields[field].values.len() > 1 => {
                             Some(("moveItem", fields[field].values.len()))
                         }
@@ -443,7 +464,7 @@ impl Panel<'_> {
                     if let Some(kind) = field.conversion_target(&d.workspace) {
                         offer(i, Op::Convert(kind));
                     }
-                    if field.list && end == field.values.len() {
+                    if (field.list || field.values.is_empty()) && end == field.values.len() {
                         offer(i, Op::Append);
                     }
                     for j in start..end {
@@ -506,7 +527,7 @@ impl Panel<'_> {
         if !folded && self.fields.source_lines.is_none() {
             for &(i, _, _) in &self.fields.pages[page] {
                 let f = &fields[i];
-                types.push(json!({"field":i,"name":f.key,"format":f.format(),
+                types.push(json!({"field":i,"name":f.key,"format":f.format(),"valuesOnly":only,
                     "suggestedFormat":d.workspace.property_type(&f.key),
                     "typeMismatch":f.type_mismatch(&d.workspace).is_some(),"readOnly":f.read_only || !writable}));
             }
@@ -556,11 +577,19 @@ impl Panel<'_> {
                 if a["paneType"] == "window" && !d.can_window_document(l.kind, &l.path) {
                     return Err("Window destination unavailable");
                 }
-                if a["paneType"] == "split" && !d.can_split_document(&l.path) {
+                click.below = a["paneType"] == "down";
+                if (click.below || a["paneType"] == "split") && !d.can_split_document(&l.path) {
                     return Err("Split destination unavailable");
                 }
-                m = crate::navigation::LinkOpen::property_modifiers(l.kind, a["paneType"].as_str())
-                    .ok_or("Unsupported property destination pane")?;
+                m = crate::navigation::LinkOpen::property_modifiers(
+                    l.kind,
+                    if click.below {
+                        Some("split")
+                    } else {
+                        a["paneType"].as_str()
+                    },
+                )
+                .ok_or("Unsupported property destination pane")?;
             }
             _ => return Err("Use toggle for tags and paneType for links"),
         }
@@ -655,13 +684,18 @@ impl Activation {
             .when(
                 !matches!(self.target, Target::Edit(..) | Target::Check(..)),
                 |el| {
-                    let color = match &self.target {
-                        Target::Web(url) => {
-                            crate::reading::colors::link(d.appearance.light, url, d.accent())
-                        }
-                        _ => d.accent(),
-                    };
-                    el.text_color(color).hover(|el| el.underline())
+                    if matches!(self.target, Target::Link(_) | Target::Web(_)) {
+                        crate::reading::colors::property_link(
+                            el,
+                            d.appearance.light,
+                            matches!(self.target, Target::Web(_)),
+                            missing,
+                            d.accent(),
+                            f32::from(d.appearance.note_font()),
+                        )
+                    } else {
+                        el.text_color(d.accent()).hover(|el| el.underline())
+                    }
                 },
             )
             .when(
@@ -671,7 +705,10 @@ impl Activation {
                     el.rounded_sm().hover(move |e| e.bg(hover))
                 },
             )
-            .when(missing, |el| el.opacity(0.65))
+            .when(
+                missing && !crate::reading::colors::custom_missing_opacity(d.appearance.light),
+                |el| el.opacity(0.65),
+            )
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(title.clone()).build(w, cx))
             .on_click(move |event, w, cx| {
                 cx.stop_propagation();

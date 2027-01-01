@@ -182,6 +182,7 @@ impl Desk {
                     "desktop_picker",
                     &["desktop_filter", "desktop_create", "desktop_dismiss"],
                 ),
+                Mode::FileMenu(_) => ("fileMenu", "desktop_picker", basic),
                 Mode::GraphSources(_) => ("graphSources", "desktop_picker", basic),
                 Mode::Web => ("web", "desktop_picker", basic),
                 Mode::Palette => ("palette", "desktop_picker", basic),

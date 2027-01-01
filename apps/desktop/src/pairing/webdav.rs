@@ -29,7 +29,155 @@ pub(super) struct Remote {
     pub(super) marked: std::collections::BTreeSet<String>,
 }
 
+pub(super) fn queue_message(full: bool, lang: vault::UiLanguage) -> String {
+    if full {
+        lang.text(
+            "Выбрана часть файлов. Предел очереди — 256 файлов и 512 МиБ",
+            "Partial selection. Queue limit is 256 files and 512 MiB",
+        )
+        .into()
+    } else {
+        String::new()
+    }
+}
+
+const QUEUE_LIMIT: &str = "Queue limit is 256 files and 512 MiB";
+
 impl Remote {
+    pub(super) fn history_root(&self, cx: &App) -> Option<String> {
+        if !self.hosted || self.inventory.is_none() {
+            return None;
+        }
+        Endpoint::sync_root(&self.address.read(cx).value()).ok()
+    }
+
+    pub(super) fn focus_review(
+        &mut self,
+        lang: vault::UiLanguage,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) {
+        self.reset_password(lang, w, cx);
+        self.password.update(cx, |f, cx| f.focus(w, cx));
+    }
+
+    pub(super) fn marked_bytes(&self) -> u64 {
+        self.marked
+            .iter()
+            .filter_map(|path| self.inventory.as_ref()?.transfer(path))
+            .map(|t| t.bytes())
+            .sum()
+    }
+
+    // Only manipulate an already compared inventory. This method has no
+    // credentials, transport callback, or authority to start a transfer.
+    pub(super) fn prepare_queue(
+        &mut self,
+        op: &str,
+        path: Option<&str>,
+        offset: usize,
+    ) -> std::result::Result<bool, &'static str> {
+        const STALE: &str = "Refresh desktop_pair and use an available inventory action";
+        let inv = self
+            .inventory
+            .as_ref()
+            .filter(|i| i.compared)
+            .ok_or(STALE)?;
+        if self.selected.is_some() {
+            return Err(STALE);
+        }
+        let mut bytes = self.marked_bytes();
+        let mut full = false;
+        match op {
+            "remotePage" | "remotePending" => {
+                let pending = op == "remotePending";
+                let (start, count) = if pending {
+                    (0, inv.files.len())
+                } else {
+                    (offset, 60)
+                };
+                let mut marks = if pending {
+                    bytes = 0;
+                    Default::default()
+                } else {
+                    self.marked.clone()
+                };
+                for (name, file) in inv.files.iter().skip(start).take(count) {
+                    if (pending && !file.interrupted) || marks.contains(name) {
+                        continue;
+                    }
+                    let Some(t) = inv.transfer(name) else {
+                        continue;
+                    };
+                    if marks.len() >= MAX_BATCH {
+                        full = true;
+                        break;
+                    }
+                    // A large attachment must not hide smaller transfers
+                    // later in this page or the interrupted queue.
+                    if t.bytes() > MAX_BYTES.saturating_sub(bytes) {
+                        full = true;
+                        continue;
+                    }
+                    bytes += t.bytes();
+                    marks.insert(name.clone());
+                }
+                self.marked = marks;
+            }
+            "remoteClear" => self.marked.clear(),
+            "remoteReview" => {
+                let plan = self
+                    .marked
+                    .iter()
+                    .map(|name| inv.transfer(name))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(STALE)?;
+                if plan.is_empty() || plan.len() > MAX_BATCH || bytes > MAX_BYTES {
+                    return Err(STALE);
+                }
+                self.selected = Some(plan);
+            }
+            _ => {
+                let name = path.ok_or(STALE)?;
+                if !inv.files.keys().skip(offset).take(60).any(|p| p == name) {
+                    return Err(STALE);
+                }
+                match op {
+                    "remoteMark" => {
+                        let t = inv.transfer(name).ok_or(STALE)?;
+                        if self.marked.len() >= MAX_BATCH || t.bytes() > MAX_BYTES.saturating_sub(bytes) {
+                            return Err(QUEUE_LIMIT);
+                        }
+                        if !self.marked.insert(name.into()) {
+                            return Err(STALE);
+                        }
+                    }
+                    "remoteUnmark" if self.marked.remove(name) => {}
+                    "remoteTransfer" => {
+                        self.selected = Some(vec![inv.transfer(name).ok_or(STALE)?])
+                    }
+                    "remoteMove" => self.selected = Some(inv.move_plan(name).ok_or(STALE)?),
+                    "remoteRestore" => {
+                        self.selected = Some(vec![
+                            inv.resolve_missing(name, Resolution::Restore)
+                                .ok_or(STALE)?,
+                        ])
+                    }
+                    "remotePreserve" => {
+                        self.selected = Some(vec![inv.preserve(name).ok_or(STALE)?])
+                    }
+                    "remoteRemove" => {
+                        self.selected = Some(vec![
+                            inv.resolve_missing(name, Resolution::Remove).ok_or(STALE)?,
+                        ])
+                    }
+                    _ => return Err(STALE),
+                }
+            }
+        }
+        Ok(full)
+    }
+
     pub(super) fn is_s3(&self) -> bool {
         self.s3.is_some()
     }
@@ -322,6 +470,12 @@ fn scan(
     {
         return Err("Не выбран перенос".into());
     }
+    // A read-only comparison can span a change to the exclusion settings.
+    // Do not present an obsolete inventory for approval.
+    check()?;
+    if local.workspace()?.pair_selection != selection {
+        return Err("Исключения изменились. Повторите сравнение".into());
+    }
     let Some(transfer) = transfer else {
         return Ok(fresh);
     };
@@ -329,9 +483,6 @@ fn scan(
         && previous.as_ref().and_then(|i| i.git_commit.as_ref()) != fresh.git_commit.as_ref()
     {
         return Err("Ветка Git изменилась. Повторите сравнение".into());
-    }
-    if local.workspace()?.pair_selection != selection {
-        return Err("Исключения изменились. Повторите сравнение".into());
     }
     let apply = |state: &Inventory, plan: &[Transfer], target: Option<&str>| {
         if let Some(git) = &git {
@@ -470,9 +621,16 @@ fn scan(
         if repair && approved.link_edit_paths().len() == 0 {
             return Err("Нет подтверждённых правок".into());
         }
-        apply(&fresh, std::slice::from_ref(new), None)?;
-        let copied = compare(Some(&fresh), &transfer)?;
-        if !new.confirmed_by(&copied) {
+        let copied = if new.verified_copy() {
+            fresh
+        } else {
+            apply(&fresh, std::slice::from_ref(new), None)?;
+            compare(Some(&fresh), &transfer)?
+        };
+        if !new.confirmed_by(&copied)
+            || !copied.move_copied(&old.path)
+            || copied.moves.get(&old.path) != Some(&new.path)
+        {
             return Err("Копия по новому пути не подтверждена".into());
         }
         apply(&copied, std::slice::from_ref(old), Some(&new.path))?;
@@ -536,6 +694,29 @@ fn field(
 }
 
 impl Desk {
+    pub(super) fn prepare_remote_review(
+        &mut self,
+        op: &str,
+        path: Option<&str>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> std::result::Result<(), &'static str> {
+        let p = self.pairing.as_mut().ok_or("Open the sync panel")?;
+        let remote = p.remote.as_mut().ok_or("Open a network comparison")?;
+        if p.busy || remote.composing(cx) {
+            return Err("Wait for the current operation to finish");
+        }
+        let full = remote.prepare_queue(op, path, p.offset)?;
+        p.message = queue_message(full, self.appearance.language);
+        if remote.selected.is_some() {
+            p.page = 0;
+            remote.focus_review(self.appearance.language, w, cx);
+        }
+        p.generation = Generation::default();
+        cx.notify();
+        Ok(())
+    }
+
     pub(super) fn open_webdav(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.open_remote(Transport::WebDav, w, cx)
     }
@@ -739,6 +920,18 @@ impl Desk {
                 name.trim().to_owned()
             }
         });
+        let progress = if confirmed && !preview {
+            match self.v.sync_transfer() {
+                Ok(job) => Arc::new(job),
+                Err(message) => {
+                    p.message = message;
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            Arc::new(Progress::default())
+        };
         let password = remote.password.read(cx).value().to_string();
         let s3_fields = remote.s3.as_ref().map(|f| f.credentials(cx));
         remote.reset_password(self.appearance.language, w, cx);
@@ -749,7 +942,6 @@ impl Desk {
             .as_ref()
             .and_then(|items| items.first())
             .is_some_and(|t| t.resolution() == Some(Resolution::Remove));
-        let progress = Arc::new(Progress::default());
         if writing || preview {
             p.progress = Some(progress.clone());
             Self::watch_pair(progress.clone(), cx);
@@ -965,7 +1157,9 @@ impl Desk {
                         format!("File transfer · {count} · {bytes} bytes")
                     })
                     .child(remote.address.read(cx).value().to_string())
-                    .child(if moving {
+                    .child(if moving && selected[0].verified_copy() {
+                        lang.text("Копия уже совпадает на обеих сторонах. Перед удалением старого файла приложение снова сверит копию и сохранит старый файл для восстановления.", "The copy already matches on both sides. Before removing the old file, the app will verify the copy again and archive the old file.")
+                    } else if moving {
                         lang.text("Сначала копируются и сверяются данные по новому пути. Затем старый файл сохраняется для восстановления и удаляется. Правка ссылок доступна отдельно для совпадающих версий.","Copy and verify the new path, then archive and remove the old file. Matching versions can be updated separately.")
                     } else if removing {
                         lang.text("Перед удалением заметка сохраняется в корзине, вложение — в истории восстановления.","Before deletion the note is saved in Trash or the attachment in recovery history.")
@@ -974,6 +1168,14 @@ impl Desk {
                     let Some(file) = inv.files.get(&selected_file.path) else {
                         return review;
                     };
+                    if selected_file.verified_copy() {
+                        review = review.child(format!(
+                            "{} · {}",
+                            lang.text("Копия сверена", "Copy verified"),
+                            selected_file.path
+                        ));
+                        continue;
+                    }
                     if let Some(choice) = selected_file.resolution() {
                         let local_missing = file.restore_direction() == Some(Direction::Download);
                         if file.comparison == vault::pair::webdav::Comparison::Conflict {
@@ -1113,6 +1315,12 @@ impl Desk {
                         review = review.child(row);
                     }
                 }
+                if !preview && !self.pair_state.is_some_and(|s| !s.paused) {
+                    return review.child(lang.text(
+                        "Для записи возобновите передачу",
+                        "Resume transfers to write",
+                    ));
+                }
                 return review
                     .child(if remote.key_id.is_some() {
                         lang.text("Содержимое шифруется на устройстве. Сервер видит имена, папки и размеры. Для восстановления нужен тот же ключ.",
@@ -1153,6 +1361,42 @@ impl Desk {
                     "Rows {count} · {transport} folders {folders} · skipped on server {skipped}"
                 )
             });
+            if let Some(root) = remote.history_root(cx) {
+                let generation = p.generation.0;
+                let label = lang.text("Удалённые заметки", "Deleted notes");
+                rows = rows.child(
+                    div()
+                        .id("sync-deleted")
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .text_color(self.accent())
+                        .cursor_pointer()
+                        .child(label)
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            let Some(p) = s
+                                .pairing
+                                .as_ref()
+                                .filter(|p| p.generation.0 == generation && !p.busy)
+                            else {
+                                return;
+                            };
+                            if !p.remote.as_ref().is_some_and(|r| {
+                                r.selected.is_none()
+                                    && !r.composing(cx)
+                                    && r.history_root(cx).as_ref() == Some(&root)
+                            }) {
+                                return;
+                            }
+                            if let Err(message) =
+                                s.launch_sync_history(root.clone(), String::new(), w, cx)
+                                && let Some(p) = &mut s.pairing
+                            {
+                                p.message = message;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
             if inv.deleted_both > 0 {
                 rows = rows.child(format!(
                     "{} · {}",
@@ -1192,7 +1436,7 @@ impl Desk {
                     .values()
                     .any(|f| f.interrupted && f.direction().is_some());
                 for (id, label) in [
-                    (0, lang.text("Выбрать страницу", "Select page")),
+                    (0usize, lang.text("Выбрать страницу", "Select page")),
                     (1, lang.text("Из очереди", "Select pending")),
                     (2, lang.text("Снять выбор", "Clear selection")),
                     (3, lang.text("Проверить выбор…", "Review selection…")),
@@ -1200,45 +1444,29 @@ impl Desk {
                     if (id == 1 && !pending) || (id >= 2 && selected == 0) {
                         continue;
                     }
-                    controls = controls.child(div().id(("dav-batch",id as usize)).cursor_pointer()
-                        .text_color(self.accent()).child(label)
-                        .on_click(cx.listener(move |s,_,w,cx| {
-                            let Some(p) = &mut s.pairing else {return};
-                            let Some(r) = &mut p.remote else {return};
-                            let Some(inv) = r.inventory.as_ref() else {return};
-                            if p.busy || r.selected.is_some() {return;}
-                            p.message.clear();
-                            match id {
-                                0 | 1 => {
-                                    if id==1 {r.marked.clear();}
-                                    let (start,limit) = if id==0 {(p.offset,60)} else {(0,inv.files.len())};
-                                    let mut bytes = r.marked.iter().filter_map(|path|inv.transfer(path)).map(|t|t.bytes()).sum::<u64>();
-                                    for (name,file) in inv.files.iter().skip(start).take(limit) {
-                                        if (id==1 && !file.interrupted) || r.marked.contains(name) {continue;}
-                                        let Some(t) = inv.transfer(name) else {continue};
-                                        if r.marked.len()>=MAX_BATCH || bytes + t.bytes()>MAX_BYTES {
-                                            p.message="Выбрана часть файлов. Предел очереди — 256 файлов и 512 МиБ".into();
-                                            break;
-                                        }
-                                        bytes += t.bytes();
-                                        r.marked.insert(name.clone());
-                                    }
-                                }
-                                2 => r.marked.clear(),
-                                _ => {
-                                    let plan = r.marked.iter().map(|name|inv.transfer(name)).collect::<Option<Vec<_>>>();
-                                    if let Some(plan)=plan && !plan.is_empty() {
-                                        r.selected=Some(plan);
-                                        r.reset_password(s.appearance.language,w,cx);
-                                r.password.update(cx,|f,cx|f.focus(w,cx));
-                                    }
-                                }
-                            }
-                            p.generation=Generation::default();
-                            cx.notify();
-                        })));
+                    controls = controls.child(
+                        div()
+                            .id(("dav-batch", id))
+                            .cursor_pointer()
+                            .text_color(self.accent())
+                            .child(label)
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                let _ = s.prepare_remote_review(
+                                    ["remotePage", "remotePending", "remoteClear", "remoteReview"]
+                                        [id],
+                                    None,
+                                    w,
+                                    cx,
+                                );
+                            })),
+                    );
                 }
-                rows = rows.child(controls.child(format!("{selected} / {MAX_BATCH}")));
+                let unit = lang.text("МиБ", "MiB");
+                let mib = remote.marked_bytes() as f64 / (1 << 20) as f64;
+                rows = rows.child(controls.child(format!(
+                    "{selected} / {MAX_BATCH} · {mib:.2} / {} {unit}",
+                    MAX_BYTES >> 20
+                )));
             }
             for (i, (name, file)) in inv.files.iter().skip(p.offset).take(60).enumerate() {
                 use vault::pair::webdav::Comparison::*;
@@ -1275,6 +1503,51 @@ impl Desk {
                     .child(div().flex_1().min_w_0().child(name.clone()))
                     .child(label)
                     .child(size);
+                if remote.hosted && name.to_ascii_lowercase().ends_with(".md") {
+                    let path = name.clone();
+                    let address = remote.address.read(cx).value().to_string();
+                    let generation = p.generation.0;
+                    let label = lang.text("История", "History");
+                    row = row.child(
+                        div()
+                            .id(("sync-history", i))
+                            .role(Role::Button)
+                            .aria_label(label)
+                            .text_color(self.accent())
+                            .cursor_pointer()
+                            .child(label)
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                let Some(p) = s
+                                    .pairing
+                                    .as_ref()
+                                    .filter(|p| p.generation.0 == generation && !p.busy)
+                                else {
+                                    return;
+                                };
+                                let Some(r) = p.remote.as_ref().filter(|r| {
+                                    r.hosted && r.address.read(cx).value().as_str() == address
+                                }) else {
+                                    return;
+                                };
+                                if !r
+                                    .inventory
+                                    .as_ref()
+                                    .is_some_and(|inv| inv.files.contains_key(&path))
+                                {
+                                    return;
+                                }
+                                let result = Endpoint::sync_root(&address).and_then(|root| {
+                                    s.launch_sync_history(root, path.clone(), w, cx)
+                                });
+                                if let Err(message) = result
+                                    && let Some(p) = &mut s.pairing
+                                {
+                                    p.message = message;
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
                 if file.interrupted {
                     row = row.child(lang.text("Не завершено", "Pending"));
                 }
@@ -1295,32 +1568,27 @@ impl Desk {
                             } else {
                                 "☐"
                             })
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                let Some(p) = &mut s.pairing else { return };
-                                let Some(r) = &mut p.remote else { return };
-                                if p.busy || r.selected.is_some() {
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                let Some(r) = s.pairing.as_ref().and_then(|p| p.remote.as_ref())
+                                else {
                                     return;
-                                }
-                                let Some(inv) = &r.inventory else { return };
-                                p.message.clear();
-                                if !r.marked.remove(&toggle)
-                                    && let Some(t) = inv.transfer(&toggle)
+                                };
+                                let op = if r.marked.contains(&toggle) {
+                                    "remoteUnmark"
+                                } else {
+                                    "remoteMark"
+                                };
+                                if let Err(QUEUE_LIMIT) =
+                                    s.prepare_remote_review(op, Some(&toggle), w, cx)
+                                    && let Some(p) = &mut s.pairing
                                 {
-                                    let total = r
-                                        .marked
-                                        .iter()
-                                        .filter_map(|path| inv.transfer(path))
-                                        .map(|t| t.bytes())
-                                        .sum::<u64>();
-                                    if r.marked.len() >= MAX_BATCH || total + t.bytes() > MAX_BYTES
-                                    {
-                                        p.message = "Предел очереди — 256 файлов и 512 МиБ".into();
-                                    } else {
-                                        r.marked.insert(toggle.clone());
-                                    }
+                                    p.message = s
+                                        .appearance
+                                        .language
+                                        .text("Предел очереди — 256 файлов и 512 МиБ", QUEUE_LIMIT)
+                                        .into();
+                                    cx.notify();
                                 }
-                                p.generation = Generation::default();
-                                cx.notify();
                             })),
                     );
                     row = row.child(
@@ -1330,21 +1598,8 @@ impl Desk {
                             .text_color(self.accent())
                             .child(action)
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                let Some(p) = &mut s.pairing else { return };
-                                let Some(r) = &mut p.remote else { return };
-                                if p.busy || r.selected.is_some() {
-                                    return;
-                                }
-                                r.selected = r
-                                    .inventory
-                                    .as_ref()
-                                    .and_then(|inv| inv.transfer(&path))
-                                    .map(|t| vec![t]);
-                                r.reset_password(s.appearance.language, w, cx);
-                                r.password.update(cx, |f, cx| f.focus(w, cx));
-                                p.generation = Generation::default();
-                                p.message.clear();
-                                cx.notify();
+                                let _ =
+                                    s.prepare_remote_review("remoteTransfer", Some(&path), w, cx);
                             })),
                     );
                 }
@@ -1357,21 +1612,8 @@ impl Desk {
                             .text_color(self.accent())
                             .child(lang.text("Сохранить обе…", "Keep both…"))
                             .on_click(cx.listener(move |s, _, w, cx| {
-                                let Some(p) = &mut s.pairing else { return };
-                                let Some(r) = &mut p.remote else { return };
-                                if p.busy || r.selected.is_some() {
-                                    return;
-                                }
-                                r.selected = r
-                                    .inventory
-                                    .as_ref()
-                                    .and_then(|inv| inv.preserve(&path))
-                                    .map(|t| vec![t]);
-                                r.reset_password(s.appearance.language, w, cx);
-                                r.password.update(cx, |f, cx| f.focus(w, cx));
-                                p.generation = Generation::default();
-                                p.message.clear();
-                                cx.notify();
+                                let _ =
+                                    s.prepare_remote_review("remotePreserve", Some(&path), w, cx);
                             })),
                     );
                 }
@@ -1383,22 +1625,26 @@ impl Desk {
                                 .id(("move-dav", i))
                                 .cursor_pointer()
                                 .text_color(self.accent())
-                                .child(format!("{} → {target}", lang.text("Перенести", "Move")))
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    let Some(p) = &mut s.pairing else { return };
-                                    let Some(r) = &mut p.remote else { return };
-                                    if p.busy || r.selected.is_some() || r.composing(cx) {
-                                        return;
+                                .child(format!(
+                                    "{} → {target}",
+                                    if inv.move_copied(name) {
+                                        lang.text("Завершить перенос", "Finish move")
+                                    } else if inv.files[target].interrupted {
+                                        lang.text("Продолжить перенос", "Resume move")
+                                    } else {
+                                        lang.text("Перенести", "Move")
                                     }
-                                    r.selected =
-                                        r.inventory.as_ref().and_then(|inv| inv.move_plan(&path));
-                                    r.reset_password(s.appearance.language, w, cx);
-                                    r.password.update(cx, |f, cx| f.focus(w, cx));
-                                    p.generation = Generation::default();
-                                    p.message.clear();
-                                    cx.notify();
+                                ))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    let _ =
+                                        s.prepare_remote_review("remoteMove", Some(&path), w, cx);
                                 })),
                         );
+                    } else if inv.move_removal_blocked(name) {
+                        row = row.child(lang.text(
+                            "Перенос прерван. Новая копия не подтверждена",
+                            "Move interrupted. New copy unconfirmed",
+                        ));
                     }
                     for (id, choice, label) in [
                         (
@@ -1423,21 +1669,16 @@ impl Desk {
                                 .text_color(self.accent())
                                 .child(label)
                                 .on_click(cx.listener(move |s, _, w, cx| {
-                                    let Some(p) = &mut s.pairing else { return };
-                                    let Some(r) = &mut p.remote else { return };
-                                    if p.busy || r.selected.is_some() || r.composing(cx) {
-                                        return;
-                                    }
-                                    r.selected = r
-                                        .inventory
-                                        .as_ref()
-                                        .and_then(|inv| inv.resolve_missing(&path, choice))
-                                        .map(|t| vec![t]);
-                                    r.reset_password(s.appearance.language, w, cx);
-                                    r.password.update(cx, |f, cx| f.focus(w, cx));
-                                    p.generation = Generation::default();
-                                    p.message.clear();
-                                    cx.notify();
+                                    let _ = s.prepare_remote_review(
+                                        if choice == Resolution::Restore {
+                                            "remoteRestore"
+                                        } else {
+                                            "remoteRemove"
+                                        },
+                                        Some(&path),
+                                        w,
+                                        cx,
+                                    );
                                 })),
                         );
                     }
@@ -1457,9 +1698,14 @@ impl Desk {
                 "Enter the HTTPS bucket URL, region and optional prefix. An empty prefix covers the whole bucket. Conditional writes and deletes are required. Re-enter the secret and session token for each operation."));
         }
         if git {
+            if !vault::pair::webdav::Git::installed() {
+                body=body.child(lang.text(
+                    "Git не найден. Установите Git for Windows x64, системный пакет git в Linux или Command Line Tools в macOS.",
+                    "Git not found. Install Git for Windows x64, the Linux git package or macOS Command Line Tools."));
+            }
             body=body.child(lang.text(
-                "Git for Windows x64 · HTTPS. Список и сравнение загружают снимок существующей ветки во временную папку, включая исключённые объекты. Рабочая копия не создаётся. Укажите логин и токен для закрытого репозитория.",
-                "Git for Windows x64 · HTTPS. Listing and comparing fetch the existing branch snapshot into temporary storage, including excluded objects. No checkout. Enter a username and token for private repositories."));
+                "Git · HTTPS. Список и сравнение загружают снимок существующей ветки во временную папку, включая исключённые объекты. Рабочая копия не создаётся. Укажите логин и токен для закрытого репозитория.",
+                "Git · HTTPS. Listing and comparing fetch the existing branch snapshot into temporary storage, including excluded objects. No checkout. Enter a username and token for private repositories."));
         }
         body.child(lang.text(
             "Сравнение читает файлы до 32 МиБ каждый и 512 МиБ суммарно. Общие версии запоминаются в профиле. Передача только после подтверждения.",

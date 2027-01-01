@@ -30,21 +30,75 @@ impl Address {
     }
 }
 
+// Link targets and formatting can change without altering a rendered
+// caption or its byte offsets. Do not retain the raw Markdown in a return hint.
+#[derive(PartialEq)]
+pub(super) struct TableSnapshot {
+    raw_digest: [u8; 32],
+    source: Range<usize>,
+    header: usize,
+    complete: bool,
+    cells: Vec<Range<usize>>,
+}
+
+impl TableSnapshot {
+    pub(super) fn capture(table: &vault::ReadingRow) -> Self {
+        Self {
+            raw_digest: Sha256::digest(table.raw.as_bytes()).into(),
+            source: table.original.source.clone(),
+            header: table.original.header,
+            complete: table.original.complete(),
+            cells: table.cells.clone(),
+        }
+    }
+}
+
 struct Row {
     address: Address,
     text_digest: [u8; 32],
     map: Vec<(Range<usize>, usize)>,
-    cells: Option<Vec<Range<usize>>>,
+    table: Option<TableSnapshot>,
     prefix: usize,
     selectable: bool,
     hidden: bool,
+}
+
+impl Row {
+    fn capture(line: &vault::ReadingLine, hidden: bool) -> Option<Self> {
+        Some(Self {
+            address: Address::new(line)?,
+            text_digest: Sha256::digest(line.text.as_bytes()).into(),
+            map: line.source_map.clone(),
+            table: line.table.as_ref().map(TableSnapshot::capture),
+            prefix: prefix(line),
+            selectable: selectable(line),
+            hidden,
+        })
+    }
+
+    fn matches(&self, line: &vault::ReadingLine, hidden: bool) -> bool {
+        self.address.matches(line)
+            && self.hidden == hidden
+            && self.selectable == selectable(line)
+            && self.prefix == prefix(line)
+            && self.map == line.source_map
+            && self.table == line.table.as_ref().map(TableSnapshot::capture)
+            && self.text_digest == <[u8; 32]>::from(Sha256::digest(line.text.as_bytes()))
+    }
+}
+
+struct LiteralFragments {
+    ranges: Vec<(Range<usize>, bool)>,
+    secondary_rows: Vec<Row>,
 }
 
 pub(crate) struct MovedSelection {
     anchor: PointInText,
     head: PointInText,
     rectangle: bool,
-    multiple: Vec<(Range<usize>, bool)>,
+    multiple: Option<LiteralFragments>,
+    requested_ranges: Option<Arc<multiple::RequestedRanges>>,
+    parts: Vec<Arc<MovedSelection>>,
     location: Location,
     rows: Vec<Row>,
 }
@@ -93,6 +147,17 @@ impl Location {
 }
 
 impl Selection {
+    // Spans are ordered and disjoint. Validate each touched row once, even
+    // when thousands of cursors share a line. The primary is stored separately.
+    fn secondary_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        let primary = self.anchor.0.min(self.head.0)..=self.anchor.0.max(self.head.0);
+        let mut previous = None;
+        self.multiple
+            .iter()
+            .flat_map(|&((start, _), (end, _))| start..=end)
+            .filter(move |&i| !primary.contains(&i) && previous.replace(i) != Some(i))
+    }
+
     pub(crate) fn for_move(
         &self,
         desk: &Desk,
@@ -120,25 +185,48 @@ impl Selection {
         let location = Location::capture(lines, start)?;
         let mut rows = Vec::new();
         for (line, &hidden) in lines.get(start..=end)?.iter().zip(hidden.get(start..=end)?) {
-            rows.push(Row {
-                address: Address::new(line)?,
-                text_digest: Sha256::digest(line.text.as_bytes()).into(),
-                map: line.source_map.clone(),
-                cells: line.table.as_ref().map(|t| t.cells.clone()),
-                prefix: prefix(line),
-                selectable: selectable(line),
-                hidden,
-            });
+            rows.push(Row::capture(line, hidden)?);
+        }
+        let mut multiple = None;
+        let mut parts = Vec::new();
+        if !self.multiple.is_empty() {
+            if let Some(literal) = self.literal_ranges(page, lines, hidden) {
+                let secondary_rows = self
+                    .secondary_rows()
+                    .map(|i| Row::capture(lines.get(i)?, *hidden.get(i)?))
+                    .collect::<Option<_>>()?;
+                multiple = Some(LiteralFragments {
+                    ranges: literal,
+                    secondary_rows,
+                });
+            } else {
+                // Formatted fragments have no lossless literal range. Validate
+                // every occurrence separately, including the inactive ones.
+                let primary = self.bounds(page)?;
+                for &(anchor, head) in &self.multiple {
+                    if (anchor, head) == primary {
+                        continue;
+                    }
+                    let part = Selection {
+                        page: self.page.clone(),
+                        anchor,
+                        head,
+                        ..Default::default()
+                    };
+                    parts.push(part.capture_visible(page, lines, hidden)?);
+                }
+                if parts.len() + 1 != self.multiple.len() {
+                    return None;
+                }
+            }
         }
         Some(Arc::new(MovedSelection {
             anchor,
             head,
             rectangle: self.cells.is_some(),
-            multiple: if self.multiple.is_empty() {
-                Vec::new()
-            } else {
-                self.literal_ranges(page, lines, hidden)?
-            },
+            requested_ranges: self.requested_ranges.clone(),
+            multiple,
+            parts,
             location,
             rows,
         }))
@@ -168,14 +256,7 @@ impl MovedSelection {
         let anchor = (start + (self.anchor.0 - old_start), self.anchor.1);
         let head = (start + (self.head.0 - old_start), self.head.1);
         for (i, (a, b)) in self.rows.iter().zip(lines.get(start..=end)?).enumerate() {
-            if !a.address.matches(b)
-                || a.text_digest != <[u8; 32]>::from(Sha256::digest(b.text.as_bytes()))
-                || a.map != b.source_map
-                || a.cells.as_ref() != b.table.as_ref().map(|t| &t.cells)
-                || a.selectable != selectable(b)
-                || a.prefix != prefix(b)
-                || a.hidden != hidden[start + i]
-            {
+            if !a.matches(b, *hidden.get(start + i)?) {
                 return None;
             }
         }
@@ -183,8 +264,20 @@ impl MovedSelection {
             return None;
         }
         let mut result = Selection::default();
-        if !self.multiple.is_empty() {
-            result.project_ranges(self.multiple.clone(), page, lines, hidden)?;
+        if let Some(literal) = &self.multiple {
+            result.project_ranges(literal.ranges.clone(), page, lines, hidden)?;
+            if (result.anchor, result.head) != (anchor, head) {
+                return None;
+            }
+            let mut saved = literal.secondary_rows.iter();
+            for i in result.secondary_rows() {
+                if !saved.next()?.matches(lines.get(i)?, *hidden.get(i)?) {
+                    return None;
+                }
+            }
+            if saved.next().is_some() {
+                return None;
+            }
         } else if self.rectangle {
             result
                 .select_cells(page, lines, hidden, anchor, head)
@@ -194,6 +287,18 @@ impl MovedSelection {
             result.anchor = anchor;
             result.head = head;
         }
+        if !self.parts.is_empty() {
+            if lines.len().saturating_mul(self.parts.len() + 1) > 1_000_000 {
+                return None;
+            }
+            let mut parts = vec![result];
+            for part in &self.parts {
+                parts.push(part.restore_visible(page, lines, hidden)?);
+            }
+            result = Selection::default();
+            result.join_parts(parts, page)?;
+        }
+        result.requested_ranges = self.requested_ranges.clone();
         Some(result)
     }
 }
@@ -215,6 +320,63 @@ mod tests {
             source_map: vec![(0..4, 0)],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn multiple_ranges_reject_stale_secondary_text_and_revision() {
+        let before = Arc::new(Page::default());
+        let after = Arc::new(Page::default());
+        let mut rows = vec![line("Root.md", 0, 0), line("Root.md", 0, 1)];
+        rows[1].source_map[0].1 = 5;
+        let mut selection = Selection::default();
+        selection
+            .project_ranges(
+                vec![(5..9, true), (0..2, false), (2..4, false)],
+                &before,
+                &rows,
+                &[false; 2],
+            )
+            .unwrap();
+        let moved = selection
+            .capture_visible(&before, &rows, &[false; 2])
+            .unwrap();
+        assert_eq!(moved.multiple.as_ref().unwrap().secondary_rows.len(), 1);
+        rows.insert(1, line("Other.md", 1, 0));
+        let restore =
+            |lines: &[vault::ReadingLine]| moved.restore_visible(&after, lines, &[false; 3]);
+        let result = restore(&rows).unwrap();
+        assert_eq!((result.anchor, result.head), ((2, 4), (2, 0)));
+        assert_eq!(result.fragment_count(&after), 3);
+        rows[0].text = "ёж".into();
+        assert!(restore(&rows).is_none());
+        rows[0].text = "Ёж".into();
+        rows[0].origin = Some(Arc::new(vault::ReadingOrigin {
+            path: "Root.md".into(),
+            revision: "changed".into(),
+            base_path: None,
+        }));
+        assert!(restore(&rows).is_none());
+    }
+
+    #[test]
+    fn unchanged_table_caption_does_not_hide_a_replaced_link() {
+        let table = |raw: &str| {
+            let markdown = format!("| Name |\n| --- |\n{raw}\n");
+            let mut row = line("Root.md", 0, 2);
+            row.table = Some(vault::ReadingRow {
+                raw: raw.into(),
+                original: vault::markdown_rows(&markdown)
+                    .into_iter()
+                    .find(|r| r.row == 2)
+                    .unwrap(),
+                cells: vec![0..4],
+            });
+            row
+        };
+        let original = table("| [Ёж](a.md) |");
+        let saved = Row::capture(&original, false).unwrap();
+        assert!(saved.matches(&original, false));
+        assert!(!saved.matches(&table("| [Ёж](b.md) |"), false));
     }
 
     fn repeated() -> Vec<vault::ReadingLine> {

@@ -37,6 +37,16 @@ impl Panel {
         }
         Some((i, h))
     }
+    pub(super) fn selected_repeat(&self, review: &Selection) -> Option<usize> {
+        let (i, hit) = self.choice(1)?;
+        if i != review.group {
+            return None;
+        }
+        let source = self.source(1, i, self.groups(1)?.get(i)?);
+        let j = hit?.checked_sub(source.offset)?;
+        review.members.contains(&j).then_some(j)
+    }
+
     fn closed(&self, s: usize, g: &Source) -> bool {
         self.collapsed ^ self.exceptions[s].contains(&g.path)
     }
@@ -183,6 +193,7 @@ impl Desk {
         if self.jump_busy(cx) || cx.has_active_drag() || self.mcp_dialog_open() {
             return;
         }
+        let format = self.workspace.links;
         let Some(p) = self.mentions_mut(owner) else {
             return;
         };
@@ -194,7 +205,9 @@ impl Desk {
         let stale = p.query != q.value().as_ref();
         let dir = crate::sidebar::link_cursor::direction(e, empty);
         let key = e.keystroke.key.as_str();
-        if dir.is_none() && !matches!(key, "enter" | "escape") {
+        let save =
+            only != Some(0) && p.review.is_some() && crate::hotkeys::save_mentions(&e.keystroke);
+        if !save && dir.is_none() && !matches!(key, "enter" | "escape") {
             return;
         }
         cx.stop_propagation();
@@ -203,7 +216,10 @@ impl Desk {
             if e.is_held {
                 return;
             }
-            if empty {
+            if only != Some(0) && p.review.is_some() {
+                let stamp = p.stamp.clone();
+                self.mention_op(owner, Op::CancelReview(stamp), w, cx);
+            } else if empty {
                 self.mention_op(owner, Op::Filter, w, cx)
             } else {
                 p.filter.update(cx, |q, cx| q.set_value("", w, cx));
@@ -226,6 +242,51 @@ impl Desk {
             return;
         }
         let s = only.unwrap_or(p.selected_section);
+        let m = e.keystroke.modifiers;
+        let preview = m.alt && !m.control && !m.platform && !m.shift;
+        // An implicit first result may open, but must never become a write target.
+        let active = p.review.as_ref().and_then(|r| p.selection(r.group, format));
+        let member = active.and_then(|r| p.selected_repeat(r));
+        if save || (s == 1 && member.is_some() && !m.alt && !m.control && !m.platform) {
+            let (Some(r), Some(j)) = (active, member) else {
+                return;
+            };
+            if s != 1 {
+                return;
+            }
+            let stamp = p.stamp.clone();
+            let op = if save {
+                if r.selected.is_empty() {
+                    return;
+                }
+                Op::SaveReview(r.group, r.seed, stamp)
+            } else if m.shift {
+                Op::MarkReview(
+                    r.group,
+                    Mark::All(r.selected.len() != r.members.len()),
+                    stamp,
+                )
+            } else {
+                Op::MarkReview(r.group, Mark::One(j, !r.selected.contains(&j)), stamp)
+            };
+            self.mention_op(owner, op, w, cx);
+            return;
+        }
+        if preview && s == 1 {
+            let Some((i, Some(hit))) = p.choice(1) else {
+                return;
+            };
+            let Some(base) = p.groups(1).and_then(|groups| groups.get(i)) else {
+                return;
+            };
+            let g = p.source(1, i, base);
+            let j = hit - g.offset;
+            if active.is_none() && g.repeated(j).is_some() {
+                let stamp = p.stamp.clone();
+                self.mention_op(owner, Op::Review(i, j, stamp), w, cx);
+            }
+            return;
+        }
         if p.choice(s).is_none() {
             p.step(only, "down");
         }

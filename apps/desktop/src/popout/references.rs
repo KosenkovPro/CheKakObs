@@ -38,6 +38,7 @@ enum Parsed {
     Links(String, Vec<vault::Outgoing>),
 }
 pub(super) struct Index {
+    pub(super) list_stamp: Arc<()>,
     pub(super) input: Entity<InputState>,
     fields: Option<std::rc::Rc<fields::Snapshot>>,
     notes: crate::footnotes::rows::Entries,
@@ -114,13 +115,19 @@ impl Indices {
                 &input,
                 |d, q, ev: &gpui_component::input::InputEvent, cx| {
                     if matches!(ev, gpui_component::input::InputEvent::Change)
-                        && let Some(index) = d
-                            .window_mentions
-                            .values_mut()
-                            .flat_map(|r| r.index.0.iter_mut())
-                            .find(|index| index.input == q)
+                        && let Some((rail, kind)) = d.window_mentions.values_mut().find_map(|r| {
+                            let kind = REFERENCE_TABS
+                                .into_iter()
+                                .find(|&kind| r.index[kind].input == q)?;
+                            Some((r, kind))
+                        })
                     {
-                        index.reset_list();
+                        if kind == RightTab::Outgoing
+                            && let Some(panel) = rail.suggestions.as_mut()
+                        {
+                            panel.filter_edited();
+                        }
+                        rail.index[kind].reset_list();
                         cx.notify();
                     }
                 },
@@ -180,6 +187,7 @@ impl Rail {
 impl Index {
     fn new(input: Entity<InputState>, parked: Option<vault::WindowOutline>) -> Self {
         Self {
+            list_stamp: Arc::new(()),
             fields: None,
             input,
             notes: Default::default(),
@@ -304,6 +312,9 @@ impl Index {
     }
 
     fn reset_list(&mut self) {
+        // Parsing can finish after a filter change. Keep the parser token
+        // intact, but revoke actions bound to the previous list.
+        self.list_stamp = Arc::new(());
         self.filtered_count.get_mut().take();
         self.enter = None;
         self.link_cursor.select(None);
@@ -336,11 +347,11 @@ impl Index {
         &'a self,
         query: &'a str,
     ) -> impl Iterator<Item = (usize, &'a vault::Outgoing)> {
-        self.links.iter().enumerate().filter(move |(_, l)| {
-            query.is_empty()
-                || l.target.to_lowercase().contains(query)
-                || l.label.to_lowercase().contains(query)
-        })
+        let filter = vault::OutgoingFilter::new(query);
+        self.links
+            .iter()
+            .enumerate()
+            .filter(move |(_, l)| filter.matches_in(l, &self.text))
     }
 }
 
@@ -364,13 +375,16 @@ impl Desk {
             && (!rail.visible
                 || !rail.shows(RightTab::Outgoing)
                 || !rail
-                    .source(self)
+                    .source(self, RightTab::Outgoing)
                     .is_some_and(|t| p.valid_buffer(self, t, cx)))
         {
-            self.window_mentions
-                .get_mut(&key)
-                .unwrap()
-                .park_suggestions();
+            let refreshed = rail
+                .source(self, RightTab::Outgoing)
+                .filter(|_| rail.visible && rail.shows(RightTab::Outgoing))
+                .and_then(|t| self.refresh_saved_suggestions(p, t, Some(key), cx));
+            let rail = self.window_mentions.get_mut(&key).unwrap();
+            rail.park_suggestions();
+            rail.suggestions = refreshed;
         }
         for kind in REFERENCE_TABS {
             self.sync_reference_tab(w, kind, cx);
@@ -378,9 +392,10 @@ impl Desk {
         let rail = &self.window_mentions[&key];
         let index = &rail.index[RightTab::Outgoing];
         if rail.shows(RightTab::Outgoing)
+            && !index.input.read(cx).is_composing()
             && rail.suggestions.is_none()
             && let Some(saved) = &index.parked_suggestions
-            && let Some(t) = rail.source(self)
+            && let Some(t) = rail.source(self, RightTab::Outgoing)
             && !t.opening
             && !t.e.read(cx).is_composing()
             && index.pending.is_none()
@@ -388,11 +403,11 @@ impl Desk {
                 .source
                 .as_ref()
                 .is_some_and(|s| s.matches(t, RightTab::Outgoing, cx))
+            && let Some(panel) = self.restore_suggestions(t, Some(key), saved, cx)
         {
-            let panel = self.restore_suggestions(t, Some(key), saved.clone(), cx);
             let rail = self.window_mentions.get_mut(&key).unwrap();
             rail.index[RightTab::Outgoing].parked_suggestions = None;
-            rail.suggestions = panel;
+            rail.suggestions = Some(panel);
         }
     }
 
@@ -401,7 +416,7 @@ impl Desk {
         let key = h.window_id();
         let rail = &self.window_mentions[&key];
         let Some(t) = rail
-            .source(self)
+            .source(self, kind)
             .filter(|_| rail.shows(kind) && !(kind == RightTab::Properties && rail.catalog.active))
         else {
             if rail.index[kind].source.is_some() {
@@ -597,6 +612,18 @@ impl Desk {
         }));
     }
 
+    fn outline_target(&self, h: AnyWindowHandle, owner: EntityId, cx: &App) -> Option<EntityId> {
+        let target = Target::current(self, h)?;
+        let source = match target {
+            Target::Editor(id) => id,
+            Target::Blank(k) => self.linked_tab(h, k)?.source,
+        };
+        if source != owner {
+            return None;
+        }
+        Some(target.navigation_editor(self, h, cx)?.entity_id())
+    }
+
     pub(crate) fn rail_source(
         &self,
         h: AnyWindowHandle,
@@ -607,7 +634,7 @@ impl Desk {
         let kind = r.index.matching(token)?;
         let index = &r.index[kind];
         let source = index.source.as_ref()?;
-        let t = r.source(self)?;
+        let t = r.source(self, kind)?;
         (r.visible
             && self.rail_enabled(kind)
             && r.shows(kind)
@@ -620,6 +647,95 @@ impl Desk {
             && !self.tag_filter_composing(Some(h.window_id()), cx))
         .then_some(t)
     }
+    fn rail_occurrence(
+        &self,
+        h: AnyWindowHandle,
+        token: Arc<()>,
+        row: u32,
+        range: std::ops::Range<usize>,
+        opening: crate::search_panel::SearchOpen,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::search_panel::SearchOpen;
+        let SearchOpen::Place(place) = opening else {
+            return self.rail_position(h, token, row, range, opening == SearchOpen::Duplicate, cx);
+        };
+        self.rail_place_source(h, token, range, place, None, cx);
+    }
+
+    pub(super) fn rail_place_source(
+        &self,
+        h: AnyWindowHandle,
+        token: Arc<()>,
+        range: std::ops::Range<usize>,
+        place: crate::search_panel::SearchPlace,
+        suggestion: Option<Arc<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = Target::current(self, h) else {
+            return;
+        };
+        let visit = match target {
+            Target::Blank(k) => self.linked_tab(h, k).map(|l| l.visit_id),
+            _ => None,
+        };
+        let Some(rail) = self.window_mentions.get(&h.window_id()) else {
+            return;
+        };
+        let Some(kind) = rail.index.matching(&token) else {
+            return;
+        };
+        let index = &rail.index[kind];
+        let stamp = index.list_stamp.clone();
+        let filter = index.input.read(cx).value();
+        let page = (index.link_start, index.limit, index.expanded);
+        let main = self.settings_owner;
+        let group = Arc::downgrade(&self.main_links[0].group);
+        let desk = cx.weak_entity();
+        // Leave the secondary window update before changing the main layout.
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, w, cx| {
+                let _ = desk.update(cx, |d, cx| {
+                    if Target::current(d, h) != Some(target)
+                        || !group.ptr_eq(&Arc::downgrade(&d.main_links[0].group))
+                        || matches!(target, Target::Blank(k) if d.linked_tab(h, k).map(|l| l.visit_id) != visit)
+                    {
+                        return;
+                    }
+                    let Some(rail) = d.window_mentions.get(&h.window_id()) else { return };
+                    let index = &rail.index[kind];
+                    if !Arc::ptr_eq(&stamp, &index.list_stamp)
+                        || (kind == RightTab::Outgoing && suggestion.is_none() && index.links_folded)
+                        || (kind == RightTab::Properties && rail.catalog.active)
+                        || index.input.read(cx).value() != filter
+                        || (index.link_start, index.limit, index.expanded) != page
+                    {
+                        return;
+                    }
+                    let Some(t) = d.rail_source(h, &token, cx) else { return };
+                    if let Some(expected) = &suggestion
+                        && !rail.suggestions.as_ref().is_some_and(|p| {
+                            !p.folded() && Arc::ptr_eq(expected, &p.stamp()) && p.valid_buffer(d, t, cx)
+                        })
+                    {
+                        return;
+                    }
+                    let id = t.e.entity_id();
+                    let text = t.e.read(cx).committed_text().clone();
+                    let result = d.place_source_range(id, text, range, place, w, cx);
+                    let opened = result.is_ok();
+                    if let Some(rail) = d.window_mentions.get_mut(&h.window_id()) {
+                        rail.error = result.err();
+                    }
+                    if opened && matches!(place, crate::search_panel::SearchPlace::Split { .. }) {
+                        w.activate_window();
+                    }
+                    cx.notify();
+                });
+            });
+        });
+    }
+
     pub(super) fn rail_position(
         &self,
         h: AnyWindowHandle,
@@ -711,15 +827,18 @@ impl Desk {
                         return;
                     };
                     match action {
+                        Action::Web(opening) => {
+                            d.rail_web(h, token.clone(), link.target.clone(), opening, cx)
+                        }
                         Action::Follow(mode) => {
                             d.rail_link(h, token.clone(), link.target.clone(), mode, cx)
                         }
-                        Action::Source(duplicate) => {
+                        Action::Source(opening) => {
                             let Some(hit) = at.and_then(|j| link.location(&index.text, j)) else {
                                 return;
                             };
                             if let Some(range) = hit.selection_in(&index.text) {
-                                d.rail_position(h, token.clone(), hit.row, range, duplicate, cx);
+                                d.rail_occurrence(h, token.clone(), hit.row, range, opening, cx);
                             }
                         }
                         Action::Copy(part) => {
@@ -731,6 +850,43 @@ impl Desk {
                 });
             },
         )
+    }
+
+    fn rail_web(
+        &self,
+        h: AnyWindowHandle,
+        token: Arc<()>,
+        url: String,
+        opening: crate::search_panel::SearchOpen,
+        cx: &mut Context<Self>,
+    ) {
+        let main = self.settings_owner;
+        let desk = cx.weak_entity();
+        let group = Arc::downgrade(&self.main_links[0].group);
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |_, w, cx| {
+                let _ = desk.update(cx, |d, cx| {
+                    if d.rail_source(h, &token, cx).is_none()
+                        || !group.ptr_eq(&Arc::downgrade(&d.main_links[0].group))
+                    {
+                        return;
+                    }
+                    let Some(rail) = d.window_mentions.get(&h.window_id()) else {
+                        return;
+                    };
+                    let index = &rail.index[RightTab::Outgoing];
+                    if !index.links_folded
+                        && index
+                            .outgoing(&index.filter(cx))
+                            .skip(index.link_start)
+                            .take(index.limit)
+                            .any(|(_, link)| link.target == url)
+                    {
+                        d.launch_viewer_link(&url, true, opening, w, cx);
+                    }
+                });
+            });
+        });
     }
 
     fn rail_link(
@@ -767,7 +923,7 @@ impl Desk {
 }
 
 fn other(e: &ClickEvent) -> bool {
-    e.modifiers().control || e.modifiers().platform
+    crate::hotkeys::primary(e.modifiers())
 }
 impl Desk {
     fn index_action(
@@ -803,13 +959,12 @@ impl Desk {
     ) -> Div {
         let lang = self.appearance.language;
         let index = &r.index[kind];
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap_1()
-            .child(Input::new(&index.input));
+        let mut body = div().flex().flex_col().flex_1().min_h_0().gap_1();
+        body = if kind == RightTab::Outgoing {
+            body.child(self.outgoing_filter_bar(&index.input))
+        } else {
+            body.child(Input::new(&index.input))
+        };
         let Some(s) = index
             .source
             .as_ref()
@@ -843,8 +998,8 @@ impl Desk {
                     })),
             );
             if folded {
-                return body
-                    .child(list.child(self.window_suggestions(h, host, r, t, &s.token, cx)));
+                list = list.child(self.window_suggestions(h, host, r, t, &s.token, cx));
+                return body.child(list);
             }
         }
         if matches!(
@@ -913,7 +1068,49 @@ impl Desk {
                     "Open the original tab in editing mode to move sections",
                 ));
             }
+            let open_token = s.token.clone();
+            let owner = s.id;
             let mut outline_tools = div().flex().items_center().gap_1();
+            if let Some(editor) = self.outline_target(h, owner, cx) {
+                outline_tools = outline_tools.child(
+                    div()
+                        .id("window-heading-picker")
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .child(lang.text("Все заголовки", "All headings"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let desk = cx.weak_entity();
+                            let token = open_token.clone();
+                            cx.defer(move |cx| {
+                                let _ = h.update(cx, |_, w, cx| {
+                                    if !desk
+                                        .read_with(cx, |d, cx| {
+                                            d.rail_source(h, &token, cx).is_some()
+                                                && d.outline_target(h, owner, cx) == Some(editor)
+                                        })
+                                        .unwrap_or(false)
+                                    {
+                                        return;
+                                    }
+                                    if let Ok(view) =
+                                        Root::read(w, cx).view().clone().downcast::<Popout>()
+                                    {
+                                        view.update(cx, |p, cx| {
+                                            p.window_command(
+                                                Cmd::GoToHeading,
+                                                palette::Source::Key(false),
+                                                w,
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                });
+                            });
+                        })),
+                );
+            }
             if tree.visible("").next().is_some() {
                 outline_tools = outline_tools.child(self.outline_copy_menu(
                     s.id,
@@ -1037,16 +1234,20 @@ impl Desk {
                                     revision: t.n.rev.clone(),
                                     title: title.clone(),
                                     row: line,
+                                    end: heading.end,
+                                    max_level: tree.max_section_level(i),
                                     level: heading.level,
                                     window: Some((h.window_id(), token.clone(), reader.is_some())),
                                 };
                                 let hover_target = dest.clone();
                                 element
                                     .on_drag(dest.clone(), |item, _, w, cx| item.preview(w, cx))
-                                    .drag_over::<outline::DragHeading>(move |d, source, _, _| {
+                                    .drag_over::<outline::DragHeading>(move |d, source, w, _| {
                                         if source.row == line {
                                             d
-                                        } else if !source.accepts_window(&hover_target) {
+                                        } else if !source
+                                            .accepts_window(&hover_target, w.modifiers().alt)
+                                        {
                                             d.text_color(rgb(0xe07080))
                                         } else if source.row < line {
                                             d.border_b_2().border_color(accent)
@@ -1056,7 +1257,13 @@ impl Desk {
                                     })
                                     .on_drop(cx.listener(
                                         move |d, source: &outline::DragHeading, w, cx| {
-                                            d.drop_window_heading(source, &dest, w, cx);
+                                            d.drop_window_heading(
+                                                source,
+                                                &dest,
+                                                outline::drop_options(w),
+                                                w,
+                                                cx,
+                                            );
                                         },
                                     ))
                             })
@@ -1079,10 +1286,18 @@ impl Desk {
                             .child(self.outline_title(&title, &query))
                             .tooltip(move |w, cx| {
                                 gpui_component::tooltip::Tooltip::new(format!(
-                                    "{} · {} {}",
+                                    "{} · {} {}{}",
                                     title,
                                     lang.text("строка", "line"),
-                                    line + 1
+                                    line + 1,
+                                    if writable {
+                                        lang.text(
+                                            " · Alt/Option для смены уровня · Shift для обновления ссылок в заметке",
+                                            " · Hold Alt/Option to match the target level · Shift to update links in this note",
+                                        )
+                                    } else {
+                                        ""
+                                    }
                                 ))
                                 .build(w, cx)
                             })
@@ -1108,6 +1323,7 @@ impl Desk {
                 );
             }
         } else {
+            let filter = vault::OutgoingFilter::new(&query);
             for (i, link) in index
                 .outgoing(&query)
                 .skip(index.link_start)
@@ -1118,6 +1334,8 @@ impl Desk {
                     break;
                 }
                 let open = index.expanded.filter(|(k, _)| *k == i);
+                let hit = filter.context_hit(link, &index.text).unwrap_or_default();
+                let first_page = hit - hit % EXCERPTS;
                 let toggle = s.token.clone();
                 let token = s.token.clone();
                 let label = link.label.clone();
@@ -1146,7 +1364,7 @@ impl Desk {
                                     .on_click(cx.listener(move |d, _, _, cx| {
                                         d.index_action(h, &toggle, cx, |x| {
                                             x.link_cursor.select(None);
-                                            x.expanded = open.is_none().then_some((i, 0))
+                                            x.expanded = open.is_none().then_some((i, first_page))
                                         })
                                     })),
                             )
@@ -1209,6 +1427,7 @@ impl Desk {
                     ),
                 );
                 if let Some((_, offset)) = open {
+                    list = list.child(self.outgoing_details_header(&s.path, link, offset));
                     let end = (offset + EXCERPTS).min(link.count);
                     for j in offset..end {
                         let Some(hit) = link.location(&index.text, j) else {
@@ -1244,12 +1463,14 @@ impl Desk {
                                             if let Some(range) =
                                                 hit.selection_in(&r.index[kind].text)
                                             {
-                                                d.rail_position(
+                                                d.rail_occurrence(
                                                     h,
                                                     token.clone(),
                                                     hit.row,
                                                     range,
-                                                    other(e),
+                                                    crate::sidebar::link_menu::source_open(
+                                                        e.modifiers(),
+                                                    ),
                                                     cx,
                                                 );
                                             }
@@ -1392,7 +1613,6 @@ impl Popout {
                 let input = index.input.clone();
                 let empty = input.read(cx).value().is_empty();
                 if kind == RightTab::Outgoing
-                    && empty
                     && let Some(p) = r.suggestions.as_ref()
                     && let Some(cmd) = p.key_command(e)
                     && let Some(s) = &index.source
@@ -1413,7 +1633,6 @@ impl Popout {
                     return;
                 }
                 if kind == RightTab::Outgoing
-                    && empty
                     && r.suggestions.as_ref().is_some_and(|p| p.reserves_key(e))
                 {
                     w.prevent_default();
@@ -1480,6 +1699,8 @@ impl Popout {
                             let ids = x.outgoing(&query).map(|(i, _)| i).collect::<Vec<_>>();
                             if let Some(step) = x.link_cursor.step(
                                 &x.links,
+                                &x.text,
+                                &query,
                                 &ids,
                                 x.link_start,
                                 x.limit,
@@ -1598,7 +1819,7 @@ impl Desk {
         editing: bool,
         cx: &mut Context<Self>,
     ) {
-        let duplicate = modifiers.control || modifiers.platform;
+        let duplicate = crate::hotkeys::primary(modifiers);
         let Some(r) = self.window_mentions.get(&h.window_id()) else {
             return;
         };
@@ -1635,12 +1856,10 @@ impl Desk {
                 &index.link_cursor,
                 index.link_start,
                 index.limit,
-                duplicate,
+                crate::sidebar::link_menu::source_open(modifiers),
                 writable,
             ) {
-                Some(Event::Source(row, duplicate)) => {
-                    self.property_position(h, s, row, duplicate, cx)
-                }
+                Some(Event::Source(row, opening)) => self.property_position(h, s, row, opening, cx),
                 Some(Event::Edit(key, op, check)) => {
                     self.edit_window_property(h, src.clone(), key, op, check, cx)
                 }
@@ -1653,8 +1872,16 @@ impl Desk {
                 &index.link_cursor,
                 index.link_start,
                 index.limit,
-                duplicate,
+                modifiers,
             ) {
+                Some(Action::Place(row, range, place)) => self.rail_occurrence(
+                    h,
+                    token,
+                    row,
+                    range,
+                    crate::search_panel::SearchOpen::Place(place),
+                    cx,
+                ),
                 Some(Action::Duplicate(row, range)) => {
                     self.rail_position(h, token, row, range, true, cx)
                 }
@@ -1676,7 +1903,14 @@ impl Desk {
                     && let Some(hit) = link.location(&index.text, j)
                     && let Some(range) = hit.selection_in(&index.text)
                 {
-                    self.rail_position(h, token, hit.row, range, duplicate, cx);
+                    self.rail_occurrence(
+                        h,
+                        token,
+                        hit.row,
+                        range,
+                        crate::sidebar::link_menu::source_open(modifiers),
+                        cx,
+                    );
                 }
             } else {
                 self.rail_link(
@@ -1717,6 +1951,7 @@ impl Desk {
         &mut self,
         source: &outline::DragHeading,
         dest: &outline::DragHeading,
+        options: vault::SectionDrop,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1728,7 +1963,7 @@ impl Desk {
             return false;
         }
         let result = (|| -> vault::Result<()> {
-            if !source.accepts_window(dest)
+            if !source.accepts_window(dest, options.match_level)
                 || !self
                     .rail_source(h, token, cx)
                     .is_some_and(|t| t.e.entity_id() == source.owner && t.in_window(h))
@@ -1739,7 +1974,7 @@ impl Desk {
                 })
             {
                 return Err(
-                    "Перенос отменён · выберите заголовок того же уровня в исходной заметке".into(),
+                    "Перенос отменён · проверьте исходную заметку и уровни подразделов".into(),
                 );
             }
             let view = Root::read(w, cx)
@@ -1754,7 +1989,7 @@ impl Desk {
                 if *reading {
                     return Err("Для переноса откройте редактор".into());
                 }
-                self.move_draft_section(source, dest.row, w, cx)?;
+                self.move_draft_section(source, dest.row, options, w, cx)?;
                 view.update(cx, |p, cx| {
                     p.card_history = None;
                     p.format_error = None;
@@ -1762,7 +1997,14 @@ impl Desk {
                 });
                 return Ok(());
             }
-            let step = self.move_section_for(id, &source.revision, source.row, dest.row, w, cx)?;
+            let step = self.move_section_for(
+                id,
+                &source.revision,
+                (source.row, dest.row),
+                options,
+                w,
+                cx,
+            )?;
             self.reveal_window_section(id, &step, w, cx);
             view.update(cx, |p, cx| {
                 if let Some(reader) = p.readers.get_mut(&id) {
@@ -1953,7 +2195,7 @@ impl Desk {
             filter: index.input.read(cx).value().to_string(),
             display_limit: index.limit,
             active,
-            pinned: rail.pinned_to(s.id),
+            pinned: rail.pinned_to(RightTab::Outline, s.id),
             saved,
             current: row.and_then(|row| index.tree.at_row(row)),
             dirty_hash: (!saved).then(|| crate::mcp_session::digest_hex(&s.text.to_string())),
@@ -2002,23 +2244,48 @@ impl Desk {
     pub(crate) fn window_reference_pin(
         &mut self,
         h: AnyWindowHandle,
+        kind: RightTab,
         pin: Option<EntityId>,
         cx: &mut Context<Self>,
     ) {
         if let Some(rail) = self.window_mentions.get_mut(&h.window_id()) {
-            rail.set_pin(pin);
+            rail.set_pin(kind, pin);
         }
         self.watch_backlinks(cx);
     }
 }
 
 impl Desk {
+    pub(crate) fn window_suggestion_current(
+        &self,
+        h: AnyWindowHandle,
+        stamp: &Arc<()>,
+        cx: &App,
+    ) -> bool {
+        let Some(r) = self.window_mentions.get(&h.window_id()) else {
+            return false;
+        };
+        let index = &r.index[RightTab::Outgoing];
+        let (Some(panel), Some(source)) = (&r.suggestions, &index.source) else {
+            return false;
+        };
+        self.has_window(h)
+            && !panel.folded()
+            && Arc::ptr_eq(stamp, &panel.stamp())
+            && !index.input.read(cx).is_composing()
+            && self
+                .rail_source(h, &source.token, cx)
+                .is_some_and(|t| panel.valid_buffer(self, t, cx))
+    }
+
     pub(super) fn suggestion_source(&self, h: AnyWindowHandle, cx: &App) -> Option<Arc<()>> {
         let r = self.window_mentions.get(&h.window_id())?;
         let source = r.index[RightTab::Outgoing].source.as_ref()?;
         let t = self.rail_source(h, &source.token, cx)?;
-        (r.shows(RightTab::Outgoing) && t.e.read(cx).value().as_ref() == t.n.text)
-            .then(|| source.token.clone())
+        (r.shows(RightTab::Outgoing)
+            && !r.index[RightTab::Outgoing].input.read(cx).is_composing()
+            && !t.e.read(cx).is_composing())
+        .then(|| source.token.clone())
     }
     pub(crate) fn window_references(
         &mut self,
@@ -2096,10 +2363,10 @@ impl Desk {
         let panel = refs::Panel {
             active: self.window_tab(h).map(|t| t.e.entity_id()),
             path: &t.n.path,
-            source: &token,
+            source: &index.list_stamp,
             input: &index.input,
             scroll: &index.scroll,
-            pinned: r.pinned_to(source.id),
+            pinned: r.pinned_to(kind, source.id),
             cursor: Some(&index.link_cursor),
             start: index.link_start,
             limit: index.limit,
@@ -2137,8 +2404,8 @@ impl Desk {
                         let intent = request.resolve(fields);
                         return self.inspect_panel_property(intent, Some((h, token)), w, cx);
                     }
-                    Event::Source(row, duplicate) => {
-                        self.property_position(h, source, row, duplicate, cx)
+                    Event::Source(row, opening) => {
+                        self.property_position(h, source, row, opening, cx)
                     }
                     Event::Edit(key, op, check) => self.edit_window_property(
                         h,
@@ -2156,7 +2423,7 @@ impl Desk {
             }
             Effect::Fold(folded) => self.index_action(h, &token, cx, |x| x.fold_links(folded)),
             Effect::Navigate(step) => self.index_action(h, &token, cx, |x| x.apply_step(step)),
-            Effect::Pin(on) => self.window_reference_pin(h, on.then_some(source.id), cx),
+            Effect::Pin(on) => self.window_reference_pin(h, kind, on.then_some(source.id), cx),
             Effect::More => self.index_action(h, &token, cx, |x| x.limit += PAGE),
             Effect::Details(i, start) => self.index_action(h, &token, cx, |x| {
                 x.link_cursor.select(None);
@@ -2173,13 +2440,22 @@ impl Desk {
                 let text = source.text.clone();
                 return self.copy_footnote_range(&text, range, cx);
             }
+            Effect::Note(Action::Place(row, range, place)) => self.rail_occurrence(
+                h,
+                token,
+                row,
+                range,
+                crate::search_panel::SearchOpen::Place(place),
+                cx,
+            ),
             Effect::Note(Action::Duplicate(row, range)) => {
                 self.rail_position(h, token, row, range, true, cx)
             }
+            Effect::Web(target, opening) => self.rail_web(h, token, target, opening, cx),
             Effect::Link(target, opening) => self.rail_link(h, token, target, opening, cx),
-            Effect::Hit(hit, duplicate) => {
+            Effect::Hit(hit, opening) => {
                 let range = hit.selection_in(&index.text).ok_or(WAIT)?;
-                self.rail_position(h, token, hit.row, range, duplicate, cx)
+                self.rail_occurrence(h, token, hit.row, range, opening, cx)
             }
             Effect::Page(_) => return Err(WAIT),
         }

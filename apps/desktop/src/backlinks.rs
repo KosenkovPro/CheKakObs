@@ -69,6 +69,7 @@ pub(super) struct Panel {
     requested_hit: Option<usize>,
     pub(crate) scroll: ScrollHandle,
     pub(super) footer_height: u16,
+    restore_footer: Option<Box<vault::FooterPosition>>,
     // Keep at most one extra page per section, even for very large vaults.
     detail: [Option<(usize, vault::mentions::Source)>; 2],
     pending: Option<(usize, usize, Arc<()>)>,
@@ -107,6 +108,7 @@ impl Panel {
             requested_hit: None,
             scroll: Default::default(),
             footer_height: footer::DEFAULT,
+            restore_footer: None,
             detail: [None, None],
             pending: None,
             detail_error: None,
@@ -133,6 +135,26 @@ impl Panel {
                 && self.pending.is_none()
                 && r.stamp.ptr_eq(&Arc::downgrade(&self.stamp))
         })
+    }
+
+    pub(crate) fn import_options(&mut self, next: &vault::WindowBacklinks) {
+        if self.window_options() == *next {
+            return;
+        }
+        let refresh = self.order != next.order || self.expanded != next.expanded;
+        self.review = None;
+        self.menu = false;
+        if self.collapsed != next.collapsed {
+            self.set_collapsed(next.collapsed);
+        }
+        self.restore_options(next.clone());
+        if refresh {
+            self.reset();
+        } else {
+            self.clear_cursor();
+            self.pending = None;
+            self.stamp = Arc::new(());
+        }
     }
 
     fn set_collapsed(&mut self, collapsed: bool) {
@@ -172,6 +194,7 @@ impl Panel {
     fn install_report(&mut self, result: vault::Result<Arc<Report>>) {
         self.clear_cursor();
         if let Ok(r) = &result {
+            self.apply_footer_position(r);
             self.linked_hits = r.linked.iter().map(|g| g.count).sum();
             self.pending = None;
             self.detail_error = None;
@@ -197,6 +220,7 @@ impl Panel {
         self.task.is_some()
     }
     pub(super) fn reset(&mut self) {
+        self.restore_footer = None;
         self.clear_details();
         self.exceptions = Default::default();
         self.stamp = Arc::new(());
@@ -332,7 +356,9 @@ impl Desk {
             } else if let Some(p) = &mut t.footer
                 && p.task.is_some()
             {
-                p.reset()
+                let position = p.footer_position();
+                p.reset();
+                p.restore_footer = position.map(Box::new);
             }
         }
     }
@@ -351,7 +377,7 @@ impl Desk {
                 }
                 if let Some(rail) = self.rail_by_id(id) {
                     rail.report_by_id(id)?;
-                    return rail.source(self);
+                    return rail.source(self, RightTab::Backlinks);
                 }
                 let note = self
                     .linked_backlinks
@@ -499,7 +525,14 @@ impl Desk {
             || p.query != query
             || p.excluded != excluded
         {
+            // The first watcher binds a newly restored footer to its vault.
+            let initial = if p.target.is_empty() && p.query == query {
+                p.restore_footer.take()
+            } else {
+                None
+            };
             p.reset();
+            p.restore_footer = initial;
             p.target = target;
             p.target_rev = target_rev.clone();
             p.source = Arc::downgrade(&v);
@@ -550,6 +583,7 @@ impl Desk {
         let target = p.target.clone();
 
         let options = Arc::new(p.options());
+        let mut excerpts = p.restore_footer.as_ref().map(|pos| pos.excerpts.clone());
         p.task = Some(cx.spawn(async move |this, cx| {
             let mut watch: Option<vault::QueryWatch> = None;
             loop {
@@ -559,6 +593,8 @@ impl Desk {
                     options.clone(),
                     generation.clone(),
                 );
+                let restore = excerpts.clone();
+                let revision = target_rev.clone();
                 let (next, result) = cx
                     .background_executor()
                     .spawn(async move {
@@ -572,14 +608,25 @@ impl Desk {
                         if next.is_none() {
                             return (None, None);
                         }
-                        (next, Some(vault.mentions(&path, &opts, cancel)))
+                        let result = vault.mentions(&path, &opts, cancel);
+                        let detail = match (&result, restore) {
+                            (Ok(report), Some(pages)) => Some(vault.restore_mention_pages(
+                                (&path, &revision),
+                                &opts,
+                                report,
+                                &pages,
+                                cancel,
+                            )),
+                            _ => None,
+                        };
+                        (next, Some((result, detail)))
                     })
                     .await;
                 if next.is_none() {
                     return;
                 }
                 watch = next;
-                if let Some(result) = result
+                if let Some((result, detail)) = result
                     && this
                         .update(cx, |s, cx| {
                             if !s
@@ -595,6 +642,12 @@ impl Desk {
                             };
                             if !generation.ptr_eq(&Arc::downgrade(&p.generation)) || !valid {
                                 return false;
+                            }
+                            if let Some(detail) = detail {
+                                excerpts = None;
+                                if p.restore_footer.is_some() {
+                                    p.detail = detail;
+                                }
                             }
                             p.install_report(result.map(Arc::new));
                             cx.notify();
@@ -998,6 +1051,10 @@ impl Desk {
                         return;
                     }
                 };
+                let absolute = g.offset + j;
+                if p.show_filter {
+                    p.choose(1, (i, Some(absolute)));
+                }
                 p.stamp = Arc::new(());
                 review.stamp = Arc::downgrade(&p.stamp);
                 p.review = Some(review);
@@ -1356,6 +1413,14 @@ impl Desk {
                         r.selected.len(),
                         r.members.len()
                     )));
+                    if p.show_filter {
+                        view = view.child(div().text_xs().whitespace_normal().child(
+                            crate::hotkeys::display_chord(lang.text(
+                                "Enter · Отметить повтор   Shift+Enter · Все повторы страницы   Esc · Отмена",
+                                "Enter · Toggle match   Shift+Enter · Toggle all on page   Esc · Cancel",
+                            )),
+                        ));
+                    }
                     let mut controls = div().flex().flex_wrap();
                     for (n, (label, mark)) in [
                         (lang.text("Все", "All"), Mark::All(true)),
@@ -1437,7 +1502,19 @@ impl Desk {
                                     }),
                             )
                         })
-                        .child(label);
+                        .child(label)
+                        .when(h.context_clipped, |row| {
+                            row.child(div().text_xs().text_color(self.accent()).child(lang.text(
+                                "Часть контекста скрыта",
+                                "Partial context",
+                            )))
+                        })
+                        .when(h.individual_only(), |row| {
+                            row.child(div().text_color(self.accent()).child(lang.text(
+                                "Пересекается с другим упоминанием · только по одному",
+                                "Overlaps another mention · link individually",
+                            )))
+                        });
                     let absolute = g.offset + j;
                     let menu = self.mention_menu(
                         row,
@@ -1517,9 +1594,14 @@ impl Desk {
                             view = view.child(button(
                                 3000000 + id * 100 + j,
                                 format!(
-                                    "{} · {}",
+                                    "{} · {}{}",
                                     lang.text("Повторы на странице…", "Review repeats on page…"),
-                                    indices.len()
+                                    indices.len(),
+                                    if p.show_filter {
+                                        crate::hotkeys::display_chord(" · Alt+Enter")
+                                    } else {
+                                        String::new()
+                                    }
                                 ),
                                 Review(i, j, p.stamp.clone()),
                             ));
@@ -1536,9 +1618,19 @@ impl Desk {
                         view = view.child(button(
                             id + 69,
                             format!(
-                                "{} · {}",
+                                "{} · {}{}",
                                 lang.text("Связать и сохранить", "Link and save"),
-                                r.selected.len()
+                                r.selected.len(),
+                                if p.show_filter && p.selected_repeat(r).is_some() {
+                                    format!(
+                                        " · {}",
+                                        crate::hotkeys::display_chord(
+                                            crate::hotkeys::SAVE_MENTIONS
+                                        )
+                                    )
+                                } else {
+                                    String::new()
+                                }
                             ),
                             SaveReview(i, r.seed, p.stamp.clone()),
                         ));

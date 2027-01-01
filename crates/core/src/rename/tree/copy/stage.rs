@@ -83,7 +83,18 @@ impl CopyStage {
     pub(super) fn copy(&mut self, path: &Path, input: &mut fs::File, hash: &str) -> Result<()> {
         self.write_new(path, hash, |out| {
             access::compatible(input, out)?;
-            std::io::copy(input, out).map_err(err)?;
+            #[cfg(unix)]
+            let before = access::change_stamp(input)?;
+            std::io::copy(&mut *input, &mut *out).map_err(err)?;
+            #[cfg(unix)]
+            {
+                out.set_permissions(input.metadata().map_err(err)?.permissions())
+                    .map_err(err)?;
+                access::compatible_mode(input, out)?;
+                if before != access::change_stamp(input)? {
+                    return Err("Права или данные источника изменились".into());
+                }
+            }
             Ok(())
         })
     }
@@ -96,6 +107,11 @@ impl CopyStage {
     ) -> Result<()> {
         let mut options = fs::File::options();
         options.create_new(true).write(true).read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;

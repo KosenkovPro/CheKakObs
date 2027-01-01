@@ -97,6 +97,7 @@ impl Desk {
     pub(crate) fn mcp_note_links(
         &mut self,
         popout: Option<(EntityId, Option<Reader<'_>>)>,
+        window_history: Option<&reading::TaskTrail>,
         name: &str,
         a: &Value,
         w: &Window,
@@ -133,7 +134,19 @@ impl Desk {
             if reader.is_some() || !self.note_live(t) {
                 return Err("Use Live Preview");
             }
-            let (reply, action) = self.note_cards(t, t.surface(), None, window, name, a, cx)?;
+            let history = if window.is_some() {
+                window_history
+            } else {
+                self.live_task_origin
+                    .as_ref()
+                    .filter(|(id, text)| {
+                        *id == t.e.entity_id()
+                            && ropey::extra::esoterica::ropes_are_instances(editor.text(), text)
+                    })
+                    .map(|_| &self.task_trail)
+            };
+            let (reply, action) =
+                self.note_cards(t, t.surface(), None, window, history, name, a, cx)?;
             if let Some(NoteAction::CardPreview(target, anchor)) = action {
                 let pos = self.agent_preview_position(w, cx)?;
                 let source = Source {
@@ -150,7 +163,12 @@ impl Desk {
             return Ok((reply, action));
         }
         if matches!(name, "desktop_note_markers" | "desktop_marker_control") {
-            return self.note_markers(t, t.surface(), reader, None, name, a, cx);
+            let history = if window.is_some() {
+                window_history
+            } else {
+                self.live_task_origin.is_none().then_some(&self.task_trail)
+            };
+            return self.note_markers(t, t.surface(), reader, history, None, name, a, cx);
         }
         Ok(self
             .note_link_request(t, t.surface(), reader, window, None, name, a, w, cx)?
@@ -184,10 +202,10 @@ impl Desk {
                 if reader.is_some() || !self.live_for(surface.e.entity_id()) {
                     return Err("Use Live Preview");
                 }
-                self.note_cards(tab, surface, None, None, name, a, cx)?
+                self.note_cards(tab, surface, None, None, None, name, a, cx)?
             }
             "desktop_note_markers" | "desktop_marker_control" => {
-                self.note_markers(tab, surface, reader, None, name, a, cx)?
+                self.note_markers(tab, surface, reader, None, None, name, a, cx)?
             }
             "desktop_note_links" | "desktop_preview_link" | "desktop_follow_link" => self
                 .note_link_request(tab, surface, reader, None, None, name, a, w, cx)?
@@ -253,14 +271,14 @@ impl Desk {
         let origin = match &action {
             NoteAction::Command(
                 Cmd::Link(from, _)
-                | Cmd::SplitLink(from, _)
+                | Cmd::SplitLink(from, _, _)
                 | Cmd::LinkBeside(from, _)
                 | Cmd::WindowLink(from, _),
             ) => sources.as_deref().map(|s| (from, s)),
             NoteAction::CardLink(
                 page,
                 Cmd::Link(from, _)
-                | Cmd::SplitLink(from, _)
+                | Cmd::SplitLink(from, _, _)
                 | Cmd::LinkBeside(from, _)
                 | Cmd::WindowLink(from, _),
             ) => Some((from, &page.sources)),

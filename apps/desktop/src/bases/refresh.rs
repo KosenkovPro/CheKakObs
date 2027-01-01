@@ -13,11 +13,12 @@ struct Probe {
     tree_changed: bool,
     editing: bool,
     cell: Option<Arc<vault::bases::CellDraft>>,
-    view_name: Option<String>,
+    request: Option<TabRequest>,
     position: Option<Position>,
     sort: Option<(usize, bool)>,
 }
 struct Update {
+    unresolved: Option<Arc<embedded::Unresolved>>,
     data: vault::Result<Document>,
     index: usize,
     path: Option<String>,
@@ -32,13 +33,24 @@ impl Probe {
             path: v.path.clone(),
             index: v.index,
             embed: embed.cloned(),
-            definition: doc.and_then(|d| d.file_revision()).map(str::to_owned),
+            definition: doc
+                .and_then(|d| d.file_revision())
+                .map(str::to_owned)
+                .or_else(|| v.unresolved.as_ref().map(|u| u.revision.clone())),
             rows: doc.map(|d| d.rows_watch.clone()),
             writes: v.row_writes.clone(),
             tree_changed,
             editing: v.edit.is_some() || v.cell.is_some(),
             cell: v.cell.as_ref().map(|editor| editor.draft.clone()),
-            view_name: doc.and_then(Document::saved_view_name).map(str::to_owned),
+            request: v.pending_tab.clone().or_else(|| {
+                let d = doc?;
+                if let Some(name) = d.saved_view_name() {
+                    Some(TabRequest::Named(name.to_owned()))
+                } else {
+                    d.file_revision()
+                        .map(|rev| TabRequest::Numbered(rev.to_owned()))
+                }
+            }),
             position,
             sort: v.sort,
         }
@@ -55,10 +67,10 @@ impl Probe {
             .is_some_and(|rev| vault.base_changed(&self.path, rev));
         if !definition_changed
             && !self.tree_changed
-            && self
-                .rows
-                .as_ref()
-                .is_some_and(|r| !r.changed_after_writes(vault, &self.writes, cancelled))
+            && self.rows.as_ref().map_or_else(
+                || self.definition.is_some(),
+                |r| !r.changed_after_writes(vault, &self.writes, cancelled),
+            )
         {
             return None;
         }
@@ -66,6 +78,7 @@ impl Probe {
             return None;
         }
         let mut path = None;
+        let mut unresolved = None;
         let mut index = self.index;
         let mut data = if let Some(embed) = &self.embed {
             let same_target = match embed {
@@ -76,26 +89,30 @@ impl Probe {
             };
             let selected =
                 (same_target && !definition_changed && self.rows.is_some()).then_some(self.index);
-            embed.load(vault, selected, cancelled).map(|(p, i, doc)| {
+            let preview = match (selected, self.definition.as_deref()) {
+                (Some(i), Some(revision)) => {
+                    embed.preview_choice(vault, &self.path, revision, i, cancelled)
+                }
+                _ => embed.preview(vault, selected, cancelled),
+            };
+            embedded::unpack_preview(preview, &mut unresolved).map(|(p, i, doc)| {
                 path = p;
                 index = i;
                 doc
             })
-        } else if definition_changed {
-            vault
-                .refresh_base(&self.path, index, self.view_name.as_deref(), cancelled)
-                .map(|(i, doc)| {
-                    index = i;
-                    doc
-                })
         } else {
-            vault.base(&self.path, index, cancelled)
+            let preview = vault.preview_base(&self.path, index, self.request.as_ref(), cancelled);
+            embedded::unpack_preview(preview, &mut unresolved).map(|(_, i, doc)| {
+                index = i;
+                doc
+            })
         };
         let position = data
             .as_mut()
             .ok()
             .and_then(|d| d.restore_position(self.position.clone()));
         Some(Update {
+            unresolved,
             data,
             index,
             path,
@@ -195,7 +212,7 @@ impl Desk {
         }
         let vault = self.v.clone();
         let tree = Arc::downgrade(&vault);
-        for (path, link) in &self.files_out {
+        for (path, link) in self.files_out.iter() {
             let canvas = self.v.is_board(path);
             if !(path.to_ascii_lowercase().ends_with(".base") || canvas && changed.is_some()) {
                 continue;
@@ -217,6 +234,7 @@ impl Desk {
             // The inline cursor owns a draft, including a possible formula
             // preview. Rebuilding the table drops the entire selection object.
             if v.checking
+                || v.item_review.is_some()
                 || v.paste.is_some()
                 || v.summary.is_some()
                 || v.editing_cursor()
@@ -308,6 +326,7 @@ impl Desk {
             return;
         }
         if !valid
+            || v.item_review.is_some()
             || v.paste.is_some()
             || v.summary.is_some()
             || v.editing_cursor()
@@ -361,7 +380,8 @@ impl Desk {
             return;
         }
         if probe.embed.is_none()
-            && matches!(v.data, Some(Ok(_)))
+            && update.unresolved.is_none()
+            && (v.unresolved.is_some() || matches!(v.data, Some(Ok(_))))
             && let Err(error) = &update.data
         {
             v.resize = None;
@@ -381,6 +401,8 @@ impl Desk {
         v.empty = None;
         if let (Some(Err(old)), Err(new)) = (&v.data, &update.data)
             && old == new
+            && v.unresolved.as_ref().map(|u| (&u.path, &u.revision))
+                == update.unresolved.as_ref().map(|u| (&u.path, &u.revision))
         {
             return;
         }
@@ -434,9 +456,80 @@ impl Desk {
         v.tree = Arc::downgrade(vault);
         v.found = None;
         v.revealing_row.set(false);
+        if let Some(catalog) = &update.unresolved {
+            v.path.clone_from(&catalog.path);
+        }
+        if probe.embed.is_none() {
+            v.pending_tab = if update.data.is_err() {
+                probe.request
+            } else {
+                None
+            };
+        }
+        if v.unresolved.is_some() || update.unresolved.is_some() {
+            v.catalog_cursor = None;
+            v.choices = ScrollHandle::default();
+            v.choice_geometry = Default::default();
+        }
+        v.unresolved = update.unresolved;
         v.data = Some(update.data);
         v.generation = Arc::new(());
         v.refresh_images_with_range(saved, cx);
         cx.notify()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn embedded_refresh_tracks_catalog_even_when_error_text_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Views.base");
+        fs::write(dir.path().join("Row.md"), "row").unwrap();
+        let write_view = |name: &str| {
+            fs::write(
+                &file,
+                format!("views:\n  - type: table\n    name: {name}\n    order: [file.name]\n"),
+            )
+            .unwrap();
+        };
+        write_view("First");
+        let vault = Vault::open(dir.path()).unwrap();
+        let generation = Arc::new(());
+        let mut probe = Probe {
+            token: Arc::downgrade(&generation),
+            path: "Views.base".into(),
+            index: 0,
+            embed: Some(Embed::File {
+                from: "Row.md".into(),
+                link: "Views.base#Wanted".into(),
+            }),
+            definition: None,
+            rows: None,
+            writes: Arc::default(),
+            tree_changed: false,
+            editing: false,
+            cell: None,
+            request: None,
+            position: None,
+            sort: None,
+        };
+        let first = probe.run(&vault).unwrap();
+        let original = first.unresolved.unwrap();
+        probe.definition = Some(original.revision.clone());
+        assert!(probe.run(&vault).is_none());
+        write_view("Second");
+        let second = probe.run(&vault).unwrap();
+        assert_eq!(first.data.err(), second.data.err());
+        let replacement = second.unresolved.unwrap();
+        assert_ne!(original.revision, replacement.revision);
+        probe.definition = Some(replacement.revision.clone());
+        write_view("Wanted");
+        let recovered = probe.run(&vault).unwrap();
+        assert!(recovered.unresolved.is_none());
+        assert_eq!(recovered.data.unwrap().link_name(), Some("Wanted"));
     }
 }

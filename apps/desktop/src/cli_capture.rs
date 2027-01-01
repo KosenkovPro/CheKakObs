@@ -20,18 +20,48 @@ pub(super) fn run(root: &Path, a: &Args, reader: &mut VaultReader) -> Result<()>
             _ => return Err("Нужен один параметр file или path".into()),
         }
     };
+    let operation =
+        if a.cmd == "create" && a.has("overwrite") && reader.existing_note_target(&path)? {
+            "overwrite"
+        } else {
+            operation
+        };
+    let open = super::cli_open::after_write(a, &path)?;
     let spacing = (a.cmd != "create").then(|| a.get("spacing").unwrap_or("newline"));
-    let change = if a.cmd == "template:insert" {
-        NoteCapture::prepare_template(
-            root,
-            a.get("template")
-                .ok_or("Укажите template=путь_шаблона.md")?,
-            &path,
-            a.has("prepend"),
-            a.get("heading"),
-            spacing,
-            a.get("confirm"),
-        )?
+    let template = if a.cmd == "create" && a.has("template") {
+        if a.has("content") || a.has("stdin") {
+            return Err("Выберите один источник содержимого заметки".into());
+        }
+        let source = reader.resolve_template(a.get("template").ok_or("Укажите template")?)?;
+        if operation == "create" {
+            let plan =
+                vault::JournalCreation::prepare_template(reader, &path, &source, a.get("confirm"))?;
+            return super::cli_journal::finish_creation(root, a, plan);
+        }
+        Some(source)
+    } else if a.cmd == "template:insert" {
+        Some(match (a.get("name"), a.get("template")) {
+            (Some(name), None) => reader.resolve_template(name)?,
+            (None, Some(source)) => source.to_owned(),
+            _ => return Err("Укажите name или template=путь_шаблона.md".into()),
+        })
+    } else {
+        None
+    };
+    let change = if let Some(source) = &template {
+        if operation == "overwrite" {
+            NoteCapture::prepare_template_overwrite(root, source, &path, a.get("confirm"))?
+        } else {
+            NoteCapture::prepare_template(
+                root,
+                source,
+                &path,
+                a.has("prepend"),
+                a.get("heading"),
+                spacing,
+                a.get("confirm"),
+            )?
+        }
     } else {
         let content = match (a.get("content"), a.has("stdin")) {
             (Some(value), false) => value.to_owned(),
@@ -52,6 +82,21 @@ pub(super) fn run(root: &Path, a: &Args, reader: &mut VaultReader) -> Result<()>
             (None, false) if a.cmd == "create" => String::new(),
             _ => return Err("Укажите либо content, либо stdin".into()),
         };
+        if a.cmd.starts_with("daily:") && reader.existing_daily(a.get("date"))?.is_none() {
+            let plan = vault::JournalCreation::prepare_daily_edit(
+                reader,
+                a.get("date"),
+                operation == "prepend",
+                &content,
+                a.get("heading"),
+                spacing.unwrap_or("newline"),
+                a.get("confirm"),
+            )?;
+            if plan.preview().0 != path {
+                return Err("Изменились дата или настройки. Повторите предпросмотр".into());
+            }
+            return super::cli_journal::finish_creation(root, a, plan);
+        }
         NoteCapture::prepare(root, operation, &path, &content, a.get("heading"), spacing)?
     };
     let plan = change.plan();
@@ -59,27 +104,48 @@ pub(super) fn run(root: &Path, a: &Args, reader: &mut VaultReader) -> Result<()>
     let json_output = a.format == "json";
     if let Some(token) = a.get("confirm") {
         change.commit(token)?;
-        let result = if json_output {
-            json!({"operation":a.cmd,"path":path,"written":true}).to_string()
-        } else {
-            format!("Записано · {path}")
-        };
+        let result = super::cli_open::written(root, a, &path, open);
         return writeln!(output, "{result}")
             .map_err(|e| format!("Запись выполнена, ошибка вывода · {e}"));
     }
     let preview = if json_output {
         let mut data = json!({"operation":a.cmd,"path":path,"written":false,"token":change.token(),
             "revision":plan.revision,"line":plan.line,"offsetBytes":plan.offset,
-            "heading":plan.heading,"spacing":spacing,"insert":plan.insert,
+            "foldersToCreate":plan.folders,"heading":plan.heading,"spacing":spacing,"insert":plan.insert,
             "before":plan.before,"after":plan.after});
-        if let Some(template) = a.get("template") {
+        if let Some(old) = plan.replaced_body() {
+            data["overwrite"] = json!(true);
+            data["replacedBody"] = json!(old);
+        }
+        if let Some(template) = &template {
             data["template"] = json!(template);
             data["placement"] = json!(plan.operation);
+            if let Some((old, new)) = plan.header_change() {
+                data["headerChange"] = json!({"before":old, "after":new});
+            }
         }
         data.to_string()
     } else {
+        let folders = if plan.folders.is_empty() {
+            String::new()
+        } else {
+            format!("Новые папки · {}\n", plan.folders.join(", "))
+        };
+        let source = template
+            .as_ref()
+            .map(|name| format!("Шаблон · {name:?}\n"))
+            .unwrap_or_default();
+        if let Some(old) = plan.replaced_body() {
+            return writeln!(output, "{source}Замена текста · {path} · строка {}\nИсходный текст · {old:?}\nНовый текст · {:?}\nДля замены повторите команду с confirm={}", plan.line, plan.insert, change.token()).map_err(|e| e.to_string());
+        }
+        let properties = plan
+            .header_change()
+            .map(|(old, new)| {
+                format!("Исходные свойства YAML · {old:?}\nНовые свойства YAML · {new:?}\n")
+            })
+            .unwrap_or_default();
         format!(
-            "Предпросмотр · {} · {} · строка {}\nДо вставки: {:?}\nВставка: {:?}\nПосле вставки: {:?}\nДля записи повторите команду с confirm={}",
+            "{folders}{source}{properties}Предпросмотр · {} · {} · строка {}\nДо вставки: {:?}\nВставка: {:?}\nПосле вставки: {:?}\nДля записи повторите команду с confirm={}",
             a.cmd,
             path,
             plan.line,

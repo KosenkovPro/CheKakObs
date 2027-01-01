@@ -341,7 +341,7 @@ impl Popout {
             s.scope
                 .as_ref()
                 .filter(|scope| scope.current(d))
-                .map(|_| (d.v.clone(), d.workspace.search.extended))
+                .map(|scope| (d.v.clone(), scope.settings.extended))
         }) else {
             return;
         };

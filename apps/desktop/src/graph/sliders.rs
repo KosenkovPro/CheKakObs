@@ -15,16 +15,15 @@ impl Setting {
     const fn new(
         name: &'static str,
         english: &'static str,
-        min: f32,
-        max: f32,
+        index: usize,
         step: f32,
         button_step: f32,
     ) -> Self {
         Self {
             name,
             english,
-            min,
-            max,
+            min: vault::graph::PARAMETER_LIMITS[index].0,
+            max: vault::graph::PARAMETER_LIMITS[index].1,
             step,
             button_step,
         }
@@ -32,13 +31,13 @@ impl Setting {
 }
 
 const SETTINGS: [Setting; 7] = [
-    Setting::new("Размер узла", "Node size", 0.4, 3., 0.01, 0.2),
-    Setting::new("Толщина линии", "Line thickness", 0.3, 4., 0.01, 0.2),
-    Setting::new("Порог подписей", "Text fade threshold", 0., 3., 0.01, 0.2),
-    Setting::new("Притяжение", "Center force", 0., 2., 0.01, 0.1),
-    Setting::new("Отталкивание", "Repel force", 0., 50., 0.1, 2.),
-    Setting::new("Сила связи", "Link force", 0., 3., 0.01, 0.2),
-    Setting::new("Расстояние", "Link distance", 25., 700., 1., 25.),
+    Setting::new("Размер узла", "Node size", 0, 0.01, 0.2),
+    Setting::new("Толщина линии", "Line thickness", 1, 0.01, 0.2),
+    Setting::new("Порог подписей", "Text fade threshold", 2, 0.01, 0.2),
+    Setting::new("Притяжение", "Center force", 3, 0.01, 0.1),
+    Setting::new("Отталкивание", "Repel force", 4, 0.1, 2.),
+    Setting::new("Сила связи", "Link force", 5, 0.01, 0.2),
+    Setting::new("Расстояние", "Link distance", 6, 1., 25.),
 ];
 
 pub(super) struct Sliders {

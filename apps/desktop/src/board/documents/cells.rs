@@ -1,6 +1,8 @@
 use super::*;
-use vault::bases::{CellIcon, Cover, HtmlRun, Row};
+use vault::bases::{CellIcon, Cover, HtmlRun};
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+const LINKS: usize = 4;
 const THUMBNAILS: usize = 4;
 const MAX_IMAGES: usize = 32;
 
@@ -9,14 +11,29 @@ pub(super) struct Cell {
     done: Option<bool>,
     icons: Vec<CellIcon>,
     runs: Vec<HtmlRun>,
-    pub(super) images: Vec<String>,
-    more: usize,
+    gallery: Option<(Arc<vault::bases::Table>, usize, usize)>,
+    image_start: AtomicUsize,
     pub(super) links: Vec<vault::bases::CellLink>,
-    more_links: usize,
+    // A background watch can retain this same Arc<Sample> during a click.
+    // The immutable link list and its cursor expire together on reload.
+    link_start: AtomicUsize,
 }
 
 impl Cell {
-    pub(super) fn load(row: &Row, col: usize, queue: &mut Vec<String>) -> Self {
+    pub(super) fn images(&self) -> &[String] {
+        let Some((data, row, col)) = &self.gallery else {
+            return &[];
+        };
+        &data.rows[*row].image_cells[col]
+    }
+
+    pub(super) fn image_range(&self) -> std::ops::Range<usize> {
+        let start = self.image_start.load(Ordering::Relaxed);
+        start..(start + THUMBNAILS).min(self.images().len())
+    }
+
+    fn load(data: &Arc<vault::bases::Table>, index: usize, col: usize) -> Self {
+        let row = &data.rows[index];
         let value = &row.cells[col];
         // compact() replaces CR, LF and tab byte for byte. Never include
         // the synthetic ellipsis in a style span, icon or progress label.
@@ -28,31 +45,20 @@ impl Cell {
             done: row.checkbox(col),
             ..Self::default()
         };
-        if let Some(paths) = row.image_cells.get(&col) {
-            for path in paths.iter().take(THUMBNAILS) {
-                if !queue.contains(path) {
-                    if queue.len() == MAX_IMAGES {
-                        break;
-                    }
-                    queue.push(path.clone());
-                }
-                cell.images.push(path.clone());
-            }
-            cell.more = paths.len() - cell.images.len();
+        if row.image_cells.contains_key(&col) {
+            cell.gallery = Some((data.clone(), index, col));
         }
         if !row.image_cells.contains_key(&col)
-            && let Some(links) = row.link_cells.get(&col)
+            && let Some(mut links) = row.link_cells.get(&col).cloned()
         {
-            cell.links = links
-                .iter()
-                .take(4)
-                .map(|link| {
-                    let mut item = link.clone();
-                    item.label = compact(&item.label);
-                    item
-                })
-                .collect();
-            cell.more_links = links.len() - cell.links.len();
+            for link in &mut links {
+                if link.label.chars().count() > LABEL_LIMIT
+                    || link.label.contains(['\n', '\r', '\t'])
+                {
+                    link.label = compact(&link.label);
+                }
+            }
+            cell.links = links;
         }
         if let Some(icons) = row.icon_cells.get(&col) {
             cell.icons = icons
@@ -85,47 +91,106 @@ impl Cell {
         cell
     }
 
+    pub(super) fn link_range(&self) -> std::ops::Range<usize> {
+        let start = self.link_start.load(Ordering::Relaxed);
+        start..(start + LINKS).min(self.links.len())
+    }
+
+    pub(super) fn turn(&self, from: usize, to: usize) -> bool {
+        self.links.len() > LINKS
+            && to < self.links.len()
+            && to.is_multiple_of(LINKS)
+            && self
+                .link_start
+                .compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+    }
+
     fn plain(&self) -> bool {
         self.links.is_empty()
             && self.done.is_none()
             && self.icons.is_empty()
             && self.runs.is_empty()
-            && self.images.is_empty()
-            && self.more == 0
+            && self.images().is_empty()
     }
 
     pub(super) fn report(&self, row: usize, col: usize) -> Option<serde_json::Value> {
         (!self.plain()).then(|| {
+            let range = self.link_range();
+            let images = self.images();
+            let page = self.image_range();
             serde_json::json!({
                 "row":row,"column":col,"checked":self.done,"icons":self.icons,
-                "html":self.runs,"images":self.images,"moreImages":self.more,
-                "links":self.links,"moreLinks":self.more_links
+                "html":self.runs,"images":&images[page.clone()],"moreImages":images.len()-page.end,
+                "imageStart":page.start,"imagePageSize":THUMBNAILS,"imageTotal":images.len(),
+                "links":&self.links[range.clone()],"moreLinks":self.links.len()-range.end,
+                "linkStart":range.start,"linkTotal":self.links.len(),"linkPageSize":LINKS
             })
         })
     }
 }
 
 impl Sample {
-    pub(super) fn styles(table: &vault::bases::Table) -> (Vec<Vec<Cell>>, Arc<Vec<String>>) {
+    pub(super) fn styles(data: &Arc<vault::bases::Table>, offset: Offset) -> Vec<Vec<Cell>> {
+        data.rows
+            .iter()
+            .enumerate()
+            .skip(offset.row)
+            .take(ROWS)
+            .map(|(index, row)| {
+                (offset.column..row.cells.len().min(offset.column + COLS))
+                    .map(|col| Cell::load(data, index, col))
+                    .collect()
+            })
+            .collect()
+    }
+
+    pub(super) fn queue_images(&self, priority: Option<&Cell>) {
         let mut paths = Vec::new();
-        for row in table.rows.iter().take(ROWS) {
-            if let Some(Cover::Image(path)) = &row.cover
+        let mut add = |path: &String| {
+            if paths.len() < MAX_IMAGES
+                && !crate::bases::remote_image(path)
                 && !paths.contains(path)
             {
                 paths.push(path.clone());
             }
+        };
+        if let Some(cell) = priority {
+            for index in cell.image_range() {
+                add(&cell.images()[index]);
+            }
         }
-        let styles = table
-            .rows
-            .iter()
-            .take(ROWS)
-            .map(|row| {
-                (0..row.cells.len().min(COLS))
-                    .map(|col| Cell::load(row, col, &mut paths))
-                    .collect()
-            })
-            .collect();
-        (styles, Arc::new(paths))
+        for cover in self.covers.iter().flatten() {
+            if let Cover::Image(path) = cover {
+                add(path);
+            }
+        }
+        for cell in self.cells.iter().flatten() {
+            for index in cell.image_range() {
+                add(&cell.images()[index]);
+            }
+        }
+        *self.images.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(paths);
+    }
+
+    pub(super) fn turn_images(&self, row: usize, col: usize, from: usize, to: usize) -> bool {
+        let Some(cell) = self.cells.get(row).and_then(|r| r.get(col)) else {
+            return false;
+        };
+        let count = cell.images().len();
+        if count <= THUMBNAILS
+            || to >= count
+            || !to.is_multiple_of(THUMBNAILS)
+            || from == to
+            || cell
+                .image_start
+                .compare_exchange(from, to, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return false;
+        }
+        self.queue_images(Some(cell));
+        true
     }
 
     pub(super) fn cell_report(&self) -> Vec<serde_json::Value> {
@@ -152,9 +217,28 @@ impl Cell {
     ) -> AnyElement {
         if self.links.len() > 1 {
             let mut strip = div().flex().min_w_0().max_w_full().overflow_hidden();
-            for (i, link) in self.links.iter().enumerate() {
+            let range = self.link_range();
+            let pager = |to: usize, label: String| {
+                div().flex_none().child(button(
+                    Part::LinkPage(col, range.start, to),
+                    div()
+                        .px_1()
+                        .text_color(desk.accent())
+                        .child(label)
+                        .into_any_element(),
+                ))
+            };
+            if range.start > 0 {
+                strip = strip.child(pager(range.start - LINKS, "‹".into()));
+            }
+            for i in range.clone() {
+                let link = &self.links[i];
                 let label = if link.label.is_empty() {
-                    compact(link.path.rsplit('/').next().unwrap_or(&link.path))
+                    compact(&format!(
+                        "{}{}",
+                        link.path.rsplit('/').next().unwrap_or(&link.path),
+                        link.fragment
+                    ))
                 } else {
                     link.label.clone()
                 };
@@ -170,8 +254,11 @@ impl Cell {
                         .child(button(Part::Link(col, i), label.into_any_element())),
                 );
             }
-            if self.more_links > 0 {
-                strip = strip.child(format!("+{}", self.more_links));
+            if range.end < self.links.len() {
+                strip = strip.child(pager(
+                    range.end,
+                    format!("+{} ›", self.links.len() - range.end),
+                ));
             }
             return strip.into_any_element();
         }
@@ -196,11 +283,29 @@ impl Cell {
         button: impl Fn(Part, AnyElement) -> AnyElement,
     ) -> AnyElement {
         let font = 13. * scale;
-        if !self.images.is_empty() {
+        let images = self.images();
+        if !images.is_empty() {
             let mut strip = div().min_w_0().flex().items_center().overflow_hidden();
-            for (i, path) in self.images.iter().enumerate() {
+            let range = self.image_range();
+            let pager = |to: usize, label: &'static str| {
+                div().flex_none().child(button(
+                    Part::ImagePage(col, range.start, to),
+                    div()
+                        .px_1()
+                        .text_color(desk.accent())
+                        .child(label)
+                        .into_any_element(),
+                ))
+            };
+            if range.start > 0 {
+                strip = strip.child(pager(range.start - THUMBNAILS, "‹"));
+            }
+            for i in range.clone() {
+                let path = &images[i];
                 let frame = div().size(px(19. * scale)).overflow_hidden().rounded_sm();
-                let image = if let Some((data, _)) = desk.pictures.board_image(path) {
+                let image = if crate::bases::remote_image(path) {
+                    desk.remote_image_tile(frame, path)
+                } else if let Some((data, _)) = desk.pictures.board_image(path) {
                     frame.child(img(data).size_full().object_fit(ObjectFit::Contain))
                 } else {
                     frame.child(if desk.pictures.board_error(path).is_some() {
@@ -211,13 +316,14 @@ impl Cell {
                 };
                 strip = strip.child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .overflow_hidden()
                         .w(px(21. * scale))
                         .child(button(Part::Image(col, i), image.into_any_element())),
                 );
             }
-            if self.more > 0 {
-                strip = strip.child(format!("+{}", self.more));
+            if range.end < images.len() {
+                strip = strip.child(pager(range.end, "›"));
             }
             return strip.into_any_element();
         }
@@ -254,5 +360,49 @@ impl Cell {
             .truncate()
             .child(text.to_owned())
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canvas_cell_paging_rejects_stale_offsets_and_reports_exact_targets() {
+        let cell = Cell {
+            links: (0..9)
+                .map(|i| vault::bases::CellLink {
+                    available: true,
+                    web: false,
+                    path: "Путь#1.md".into(),
+                    fragment: format!("#^b{i}"),
+                    label: "Блок".into(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(cell.link_range(), 0..4);
+        assert!(!cell.turn(0, 3));
+        assert!(cell.turn(0, 4));
+        assert!(!cell.turn(0, 8));
+        assert_eq!(cell.link_range(), 4..8);
+        let report = cell.report(1, 2).unwrap();
+        assert_eq!(report["linkTotal"], 9);
+        assert_eq!(report["linkStart"], 4);
+        assert_eq!(report["moreLinks"], 1);
+        assert_eq!(report["links"][0]["fragment"], "#^b4");
+        assert_eq!(report["links"][0]["path"], "Путь#1.md");
+        assert!(!cell.turn(4, 12));
+        assert!(cell.turn(4, 8));
+        assert_eq!(cell.link_range(), 8..9);
+        assert_eq!(
+            cell.report(1, 2).unwrap()["links"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(cell.turn(8, 0));
+        assert_eq!(cell.link_range(), 0..4);
     }
 }

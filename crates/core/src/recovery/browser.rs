@@ -1,10 +1,12 @@
 //! Vault-local discovery and non-destructive recovery, including old paths.
 use super::*;
 use crate::pair::media;
+mod canvas;
 
 #[derive(Clone)]
 enum Source {
     History(Snapshot),
+    Structured(Snapshot),
     Trash(Deleted),
     Media(media::Saved),
 }
@@ -21,16 +23,31 @@ impl From<Snapshot> for RecoveryVersion {
     }
 }
 impl RecoveryVersion {
+    /// Listings are newest first. Skip autosaved drafts and trash when
+    /// selecting the baseline, even if they have the same timestamp.
+    pub fn previous_snapshot(entries: &[Self], index: usize) -> Option<usize> {
+        let current = entries.get(index)?;
+        if current.kind() == "attachment" {
+            return None;
+        }
+        entries
+            .iter()
+            .enumerate()
+            .skip(index + 1)
+            .find(|(_, item)| item.kind() == "snapshot" && item.path() == current.path())
+            .map(|(i, _)| i)
+    }
+
     pub fn path(&self) -> &str {
         match &self.0 {
-            Source::History(s) => &s.path,
+            Source::History(s) | Source::Structured(s) => &s.path,
             Source::Trash(t) => &t.path,
             Source::Media(m) => &m.path,
         }
     }
-    fn modified(&self) -> SystemTime {
+    pub fn modified(&self) -> SystemTime {
         match &self.0 {
-            Source::History(s) => s.modified,
+            Source::History(s) | Source::Structured(s) => s.modified,
             Source::Trash(t) => t.modified,
             Source::Media(m) => m.modified,
         }
@@ -41,7 +58,7 @@ impl RecoveryVersion {
     pub fn kind(&self) -> &'static str {
         match &self.0 {
             Source::History(s) if s.draft => "draft",
-            Source::History(_) => "snapshot",
+            Source::History(_) | Source::Structured(_) => "snapshot",
             Source::Trash(_) => "trash",
             Source::Media(_) => "attachment",
         }
@@ -75,6 +92,7 @@ impl RecoveryVersion {
 #[derive(Clone)]
 pub struct RecoveryPreview {
     source: RecoveryVersion,
+    structured_fields: Option<String>,
     revision: String,
     dest: String,
     original_available: bool,
@@ -82,6 +100,19 @@ pub struct RecoveryPreview {
     pub text: String,
 }
 impl RecoveryPreview {
+    pub fn canvas_fields(&self) -> Option<&str> {
+        self.structured_fields()
+            .filter(|_| !self.is_base_snapshot())
+    }
+    pub fn is_base_snapshot(&self) -> bool {
+        self.structured_fields.is_some() && canvas::base(self.source.path())
+    }
+    pub fn structured_fields(&self) -> Option<&str> {
+        self.structured_fields.as_deref()
+    }
+    pub fn directory(&self) -> bool {
+        matches!(&self.source.0, Source::Trash(t) if t.path.ends_with('/'))
+    }
     pub fn attachment(&self) -> bool {
         matches!(self.source.0, Source::Media(_))
     }
@@ -100,7 +131,10 @@ impl RecoveryPreview {
         self.folder_path().unwrap_or("Корень хранилища")
     }
     pub fn folder_path(&self) -> Option<&str> {
-        self.dest.rsplit_once('/').map(|(folder, _)| folder)
+        self.dest
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .map(|(folder, _)| folder)
     }
 }
 /// A vault-scoped snapshot of recovery metadata. No file contents are cached.
@@ -121,12 +155,17 @@ impl RecoveryCatalog {
     pub fn renamed_to(&self, path: &str) -> Option<&str> {
         self.renamed.get(path).map(String::as_str)
     }
+    /// Exact spelling is intentional. A journal entry is a hint, not proof of identity.
+    pub fn matches_current_path(&self, path: &str, current: &str) -> bool {
+        path == current || self.renamed_to(path) == Some(current)
+    }
     pub fn matches_path(&self, path: &str, query: &str) -> bool {
-        query.is_empty()
-            || path.to_lowercase().contains(query)
+        let key = crate::file_paths::key(query);
+        key.is_empty()
+            || crate::file_paths::key(path).contains(key.as_ref())
             || self
                 .renamed_to(path)
-                .is_some_and(|p| p.to_lowercase().contains(query))
+                .is_some_and(|p| crate::file_paths::key(p).contains(key.as_ref()))
     }
     pub fn skipped(&self) -> usize {
         self.skipped
@@ -160,7 +199,7 @@ impl Vault {
         self.recovery_dir("history", &self.root.join(path))
     }
     fn validate_recovery_path(&self, path: &str) -> Result<()> {
-        if media::supported(path) {
+        if media::supported(path) || canvas::path(path) {
             self.validate_note_path(&format!("{path}/check.md"))
         } else {
             self.validate_note_path(path)
@@ -248,6 +287,33 @@ impl Vault {
                 paths.insert(path.clone());
             }
         }
+        let canvas_probe = self.recovery_dir("canvas-history", &self.root)?;
+        let base_probe = self.recovery_dir("base-history", &self.root)?;
+        for path in self
+            .canvases
+            .iter()
+            .chain(self.bases.iter())
+            .chain(catalog.renamed.keys().filter(|p| canvas::path(p)))
+        {
+            if cancelled() {
+                return Err("Поиск отменён".into());
+            }
+            if !paths.contains(path)
+                && self.validate_entry_path(path).is_ok()
+                && (if canvas::base(path) {
+                    &base_probe
+                } else {
+                    &canvas_probe
+                })
+                .parent()
+                .ok_or("Недоступна папка истории")?
+                .join(hash(self.root.join(path).to_string_lossy().as_bytes()))
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir())
+            {
+                paths.insert(path.clone());
+            }
+        }
         let drafts = self.draft_listing(&cancelled)?;
         catalog.skipped += drafts.skipped;
         for item in drafts.entries {
@@ -268,6 +334,9 @@ impl Vault {
         let trash = self.trash_listing(&cancelled)?;
         catalog.skipped += trash.skipped;
         for item in trash.entries {
+            if item.path.ends_with('/') {
+                continue;
+            }
             if cancelled() {
                 return Err("Поиск отменён".into());
             }
@@ -304,6 +373,9 @@ impl Vault {
         }
         if catalog.is_some_and(|c| c.root != self.root) {
             return Err("Список версий относится к другому хранилищу".into());
+        }
+        if canvas::path(path) {
+            return self.structured_listing(path, cancelled);
         }
         if media::supported(path) {
             return Ok(RecoveryListing {
@@ -346,12 +418,14 @@ impl Vault {
     }
     // Destinations of recovered copies are absent from the live index, so
     // history_dir (which requires a known note) cannot answer this question.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     fn checkpoint_reserves(&self, path: &str) -> Result<bool> {
         crate::pair::has_draft(self, path)
     }
 
-    #[cfg(windows)]
+    // A deleted spelling is unavailable for an identity check. On Windows and
+    // macOS reserve equivalent names conservatively, including decomposed Unicode.
+    #[cfg(any(windows, target_os = "macos"))]
     fn checkpoint_reserves(&self, path: &str) -> Result<bool> {
         let dir = self.draft_dir()?;
         if !dir.try_exists().map_err(err)? {
@@ -442,7 +516,7 @@ impl Vault {
         if self.missing.contains(path) {
             return Ok(false);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if !self.missing.is_empty() {
             let key = crate::pair::path_key(path);
             if self
@@ -483,11 +557,16 @@ impl Vault {
 
     pub(crate) fn recovery_raw(&self, item: &RecoveryVersion) -> Result<(String, fs::File)> {
         let path = item.path();
-        let dir = self.archive_for_recovery(path)?;
         match &item.0 {
+            Source::Structured(s) => self.archived_structured_raw(s),
             Source::Media(_) => Err("Вложение не является текстом".into()),
-            Source::Trash(t) => self.pinned_deleted_bytes(t),
-            Source::History(s) => self.verified_archive_entry(path, s, &dir),
+            Source::Trash(t) => {
+                self.archive_for_recovery(path)?;
+                self.pinned_deleted_bytes(t)
+            }
+            Source::History(s) => {
+                self.verified_archive_entry(path, s, &self.archive_for_recovery(path)?)
+            }
         }
     }
     pub fn undelete_preview_report(
@@ -529,6 +608,23 @@ impl Vault {
         item: &RecoveryVersion,
         compare: bool,
     ) -> Result<RecoveryPreview> {
+        if let Source::Structured(s) = &item.0 {
+            return self.archived_structured_preview(item, s);
+        }
+        if let Source::Trash(t) = &item.0
+            && t.path.ends_with('/')
+        {
+            let (dest, text, original_available, revision) = self.folder_preview(t)?;
+            return Ok(RecoveryPreview {
+                source: item.clone(),
+                structured_fields: None,
+                revision,
+                dest,
+                original_available,
+                comparison: None,
+                text,
+            });
+        }
         if let Source::Media(m) = &item.0 {
             let (revision, text) = m.preview(self)?;
             let dest = if self.entry_destination(&m.path).is_ok() {
@@ -539,6 +635,7 @@ impl Vault {
             self.entry_destination(dest)?;
             return Ok(RecoveryPreview {
                 source: item.clone(),
+                structured_fields: None,
                 revision,
                 dest: dest.to_owned(),
                 original_available: m.original_available(self),
@@ -561,6 +658,7 @@ impl Vault {
             .replace("\r\n", "\n");
         Ok(RecoveryPreview {
             source: item.clone(),
+            structured_fields: None,
             revision,
             dest: dest.to_owned(),
             comparison: if compare && matches!(&item.0, Source::History(s) if s.draft) {
@@ -585,7 +683,20 @@ impl Vault {
     /// Syntax and cached names only. Publication rechecks the live filesystem.
     pub fn validate_preview_copy(&self, preview: &RecoveryPreview, path: &str) -> Result<()> {
         match &preview.source.0 {
+            Source::Structured(s) => self.validate_structured_copy(&s.path, path),
             Source::Media(m) => m.validate_copy(self, path),
+            Source::Trash(t) if t.path.ends_with('/') => {
+                let name = path.strip_suffix('/').unwrap_or(path);
+                self.validate_entry_path(name)?;
+                if self.folders.contains(&format!("{name}/"))
+                    || self.paths.contains(name)
+                    || self.movable_entry(name)
+                    || self.is_other_file(name)
+                {
+                    return Err("Путь папки занят".into());
+                }
+                Ok(())
+            }
             _ => self.validate_recovery_copy(path),
         }
     }
@@ -610,6 +721,57 @@ impl Vault {
         self.recover_note_copy_prepared(preview)
             .map(|(name, _)| name)
     }
+    /// Only the exact indexed path is eligible. A rename hint does not establish identity.
+    pub fn can_compare_recovery_disk(&self, selected: &RecoveryPreview) -> bool {
+        let path = selected.source.path();
+        match &selected.source.0 {
+            Source::Structured(_) => self.is_board(path) || self.is_base(path),
+            Source::History(_) | Source::Trash(_) => {
+                self.paths.contains(path) && self.validate_note_path(path).is_ok()
+            }
+            Source::Media(_) => false,
+        }
+    }
+
+    /// The right side is a single saved revision, independent of any open editor or draft.
+    pub fn recovery_disk_changes(
+        &self,
+        selected: &RecoveryPreview,
+    ) -> Result<(RecoveryChanges, String)> {
+        if !self.can_compare_recovery_disk(selected) {
+            return Err("Исходный файл отсутствует в индексе".into());
+        }
+        let path = selected.source.path();
+        let (left, _archive) = self.verified_recovery_text(selected)?;
+        let file = self.checked_entry(path)?;
+        let (bytes, _disk) = access::read_pinned(&file, 8 << 20)?;
+        let raw = String::from_utf8(bytes).map_err(err)?;
+        let revision = self.revision(path, raw.as_bytes());
+        if selected.structured_fields.is_some() {
+            self.archived_document_fields(path, &raw)?;
+        } else {
+            Vault::decode_note(path, &raw, revision.clone())?;
+        }
+        Ok((RecoveryChanges::between(&left, &raw)?, revision))
+    }
+
+    pub fn recovery_changes(
+        &self,
+        selected: &RecoveryPreview,
+        previous: &RecoveryVersion,
+    ) -> Result<RecoveryChanges> {
+        if previous.kind() != "snapshot"
+            || selected.attachment()
+            || previous.path() != selected.source.path()
+            || previous.modified() > selected.source.modified()
+        {
+            return Err("Нужен предыдущий снимок того же файла".into());
+        }
+        let (right, _current) = self.verified_recovery_text(selected)?;
+        let (left, _previous) = self.recovery_raw(previous)?;
+        RecoveryChanges::between(&left, &right)
+    }
+
     fn verified_recovery_text(&self, preview: &RecoveryPreview) -> Result<(String, fs::File)> {
         let (raw, file) = self.recovery_raw(&preview.source)?;
         if self.revision(preview.source.path(), raw.as_bytes()) != preview.revision {
@@ -633,6 +795,14 @@ impl Vault {
         preview: &RecoveryPreview,
         path: &str,
     ) -> Result<(String, Option<Note>)> {
+        if preview.structured_fields.is_some() {
+            return Err("Проверьте поля документа перед восстановлением".into());
+        }
+        if let Source::Trash(t) = &preview.source.0
+            && t.path.ends_with('/')
+        {
+            return self.copy_folder_record(t, Some(path));
+        }
         self.validate_recovery_copy(path)?;
         self.require_recovery_name(path)?;
         let (raw, _source) = self.verified_recovery_text(preview)?;
@@ -647,9 +817,103 @@ impl Vault {
         &mut self,
         preview: &RecoveryPreview,
     ) -> Result<(String, Option<Note>)> {
+        if preview.structured_fields.is_some() {
+            return Err("Проверьте поля документа перед восстановлением".into());
+        }
+        if let Source::Trash(t) = &preview.source.0
+            && t.path.ends_with('/')
+        {
+            return self.copy_folder_record(t, None);
+        }
         let (raw, _source) = self.verified_recovery_text(preview)?;
         self.destination(&preview.dest)?;
         let name = self.free_copy(&preview.dest, &raw)?;
         Ok(self.prepare_recovered_note(name, &raw))
+    }
+}
+
+/// Read-only presentation. Never passed to the recovery write path.
+pub struct RecoveryChanges {
+    pub added: usize,
+    pub removed: usize,
+    pub text: String,
+}
+
+impl RecoveryChanges {
+    fn between(left: &str, right: &str) -> Result<Self> {
+        use std::fmt::Write as _;
+        if [left, right]
+            .iter()
+            .any(|s| s.lines().take(100_001).count() > 100_000)
+        {
+            return Err("Для сравнения поддерживается до 100 000 строк на версию".into());
+        }
+        let changes = crate::comparison::compare(left, right);
+        let mut text = String::new();
+        for line in changes.lines {
+            let prefix = match (line.left, line.right) {
+                (Some(_), None) => "-",
+                (None, Some(_)) => "+",
+                _ => " ",
+            };
+            let body = line.text.replace('\r', "␍").replace('\u{feff}', "⟨BOM⟩");
+            let _ = writeln!(text, "{prefix} {body}");
+        }
+        Ok(Self {
+            added: changes.added,
+            removed: changes.removed,
+            text,
+        })
+    }
+}
+
+#[cfg(test)]
+mod changes_tests {
+    use super::*;
+    #[test]
+    fn archive_changes_use_saved_versions_and_reject_replaced_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "Note.md";
+        let note = dir.path().join(path);
+        fs::write(&note, "before\n").unwrap();
+        let v = Vault::open(dir.path()).unwrap();
+        let original = v.read(path).unwrap();
+        v.save(path, &original.rev, "after\n").unwrap();
+        let before = v.history(path).unwrap().remove(0);
+        let current = v.read(path).unwrap();
+        v.save(path, &current.rev, "live\n").unwrap();
+        let after = v
+            .history(path)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.source != before.source && !s.draft)
+            .unwrap();
+        let source = after.source.clone();
+        let entries = [RecoveryVersion::from(after), RecoveryVersion::from(before)];
+        assert_eq!(RecoveryVersion::previous_snapshot(&entries, 0), Some(1));
+        assert_eq!(RecoveryVersion::previous_snapshot(&entries, 1), None);
+        let preview = v.preview_recovery(&entries[0]).unwrap();
+        let diff = v.recovery_changes(&preview, &entries[1]).unwrap();
+        assert_eq!(diff.text, "- before\n+ after\n");
+        let (disk, revision) = v.recovery_disk_changes(&preview).unwrap();
+        assert_eq!(disk.text, "- after\n+ live\n");
+        assert_eq!(revision, v.read(path).unwrap().rev);
+        fs::write(source, "replaced\n").unwrap();
+        assert!(v.recovery_disk_changes(&preview).is_err());
+        assert!(v.recovery_changes(&preview, &entries[1]).is_err());
+        assert_eq!(fs::read_to_string(note).unwrap(), "live\n");
+    }
+
+    #[test]
+    fn archive_diff_marks_encoding_and_line_endings() {
+        let d = RecoveryChanges::between("\u{feff}текст\r\n", "текст\n").unwrap();
+        assert_eq!((d.added, d.removed), (1, 1));
+        assert_eq!(d.text, "- ⟨BOM⟩текст␍\n+ текст\n");
+        assert!(
+            RecoveryChanges::between("same", "same")
+                .unwrap()
+                .text
+                .is_empty()
+        );
     }
 }

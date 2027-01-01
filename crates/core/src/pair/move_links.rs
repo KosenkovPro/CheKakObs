@@ -220,6 +220,21 @@ impl Pair {
         }
         let check = || -> Result<()> {
             for path in [&hint.old_path, &hint.new_path] {
+                if hint.copied && path == &hint.new_path {
+                    let expected = self.rows[index].copies[1 - hint.source]
+                        .as_ref()
+                        .ok_or("Нет исходной версии")?;
+                    for v in [&source, &tree] {
+                        if has_draft(v, path)?
+                            || scan_stamp(v, path, Some(progress))?.is_none_or(|stamp| {
+                                stamp.digest != expected.digest || stamp.length != expected.length
+                            })
+                        {
+                            return Err("Новая копия изменилась. Обновите список".into());
+                        }
+                    }
+                    continue;
+                }
                 let row = self
                     .rows
                     .iter()
@@ -253,10 +268,11 @@ impl Pair {
             BTreeMap::from([(hint.old_path.clone(), hint.new_path.clone())]),
         );
         // An attachment can be referenced by notes but is never a note itself.
-        let paths = (!attachment)
-            .then_some(&hint.old_path)
-            .into_iter()
-            .chain(tree.paths.iter().filter(|p| *p != &hint.old_path));
+        let paths = (!attachment).then_some(&hint.old_path).into_iter().chain(
+            tree.paths
+                .iter()
+                .filter(|p| *p != &hint.old_path && *p != &hint.new_path),
+        );
         for (i, path) in paths.enumerate() {
             progress.check()?;
             if self.scope.excludes(path) {

@@ -182,9 +182,38 @@ impl Desk {
             // the request and protect late input even without a window to adopt
             // the copy. Never apply a receipt to a different vault session.
             let mut finish = Some(move |d: &mut Desk, w: Option<&mut Window>, cx: &mut Context<Desk>| {
-                let _pins = pins;
+                let (published, original_pin) = pins;
                 if !Arc::ptr_eq(&session, &d.vault_session) {
                     return;
+                }
+                // A Unix writer can replace a name even while the worker's
+                // descriptor remains valid. Never adopt a stale publication
+                // or replace the editor after losing the pre-merge checkpoint.
+                let mut result = result;
+                let mut warning = warning;
+                if let Ok((path, note)) = &mut result
+                    && note.is_some()
+                {
+                    let copy_check = published.as_ref().ok_or_else(|| "Нет подтверждения копии".to_owned())
+                        .and_then(vault::RecoveryPin::verify);
+                    let draft_check = if merge {
+                        original_pin.as_ref().ok_or_else(|| "Нет подтверждения черновика".to_owned())
+                            .and_then(vault::RecoveryPin::verify)
+                    } else {
+                        Ok(())
+                    };
+                    let lost_draft = draft_check.is_err();
+                    if let Err(reason) = draft_check.and(copy_check) {
+                        *note = None;
+                        let mut message = format!("{path} · {reason}");
+                        // Leave any replaced record untouched. The full local
+                        // text must remain recoverable even after late input.
+                        if lost_draft {slot = None;}
+                        if let Err(e) = d.v.preserve_buffer(&base, &local, &mut slot) {
+                            message.push_str(&format!(" · Не удалось подтвердить черновик · {e}"));
+                        }
+                        warning = Some(message);
+                    }
                 }
                 let index = d.tabs.iter().position(|t| {
                     t.e.entity_id() == editor_id

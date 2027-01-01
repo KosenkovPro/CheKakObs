@@ -409,6 +409,12 @@ impl crate::input::InputExtras for super::EditorExtras {
         self.decorations.revision()
     }
 
+    fn patterned_decorations(&self, ranges: &[std::ops::Range<usize>]) -> Vec<&super::TextDecoration> {
+        let mut visible = self.decorations.intersecting(ranges);
+        visible.retain(|d| d.underline_pattern.is_some());
+        visible
+    }
+
     fn range_decorations(&self, ranges: &[std::ops::Range<usize>]) -> Vec<&super::RangeDecoration> {
         self.range_decorations.intersecting(ranges)
     }

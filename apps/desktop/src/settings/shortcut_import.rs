@@ -402,6 +402,16 @@ impl Preferences {
                     row = row.child(div().text_xs().text_color(muted).child(label));
                 }
             }
+            let numbered = || {
+                r.accepted
+                    .iter()
+                    .map(|key| r.numbered_key(key))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+            if r.selectable() && !r.partial() && r.accepted.len() == 1 {
+                row = row.child(div().text_sm().child(numbered()));
+            }
             if plan.can_map(r) {
                 let manual = plan.mappings.contains_key(&r.source);
                 let token = plan.token.clone();
@@ -446,7 +456,7 @@ impl Preferences {
                             ),
                     );
                 } else if !r.partial() {
-                    options = options.child(keys(&r.accepted));
+                    options = options.child(numbered());
                 }
                 row = row.child(options);
             }
@@ -457,7 +467,7 @@ impl Preferences {
                         "Можно добавить, сохранив текущие сочетания",
                         "Can add while keeping current hotkeys"
                     ),
-                    keys(&r.accepted)
+                    numbered()
                 )));
             }
             if r.selectable() && r.accepted.len() > 1 {
@@ -467,7 +477,7 @@ impl Preferences {
                     let expected = plan.token.clone();
                     choices = choices.child(
                         Checkbox::new(("shortcut-key", i * 16 + j))
-                            .label(hotkeys::display_keys(std::slice::from_ref(key)))
+                            .label(r.numbered_key(key))
                             .checked(!omitted.is_some_and(|set| set.contains(key)))
                             .on_click(cx.listener(move |s, value: &bool, _, cx| {
                                 s.revise_import(&expected, Pick::Key(i, j, *value), cx)
@@ -485,6 +495,10 @@ impl Preferences {
             for problem in &r.problems {
                 let reason = match problem.reason {
                     "reserved" => lang.text("Сочетание зарезервировано", "Reserved shortcut"),
+                    "systemCommand" => lang.text(
+                        "Системное сочетание Command в macOS. Для Control укажите Ctrl явно.",
+                        "macOS reserves this Command shortcut. Specify Ctrl for physical Control.",
+                    ),
                     "duplicateModifier" => lang.text("Повтор модификатора", "Duplicate modifier"),
                     "unsupportedModifier" => {
                         lang.text("Неизвестный модификатор", "Unsupported modifier")
@@ -496,10 +510,23 @@ impl Preferences {
                         "Unsupported key or combination",
                     ),
                 };
-                let detail = match problem.index {
-                    Some(i) if problem.input.is_empty() => format!("№{} · {reason}", i + 1),
-                    Some(i) => format!("№{} · {} · {reason}", i + 1, problem.input),
-                    None => reason.to_owned(),
+                let detail = match (problem.index, problem.last_index) {
+                    (Some(first), Some(last)) => format!(
+                        "№{}–№{} · {} · {reason}",
+                        first + 1,
+                        last + 1,
+                        lang.text("Пропущен весь список", "Entire list skipped")
+                    ),
+                    (Some(i), None) if problem.reason == "reserved" => format!(
+                        "№{} · {} · {reason}",
+                        i + 1,
+                        hotkeys::display_chord(
+                            problem.normalized.as_deref().unwrap_or(&problem.input)
+                        )
+                    ),
+                    (Some(i), None) if problem.input.is_empty() => format!("№{} · {reason}", i + 1),
+                    (Some(i), None) => format!("№{} · {} · {reason}", i + 1, problem.input),
+                    (None, _) => reason.to_owned(),
                 };
                 row = row.child(div().text_sm().child(detail));
             }
@@ -525,7 +552,7 @@ impl Preferences {
                 };
                 row = row.child(div().text_xs().child(format!(
                     "{} · {origin} · {}",
-                    hotkeys::display_chord(chord),
+                    r.numbered_key(chord),
                     names.join(", ")
                 )));
             }

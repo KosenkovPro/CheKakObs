@@ -106,7 +106,7 @@ impl Desk {
             if let Some(o)=&side.outline {
                 let item=&o.entries[i];
                 let row=o.visible.binary_search(&i).ok();
-                json!({"index":i,"title":item.title,"page":item.page,"depth":item.depth,"row":row,
+                json!({"index":i,"title":item.title,"page":item.page,"targetView":item.view,"depth":item.depth,"row":row,
                     "branch":o.branch(i),"collapsed":o.collapsed.contains(&i),"current":Some(i)==o.current,
                     "inViewport":row.is_some_and(|r|o.viewport.get().is_some_and(|[lo,hi]|lo<=r && r<hi))})
             } else {
@@ -181,6 +181,7 @@ impl Desk {
         }
         let side = self.pdf.sidebar.as_mut().ok_or(INVALID)?;
         let index = a["index"].as_u64().and_then(|n| usize::try_from(n).ok());
+        let mut destination = None;
         let page = if let Some(o) = &mut side.outline {
             if o.loading || o.stamp.is_none() || o.stale(stamp) {
                 return Err(STALE);
@@ -208,7 +209,10 @@ impl Desk {
                 _ => o
                     .entries
                     .get(index.ok_or(INVALID)?)
-                    .and_then(|e| e.page)
+                    .and_then(|e| {
+                        destination = Some((e.view, o.stamp));
+                        e.page
+                    })
                     .ok_or("Section has no local page")?,
             }
         } else {
@@ -226,7 +230,13 @@ impl Desk {
             return Err(INVALID);
         }
         match op {
-            "openSidebarItem" => self.goto_pdf_page(page, w, cx),
+            "openSidebarItem" => {
+                if let Some((view, stamp)) = destination {
+                    self.goto_pdf_destination(page, view, stamp, w, cx);
+                } else {
+                    self.goto_pdf_page(page, w, cx);
+                }
+            }
             "sidebarLink" => {
                 let link = self
                     .pdf_page_link(&t.path, page)

@@ -3,16 +3,23 @@ use crate::Vault;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use std::collections::BTreeMap;
 
+mod bookmark;
+pub use bookmark::BookmarkRequest;
+mod callback;
+pub use callback::{Callback, Hook};
 mod create;
-#[cfg(windows)]
+mod folders;
 mod routing;
+mod tab;
 pub use create::{Capture, CapturePlan};
+pub use tab::TabRequest;
 
 fn pane_type(value: Option<&str>) -> Result<Pane, String> {
     let pane = match value {
         None => Pane::Default,
         Some("tab") => Pane::Tab,
         Some("split") => Pane::Split,
+        Some("down") => Pane::Down,
         Some("window") => Pane::Window,
         _ => return Err("Неизвестный тип панели".into()),
     };
@@ -23,7 +30,25 @@ pub struct Request {
     pub vault: Option<String>,
     pub action: Action,
 }
+pub const DOCUMENT_LIMIT: usize = 256;
+
+/// Only opens the manager for review. A launch request cannot commit a change.
+pub enum WorkspaceEdit {
+    Save(Option<String>),
+    Delete(String),
+}
+
+/// Only stages a local review. No credentials, address or upload instructions.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PublicationEdit {
+    Add(String),
+    Changes,
+    Remove(String),
+}
+
 pub enum Action {
+    /// Local file-manager selection. Not accepted as an application URI.
+    Documents(Vec<String>),
     Open {
         file: String,
         exact: bool,
@@ -32,8 +57,30 @@ pub enum Action {
     },
     New(Capture),
     Search(String),
+    /// Only accepted from command-line arguments, never from a URI.
+    Command(String),
+    Workspace(WorkspaceEdit),
+    History(Option<String>),
+    TemplatePreview {
+        source: String,
+        target: String,
+    },
+    SyncHistory {
+        root: String,
+        path: String,
+    },
+    Publication(PublicationEdit),
+    Bookmark(BookmarkRequest),
+    Tab(TabRequest),
+    /// A local CLI request. Network access needs confirmation in the target vault.
+    Web {
+        url: String,
+        pane: Pane,
+    },
     Daily,
     Unique,
+    ChooseVault,
+    Hook(Hook),
     Vault,
 }
 #[derive(Clone, Copy)]
@@ -41,7 +88,28 @@ pub enum Pane {
     Default,
     Tab,
     Split,
+    Down,
     Window,
+}
+
+impl Pane {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Tab => "tab",
+            Self::Split => "split",
+            Self::Down => "down",
+            Self::Window => "window",
+        }
+    }
+
+    pub fn split_direction(self) -> Option<bool> {
+        match self {
+            Self::Split => Some(false),
+            Self::Down => Some(true),
+            _ => None,
+        }
+    }
 }
 
 fn scheme(s: &str) -> Option<&str> {
@@ -49,6 +117,14 @@ fn scheme(s: &str) -> Option<&str> {
     (name.eq_ignore_ascii_case("obsidian") || name.eq_ignore_ascii_case("chekakobs"))
         .then_some(tail)
 }
+pub fn check_vault_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || (id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        Ok(())
+    } else {
+        Err("Для ID хранилища нужны 16 шестнадцатеричных символов".into())
+    }
+}
+
 pub fn is_uri(s: &str) -> bool {
     scheme(s).is_some()
 }
@@ -82,6 +158,49 @@ pub fn is_document_path(path: &str) -> bool {
 impl Request {
     /// Shell documents only address an existing entry of the selected vault.
     /// No filesystem lookup, anchor interpretation or basename fallback here.
+    pub fn documents(items: &[String]) -> Result<Self, String> {
+        if items.is_empty() || items.len() > DOCUMENT_LIMIT {
+            return Err(format!("Выберите от 1 до {DOCUMENT_LIMIT} документов"));
+        }
+        let mut files = Vec::new();
+        for raw in items {
+            let req = if raw
+                .split_once("://")
+                .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+            {
+                Self::document_uri(raw)?
+            } else {
+                Self::document(raw)?
+            };
+            let Action::Open { file, .. } = req.action else {
+                unreachable!()
+            };
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+        if files.len() == 1 {
+            return Self::document(&files[0]);
+        }
+        Ok(Self {
+            vault: None,
+            action: Action::Documents(files),
+        })
+    }
+
+    pub fn explorer_documents(&self) -> &[String] {
+        match &self.action {
+            Action::Documents(files) => files,
+            Action::Open {
+                file,
+                absolute: true,
+                exact: true,
+                ..
+            } => std::slice::from_ref(file),
+            _ => &[],
+        }
+    }
+
     pub fn document(path: &str) -> Result<Self, String> {
         let local = std::path::Path::new(path);
         if path.len() > 32768
@@ -209,7 +328,14 @@ impl Request {
         for arg in args {
             let (k, v) = match arg.split_once('=') {
                 Some(pair) => pair,
-                None if capture && matches!(arg, "append" | "prepend" | "silent") => (arg, "true"),
+                None if capture
+                    && matches!(
+                        arg,
+                        "append" | "prepend" | "silent" | "clipboard" | "overwrite"
+                    ) =>
+                {
+                    (arg, "true")
+                }
                 _ => return Err("Нужен параметр вида имя=значение".into()),
             };
             let mut value = if uri { decode(v)? } else { v.to_owned() };
@@ -251,6 +377,123 @@ impl Request {
             "new" | "daily" | "unique" if uri => {
                 Action::New(Capture::parse(cmd, &mut p, &mut vault)?)
             }
+            "hook-get-address" if uri => Action::Hook(Hook::parse(&mut p)?),
+            "choose-vault" if vault.is_none() => Action::ChooseVault,
+            "bookmark" if !uri => Action::Bookmark(BookmarkRequest::parse(&mut p)?),
+            "publish:add" | "publish:remove" if !uri => {
+                let edit = match (cmd, p.remove("path"), p.remove("changed").as_deref()) {
+                    ("publish:add", None, Some("true")) => PublicationEdit::Changes,
+                    (_, Some(path), None)
+                        if crate::reader::safe_name(&path)
+                            && path.to_ascii_lowercase().ends_with(".md") =>
+                    {
+                        if cmd == "publish:add" {
+                            PublicationEdit::Add(path)
+                        } else {
+                            PublicationEdit::Remove(path)
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "Для публикации укажите путь к заметке или publish:add changed".into(),
+                        );
+                    }
+                };
+                Action::Publication(edit)
+            }
+            "sync:open" if !uri && p.get("deleted").map(String::as_str) == Some("true") => {
+                p.remove("deleted");
+                let url = p
+                    .remove("syncUrl")
+                    .ok_or("Укажите syncUrl для удалённых заметок")?;
+                let root = crate::pair::webdav::Endpoint::sync_root(&url)?;
+                Action::SyncHistory {
+                    root,
+                    path: String::new(),
+                }
+            }
+            "sync:open" if !uri => {
+                let path = p.remove("path").ok_or("Укажите путь заметки")?;
+                let root = match (p.remove("syncRoot"), p.remove("syncUrl")) {
+                    (Some(root), None) if std::path::Path::new(&root).is_absolute() => root,
+                    (None, Some(url)) => {
+                        let root = crate::pair::webdav::Endpoint::sync_root(&url)?;
+                        crate::pair::webdav::Endpoint::parse(&root)?.history_url(&path)?;
+                        root
+                    }
+                    _ => {
+                        return Err(
+                            "Укажите один источник истории через syncRoot или syncUrl".into()
+                        );
+                    }
+                };
+                if !crate::reader::safe_name(&path) || !path.to_ascii_lowercase().ends_with(".md") {
+                    return Err(
+                        "Для истории CheKak Sync нужен относительный путь к Markdown".into(),
+                    );
+                }
+                Action::SyncHistory { root, path }
+            }
+            "template:insert" if !uri => {
+                let mut note = |key: &str| {
+                    p.remove(key)
+                        .filter(|s| {
+                            crate::reader::safe_name(s) && s.to_ascii_lowercase().ends_with(".md")
+                        })
+                        .ok_or("Передайте относительные пути Markdown")
+                };
+                let source = note("template")?;
+                let target = note("path")?;
+                if source == target {
+                    return Err("Шаблон и заметка совпадают".into());
+                }
+                Action::TemplatePreview { source, target }
+            }
+            "history:open" if !uri => {
+                let path = p.remove("path");
+                if let Some(name) = &path
+                    && (!crate::reader::safe_name(name)
+                        || !(name.to_ascii_lowercase().ends_with(".md")
+                            || crate::NoteHistory::is_structured_path(name)))
+                {
+                    return Err("Для архива нужен относительный путь к заметке, холсту или базе".into());
+                }
+                Action::History(path)
+            }
+            "tab:open" if !uri => Action::Tab(TabRequest::parse(&mut p)?),
+            "workspace:save" | "workspace:delete" if !uri => {
+                let name = p.remove("name");
+                if name
+                    .as_deref()
+                    .is_some_and(|s| s.trim().is_empty() || s.trim() != s || s.chars().count() > 80)
+                {
+                    return Err("Укажите название от 1 до 80 символов без пробелов по краям".into());
+                }
+                Action::Workspace(if cmd == "workspace:save" {
+                    WorkspaceEdit::Save(name)
+                } else {
+                    WorkspaceEdit::Delete(name.ok_or("Укажите name рабочего пространства")?)
+                })
+            }
+            "web" if !uri => {
+                let url = crate::web::address(p.remove("url").as_deref().ok_or("Укажите url")?)?;
+                let pane = pane_type(p.remove("paneType").as_deref())?;
+                Action::Web { url, pane }
+            }
+            "command" if !uri => {
+                let id = p
+                    .remove("id")
+                    .filter(|id| {
+                        !id.is_empty()
+                            && id.len() <= 128
+                            && id.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')
+                            })
+                            && !id.starts_with("package:")
+                    })
+                    .ok_or("Укажите ID встроенной команды или раскладки")?;
+                Action::Command(id)
+            }
             "search" => Action::Search(p.remove("query").unwrap_or_default()),
             "daily" => Action::Daily,
             "unique" => Action::Unique,
@@ -265,8 +508,28 @@ impl Request {
     /// Explorer or a URI is text only, never a path for filesystem operations.
     pub fn check_selected_folder(&self, folder: &crate::VaultFolder) -> Result<(), String> {
         let root = folder.path();
-        self.check_name(root.file_name().and_then(|n| n.to_str()))?;
+        let name = root.file_name().and_then(|n| n.to_str());
+        if self.check_name(name).is_err() {
+            // Only consult CheKakObs preferences for an explicitly selected root.
+            // Never open or enumerate a vault based on an incoming identifier.
+            let id = self.vault.as_deref().unwrap_or_default();
+            if id.is_empty() || check_vault_id(id).is_err() {
+                return Err("Указано другое хранилище".into());
+            }
+            folder.check()?;
+            let metadata = Vault {
+                root: root.to_owned(),
+                ..Vault::default()
+            };
+            self.check_vault(name, &metadata.workspace()?.uri_vault_id)?;
+        }
         let absolute = match &self.action {
+            Action::Documents(files) => {
+                for file in files {
+                    Self::document(file)?.check_selected_folder(folder)?;
+                }
+                return Ok(());
+            }
             Action::Open {
                 file,
                 absolute: true,
@@ -298,7 +561,14 @@ impl Request {
     }
 
     pub fn check_name(&self, name: Option<&str>) -> Result<(), String> {
-        if self.vault.as_deref().is_some_and(|v| Some(v) != name) {
+        self.check_vault(name, "")
+    }
+
+    pub fn check_vault(&self, name: Option<&str>, id: &str) -> Result<(), String> {
+        if self.vault.as_deref().is_some_and(|v| {
+            Some(v) != name
+                && (name.is_none() || id.is_empty() || v != id || check_vault_id(id).is_err())
+        }) {
             Err("Указано другое хранилище".into())
         } else {
             Ok(())
@@ -351,6 +621,34 @@ impl Vault {
             return Err(outside.into());
         }
         Ok(relative.to_owned())
+    }
+
+    /// Check exact shell paths against both the index and the current files.
+    /// No decoding or writes. Each actual opener still checks its own input.
+    pub fn check_shell_documents(
+        &self,
+        files: &[String],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        for (index, file) in files.iter().enumerate() {
+            if cancelled() {
+                return Err("Открытие отменено".into());
+            }
+            let check = || -> Result<(), String> {
+                let (relative, _, _) = self.resolve_desktop_launch(file, true, true)?;
+                let path = self.canonical_file(&relative)?;
+                crate::access::pin_reference(&path)?;
+                Ok(())
+            };
+            check().map_err(|reason| {
+                format!(
+                    "Документ {} из {} · {file} · {reason}",
+                    index + 1,
+                    files.len()
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Decide whether Explorer should wait for a fresh index. Never probe an
@@ -431,6 +729,15 @@ impl Vault {
     }
     /// An external reader sees the saved file, not a local editor draft.
     pub fn saved_fragment_uri(&self, mark: &crate::Bookmark, body: &str) -> Result<String, String> {
+        self.saved_fragment_uri_for(mark, body, false)
+    }
+
+    pub fn saved_fragment_uri_for(
+        &self,
+        mark: &crate::Bookmark,
+        body: &str,
+        obsidian: bool,
+    ) -> Result<String, String> {
         let path = match mark {
             crate::Bookmark::Heading { path, .. } | crate::Bookmark::Block { path, .. } => path,
             _ => return Err("Нужен раздел или блок".into()),
@@ -438,7 +745,7 @@ impl Vault {
         if self.read(path)?.text != body {
             return Err("Сохраните изменения или обновите заметку перед копированием URI".into());
         }
-        self.note_fragment_uri(mark, body)
+        self.note_fragment_uri(mark, body, obsidian)
     }
 
     /// Only offer a deep link if the normal launch path reaches this exact row.
@@ -446,6 +753,7 @@ impl Vault {
         &self,
         mark: &crate::Bookmark,
         body: &str,
+        obsidian: bool,
     ) -> Result<String, String> {
         let (path, address) = match mark {
             crate::Bookmark::Block { path, id } => (path, id.clone()),
@@ -461,7 +769,7 @@ impl Vault {
             _ => return Err("Нужен раздел или блок".into()),
         };
         let mut uri = self
-            .document_uri(path, false)
+            .document_uri(path, obsidian)
             .ok_or("Документ недоступен")?;
         uri.push_str(&encode(&format!("#{address}")));
         if uri.len() > 32768 || address.chars().any(char::is_control) {
@@ -547,15 +855,7 @@ impl Vault {
         ) {
             return Err("Медиафайл недоступен".into());
         }
-        let fragment = time.fragment();
-        self.location_uri(
-            path,
-            if fragment.is_empty() {
-                "#t=0.000"
-            } else {
-                &fragment
-            },
-        )
+        self.location_uri(path, &time.with_explicit_start().fragment())
     }
 
     pub fn media_time_uri(&self, path: &str, ms: u64) -> Result<String, String> {
@@ -572,7 +872,20 @@ impl Vault {
         if self.document_kind_at(path) != Some("pdf") || page == 0 {
             return Err("Страница PDF недоступна".into());
         }
-        self.location_uri(path, &format!("#page={page}"))
+        self.pdf_fragment_uri(path, &format!("#page={page}"))
+    }
+
+    /// Use the same fragment parser as the viewer and reject literal-path collisions.
+    pub fn pdf_fragment_uri(&self, path: &str, fragment: &str) -> Result<String, String> {
+        if self.document_kind_at(path) != Some("pdf")
+            || !fragment.starts_with("#page=")
+            || fragment.chars().any(char::is_control)
+            || fragment.len() > 4096
+        {
+            return Err("Проверьте адрес фрагмента PDF".into());
+        }
+        // location_uri validates the fragment via resolve_desktop_launch.
+        self.location_uri(path, fragment)
     }
 
     pub fn base_view_uri(
@@ -687,16 +1000,33 @@ impl Vault {
             if self.contains_note(&md) {
                 return Ok(Some(md));
             }
-            if absolute || s.contains('/') || s.is_empty() {
+            if absolute || s.is_empty() {
                 return Ok(None);
             }
-            let mut found = self.paths.iter().filter(|p| {
-                let name = p.rsplit('/').next().unwrap_or_default();
-                name == s || name == md
-            });
-            let path = found.next().cloned();
-            if found.next().is_some() {
-                return Err("Несколько совпадений, укажите путь от корня".into());
+            // Relative note names use the same portable keys as wiki links.
+            // Neither absolute OS paths nor explicit exact requests reach this
+            // lookup. A CLI/URI has no picker, so never guess between matches.
+            let mut path = None;
+            for spelling in [s, md.as_str()] {
+                if !spelling.to_ascii_lowercase().ends_with(".md") {
+                    continue;
+                }
+                let leaf = spelling.rsplit('/').next().unwrap_or(spelling);
+                let qualified = spelling
+                    .contains('/')
+                    .then(|| crate::file_paths::key(spelling));
+                for candidate in self.paths.candidates(leaf) {
+                    if qualified
+                        .as_ref()
+                        .is_some_and(|key| crate::file_paths::key(candidate) != *key)
+                    {
+                        continue;
+                    }
+                    if path.is_some() {
+                        return Err("Несколько совпадений, укажите путь от корня".into());
+                    }
+                    path = Some(candidate.to_string());
+                }
             }
             Ok(path)
         };
@@ -719,6 +1049,161 @@ impl Vault {
 #[cfg(test)]
 mod image_launch_tests {
     use super::*;
+
+    #[test]
+    fn sync_open_checks_the_server_before_opening_a_login_window() {
+        let args = |url: &str| {
+            vec![
+                "sync:open".into(),
+                format!("syncUrl={url}"),
+                "path=Folder/A.md".into(),
+            ]
+        };
+        let mut deleted = vec![
+            "sync:open".into(),
+            "syncUrl=https://example.org/vault/".into(),
+            "deleted=true".into(),
+        ];
+        assert!(
+            matches!(Request::cli(&deleted).unwrap().action,Action::SyncHistory{path,..} if path.is_empty())
+        );
+        deleted.push("path=A.md".into());
+        assert!(Request::cli(&deleted).is_err());
+        let mut valid = args("https://example.org/vault/");
+        assert!(
+            matches!(Request::cli(&valid).unwrap().action,Action::SyncHistory{root,..} if root=="https://example.org/vault/")
+        );
+        valid.push("syncRoot=/tmp".into());
+        assert!(Request::cli(&valid).is_err());
+        for url in [
+            "http://example.org/vault/",
+            "https://example.org/other/",
+            "https://user@example.org/vault/",
+            "https://example.org/vault/#key",
+            "https://example.org/x/../vault/",
+        ] {
+            assert!(Request::cli(&args(url)).is_err());
+        }
+    }
+
+    #[test]
+    fn sync_open_requires_explicit_local_archive_and_markdown() {
+        let archive = std::env::temp_dir().join("Sync = история");
+        let root = format!("syncRoot={}", archive.display());
+        let command = |file: &str| ["sync:open".into(), root.clone(), format!("path={file}")];
+        let req = Request::cli(&command("Folder/A.md")).unwrap();
+        assert!(matches!(req.action, Action::SyncHistory { path, .. } if path == "Folder/A.md"));
+        for bad in ["../A.md", "Folder/.obsidian/A.md", "canvas.canvas", "/A.md"] {
+            assert!(Request::cli(&command(bad)).is_err());
+        }
+        let mut args = command("A.md").to_vec();
+        args.push("key=secret".into());
+        assert!(Request::cli(&args).is_err());
+        assert!(Request::cli(&["sync:open".into(), "path=A.md".into()]).is_err());
+        for scheme in ["chekakobs", "obsidian"] {
+            assert!(
+                Request::uri(&format!("{scheme}://sync:open?path=A.md&syncRoot=/tmp")).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_edits_are_cli_only_and_cannot_bypass_review() {
+        let save = Request::cli(&["workspace:save".into()]).unwrap();
+        assert!(matches!(
+            save.action,
+            Action::Workspace(WorkspaceEdit::Save(None))
+        ));
+        let delete = Request::cli(&["workspace:delete".into(), "name=Работа = 2".into()]).unwrap();
+        assert!(
+            matches!(delete.action, Action::Workspace(WorkspaceEdit::Delete(name)) if name == "Работа = 2")
+        );
+        assert!(Request::cli(&["workspace:delete".into()]).is_err());
+        for command in ["workspace:save", "workspace:delete"] {
+            for bad in [
+                "name=",
+                "name= A",
+                "name=abc\nxyz",
+                &format!("name={}", "я".repeat(81)),
+            ] {
+                assert!(Request::cli(&[command.into(), bad.into()]).is_err());
+            }
+            assert!(
+                Request::cli(&[command.into(), "name=A".into(), "confirm=true".into()]).is_err()
+            );
+            assert!(Request::uri(&format!("chekakobs://{command}?name=A")).is_err());
+        }
+    }
+
+    #[test]
+    fn template_preview_is_cli_only_and_never_accepts_confirmation() {
+        let args = ["template:insert", "template=Шаблоны/A.md", "path=B.md"].map(str::to_owned);
+        assert!(matches!(Request::cli(&args).unwrap().action,
+            Action::TemplatePreview { source, target } if source == "Шаблоны/A.md" && target == "B.md"));
+        let mut bad = args.to_vec();
+        bad.push("confirm=true".into());
+        assert!(Request::cli(&bad).is_err());
+        for path in ["../B.md", ".obsidian/B.md", "B.canvas", "Шаблоны/A.md"] {
+            let mut bad = args.clone();
+            bad[2] = format!("path={path}");
+            assert!(Request::cli(&bad).is_err());
+        }
+        assert!(Request::uri("chekakobs://template:insert?template=A.md&path=B.md").is_err());
+    }
+
+    #[test]
+    fn publish_requests_only_stage_review_from_cli() {
+        let parse =
+            |args: &[&str]| Request::cli(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(matches!(
+            parse(&["publish:add", "changed=true"]).unwrap().action,
+            Action::Publication(PublicationEdit::Changes)
+        ));
+        assert!(
+            matches!(parse(&["publish:remove","path=Папка/A=1.md"]).unwrap().action,
+            Action::Publication(PublicationEdit::Remove(path)) if path == "Папка/A=1.md")
+        );
+        for args in [
+            vec!["publish:remove", "changed=true"],
+            vec!["publish:add", "path=../A.md"],
+            vec!["publish:add", "path=A.md", "changed=true"],
+            vec!["publish:add", "path=A.md", "url=https://example.org"],
+            vec!["publish:remove", "path=A.md", "confirm=true"],
+        ] {
+            assert!(parse(&args).is_err());
+        }
+        for scheme in ["obsidian", "chekakobs"] {
+            assert!(Request::uri(&format!("{scheme}://publish:add?path=A.md")).is_err());
+            assert!(Request::uri(&format!("{scheme}://publish:remove?path=A.md")).is_err());
+        }
+    }
+
+    #[test]
+    fn cli_web_is_local_only_and_preserves_url_parameters() {
+        let address = "https://example.org/a%20b?q=x=y&z=%23#part";
+        let req = Request::cli(&[
+            "web".into(),
+            format!("url={address}"),
+            "paneType=down".into(),
+        ])
+        .unwrap();
+        assert!(matches!(req.action, Action::Web { url, pane: Pane::Down } if url == address));
+        for scheme in ["obsidian", "chekakobs"] {
+            assert!(
+                Request::uri(&format!("{scheme}://web?url=https%3A%2F%2Fexample.org")).is_err()
+            );
+        }
+        for arg in [
+            "url=file:///tmp",
+            "url=https://user@example.org",
+            "url=javascript:void(0)",
+        ] {
+            assert!(Request::cli(&["web".into(), arg.into()]).is_err());
+        }
+        for extra in ["reviewed=true", "url=https://example.net", "paneType=other"] {
+            assert!(Request::cli(&["web".into(), format!("url={address}"), extra.into()]).is_err());
+        }
+    }
 
     #[test]
     fn split_document_uris_preserve_literal_names_and_locations() {
@@ -778,12 +1263,21 @@ mod image_launch_tests {
         assert_eq!(parent.row(body).unwrap(), 0);
         let uri = v.saved_fragment_uri(&parent, body).unwrap();
         assert!(uri.ends_with("%23Root"));
+        let external = v.saved_fragment_uri_for(&parent, body, true).unwrap();
+        assert_eq!(external, uri.replacen("chekakobs://", "obsidian://", 1));
+        assert!(
+            v.saved_fragment_uri_for(&parent, &format!("{body}draft"), true)
+                .is_err()
+        );
         let block = crate::Bookmark::covering_rows(path, body, 2, 2, true).unwrap();
         assert!(
             v.saved_fragment_uri(&block, body)
                 .unwrap()
                 .ends_with("%23%5Eone")
         );
+        let external = v.saved_fragment_uri_for(&block, body, true).unwrap();
+        assert!(external.starts_with("obsidian://open?"));
+        assert!(external.ends_with("%23%5Eone"));
         assert!(crate::Bookmark::covering_rows(path, body, 2, 4, true).is_err());
         assert!(crate::Bookmark::covering_rows(path, body, 4, 4, true).is_err());
         assert!(
@@ -806,6 +1300,11 @@ mod image_launch_tests {
         let hit = &result.groups[0].lines[0];
         for (block, row) in [(false, 1), (true, 2)] {
             let uri = v.checked_match_uri(path, hit, block).unwrap().unwrap();
+            let external = v
+                .checked_match_uri_for(path, hit, block, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(external, uri.replacen("chekakobs://", "obsidian://", 1));
             let req = Request::uri(&uri).unwrap();
             req.check_name(Some("Lab 100%")).unwrap();
             let Action::Open {
@@ -826,6 +1325,35 @@ mod image_launch_tests {
         std::fs::write(root.join(path), format!("{text}changed")).unwrap();
         assert!(v.checked_match_uri(path, hit, false).is_none());
         assert!(v.checked_match_uri(path, hit, true).is_none());
+        assert!(v.checked_match_uri_for(path, hit, true, true).is_none());
+        assert!(v.checked_match_uri_for(path, hit, false, true).is_none());
+    }
+
+    #[test]
+    fn shell_selection_checks_current_files_without_reading_or_rewriting_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Lab");
+        std::fs::create_dir(&root).unwrap();
+        let first = root.join("First.md");
+        let second = root.join("Second #1.pdf");
+        let raw = "\u{feff}---\r\nid: 007\r\n---\r\nText\r\n";
+        std::fs::write(&first, raw).unwrap();
+        std::fs::write(&second, b"synthetic file").unwrap();
+        let vault = Vault::open(&root).unwrap();
+        let files = [&first, &second].map(|p| p.to_str().unwrap().to_owned());
+        vault.check_shell_documents(&files, || false).unwrap();
+        assert!(vault.check_shell_documents(&files, || true).is_err());
+        std::fs::remove_file(&second).unwrap();
+        assert!(!vault.explorer_needs_scan(&files[1]).unwrap());
+        assert!(
+            vault
+                .check_shell_documents(&files, || false)
+                .unwrap_err()
+                .contains("2 из 2")
+        );
+        std::fs::create_dir(&second).unwrap();
+        assert!(vault.check_shell_documents(&files, || false).is_err());
+        assert_eq!(std::fs::read_to_string(first).unwrap(), raw);
     }
 
     #[test]
@@ -877,7 +1405,7 @@ mod image_launch_tests {
         let formats = [
             (
                 "audio",
-                &["WAV", "mp3", "flac", "ogg", "m4a", "webm", "3gp"][..],
+                &["WAV", "mp3", "flac", "ogg", "opus", "m4a", "webm", "3gp"][..],
             ),
             ("video", &["MP4", "mov", "mkv", "ogv"][..]),
         ];
@@ -944,10 +1472,11 @@ mod image_launch_tests {
                     .resolve_desktop_launch(&file, exact, absolute)
                     .unwrap();
                 assert_eq!(resolved, path);
-                assert_eq!(
-                    crate::MediaTime::parse(&fragment).unwrap().milliseconds(),
-                    (at, None)
-                );
+                let time = crate::MediaTime::parse(&fragment).unwrap();
+                assert_eq!(time.milliseconds(), (at, None));
+                assert!(time.is_explicit());
+                assert_eq!(time.fragment(), fragment);
+                assert_eq!(vault.media_segment_uri(path, time).unwrap(), uri);
             }
             let resolve =
                 |part: &str| vault.resolve_desktop_launch(&format!("{path}{part}"), false, false);

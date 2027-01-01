@@ -34,33 +34,83 @@ fn extension(path: &str) -> &str {
         .map_or("", |(_, ext)| ext)
 }
 
+pub(super) fn target(a: &Args, reader: &mut VaultReader) -> Result<String> {
+    match (a.get("file"), a.get("path")) {
+        (Some(name), None)
+            if !extension(name).is_empty() && !extension(name).eq_ignore_ascii_case("md") =>
+        {
+            reader.inventory()?.resolve_file(name)
+        }
+        (Some(_), None) => a.note_path(reader),
+        (None, Some(exact)) => Ok(exact.to_owned()),
+        _ => Err("Укажите file или path".into()),
+    }
+}
+
 pub(super) fn run(a: &Args, r: &mut VaultReader, out: &mut Output<'_>) -> Result<()> {
-    if a.cmd == "file" {
-        let path = match (a.get("file"), a.get("path")) {
-            (Some(_), None) => a.note_path(r)?,
-            (None, Some(exact)) => exact.to_owned(),
-            _ => return Err("Укажите file или path".into()),
+    if a.cmd == "read" {
+        let path = target(a, r)?;
+        let text = if extension(&path).eq_ignore_ascii_case("md") {
+            r.select(&path)?;
+            r.read(&path)?.0
+        } else {
+            r.inventory()?.structured_text(&path)?
         };
+        return if out.json {
+            out.write(&format!("{}\n", json!({"path":path,"text":text})))
+        } else {
+            out.write(&text)
+        };
+    }
+    if a.cmd == "file" {
+        let path = target(a, r)?;
+        let name = std::path::Path::new(&path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
         let m = r.inventory()?.metadata(&path)?;
         let created = timestamp(m.created());
         let modified = timestamp(m.modified());
         let ext = extension(&path);
         if out.json {
-            out.write(&json!({"path":path,"extension":ext,"size":m.len(),"created":created,"modified":modified}).to_string())?;
+            out.write(&json!({"path":path,"name":name,"extension":ext,"size":m.len(),"created":created,"modified":modified}).to_string())?;
             return out.write("\n");
         }
         let time = |v: Option<u64>| v.map_or_else(|| "—".to_string(), |n| n.to_string());
         return out.write(&format!(
-            "path\t{path}\nextension\t{ext}\nsize\t{}\ncreated\t{}\nmodified\t{}\n",
+            "path\t{path}\nname\t{name}\nextension\t{ext}\nsize\t{}\ncreated\t{}\nmodified\t{}\n",
             m.len(),
             time(created),
             time(modified)
         ));
     }
-    let folder = a.cmd == "folder";
+    let vault = a.cmd == "vault";
+    let folder = vault || a.cmd == "folder";
+    let root = vault
+        .then(|| r.local_root())
+        .transpose()?
+        .unwrap_or_default();
+    let name = std::path::Path::new(&root)
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or(&root);
+    let info = a.get("info");
+    match info {
+        Some(key @ ("path" | "name")) if vault => {
+            let value = if key == "path" { root.as_str() } else { name };
+            let text = if out.json {
+                json!(value).to_string()
+            } else {
+                value.to_owned()
+            };
+            return out.write(&format!("{text}\n"));
+        }
+        None | Some("folders" | "files" | "notes" | "size") => (),
+        _ => return Err("Неизвестный параметр info".into()),
+    }
     let prefix = prefix(a.get(if folder { "path" } else { "folder" }))?;
     if a.cmd == "files" {
-        let ext = a.get("ext").unwrap_or("md");
+        let ext = a.get("ext").unwrap_or("*");
         if ext.contains(['.', '/', '\\', ':']) || (ext != "*" && ext.contains('*')) {
             return Err("Укажите расширение без точки или * для всех файлов".into());
         }
@@ -99,7 +149,7 @@ pub(super) fn run(a: &Args, r: &mut VaultReader, out: &mut Output<'_>) -> Result
         }
         return out.finish(count);
     }
-    let recursive = a.has("recursive");
+    let recursive = vault || a.has("recursive");
     if !prefix.is_empty() && !inventory.folders().any(|p| p == prefix) {
         return Err("Папка не найдена".into());
     }
@@ -119,6 +169,25 @@ pub(super) fn run(a: &Args, r: &mut VaultReader, out: &mut Output<'_>) -> Result
         size = size
             .checked_add(meta.len())
             .ok_or("Слишком большой объём файлов")?;
+    }
+    if let Some(field) = info {
+        let count = match field {
+            "files" => files.to_string(),
+            "folders" => folders.to_string(),
+            "notes" => notes.to_string(),
+            _ => size.to_string(),
+        };
+        return out.write(&format!("{count}\n"));
+    }
+    if vault {
+        let summary = if out.json {
+            json!({"name":name,"path":root,"folders":folders,"files":files,"notes":notes,"size":size}).to_string()
+        } else {
+            format!(
+                "name\t{name}\npath\t{root}\nfolders\t{folders}\nfiles\t{files}\nnotes\t{notes}\nsize\t{size}"
+            )
+        };
+        return out.write(&format!("{summary}\n"));
     }
     let path = prefix.trim_end_matches('/');
     if out.json {

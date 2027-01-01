@@ -40,7 +40,7 @@ fn parent(path: &str) -> &str {
     path.rfind('/').map_or("", |n| &path[..=n])
 }
 
-fn reserved(v: &Vault, cancelled: &dyn Fn() -> bool) -> Result<BTreeSet<String>> {
+pub(super) fn reserved(v: &Vault, cancelled: &dyn Fn() -> bool) -> Result<BTreeSet<String>> {
     let drafts = v.draft_listing(cancelled)?;
     if drafts.skipped != 0 {
         return Err("Не удалось проверить все черновики".into());
@@ -129,7 +129,11 @@ impl TreeCopyPlan {
     }
 
     fn check_names(&self, v: &Vault, cancelled: &dyn Fn() -> bool) -> Result<()> {
-        for (_, relative, digest) in self.entries() {
+        let reservations = reserved(v, cancelled)?;
+        if occupied(&reservations, &self.destination) {
+            return Err("Папка зарезервирована для восстановления".into());
+        }
+        for (original, relative, digest) in self.entries() {
             if cancelled() {
                 return Err("Просмотр закрыт".into());
             }
@@ -144,9 +148,12 @@ impl TreeCopyPlan {
             }
             if !digest.is_empty()
                 && path.to_ascii_lowercase().ends_with(".md")
-                && v.legacy_draft_exists(&path)?
             {
-                return Err(format!("Сначала разберите архивный черновик · {path}"));
+                for file in [original, path.as_str()] {
+                    if reservations.contains(&crate::pair::path_key(file)) || v.legacy_draft_exists(file)? {
+                        return Err(format!("Сначала проверьте черновик · {file}"));
+                    }
+                }
             }
         }
         Ok(())
@@ -224,10 +231,6 @@ impl TreeCopyPlan {
         if inventory(v, &self.sources, &|| false)?.0 != self.snapshot {
             return Err("Состав или содержимое выделения изменились".into());
         }
-        if occupied(&reserved(v, &|| false)?, &self.destination) {
-            return Err("Папка зарезервирована для восстановления".into());
-        }
-        self.check_names(v, &|| false)?;
         for item in walkdir::WalkDir::new(stage.path())
             .follow_root_links(false)
             .min_depth(1)
@@ -251,9 +254,99 @@ impl TreeCopyPlan {
         if !expected.is_empty() || v.entry_destination(&self.destination)? != dest {
             return Err("Папка изменилась".into());
         }
+        self.check_names(v, &|| false)?;
         stage.publish(&dest)?;
         v.refresh_move()
             .map_err(|e| format!("Копия создана · {prefix} · обновите дерево · {e}"))?;
         Ok(prefix)
+    }
+}
+
+impl Vault {
+    pub(crate) fn check_folder_reservations(
+        &self,
+        name: &str,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        if occupied(&reserved(self, cancel)?, name.trim_end_matches('/')) {
+            return Err("В папке есть черновики или отсутствующие заметки".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_restored_folder(&self, name: &str, files: &Snapshot) -> Result<()> {
+        self.check_folder_reservations(name, &|| false)?;
+        for (tail, digest) in files {
+            if !digest.is_empty() && tail.to_ascii_lowercase().ends_with(".md") {
+                let path = format!("{name}/{tail}");
+                if self.legacy_draft_exists(&path)? {
+                    return Err(format!("Сначала проверьте архивный черновик · {path}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_trashed_folder(
+        &self,
+        root: &Path,
+        name: &str,
+        files: &Snapshot,
+        confirm: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let dest = self.entry_destination(name)?;
+        let mut stage = CopyStage::new(dest.parent().ok_or("Нет папки")?)?;
+        for (tail, digest) in files {
+            if tail.is_empty() {
+                continue;
+            }
+            let relative = tail.trim_end_matches('/');
+            self.validate_entry_path(&format!("{name}/{relative}"))?;
+            let out = stage.path().join(relative);
+            if out
+                .parent()
+                .ok_or("Нет папки")?
+                .canonicalize()
+                .map_err(err)?
+                != out.parent().unwrap()
+            {
+                return Err("Изменился путь копии".into());
+            }
+            if digest.is_empty() {
+                stage.create_directory(&out)?;
+            } else {
+                let mut file = access::pinned_copy(&root.join(relative))?;
+                stage.copy(&out, &mut file, digest)?;
+            }
+        }
+        let mut remaining = files.clone();
+        for entry in walkdir::WalkDir::new(stage.path()).follow_root_links(false) {
+            let entry = entry.map_err(err)?;
+            let path = entry.path();
+            let mut relative =
+                crate::file_paths::disk_relative(path.strip_prefix(stage.path()).map_err(err)?)
+                    .ok_or("Имя файла")?;
+            if entry.file_type().is_dir() && !relative.is_empty() {
+                relative.push('/');
+            }
+            let digest = remaining
+                .remove(&relative)
+                .ok_or("Состав копии изменился")?;
+            if entry.path_is_symlink()
+                || path.canonicalize().map_err(err)? != path
+                || (digest.is_empty() && !access::plain_directory(path)?)
+                || (!digest.is_empty()
+                    && (!entry.file_type().is_file() || !stage.matches(path, &digest)?))
+            {
+                return Err("Копия папки изменилась".into());
+            }
+        }
+        self.check_folder_reservations(name, &|| false)?;
+        if !remaining.is_empty() || self.entry_destination(name)? != dest {
+            return Err("Состав копии изменился".into());
+        }
+        confirm()?;
+        self.check_restored_folder(name, files)?;
+        stage.publish(&dest)
     }
 }

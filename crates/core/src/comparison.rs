@@ -20,8 +20,20 @@ pub struct Comparison {
     pub removed: usize,
     blocks: Arc<Vec<Block>>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockChoice {
+    Local,
+    Disk,
+    LocalThenDisk,
+    DiskThenLocal,
+    Inline,
+}
+
 #[derive(Debug, Clone)]
 struct Block {
+    concurrent_insert: bool,
+    inline: Option<Arc<String>>,
+    combined: Option<BlockChoice>,
     local: std::ops::Range<usize>,
     disk: Arc<String>,
     chosen: bool,
@@ -49,9 +61,58 @@ impl Comparison {
             h.update(&b.local.end.to_le_bytes());
             h.update(&b.disk.len().to_le_bytes());
             h.update(b.disk.as_bytes());
-            h.update(&[b.chosen as u8, b.pending as u8]);
+            if let Some(text) = &b.inline {
+                h.update(&text.len().to_le_bytes());
+                h.update(text.as_bytes());
+            }
+            h.update(&[b.chosen as u8, b.pending as u8, b.concurrent_insert as u8]);
         }
         *h.finalize().as_bytes()
+    }
+
+    pub fn can_merge_line(&self, index: usize) -> bool {
+        self.inline_preview(index).is_some()
+    }
+
+    /// The exact proposed replacement before any decision or link handling.
+    pub fn inline_preview(&self, index: usize) -> Option<&str> {
+        self.blocks
+            .get(index)?
+            .inline
+            .as_deref()
+            .map(String::as_str)
+    }
+
+    pub fn can_combine(&self, index: usize) -> bool {
+        self.blocks.get(index).is_some_and(|b| b.concurrent_insert)
+    }
+
+    pub fn choice(&self, index: usize) -> Option<BlockChoice> {
+        let b = self.blocks.get(index)?;
+        (!b.pending).then_some(b.combined.unwrap_or(if b.chosen {
+            BlockChoice::Disk
+        } else {
+            BlockChoice::Local
+        }))
+    }
+
+    pub fn choose(&mut self, index: usize, choice: BlockChoice) -> bool {
+        let combined = matches!(
+            choice,
+            BlockChoice::LocalThenDisk | BlockChoice::DiskThenLocal
+        );
+        if (combined && !self.can_combine(index))
+            || (choice == BlockChoice::Inline && !self.can_merge_line(index))
+        {
+            return false;
+        }
+        let Some(b) = Arc::make_mut(&mut self.blocks).get_mut(index) else {
+            return false;
+        };
+        b.combined = (combined || choice == BlockChoice::Inline).then_some(choice);
+        b.pending = false;
+        b.chosen = choice != BlockChoice::Local;
+        true
     }
 
     pub fn from_disk(&self, index: usize) -> bool {
@@ -59,6 +120,7 @@ impl Comparison {
     }
     pub fn toggle(&mut self, index: usize) {
         if let Some(b) = Arc::make_mut(&mut self.blocks).get_mut(index) {
+            b.combined = None;
             b.chosen = !b.chosen;
             b.pending = false;
         }
@@ -66,6 +128,7 @@ impl Comparison {
     /// Restore the automatic side, including an unresolved three-way conflict.
     pub fn reset_block(&mut self, index: usize) {
         if let Some(b) = Arc::make_mut(&mut self.blocks).get_mut(index) {
+            b.combined = None;
             (b.chosen, b.pending) = b.initial;
         }
     }
@@ -79,6 +142,7 @@ impl Comparison {
     pub fn keep_local(&mut self, i: usize) {
         if let Some(b) = Arc::make_mut(&mut self.blocks).get_mut(i) {
             b.pending = false;
+            b.combined = None;
             b.chosen = false;
         }
     }
@@ -97,6 +161,13 @@ impl Comparison {
 /// while the original disk fragments remain shared.
 pub struct PreviewPlan(Arc<Vec<Block>>);
 impl PreviewPlan {
+    pub(crate) fn merged_blocks(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|block| block.combined == Some(BlockChoice::Inline))
+            .count()
+    }
+
     pub fn render(&self, local: &str, cancelled: impl Fn() -> bool) -> Option<String> {
         self.render_tracked(local, cancelled, |_| {})
     }
@@ -129,10 +200,27 @@ impl PreviewPlan {
                 let prefix = local.get(cursor..block.local.start)?;
                 append(prefix)?;
                 written += prefix.len();
-                append(&block.disk)?;
-                from_disk(written..written + block.disk.len());
-                written += block.disk.len();
-                cursor = block.local.end;
+                if block.combined == Some(BlockChoice::LocalThenDisk) {
+                    append(local.get(block.local.clone())?)?;
+                    written += block.local.len();
+                }
+                // A mixed block has no single original directory. Mark the
+                // entire block as touched so moved-link recovery leaves it alone.
+                let fragment = if block.combined == Some(BlockChoice::Inline) {
+                    block.inline.as_deref()?
+                } else {
+                    block.disk.as_ref()
+                };
+                append(fragment)?;
+                from_disk(written..written + fragment.len());
+                written += fragment.len();
+                // Leave the local insertion in the next untouched span when
+                // disk goes first. Keep its range separate for moved-link review.
+                cursor = if block.combined == Some(BlockChoice::DiskThenLocal) {
+                    block.local.start
+                } else {
+                    block.local.end
+                };
             }
         }
         append(local.get(cursor..)?)?;
@@ -175,6 +263,9 @@ pub fn compare(left: &str, right: &str) -> Comparison {
                         });
                         let at = offsets[pos];
                         Arc::make_mut(&mut result.blocks).push(Block {
+                            concurrent_insert: false,
+                            inline: None,
+                            combined: None,
                             local: at..at,
                             disk: Arc::default(),
                             chosen: false,

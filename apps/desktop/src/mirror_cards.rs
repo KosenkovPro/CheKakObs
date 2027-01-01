@@ -201,6 +201,7 @@ impl MirrorCards {
         drop(state);
         if self.media.cards.replace(
             cards,
+            &d.v,
             d.appearance.light,
             d.workspace.show_indent_guides(),
             &d.figures,
@@ -444,7 +445,7 @@ impl Desk {
         match action {
             NoteAction::CardLink(page, cmd) => {
                 let (Cmd::Link(from, _)
-                | Cmd::SplitLink(from, _)
+                | Cmd::SplitLink(from, _, _)
                 | Cmd::LinkBeside(from, _)
                 | Cmd::WindowLink(from, _)) = &cmd
                 else {
@@ -690,6 +691,30 @@ impl Desk {
                         serde_json::json!({"dispatched":true,"kind":"image"}),
                         Some(NoteAction::MirrorImage(path, marker)),
                     ),
+                    ResultPage::PreviewMedia(player) => {
+                        let attachment = player.live.as_ref().ok_or(stale)?;
+                        let pos = if let Some(handle) = window {
+                            if !attachment.valid_window(self, handle, cx) {
+                                return Err(stale);
+                            }
+                            handle
+                                .update(cx, |_, other, cx| self.agent_preview_position(other, cx))
+                                .map_err(|_| stale)??
+                        } else {
+                            if !attachment.valid(self, target.unwrap_or(PaneTarget::Active), cx) {
+                                return Err(stale);
+                            }
+                            self.agent_preview_position(w, cx)?
+                        };
+                        return self
+                            .preview_visit_at(
+                                vault::PreviewTarget::Media(player.path, player.time),
+                                window,
+                                pos,
+                                cx,
+                            )
+                            .map(Some);
+                    }
                     ResultPage::Open(player) => {
                         let stale = "Media changed. Refresh desktop_media_embeds";
                         if self.zoom.is_some() || cx.has_active_drag() {
@@ -744,7 +769,16 @@ impl Desk {
                 {
                     return Err(stale);
                 }
-                self.note_markers(tab, tab.surface(), None, Some(&editor), name, args, cx)?
+                self.note_markers(
+                    tab,
+                    tab.surface(),
+                    None,
+                    None,
+                    Some(&editor),
+                    name,
+                    args,
+                    cx,
+                )?
             };
             let Some(action) = action else {
                 return Ok(Some(reply));
@@ -786,8 +820,16 @@ impl Desk {
             return Ok(Some(reply));
         }
         let cards = link.cards().ok_or(stale)?;
-        let (mut reply, action) =
-            self.note_cards(tab, tab.surface(), Some(&cards), window, name, args, cx)?;
+        let (mut reply, action) = self.note_cards(
+            tab,
+            tab.surface(),
+            Some(&cards),
+            window,
+            None,
+            name,
+            args,
+            cx,
+        )?;
         if let Some(NoteAction::CardPreview(target, anchor)) = action {
             let position = if let Some(handle) = window {
                 handle
@@ -838,7 +880,7 @@ impl Desk {
             }
             return;
         }
-        if (ev.modifiers.control || ev.modifiers.platform)
+        if crate::hotkeys::primary(ev.modifiers)
             && let Some(target) = link
                 .cards()
                 .and_then(|c| c.media.pictures.link_at(ev.position))

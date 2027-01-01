@@ -264,7 +264,7 @@ impl State<'_> {
                 .filter(|row| row.tag_count.is_some())
                 .map(
                     |row| json!({"text":row.text,"label":row.label,"selected":row.selected,
-                    "noteCount":row.tag_count,"excluded":row.excluded})
+                    "noteCount":row.tag_count,"draftCount":row.tag_draft_count,"canvasCount":row.tag_canvas_count,"canvasDraftCount":row.tag_canvas_draft_count,"excluded":row.excluded})
                 )
                 .collect::<Vec<_>>()
         );
@@ -273,7 +273,7 @@ impl State<'_> {
                 .iter()
                 .flatten()
                 .filter(|row| row.tag_count.is_none() && row.value_count.is_none())
-                .map(|row| json!({"path":row.path,"text":row.text,"label":row.label,"selected":row.selected,"targetRevision":row.revision,"baseView":row.base_view.then_some(&row.label)}))
+                .map(|row| json!({"path":row.path,"text":row.text,"label":row.label,"selected":row.selected,"targetRevision":row.revision,"draftAlias":row.link_target.as_ref().is_some_and(|c|c.draft_alias()),"draftFragment":row.link_target.as_ref().is_some_and(|c|c.draft_fragment()),"baseView":row.base_view.then_some(&row.label)}))
                 .collect::<Vec<_>>()
         );
         if self.current && matches!(op, Op::Add(_)) {

@@ -20,37 +20,49 @@ pub(super) struct Batch {
     usage_limit: usize,
 }
 
-fn dependency_lines(usage: &vault::bases::PropertyUsage) -> impl Iterator<Item = String> + '_ {
+fn dependency_lines(
+    usage: &vault::bases::PropertyUsage,
+    lang: vault::UiLanguage,
+) -> impl Iterator<Item = String> + '_ {
     usage
         .matches
         .iter()
         .map(|s| format!("Bases · {s}"))
-        .chain(usage.searches.iter().map(|s| format!("Поиск · {s}")))
         .chain(
             usage
-                .incomplete
+                .searches
                 .iter()
-                .map(|path| format!("Проверить вручную · {path}")),
+                .map(move |s| format!("{} · {s}", lang.text("Поиск", "Search"))),
         )
+        .chain(usage.incomplete.iter().map(move |path| {
+            format!(
+                "{} · {path}",
+                lang.text("Проверить вручную", "Review manually")
+            )
+        }))
 }
 
 impl Batch {
     fn dependency_count(&self) -> usize {
         self.usage.matches.len() + self.usage.searches.len() + self.usage.incomplete.len()
     }
-    fn impact_report(&self) -> Option<String> {
+    fn impact_report(&self, lang: vault::UiLanguage) -> Option<String> {
         let index = self.index?;
         let selected = self.plan.as_ref()?;
         if self.dependency_count() == 0 {
             return None;
         }
         let mut report = format!("{} → {}\n", self.source.keys[index].name, selected.target());
-        for line in dependency_lines(&self.usage) {
+        for line in dependency_lines(&self.usage, lang) {
             report.push_str(&line);
             report.push('\n');
         }
         if self.usage.omitted > 0 {
-            report.push_str(&format!("За пределами отчёта · {}", self.usage.omitted));
+            report.push_str(&format!(
+                "{} · {}",
+                lang.text("За пределами отчёта", "Omitted from report"),
+                self.usage.omitted
+            ));
         }
         Some(report)
     }
@@ -82,6 +94,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.appearance.language;
         let owner = self.catalog_owner(w);
         let p = &mut self.sidebar.catalog;
         if p.batch.is_some() || p.writing() || p.watch.is_none() {
@@ -90,6 +103,9 @@ impl Desk {
         let Some(Ok(source)) = &p.data else { return };
         let mut initial = String::new();
         let plan = if let Some(i) = index {
+            if source.keys.get(i).is_none_or(|key| key.is_group()) {
+                return;
+            }
             initial = target.unwrap_or_else(|| source.keys[i].name.clone());
             None
         } else {
@@ -100,7 +116,7 @@ impl Desk {
         };
         let input = cx.new(|cx| {
             InputState::new(w, cx)
-                .placeholder("Новое имя")
+                .placeholder(lang.text("Новое имя", "New name"))
                 .default_value(initial.clone())
         });
         cx.subscribe(
@@ -217,6 +233,7 @@ impl Desk {
         let Some(b) = &mut self.sidebar.catalog.batch else {
             return;
         };
+        let lang = self.appearance.language;
         let undo = b.index.is_none();
         if b.writing
             || !self.workspace.properties
@@ -234,7 +251,13 @@ impl Desk {
             || self.rename.is_some()
             || self.review.is_some()
         {
-            b.error = Some("Завершите текущую файловую операцию".into());
+            b.error = Some(
+                lang.text(
+                    "Завершите текущую файловую операцию",
+                    "Finish the current file operation first",
+                )
+                .into(),
+            );
             cx.notify();
             return;
         }
@@ -251,7 +274,11 @@ impl Desk {
                     || tab.e.read(cx).is_composing()
                     || tab.e.read(cx).value().as_ref() != tab.n.text)
             {
-                b.error = Some(format!("Сначала проверьте и сохраните {}", tab.n.path));
+                b.error = Some(format!(
+                    "{} {}",
+                    lang.text("Сначала проверьте и сохраните", "Review and save first"),
+                    tab.n.path
+                ));
                 cx.notify();
                 return;
             }
@@ -301,9 +328,26 @@ impl Desk {
                     p.outcome = Some((job, Some(result.clone())));
                 }
                 s.status = match result {
-                    Ok(()) if archive => "Журнал архивирован. Заметки не изменены".into(),
-                    Ok(()) if undo => "Восстановление свойств завершено".into(),
-                    Ok(()) => format!("Свойство переименовано · файлов {}", plan.files().len()),
+                    Ok(()) if archive => lang
+                        .text(
+                            "Журнал архивирован. Заметки не изменены",
+                            "Journal archived. Notes were unchanged.",
+                        )
+                        .into(),
+                    Ok(()) if undo => lang
+                        .text(
+                            "Восстановление свойств завершено",
+                            "Property names restored",
+                        )
+                        .into(),
+                    Ok(()) => format!(
+                        "{} · {}",
+                        lang.text(
+                            "Свойство переименовано, файлов",
+                            "Property renamed in files"
+                        ),
+                        plan.files().len()
+                    ),
                     Err(e) => e,
                 };
                 for tab in s.tabs.iter().chain(s.linked_sources.values()) {
@@ -320,10 +364,15 @@ impl Desk {
     }
 
     pub(super) fn batch_view(&self, b: &Batch, cx: &Context<Self>) -> (Div, Div, ScrollHandle) {
+        let lang = self.appearance.language;
         let mut header = div().flex().flex_col().gap_1().px_2();
         let mut rows = div().flex().flex_col().gap_1().text_sm();
         if b.writing {
-            return (header.child("Запись изменений…"), rows, b.scroll.clone());
+            return (
+                header.child(lang.text("Запись изменений…", "Saving changes…")),
+                rows,
+                b.scroll.clone(),
+            );
         }
         let input = b.input.clone();
         header = header.child(
@@ -332,7 +381,7 @@ impl Desk {
                 .role(Role::Button)
                 .cursor_pointer()
                 .text_color(self.accent())
-                .child("← Все свойства")
+                .child(lang.text("← Все свойства", "← All properties"))
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if s.sidebar
                         .catalog
@@ -347,24 +396,40 @@ impl Desk {
         );
         if let Some(i) = b.index {
             header = header
-                .child(format!("Переименовать «{}»", b.source.keys[i].name))
-                .child(Input::new(&b.input));
+                .child(format!(
+                    "{} «{}»",
+                    lang.text("Переименовать", "Rename"),
+                    b.source.keys[i].name
+                ))
+                .child(Input::new(&b.input))
+                .when(b.source.keys[i].name.contains('.'), |d| {
+                    d.child(div().text_xs().child(self.appearance.language.text(
+                        "Укажите полный путь в той же группе",
+                        "Keep the full path in the same group",
+                    )))
+                });
         } else {
             header = header
-                .child("Незавершённое переименование")
-                .child("Вернуть исходные имена в перечисленных заметках?");
+                .child(lang.text("Незавершённое переименование", "Interrupted rename"))
+                .child(lang.text(
+                    "Вернуть исходные имена в перечисленных заметках?",
+                    "Restore the original names in the listed notes?",
+                ));
         }
         if let Some(error) = &b.error {
             header = header.child(div().text_sm().child(error.clone()));
         }
         if b.preparing {
-            header = header.child("Проверяю заметки, закладки и запросы…");
+            header = header.child(lang.text(
+                "Проверяю заметки, закладки и запросы…",
+                "Checking notes, bookmarks and queries…",
+            ));
         } else if let Some(plan) = &b.plan {
             let undo = b.index.is_none();
             let action = plan.clone();
             header = header
                 .child(div().text_xs().child(
-                    "Только перечисленные заметки. Запросы и файлы Bases останутся без изменений.",
+                    lang.text("Только перечисленные заметки. Запросы и файлы Bases останутся без изменений.","Only the listed notes will change. Queries and Bases files will stay as they are."),
                 ))
                 .child(
                     div()
@@ -375,9 +440,9 @@ impl Desk {
                         .child(format!(
                             "{} · {}",
                             if undo {
-                                "Восстановить"
+                                lang.text("Восстановить","Restore")
                             } else {
-                                "Переименовать"
+                                lang.text("Переименовать","Rename")
                             },
                             plan.files().len()
                         ))
@@ -392,7 +457,8 @@ impl Desk {
                     (old, plan.target())
                 };
                 header = header.child(div().text_xs().child(format!(
-                    "Тип по умолчанию «{}» · {from} → {to}",
+                    "{} «{}» · {from} → {to}",
+                    lang.text("Тип по умолчанию", "Default type"),
                     type_label(kind, self.appearance.language)
                 )));
             }
@@ -403,40 +469,49 @@ impl Desk {
                     || !usage.incomplete.is_empty()
                 {
                     header = header.child(div().text_xs().child(format!(
-                        "Bases · {}. Поиск · {}. Неполный разбор · {}",
+                        "Bases · {}. {} · {}. {} · {}",
                         usage.matches.len(),
+                        lang.text("Поиск", "Search"),
                         usage.searches.len(),
+                        lang.text("Неполный разбор", "Incomplete analysis"),
                         usage.incomplete.len()
                     )));
-                    rows = rows.child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Проверьте зависимые запросы"),
-                    );
+                    rows = rows.child(div().font_weight(FontWeight::SEMIBOLD).child(
+                        lang.text("Проверьте зависимые запросы", "Review dependent queries"),
+                    ));
                     let selected = plan.clone();
-                    rows = rows.child(
-                        div()
-                            .id("copy-property-impact")
-                            .role(Role::Button)
-                            .cursor_pointer()
-                            .text_color(self.accent())
-                            .child("Копировать отчёт о зависимостях")
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                let Some(b) = &s.sidebar.catalog.batch else {
-                                    return;
-                                };
-                                if !b.plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, &selected)) {
-                                    return;
-                                }
-                                let Some(report) = b.impact_report() else {
-                                    return;
-                                };
-                                cx.write_to_clipboard(ClipboardItem::new_string(report));
-                                s.status = "Отчёт о зависимостях скопирован".into();
-                                cx.notify();
-                            })),
-                    );
-                    for line in dependency_lines(usage).take(b.usage_limit) {
+                    rows =
+                        rows.child(
+                            div()
+                                .id("copy-property-impact")
+                                .role(Role::Button)
+                                .cursor_pointer()
+                                .text_color(self.accent())
+                                .child(lang.text(
+                                    "Копировать отчёт о зависимостях",
+                                    "Copy dependency report",
+                                ))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    let Some(b) = &s.sidebar.catalog.batch else {
+                                        return;
+                                    };
+                                    if !b.plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, &selected)) {
+                                        return;
+                                    }
+                                    let Some(report) = b.impact_report(lang) else {
+                                        return;
+                                    };
+                                    cx.write_to_clipboard(ClipboardItem::new_string(report));
+                                    s.status = lang
+                                        .text(
+                                            "Отчёт о зависимостях скопирован",
+                                            "Dependency report copied",
+                                        )
+                                        .into();
+                                    cx.notify();
+                                })),
+                        );
+                    for line in dependency_lines(usage, lang).take(b.usage_limit) {
                         let mut excerpt: String = line.chars().take(240).collect();
                         if excerpt.len() < line.len() {
                             excerpt.push('…');
@@ -452,7 +527,7 @@ impl Desk {
                                 .role(Role::Button)
                                 .text_color(self.accent())
                                 .cursor_pointer()
-                                .child("Ещё зависимости")
+                                .child(lang.text("Ещё зависимости", "More dependencies"))
                                 .on_click(cx.listener(|s, _, _, cx| {
                                     if let Some(b) = &mut s.sidebar.catalog.batch {
                                         b.usage_limit += PAGE;
@@ -462,19 +537,23 @@ impl Desk {
                         );
                     }
                     if usage.omitted > 0 {
-                        rows = rows.child(format!("За пределами отчёта · {}", usage.omitted));
+                        rows = rows.child(format!(
+                            "{} · {}",
+                            lang.text("За пределами отчёта", "Omitted from report"),
+                            usage.omitted
+                        ));
                     }
                 }
                 rows = rows
                     .child(
                         div()
                             .text_xs()
-                            .child("Область анализа — файлы .base, блоки base и query в сохранённых заметках, закладки поиска и графа."),
+                            .child(lang.text("Область анализа — файлы .base, блоки base и query в сохранённых заметках, закладки поиска и графа.","Includes .base files, base and query blocks in saved notes, and search and graph bookmarks.")),
                     )
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Изменения в заметках"),
+                            .child(lang.text("Изменения в заметках","Changes in notes")),
                     );
             }
             if undo {
@@ -487,9 +566,12 @@ impl Desk {
                         .cursor_pointer()
                         .text_color(self.accent())
                         .child(if confirm {
-                            "Подтвердить архивирование без отката"
+                            lang.text(
+                                "Подтвердить архивирование без отката",
+                                "Archive without restoring names",
+                            )
                         } else {
-                            "Оставить файлы как есть…"
+                            lang.text("Оставить файлы как есть…", "Keep files as they are…")
                         })
                         .on_click(cx.listener(move |s, _, _, cx| {
                             if confirm {
@@ -509,15 +591,30 @@ impl Desk {
                 } else {
                     (old, plan.target())
                 };
+                let label = if undo {
+                    match b.source.recovery_states.get(path).copied() {
+                        Some("original") => lang
+                            .text("Уже восстановлено", "Already restored")
+                            .to_owned(),
+                        Some("applied") => format!("{from} → {to}"),
+                        Some("draft") => lang.text("Проверьте черновик", "Review draft").to_owned(),
+                        Some("conflict") => lang
+                            .text("Файл изменён извне", "File changed externally")
+                            .to_owned(),
+                        _ => lang.text("Файл недоступен", "File unavailable").to_owned(),
+                    }
+                } else {
+                    format!("{from} → {to}")
+                };
                 rows = rows.child(
                     div()
                         .py_1()
-                        .child(format!("{path} · строка {}", row + 1))
-                        .child(
-                            div()
-                                .text_color(self.accent())
-                                .child(format!("{from} → {to}")),
-                        ),
+                        .child(format!(
+                            "{path} · {} {}",
+                            lang.text("строка", "line"),
+                            row + 1
+                        ))
+                        .child(div().text_color(self.accent()).child(label)),
                 );
             }
             if plan.files().len() > b.limit {
@@ -525,7 +622,7 @@ impl Desk {
                     div()
                         .id("more-rename")
                         .cursor_pointer()
-                        .child("Показать ещё")
+                        .child(lang.text("Показать ещё", "Show more"))
                         .on_click(cx.listener(|s, _, _, cx| {
                             if let Some(b) = &mut s.sidebar.catalog.batch {
                                 b.limit += PAGE;
@@ -541,7 +638,7 @@ impl Desk {
                     .role(Role::Button)
                     .cursor_pointer()
                     .text_color(self.accent())
-                    .child("Предпросмотр")
+                    .child(lang.text("Предпросмотр", "Preview"))
                     .on_click(cx.listener(|s, _, _, cx| s.preview_batch(cx))),
             );
         }

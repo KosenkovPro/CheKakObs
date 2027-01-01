@@ -1,10 +1,19 @@
 //! Time fragments for local media. Only normalized decimal numbers reach HTML.
 use super::Result;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Eq)]
 pub struct MediaTime {
     start: u64,
     end: Option<u64>,
+    explicit: bool,
+}
+
+// Playback bounds are identical for the whole file and #t=0. Only links,
+// tabs and saved selections need to retain the distinction.
+impl PartialEq for MediaTime {
+    fn eq(&self, other: &Self) -> bool {
+        self.milliseconds() == other.milliseconds()
+    }
 }
 
 fn millis(text: &str) -> Option<u64> {
@@ -71,7 +80,31 @@ impl MediaTime {
         } else {
             Some(millis(last).filter(|n| *n > start).ok_or(invalid)?)
         };
-        Ok(Self { start, end })
+        Ok(Self {
+            start,
+            end,
+            explicit: true,
+        })
+    }
+
+    pub fn is_explicit(self) -> bool {
+        self.explicit
+    }
+
+    /// Older audio windows stored an explicit zero as Some("").
+    pub fn with_explicit_start(self) -> Self {
+        Self {
+            explicit: true,
+            ..self
+        }
+    }
+
+    pub fn same_selection(self, other: Self) -> bool {
+        self == other && self.explicit == other.explicit
+    }
+
+    pub fn selection(self) -> Option<Self> {
+        self.explicit.then_some(self)
     }
     pub fn milliseconds(self) -> (u64, Option<u64>) {
         (self.start, self.end)
@@ -86,6 +119,10 @@ impl MediaTime {
     }
 
     pub fn range_label(self) -> String {
+        self.localized_range_label(crate::UiLanguage::Ru)
+    }
+
+    pub fn localized_range_label(self, lang: crate::UiLanguage) -> String {
         fn stamp(ms: u64) -> String {
             let sec = ms / 1000;
             let mut s = if sec >= 3600 {
@@ -100,13 +137,13 @@ impl MediaTime {
         }
         match self.end {
             Some(end) => format!("{} – {}", stamp(self.start), stamp(end)),
-            None if self.start > 0 => format!("с {}", stamp(self.start)),
+            None if self.explicit => format!("{} {}", lang.text("с", "from"), stamp(self.start)),
             _ => String::new(),
         }
     }
     pub fn fragment(self) -> String {
         let decimal = |n: u64| format!("{}.{:03}", n / 1000, n % 1000);
-        if self == Self::default() {
+        if !self.explicit {
             return String::new();
         }
         let mut text = format!("#t={}", decimal(self.start));
@@ -124,5 +161,34 @@ impl MediaTime {
             return Err("Фрагмент вне аудиозаписи".into());
         }
         Ok((start, end))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_start_keeps_the_link_selection_without_changing_sample_bounds() {
+        let whole = MediaTime::parse("clip.wav").unwrap();
+        assert_eq!(whole.selection(), None);
+        assert!(whole.fragment().is_empty());
+        for link in ["clip.wav#t=0", "#t=npt:00:00:00.000", "clip.wav#t=0,|intro"] {
+            let time = MediaTime::parse(link).unwrap();
+            assert_eq!(time, whole);
+            assert!(!time.same_selection(whole));
+            assert!(time.same_selection(whole.with_explicit_start()));
+            assert_eq!(time.frames(44_100, 100).unwrap(), (0, 100));
+            assert_eq!(time.fragment(), "#t=0.000");
+            assert_eq!(
+                time.localized_range_label(crate::UiLanguage::En),
+                "from 0:00"
+            );
+            assert!(
+                MediaTime::parse(&time.fragment())
+                    .unwrap()
+                    .same_selection(time)
+            );
+        }
     }
 }

@@ -32,7 +32,7 @@ impl VaultReader {
     }
 }
 
-impl BaseCatalog<'_> {
+impl<'a> BaseCatalog<'a> {
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.vault.bases.iter().map(String::as_str)
     }
@@ -79,6 +79,15 @@ impl BaseCatalog<'_> {
         index: usize,
         name: Option<&str>,
     ) -> Result<(usize, Document)> {
+        self.query_inner(path, index, name)
+    }
+
+    fn query_inner(
+        &mut self,
+        path: &str,
+        index: usize,
+        name: Option<&str>,
+    ) -> Result<(usize, Document)> {
         self.owner.check()?;
         let v = &mut self.vault;
         if !v.is_base(path) {
@@ -121,6 +130,7 @@ impl BaseCatalog<'_> {
         v.assets = assets.into();
         v.other_files.clear();
         self.owner.check()?;
+        v.set_base_language(self.owner.saved_appearance()?.language);
         let (selected, doc) = v.base_selected(path, index, name, || false)?;
         if doc
             .file_revision()
@@ -131,5 +141,93 @@ impl BaseCatalog<'_> {
         }
         self.owner.check()?;
         Ok((selected, doc))
+    }
+
+    pub fn plan_item(
+        mut self,
+        base: &str,
+        index: usize,
+        view: Option<&str>,
+        name: Option<&str>,
+        content: &str,
+    ) -> Result<BaseItem<'a>> {
+        if content.len() > LIMIT as usize || content.contains('\0') {
+            return Err(UNAVAILABLE.into());
+        }
+        let (selected, doc) = self.query_inner(base, index, view)?;
+        let revision = doc.file_revision().ok_or(UNAVAILABLE)?.to_owned();
+        let ws = self.vault.workspace()?;
+        if !ws.bases {
+            return Err("Включите Bases".into());
+        }
+        let item = self.vault.plan_base_item(
+            base,
+            (&doc, selected),
+            &ws,
+            self.vault.base_language(),
+            name,
+            content,
+        )?;
+        let (path, text, partial) = (
+            item.path().to_owned(),
+            item.text().to_owned(),
+            item.partial_filters(),
+        );
+        let mut hash = self.vault.revision_hasher(&path);
+        hash.update(b"ckobs-base-create-v1\0");
+        hash.update(&serde_json::to_vec(&(base, &revision, selected, partial)).map_err(err)?);
+        hash.update(text.as_bytes());
+        let token = hash.finalize().to_hex().to_string();
+        self.owner.check()?;
+        Ok(BaseItem {
+            catalog: self,
+            base: base.to_owned(),
+            revision,
+            selected,
+            path,
+            text,
+            partial,
+            token,
+        })
+    }
+}
+
+pub struct BaseItem<'a> {
+    catalog: BaseCatalog<'a>,
+    base: String,
+    revision: String,
+    selected: usize,
+    path: String,
+    text: String,
+    partial: bool,
+    token: String,
+}
+
+impl BaseItem<'_> {
+    pub fn preview(&self) -> (&str, &str, usize, bool, &str) {
+        (
+            &self.path,
+            &self.text,
+            self.selected,
+            self.partial,
+            &self.token,
+        )
+    }
+
+    pub fn commit(mut self, token: &str) -> Result<()> {
+        if self.token != token {
+            return Err("Повторите предпросмотр base:create".into());
+        }
+        let owner = self.catalog.owner;
+        owner.check()?;
+        self.catalog
+            .vault
+            .create_recovery_checked(&self.path, &self.text, |v| {
+                owner.check()?;
+                if !v.workspace()?.bases || v.base_changed(&self.base, &self.revision) {
+                    return Err("База изменилась или отключена".into());
+                }
+                Ok(())
+            })
     }
 }

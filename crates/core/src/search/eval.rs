@@ -339,9 +339,14 @@ impl Expr {
         value: Option<&'a Self>,
         fields: &'a [Property],
     ) -> impl Iterator<Item = &'a Range<usize>> {
+        // The parent already contains all its scalar values. Include virtual
+        // paths only on explicit dotted queries so broad searches never double count.
+        let paths = matches!(self, Self::Pattern { literal: Some(q), .. } if q.contains('.'));
         fields
             .iter()
-            .filter(|field| self.scalar(Some(&field.key), false))
+            .filter(move |field| {
+                (!field.path_alias || paths) && self.scalar(Some(&field.key), false)
+            })
             .flat_map(move |field| {
                 let mut last = None;
                 let items = if value.is_some() {

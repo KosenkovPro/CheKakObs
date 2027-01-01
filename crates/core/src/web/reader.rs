@@ -48,11 +48,30 @@ struct Extract {
     title: String,
     text: String,
     title_open: bool,
+    visibility: super::visibility::Visibility,
     skip: Option<&'static str>,
     pre: bool,
     space: bool,
 }
 impl Extract {
+    fn append_text(&mut self, data: &str) {
+        if self.pre {
+            self.text.push_str(data);
+            return;
+        }
+        for c in data.chars() {
+            if c.is_whitespace() {
+                self.space = true;
+                continue;
+            }
+            if self.space && !self.text.is_empty() && !self.text.ends_with(['\t', '\n']) {
+                self.text.push(' ');
+            }
+            self.space = false;
+            self.text.push(c);
+        }
+    }
+
     fn finish_link(&mut self) {
         let Some((start, url)) = self.pending.take() else {
             return;
@@ -82,6 +101,32 @@ impl TokenSink for Extract {
                     if !open && name == skip {
                         self.skip = None;
                     }
+                    return Continue;
+                }
+                if name == "title" {
+                    self.title_open = open && !self.visibility.suppressed();
+                    if open {
+                        if !self.title_open {
+                            self.skip = Some("title");
+                        }
+                        return RawData(RawKind::Rcdata);
+                    }
+                }
+                if open {
+                    for element in [
+                        "script", "style", "iframe", "noscript", "textarea", "xmp", "noembed",
+                    ] {
+                        if name == element {
+                            self.skip = Some(element);
+                            return RawData(match element {
+                                "script" => RawKind::ScriptData,
+                                "textarea" => RawKind::Rcdata,
+                                _ => RawKind::Rawtext,
+                            });
+                        }
+                    }
+                }
+                if self.visibility.ignore(&tag, true) {
                     return Continue;
                 }
                 if name == "a" {
@@ -116,28 +161,21 @@ impl TokenSink for Extract {
                         }
                     }
                 }
-                if name == "title" {
-                    self.title_open = open;
-                    if open {
-                        return RawData(RawKind::Rcdata);
-                    }
-                }
-                if open {
-                    for element in [
-                        "script", "style", "iframe", "noscript", "textarea", "xmp", "noembed",
-                    ] {
-                        if name == element {
-                            self.skip = Some(element);
-                            return RawData(match element {
-                                "script" => RawKind::ScriptData,
-                                "textarea" => RawKind::Rcdata,
-                                _ => RawKind::Rawtext,
-                            });
-                        }
-                    }
-                }
                 if name == "pre" {
                     self.pre = open;
+                }
+                // Preserve image-only link labels in the reader, without
+                // issuing a network request or inventing a description.
+                if open
+                    && name == "img"
+                    && let Some(alt) = tag
+                        .attrs
+                        .iter()
+                        .find(|a| a.name.local.as_ref() == "alt")
+                        .map(|a| a.value.as_ref().trim())
+                        .filter(|s| !s.is_empty())
+                {
+                    self.append_text(alt);
                 }
                 if matches!(
                     name,
@@ -174,24 +212,13 @@ impl TokenSink for Extract {
                     self.space = false;
                 }
             }
-            Token::CharacterTokens(data) if self.skip.is_none() => {
+            Token::CharacterTokens(data)
+                if self.skip.is_none() && !self.visibility.suppressed() =>
+            {
                 if self.title_open {
                     self.title.push_str(&data);
-                } else if self.pre {
-                    self.text.push_str(&data);
                 } else {
-                    for c in data.chars() {
-                        if c.is_whitespace() {
-                            self.space = true;
-                            continue;
-                        }
-                        if self.space && !self.text.is_empty() && !self.text.ends_with(['\t', '\n'])
-                        {
-                            self.text.push(' ');
-                        }
-                        self.space = false;
-                        self.text.push(c);
-                    }
+                    self.append_text(&data);
                 }
             }
             _ => {}
@@ -200,30 +227,29 @@ impl TokenSink for Extract {
     }
 }
 
+pub(super) mod charset;
+
 pub fn extract(url: &str, content_type: &str, data: &[u8]) -> Result<Document> {
-    if data.len() > 4 << 20 {
-        return Err("Документ превышает 4 МиБ".into());
+    extract_with_source(url, content_type, data).map(|(doc, _)| doc)
+}
+
+/// The reader and the sanitized visual snapshot must see identical Unicode.
+pub fn extract_with_source<'a>(
+    url: &str,
+    content_type: &str,
+    data: &'a [u8],
+) -> Result<(Document, std::borrow::Cow<'a, str>)> {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(mime.as_str(), "text/plain" | "text/html") {
+        return Err("Для чтения нужен HTML или обычный текст".into());
     }
-    let mut parts = content_type.split(';');
-    let mime = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
-    for field in parts {
-        if let Some((key, value)) = field.split_once('=')
-            && key.trim().eq_ignore_ascii_case("charset")
-            && !matches!(
-                value
-                    .trim()
-                    .trim_matches(['"', '\''])
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "utf-8" | "utf8" | "us-ascii"
-            )
-        {
-            return Err("Для чтения требуется UTF-8".into());
-        }
-    }
-    let raw = std::str::from_utf8(data)
-        .map_err(|_| "Для чтения требуется UTF-8")?
-        .trim_start_matches('\u{feff}');
+    let decoded = charset::decode(content_type, data, mime == "text/html")?;
+    let raw = decoded.as_ref();
     let doc = match mime.as_str() {
         "text/plain" => Document {
             text: raw.to_owned(),
@@ -271,5 +297,5 @@ pub fn extract(url: &str, content_type: &str, data: &[u8]) -> Result<Document> {
     if text.len() > 2_000_000 {
         return Err("Текст страницы превышает 2 МБ".into());
     }
-    Ok(doc)
+    Ok((doc, decoded))
 }

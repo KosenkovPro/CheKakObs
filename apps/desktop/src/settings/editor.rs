@@ -42,6 +42,7 @@ impl EditorDisplay {
             .language("markdown")
             .line_number(self.numbers)
             .indent_guides(self.guides)
+            .note_fold_width(crate::reading::colors::fold_column)
             .note_colors(crate::reading::colors::editor_color)
             .active_line_only_when_focused(true)
             .guide_color(crate::reading::colors::guide_color)

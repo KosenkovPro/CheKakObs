@@ -17,6 +17,7 @@ pub(super) fn handle(
         "view" if !save => &[][..],
         "closeView" | "clearActivity" | "detachView" | "dockView" if save => &[][..],
         "inspect" if !save => &["source"][..],
+        "commands" if !save => &["view", "id", "offset", "limit", "itemOffset", "token"][..],
         "list" if !save => &["offset", "limit", "itemOffset", "token"][..],
         "import" => &["source"][..],
         "update" => &["id", "source"][..],
@@ -50,6 +51,9 @@ pub(super) fn handle(
         );
     }
 
+    if op == "commands" {
+        return command_page(d, a, "main", "main", |cmd| d.enabled(cmd));
+    }
     let packs = &d.workspace.extensions;
     let token = digest_hex(
         &json!([
@@ -84,10 +88,10 @@ pub(super) fn handle(
             "storeUrl":crate::STORE_URL,
             "capabilities":{
                 "packageApi":1,"javascript":false,"obsidianManifest":"metadataOnly",
-                "actions":["search","open","outline","backlinks","outgoing","properties","localGraph","quickSwitcher","bookmarks","calendar","footnotes","globalGraph","allProperties","tags","view"],
+                "actions":["search","open","outline","backlinks","outgoing","properties","localGraph","quickSwitcher","bookmarks","calendar","footnotes","globalGraph","allProperties","tags","randomNote","workspaces","templates","history","slides","fileExplorer","findTabs","recentTabs","findInView","toggleReading","goBack","goForward","nextTab","previousTab","reopenTab","newTab","unlinkedMentions","view"],
                 "customViews":true,"eventHandlers":true,"eventHandlerKinds":["activity","counter"],"scriptHandlers":false,
-                "view":{"host":"main","detachable":true,"widgets":["text","note","activeView","workspace","metrics","selection","saveState","actions","activity","counter"],
-                    "events":["activeNote","activeViewChanged","layoutChanged","documentChanged","selectionChanged","saveStateChanged","revisionChanged","conflictChanged","modeChanged","themeChanged","tabsChanged","vaultCreate","vaultModify","vaultRename","vaultDelete"],
+                "view":{"host":"main","detachable":true,"widgets":["text","note","activeView","workspace","appearance","modules","metrics","selection","saveState","actions","activity","counter"],
+                    "events":["activeNote","activeViewChanged","layoutChanged","documentChanged","selectionChanged","saveStateChanged","revisionChanged","conflictChanged","modeChanged","themeChanged","appearanceChanged","modulesChanged","tabsChanged","vaultCreate","vaultModify","vaultRename","vaultDelete"],
                     "historyLimit":32,"automaticActions":false}
             }
         }));
@@ -177,4 +181,81 @@ pub(super) fn handle(
     d.refresh_palette_pins(cx);
     cx.notify();
     Ok(json!({"saved":true,"id":package.id,"installed":after.is_some(),"enabled":after}))
+}
+
+pub(crate) fn command_page(
+    d: &Desk,
+    a: &Value,
+    host: &str,
+    context: &str,
+    allowed: impl Fn(&Cmd) -> bool,
+) -> Reply {
+    if a["operation"] != "commands"
+        || !a.as_object().is_some_and(|obj| {
+            obj.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "operation" | "view" | "id" | "offset" | "limit" | "itemOffset" | "token"
+                )
+            })
+        })
+    {
+        return Err("Supply view only for desktop_extensions commands");
+    }
+    let packs = &d.workspace.extensions;
+    let id = a["id"].as_str().ok_or("Pass an installed package id")?;
+    let installed = packs
+        .iter()
+        .find(|p| p.package.id == id)
+        .ok_or("Package unavailable")?;
+    let lang = d.appearance.language;
+    let rows: Vec<_> = installed
+        .package
+        .commands
+        .iter()
+        .map(|command| {
+            let cmd = Cmd::Extension(id.to_owned(), Box::new(command.clone()));
+            let key = command.binding_id(id);
+            let owner = crate::command_modules::package_module(&command.action);
+            let active = owner.is_none_or(|m| m.active(&d.workspace));
+            let enabled = installed.enabled && active && allowed(&cmd);
+            json!({
+                "id": command.id, "name":command.name, "bindingId":key,
+                "description": command.action.describe_for(lang),
+                "module":owner.map(|m| m.setting()), "moduleEnabled":active,
+                "enabled":enabled,
+                "unavailableReason":if !installed.enabled { Some("packageDisabled") }
+                    else if !active { Some("moduleDisabled") }
+                    else if !enabled { Some("context") } else { None },
+                "hotkeys":d.workspace.hotkeys.get(&key).cloned().unwrap_or_default(),
+                "pinned":d.workspace.pinned_commands.contains(&key),
+            })
+        })
+        .collect();
+    let token = digest_hex(
+        &json!([
+            format!("{:p}", Arc::as_ptr(&d.vault_session)),
+            host,
+            context,
+            a["view"],
+            installed.key(),
+            installed.enabled,
+            rows
+        ])
+        .to_string(),
+    );
+    let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+    let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+    if offset > rows.len()
+        || ((offset != 0 || a.get("token").is_some() || a.get("itemOffset").is_some())
+            && a["token"] != token)
+    {
+        return Err("Refresh desktop_extensions commands from offset zero");
+    }
+    let total = rows.len();
+    let (items, next) = record_page(a, offset, total, rows.into_iter().skip(offset).take(limit))?;
+    Ok(
+        json!({"id":id,"packageEnabled":installed.enabled,"host":host,"total":total,
+            "token":token,"items":items,"nextOffset":next}),
+    )
 }

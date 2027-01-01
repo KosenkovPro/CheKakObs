@@ -42,15 +42,20 @@ struct PanelChanges {
     latest: HashMap<Arc<str>, u64>,
 }
 
+mod rebuild;
+pub use rebuild::SearchBuild;
 mod panels;
 pub use panels::PanelQuery;
 use panels::PanelWatch;
-#[derive(Default, Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchStats {
     pub reads: usize,
     pub skipped: usize,
     pub indexed: usize,
     pub signature_bytes: usize,
+    /// Full reads whose searchable text still matches the existing signature.
+    pub reused: usize,
 }
 #[derive(Default)]
 struct State {
@@ -64,6 +69,7 @@ struct Document {
     stamp: Stamp,
     built: Instant,
     mask: Mask,
+    content: Option<blake3::Hash>,
     generation: u64,
 }
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -75,6 +81,15 @@ pub(super) struct Stamp {
     change: (i64, i64, u64),
 }
 impl Stamp {
+    /// A targeted observation after a notification cannot reuse a folder
+    /// enumeration that might predate the change.
+    fn current(v: &Vault, path: &str) -> Option<Self> {
+        let metadata = fs::symlink_metadata(v.checked_entry(path).ok()?).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        Self::new(metadata)
+    }
     pub(super) fn new(m: fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -201,7 +216,7 @@ impl Fold {
     }
 
     // Match regex's Unicode *simple* folding (e.g. final sigma, long s and Kelvin).
-    fn code(&mut self, c: char) -> u32 {
+    pub(super) fn code(&mut self, c: char) -> u32 {
         if c.is_ascii() {
             return c.to_ascii_uppercase() as u32;
         }
@@ -218,9 +233,9 @@ impl Fold {
     }
 }
 #[derive(Default)]
-struct Mask([u64; 32]);
+pub(super) struct Mask([u64; 32]);
 impl Mask {
-    fn new(s: &str, fold: &mut Fold) -> Self {
+    pub(super) fn new(s: &str, fold: &mut Fold) -> Self {
         let mut mask = Self::default();
         let mut a = 0;
         let mut b = 0;
@@ -238,16 +253,25 @@ impl Mask {
         }
         mask
     }
-    fn contains(&self, other: &Self) -> bool {
+    pub(super) fn contains(&self, other: &Self) -> bool {
         self.0.iter().zip(&other.0).all(|(a, b)| a & b == *b)
     }
+    pub(super) fn merge(&mut self, other: &Self) {
+        for (word, extra) in self.0.iter_mut().zip(&other.0) {
+            *word |= extra;
+        }
+    }
 }
-#[cfg(windows)]
 impl Vault {
     /// Only for subscribing to changes in the opened vault. Incoming names
     /// are cache keys, never authority to read a file outside the vault index.
     pub fn index_watch_root(&self) -> &Path {
         &self.root
+    }
+
+    /// Indexed Markdown paths, excluding files retained only by orphaned editors.
+    pub fn indexed_note_count(&self) -> usize {
+        self.paths.len()
     }
 
     pub fn indexed_folder(&self, relative: &str) -> bool {
@@ -312,12 +336,13 @@ impl SearchIndex {
         self.2.epoch.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn expire_pending(&self, state: &mut State) {
-        let (reset, paths) = {
+    fn expire_pending(&self, state: &mut State) -> u64 {
+        let (reset, paths, epoch) = {
             let mut pending = self.2.pending.lock().unwrap();
             (
                 std::mem::take(&mut pending.reset),
                 std::mem::take(&mut pending.paths),
+                self.write_epoch(),
             )
         };
         if reset {
@@ -327,6 +352,7 @@ impl SearchIndex {
                 state.documents.remove(&path);
             }
         }
+        epoch
     }
 
     /// Fork after known writes without blocking the UI on an in-flight query.
@@ -355,6 +381,12 @@ impl SearchIndex {
     pub fn stats(&self) -> SearchStats {
         self.0.lock().unwrap().stats
     }
+    /// Status requests must never queue behind an active full-vault scan.
+    pub fn try_stats(&self, v: &Vault) -> Option<SearchStats> {
+        let state = self.0.try_lock().ok()?;
+        (state.root == v.root).then_some(state.stats)
+    }
+
     pub fn changed(&self, v: &Vault) -> bool {
         let Ok(state) = self.0.try_lock() else {
             return false;
@@ -427,7 +459,12 @@ impl SearchIndex {
                 ..State::default()
             };
         }
-        self.expire_pending(&mut state);
+        let epoch = self.expire_pending(&mut state);
+        if let Some(panel) = watch.as_deref_mut() {
+            panel.begin(epoch);
+        }
+        let mut observed = epoch;
+        let mut changes = None;
         state.generation += 1;
         let generation = state.generation;
         let mut stats = SearchStats::default();
@@ -440,75 +477,106 @@ impl SearchIndex {
                     | SearchOrder::CreatedOldest
             )
         );
-        let mut mask = None;
+        let mut filter = None;
         let State {
             documents, fold, ..
         } = &mut *state;
-        let result = v.find_with(
-            request,
-            cancel,
-            progress,
-            |path, only_path, literal, scan| {
-                let Some(scan) = scan else {
-                    if !only_path {
-                        stats.reads += 1;
-                    }
-                    return read(path, only_path);
-                };
-                if only_path && !by_date {
-                    return read(path, true);
+        let result = v.find_with(request, cancel, progress, |path, only_path, expr, scan| {
+            let Some(scan) = scan else {
+                if !only_path {
+                    stats.reads += 1;
                 }
-                let stamp = scan.stamp(&v.root, path);
-                if let Some(panel) = watch.as_deref_mut() {
-                    panel.observe(path, stamp);
-                }
-                if only_path {
-                    return read(path, true);
-                }
-                let needle = literal
-                    .filter(|s| s.chars().nth(2).is_some())
-                    .map(|s| mask.get_or_insert_with(|| Mask::new(s, fold)));
-                let current = documents
-                    .get_mut(path)
-                    .filter(|d| Some(d.stamp) == stamp && d.built.elapsed() < LIFETIME);
-                if let Some(item) = current {
-                    item.generation = generation;
-                    if needle.is_some_and(|m| !item.mask.contains(m)) {
-                        if let Some(panel) = watch.as_deref_mut() {
-                            panel.include_age(item.built);
-                        }
-                        stats.skipped += 1;
-                        return None;
-                    }
-                }
+                return read(path, only_path);
+            };
+            if only_path && !by_date {
+                return read(path, true);
+            }
+            // The folder may have been enumerated before an autosave or
+            // watcher notification. Preserve the pending queue for later
+            // queries, including entries we already passed in this scan.
+            if self.write_epoch() != observed {
+                let pending = self.2.pending.lock().unwrap();
+                observed = self.write_epoch();
+                changes = Some(pending.panels.clone());
+            }
+            let invalidated = changes.as_ref().is_some_and(|log| {
+                log.reset_at > epoch || log.latest.get(path).is_some_and(|at| *at > epoch)
+            });
+            let stamp = if invalidated && !by_date && watch.is_some() {
+                Stamp::current(v, path)
+            } else {
+                scan.stamp(&v.root, path)
+            };
+            if let Some(panel) = watch.as_deref_mut() {
+                // Date sorting observed metadata before visiting any candidates.
+                panel.observe(path, stamp, if by_date { epoch } else { observed });
+            }
+            if only_path {
+                return read(path, true);
+            }
+            if invalidated {
                 stats.reads += 1;
-                let Some(text) = read(path, false) else {
-                    documents.remove(path);
-                    return None;
-                };
-                if let Some(stamp) = stamp
-                    && (documents.len() < MAX_FILES || documents.contains_key(path))
+                return read(path, false);
+            }
+            let current = documents
+                .get_mut(path)
+                .filter(|d| Some(d.stamp) == stamp && d.built.elapsed() < LIFETIME);
+            if let Some(item) = current {
+                item.generation = generation;
+                if filter
+                    .get_or_insert_with(|| expr.compile(fold))
+                    .as_ref()
+                    .is_some_and(|f| !f.possible(&item.mask))
                 {
-                    let mask = if text.text.len() > MAX_INPUT {
-                        Mask([u64::MAX; 32])
-                    } else {
-                        Mask::new(&text.text, fold)
-                    };
-                    documents.insert(
-                        path.into(),
-                        Document {
-                            stamp,
-                            built: Instant::now(),
-                            mask,
-                            generation,
-                        },
-                    );
-                } else {
-                    documents.remove(path);
+                    if let Some(panel) = watch.as_deref_mut() {
+                        panel.include_age(item.built);
+                    }
+                    stats.skipped += 1;
+                    return None;
                 }
-                Some(text)
-            },
-        );
+            }
+            stats.reads += 1;
+            let Some(text) = read(path, false) else {
+                documents.remove(path);
+                return None;
+            };
+            if let Some(stamp) = stamp
+                && (documents.len() < MAX_FILES || documents.contains_key(path))
+            {
+                // A positive candidate is always reread and matched. Only
+                // reuse the Unicode trigram computation, never prior hits.
+                // Oversized documents all use the same pass-through mask.
+                let content =
+                    (text.text.len() <= MAX_INPUT).then(|| blake3::hash(text.text.as_bytes()));
+                if let Some(item) = documents.get_mut(path)
+                    && item.content == content
+                {
+                    item.stamp = stamp;
+                    item.built = Instant::now();
+                    item.generation = generation;
+                    stats.reused += 1;
+                    return Some(text);
+                }
+                let mask = if content.is_none() {
+                    Mask([u64::MAX; 32])
+                } else {
+                    Mask::new(&text.text, fold)
+                };
+                documents.insert(
+                    path.into(),
+                    Document {
+                        stamp,
+                        built: Instant::now(),
+                        mask,
+                        content,
+                        generation,
+                    },
+                );
+            } else {
+                documents.remove(path);
+            }
+            Some(text)
+        });
         documents.retain(|p, d| d.generation == generation || v.paths.contains(p) || v.is_board(p));
         stats.indexed = documents.len();
         stats.signature_bytes = stats.indexed * std::mem::size_of::<Mask>();

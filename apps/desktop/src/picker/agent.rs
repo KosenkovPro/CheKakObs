@@ -77,6 +77,7 @@ impl Snapshot {
                 self.actions,
                 self.busy,
                 d.workspace.quick_attachments,
+                d.document_pane_signature(),
                 d.workspace.show_other_files,
                 d.recent_documents,
                 d.workspace.new_note_folder
@@ -167,6 +168,7 @@ impl Snapshot {
         if matches!(
             op,
             "select"
+                | "fileMenu"
                 | "open"
                 | "tab"
                 | "right"
@@ -220,6 +222,7 @@ impl Snapshot {
 pub(crate) fn target(op: &str) -> QuickTarget {
     match op {
         "views" => QuickTarget::Views,
+        "fileMenu" => QuickTarget::FileMenu,
         "tab" => QuickTarget::Tab,
         "right" => QuickTarget::Right,
         "down" => QuickTarget::Down,
@@ -407,7 +410,7 @@ impl Desk {
                     .map_err(|_| "Cannot show open tabs. Refresh desktop_quick")?;
                 return Ok(json!({"dispatched":true,"picker":"main"}));
             }
-            "open" | "tab" | "right" | "down" | "window" if home => {
+            "open" | "tab" | "right" | "down" | "window" | "fileMenu" if home => {
                 if !self.open_start_recent(path, target(op), w, cx) {
                     return Err("Cannot open this recent file in the requested destination");
                 }
@@ -452,6 +455,13 @@ impl Desk {
                     .ok_or("Note creation failed. Refresh desktop_quick.")?;
                 return Ok(json!({"dispatched":true,"created":true,"path":created}));
             }
+            "fileMenu" if !home => {
+                self.show_file_menu(path.to_owned(), true, w, cx);
+                if !matches!(self.picker.as_ref().map(|p| &p.mode), Some(Mode::FileMenu(menu)) if menu.path == path)
+                {
+                    return Err("File or quick results changed. Refresh desktop_quick");
+                }
+            }
             "dismiss" => self.dismiss_picker(w, cx),
             "forget" | "clearRecent" => self.forget_documents((op == "forget").then_some(path), cx),
             _ => return Err("Unknown quick action"),
@@ -476,6 +486,14 @@ impl Snapshot {
         let counts = d.quick_tab_counts();
         for (index, row) in self.rows.iter_mut().enumerate() {
             let mut actions = vec!["select", "open"];
+            if d.workspace.quick_switcher
+                && matches!(
+                    self.mode,
+                    "mainStart" | "mainQuick" | "windowQuick" | "windowStart"
+                )
+            {
+                actions.push("fileMenu");
+            }
             if let Some(path) = row["path"].as_str() {
                 let count = counts.get(path).copied().unwrap_or(0);
                 actions.extend(
@@ -510,7 +528,14 @@ impl Snapshot {
                 });
             }
             if row["revealOnly"] != true {
-                actions.extend(["tab", "window"]);
+                if let Some(behavior) = row["path"]
+                    .as_str()
+                    .and_then(|path| d.document_tab_behavior(path))
+                {
+                    actions.push("tab");
+                    row["tabBehavior"] = json!(behavior);
+                }
+                actions.push("window");
             }
             if row["note"] == true
                 || row["path"]

@@ -372,18 +372,26 @@ impl Desk {
             return Ok(false);
         }
         let id = t.e.entity_id();
+        if self.workspace.vim_mode && self.paste_ex(id, cx) {
+            return Ok(true);
+        }
+        // A clipboard file list is only accepted on the native paste path.
+        // Never interpret plain text, HTML or a remote paste request as local paths.
         let item = live_table::clipboard(cx);
-        // File paths require a native user paste. A remote paste-clipboard
-        // command must never turn clipboard paths into file read authority.
-        #[cfg(windows)]
-        if let Some([ClipboardEntry::ExternalPaths(files)]) =
-            item.as_ref().map(ClipboardItem::entries)
-        {
-            if files.paths().len() > 32 {
-                return Err("Выберите до 32 вложений".into());
-            }
-            let source = vault::AttachmentSources::Local(files.paths().to_vec());
-            self.start_attachment(id, paste_picture::Source::Files(source), None, w, cx)?;
+        // Finder can supply a plain-text representation alongside the files.
+        if let Some(files) = item.as_ref().and_then(|item| {
+            item.entries().iter().find_map(|entry| match entry {
+                ClipboardEntry::ExternalPaths(files) => Some(files.paths()),
+                _ => None,
+            })
+        }) {
+            self.start_attachment(
+                id,
+                paste_picture::Source::ClipboardFiles(files.to_vec()),
+                None,
+                w,
+                cx,
+            )?;
             return Ok(true);
         }
         if self.try_html_only(id, item.as_ref(), w, cx)? {
@@ -1078,7 +1086,12 @@ impl Desk {
                 };
                 vault::edit_link(&src, &ranges, action)?
             }
-            MarkdownEdit::Command(Cmd::CopyFragmentUri(block)) => {
+            MarkdownEdit::Command(Cmd::CopyFragmentUri(target)) => {
+                let block = matches!(target, FragmentUri::LocalBlock | FragmentUri::ObsidianBlock);
+                let obsidian = matches!(
+                    target,
+                    FragmentUri::ObsidianSection | FragmentUri::ObsidianBlock
+                );
                 let [(range, _)] = ranges.as_slice() else {
                     return Err("Оставьте один курсор или одно выделение".into());
                 };
@@ -1097,8 +1110,8 @@ impl Desk {
                     .text()
                     .byte_to_line_idx(range.start, ropey::LineType::LF);
                 let last = state.text().byte_to_line_idx(end, ropey::LineType::LF);
-                let mark = vault::Bookmark::covering_rows(&tab.n.path, &src, first, last, *block)?;
-                let uri = self.v.saved_fragment_uri(&mark, &src)?;
+                let mark = vault::Bookmark::covering_rows(&tab.n.path, &src, first, last, block)?;
+                let uri = self.v.saved_fragment_uri_for(&mark, &src, obsidian)?;
                 cx.write_to_clipboard(ClipboardItem::new_string(uri));
                 editor.update(cx, |e, cx| e.focus(w, cx));
                 self.status = self
@@ -1577,8 +1590,12 @@ impl Desk {
                 vault::convert_footnote(&src, &ranges, *to_inline)?
             }
             MarkdownEdit::Command(Cmd::InsertFootnote(inline)) => {
-                if !state.is_editable() {
-                    return Err("Заметка доступна только для чтения".into());
+                if tab.opening || !state.is_editable() || state.is_composing()
+                    || cx.has_active_drag() || tab.picture_paste.pending() || tab.html_paste.pending()
+                {
+                    return Err(self.appearance.language.text(
+                        "Завершите ввод перед вставкой сноски", "Finish editing before inserting a footnote",
+                    ).into());
                 }
                 vault::insert_footnote(&src, &ranges, *inline)?
             }
@@ -1615,6 +1632,9 @@ impl Desk {
         };
         if let MarkdownEdit::Command(
             cmd @ (Cmd::InsertToc
+            | Cmd::InsertFootnote(_)
+            | Cmd::InsertMath(_)
+            | Cmd::InsertMermaid
             | Cmd::InsertToken(_)
             | Cmd::ReorderLines(_)
             | Cmd::ConvertFootnote(_)
@@ -1657,6 +1677,9 @@ impl Desk {
                 if matches!(
                     cmd,
                     Cmd::InsertToc
+                        | Cmd::InsertFootnote(_)
+                        | Cmd::InsertMath(_)
+                        | Cmd::InsertMermaid
                         | Cmd::InsertToken(_)
                         | Cmd::RenameHeading(_)
                         | Cmd::DefineFootnote
@@ -1724,7 +1747,10 @@ impl Desk {
                         "Heading and links in this note updated. Check links from other notes.",
                     ),
                     Cmd::InsertToc => self.appearance.language.text("Оглавление обновлено · Ctrl+Z для отмены", "Table of contents updated · Ctrl+Z to undo"),
-                    Cmd::DefineFootnote => self.appearance.language.text("Введите текст сноски", "Enter footnote text"),
+                    Cmd::InsertFootnote(_) if ranges.len() > 1 => self.appearance.language.text("Сноски вставлены · Ctrl+Z для отмены", "Footnotes inserted · Ctrl+Z to undo"),
+                    Cmd::InsertFootnote(_) | Cmd::DefineFootnote => self.appearance.language.text("Введите текст сноски", "Enter footnote text"),
+                    Cmd::InsertMath(_) => self.appearance.language.text("Введите формулу", "Enter a formula"),
+                    Cmd::InsertMermaid => self.appearance.language.text("Редактируйте диаграмму Mermaid", "Edit the Mermaid diagram"),
                     Cmd::RenameFootnote(_) => self.appearance.language.text("Метка сноски изменена во всех ссылках", "Footnote label renamed across all references"),
                     Cmd::ConvertFootnote(_) => self.appearance.language.text("Сноска преобразована", "Footnote converted"),
                     Cmd::ResizeImage(vault::ImageSize::Select) => {

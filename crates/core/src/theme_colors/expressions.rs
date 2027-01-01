@@ -1,4 +1,7 @@
+mod computed;
+
 use super::Vars;
+use super::tasks::calculation::{Component, component};
 use color::{AlphaColor, ColorSpaceTag, DynamicColor, HueDirection, Srgb};
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -13,10 +16,78 @@ pub(super) fn expanded(key: &str, vars: &Vars) -> Result<String> {
     Ok(expanded)
 }
 
+#[derive(Clone, Copy)]
+struct Context {
+    dark: bool,
+    current: Option<Color>,
+}
+
+// An imported palette has no DOM. Use only declared foregrounds, from
+// general to specific. The list is finite and independent of CSS order.
+fn foregrounds(key: &str) -> &'static [&'static str] {
+    match key {
+        "--text-normal" => &[],
+        "--tag-background" => &["--tag-color"],
+        "--code-background" => &["--code-normal"],
+        "--blockquote-border-color" | "--blockquote-background-color" => &["--blockquote-color"],
+        "--table-header-background"
+        | "--table-header-background-hover"
+        | "--table-header-border-color" => &["--table-text-color", "--table-header-color"],
+        "--table-background"
+        | "--table-border-color"
+        | "--table-header-color"
+        | "--table-column-alt-background"
+        | "--table-row-alt-background"
+        | "--table-row-background-hover"
+        | "--table-row-alt-background-hover"
+        | "--table-selection"
+        | "--table-selection-border-color" => &["--table-text-color"],
+        "--link-unresolved-decoration-color" => &["--link-color", "--link-unresolved-color"],
+        "--link-unresolved-color" => &["--link-color"],
+        "--nav-item-background-hover" => &["--nav-item-color", "--nav-item-color-hover"],
+        "--nav-item-background-active" => &["--nav-item-color", "--nav-item-color-active"],
+        "--nav-item-background-selected" => &["--nav-item-color", "--nav-item-color-selected"],
+        "--nav-item-color-hover" | "--nav-item-color-active" | "--nav-item-color-selected" => {
+            &["--nav-item-color"]
+        }
+        "--tab-background-active" => &["--tab-text-color", "--tab-text-color-active"],
+        "--tab-text-color-active" => &["--tab-text-color"],
+        "--status-bar-background" | "--status-bar-border-color" => &["--status-bar-text-color"],
+        super::ACTIVE_GUTTER => &[super::NUMBER, super::ACTIVE_NUMBER],
+        super::ACTIVE_NUMBER | super::GUTTER => &[super::NUMBER],
+        _ if super::CODE_COLORS.contains(&key) => &["--code-normal"],
+        _ => &[],
+    }
+}
+
+fn context(key: &str, vars: &Vars, dark: bool, value: &str) -> Context {
+    let mut ctx = Context {
+        dark,
+        current: None,
+    };
+    if !value.to_ascii_lowercase().contains("currentcolor") {
+        return ctx;
+    }
+    let normal = (key != "--text-normal").then_some("--text-normal");
+    for parent in std::iter::once(super::ROOT_INK)
+        .chain(normal)
+        .chain(foregrounds(key).iter().copied())
+    {
+        if vars.contains_key(parent) {
+            ctx.current = expanded(parent, vars)
+                .ok()
+                .and_then(|v| parse(v.trim(), 0, ctx).ok())
+                .filter(|c| super::supports_alpha(parent) || (c[3] * 255.).round() == 255.);
+        }
+    }
+    ctx
+}
+
 pub(super) fn resolve(key: &str, vars: &Vars, dark: bool) -> Result<u32> {
     let expanded = expanded(key, vars)?;
-    let color = parse(expanded.trim(), 0, dark).or_else(|error| {
-        if key == "--callout-color" || super::callouts::allowed(key) {
+    let ctx = context(key, vars, dark, &expanded);
+    let color = parse(expanded.trim(), 0, ctx).or_else(|error| {
+        if error == INVALID && (key == "--callout-color" || super::callouts::allowed(key)) {
             channels(expanded.trim(), false)
         } else {
             Err(error)
@@ -119,7 +190,14 @@ fn number(text: &str) -> Result<f64> {
 }
 
 fn channel(text: &str, scale: f64) -> Result<f64> {
-    let v = if let Some(p) = text.trim().strip_suffix('%') {
+    let text = text.trim();
+    let v = if text.contains('(') {
+        match component(text).ok_or(INVALID)? {
+            Component::Number(v) => v / scale,
+            Component::Percent(v) => v / 100.,
+            Component::Degrees(_) => return Err(INVALID),
+        }
+    } else if let Some(p) = text.strip_suffix('%') {
         number(p)? / 100.
     } else {
         number(text)? / scale
@@ -127,16 +205,37 @@ fn channel(text: &str, scale: f64) -> Result<f64> {
     Ok(v.clamp(0., 1.))
 }
 
+// Keep the spaces in calc(), commas in clamp() and slashes in products
+// inside the channel. The outer grammar accepts at most four components.
+pub(super) fn fields(text: &str, commas: bool) -> Vec<&str> {
+    let mut depth = 0usize;
+    text.split(|c: char| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0
+            && if commas {
+                c == ','
+            } else {
+                c.is_ascii_whitespace()
+            }
+    })
+    .map(str::trim)
+    .filter(|s| commas || !s.is_empty())
+    .take(7)
+    .collect()
+}
+
 fn channels(body: &str, hsl: bool) -> Result<Color> {
-    let (parts, alpha) = if body.contains(',') {
-        let mut items: Vec<_> = body.split(',').map(str::trim).collect();
+    let (parts, alpha) = if split(body, ',').is_some() {
+        let mut items = fields(body, true);
         let a = if items.len() == 4 { items.pop() } else { None };
         (items, a)
     } else {
-        let (values, a) = body
-            .split_once('/')
-            .map_or((body, None), |(v, a)| (v, Some(a)));
-        (values.split_ascii_whitespace().collect(), a)
+        let (values, a) = split(body, '/').map_or((body, None), |(v, a)| (v, Some(a)));
+        (fields(values, false), a)
     };
     let [x, y, z] = parts.as_slice() else {
         return Err(INVALID);
@@ -145,7 +244,12 @@ fn channels(body: &str, hsl: bool) -> Result<Color> {
     if !hsl {
         return Ok([channel(x, 255.)?, channel(y, 255.)?, channel(z, 255.)?, a]);
     }
-    let degrees = if let Some(t) = x.strip_suffix("turn") {
+    let degrees = if x.contains('(') {
+        match component(x).ok_or(INVALID)? {
+            Component::Number(v) | Component::Degrees(v) => v,
+            Component::Percent(_) => return Err(INVALID),
+        }
+    } else if let Some(t) = x.strip_suffix("turn") {
         number(t)? * 360.
     } else if let Some(g) = x.strip_suffix("grad") {
         number(g)? * 0.9
@@ -164,18 +268,23 @@ fn channels(body: &str, hsl: bool) -> Result<Color> {
     Ok([component(0.), component(8.), component(4.), a])
 }
 
-fn stop(text: &str, depth: usize, dark: bool) -> Result<(Color, Option<f64>)> {
+fn stop(text: &str, depth: usize, ctx: Context) -> Result<(Color, Option<f64>)> {
     let text = text.trim();
-    if let Some(weighted) = text.strip_suffix('%') {
-        let (color, p) = weighted.rsplit_once(char::is_whitespace).ok_or(INVALID)?;
-        let w = number(p)? / 100.;
-        if !(0. ..=1.).contains(&w) {
-            return Err(INVALID);
-        }
-        Ok((parse(color.trim(), depth, dark)?, Some(w)))
+    let parts = fields(text, false);
+    let [color, weight] = parts.as_slice() else {
+        return Ok((parse(text, depth, ctx)?, None));
+    };
+    let w = if let Some(value) = weight.strip_suffix('%') {
+        number(value)? / 100.
+    } else if let Some(Component::Percent(value)) = component(weight) {
+        value / 100.
     } else {
-        Ok((parse(text, depth, dark)?, None))
+        return Err(INVALID);
+    };
+    if !(0. ..=1.).contains(&w) {
+        return Err(INVALID);
     }
+    Ok((parse(color, depth, ctx)?, Some(w)))
 }
 
 // Keep wide-gamut components until the final conversion to the stored
@@ -221,12 +330,12 @@ fn interpolation(space: &str) -> Result<(ColorSpaceTag, HueDirection)> {
     Ok((tag, direction))
 }
 
-fn mix(body: &str, depth: usize, dark: bool) -> Result<Color> {
+fn mix(body: &str, depth: usize, ctx: Context) -> Result<Color> {
     let (space, stops) = split(body, ',').ok_or(INVALID)?;
     let (space, direction) = interpolation(space)?;
     let (first, second) = split(stops, ',').ok_or(INVALID)?;
-    let (a, p) = stop(first, depth, dark)?;
-    let (b, q) = stop(second, depth, dark)?;
+    let (a, p) = stop(first, depth, ctx)?;
+    let (b, q) = stop(second, depth, ctx)?;
     let p = p.unwrap_or_else(|| 1. - q.unwrap_or(0.5));
     let q = q.unwrap_or(1. - p);
     if p + q == 0. {
@@ -250,14 +359,36 @@ fn mix(body: &str, depth: usize, dark: bool) -> Result<Color> {
     Ok([blend(0), blend(1), blend(2), (x + y) / (p + q).max(1.)])
 }
 
+// A capability query checks syntax independently of the final element.
+// The probe color is never installed in a palette.
+pub(super) fn supported_color(text: &str, dark: bool) -> bool {
+    parse(
+        text,
+        0,
+        Context {
+            dark,
+            current: Some([0., 0., 0., 1.]),
+        },
+    )
+    .is_ok()
+}
+
 pub(super) fn literal(text: &str, dark: bool) -> Option<u32> {
-    let color = parse(text, 0, dark).ok()?;
+    let color = parse(
+        text,
+        0,
+        Context {
+            dark,
+            current: None,
+        },
+    )
+    .ok()?;
     Some(u32::from_be_bytes(
         color.map(|c| (c.clamp(0., 1.) * 255.).round() as u8),
     ))
 }
 
-fn parse(text: &str, depth: usize, dark: bool) -> Result<Color> {
+fn parse(text: &str, depth: usize, ctx: Context) -> Result<Color> {
     if depth > 16 {
         return Err(LIMIT);
     }
@@ -266,22 +397,40 @@ fn parse(text: &str, depth: usize, dark: bool) -> Result<Color> {
     }
     if let Some((name, body)) = text.split_once('(') {
         let body = body.strip_suffix(')').ok_or(INVALID)?;
-        return match name.to_ascii_lowercase().as_str() {
+        let name = name.to_ascii_lowercase();
+        let body = body.trim();
+        let relative = body
+            .get(..4)
+            .is_some_and(|s| s.eq_ignore_ascii_case("from"))
+            && body[4..].starts_with(char::is_whitespace);
+        if relative
+            || (body.contains('(')
+                && matches!(
+                    name.as_str(),
+                    "oklab" | "oklch" | "lab" | "lch" | "hwb" | "color"
+                ))
+        {
+            return computed::resolve(&name, body, relative, depth, ctx);
+        }
+        return match name.as_str() {
             "rgb" | "rgba" => channels(body, false),
             "hsl" | "hsla" => channels(body, true),
-            "color-mix" => mix(body, depth + 1, dark),
+            "color-mix" => mix(body, depth + 1, ctx),
             "light-dark" => {
                 let (day, night) = split(body, ',').ok_or(INVALID)?;
                 // Both arguments must be valid colors even if only one is used.
-                let a = parse(day.trim(), depth + 1, dark)?;
-                let b = parse(night.trim(), depth + 1, dark)?;
-                Ok(if dark { b } else { a })
+                let a = parse(day.trim(), depth + 1, ctx)?;
+                let b = parse(night.trim(), depth + 1, ctx)?;
+                Ok(if ctx.dark { b } else { a })
             }
             "oklab" | "oklch" | "lab" | "lch" | "hwb" | "color" => {
                 srgb(color::parse_color(text).map_err(|_| INVALID)?)
             }
             _ => Err(INVALID),
         };
+    }
+    if text.eq_ignore_ascii_case("currentcolor") {
+        return ctx.current.ok_or("missingCurrentColor");
     }
     if text.eq_ignore_ascii_case("transparent") {
         return Ok([0.; 4]);

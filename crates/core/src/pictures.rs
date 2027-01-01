@@ -1,5 +1,4 @@
 use super::*;
-use std::io::Read;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Picture {
@@ -91,21 +90,27 @@ impl Vault {
             _ => return Err("Видео недоступно".into()),
         };
         let source = self.search_attachment(path)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(1 | 4);
-        }
-        let file = options.open(&source).map_err(err)?;
-        if !file.metadata().map_err(err)?.is_file()
-            || source.canonicalize().map_err(err)? != source
-            || same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)?
-                != same_file::Handle::from_path(&source).map_err(err)?
-        {
-            return Err("Видео недоступно".into());
-        }
+        #[cfg(unix)]
+        let file = crate::access::pin_reference(&source)?;
+        #[cfg(not(unix))]
+        let file = {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.share_mode(1 | 4);
+            }
+            let file = options.open(&source).map_err(err)?;
+            if !file.metadata().map_err(err)?.is_file()
+                || source.canonicalize().map_err(err)? != source
+                || same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)?
+                    != same_file::Handle::from_path(&source).map_err(err)?
+            {
+                return Err("Видео недоступно".into());
+            }
+            file
+        };
         Ok((file, mime))
     }
     /// Two independent cursors over the same file, for separate audio and video demuxers.
@@ -113,7 +118,7 @@ impl Vault {
         &self,
         path: &str,
     ) -> Result<(std::fs::File, std::fs::File, &'static str)> {
-        let (video, mime) = self.video_source(path)?;
+        let (video, mime) = self.open_video_track(path)?;
         let (audio, _) = self.video_source(path)?;
         if video.metadata().map_err(err)?.len() == 0
             || same_file::Handle::from_file(video.try_clone().map_err(err)?).map_err(err)?
@@ -171,53 +176,8 @@ impl Vault {
         require_dot: bool,
         short: impl Fn(&str) -> Option<std::result::Result<String, E>>,
     ) -> Option<std::result::Result<String, E>> {
-        let find = |name: &str| {
-            if require_dot && !name.contains('.') {
-                return None;
-            }
-            self.locate_attachment(from, name, &short)
-        };
-        find(name).or_else(|| {
-            if !name.contains('%') {
-                return None;
-            }
-            let decoded = percent_encoding::percent_decode_str(name)
-                .decode_utf8()
-                .ok()?;
-            (decoded != name).then(|| find(&decoded)).flatten()
-        })
-    }
-
-    fn locate_attachment<E>(
-        &self,
-        from: &str,
-        name: &str,
-        short: impl Fn(&str) -> Option<std::result::Result<String, E>>,
-    ) -> Option<std::result::Result<String, E>> {
-        if name.contains([':', '\\', '\0']) || name.starts_with('/') {
-            return None;
-        }
-        if name.contains('/') {
-            let mut parts = from.split('/').collect::<Vec<_>>();
-            parts.pop();
-            for component in name.split('/') {
-                match component {
-                    ".." => {
-                        parts.pop()?;
-                    }
-                    "." => {}
-                    _ => parts.push(component),
-                }
-            }
-            let local = parts.join("/");
-            let indexed = |path: &str| {
-                self.assets
-                    .lookup(path)
-                    .or_else(|| self.canvases.lookup(path))
-            };
-            return indexed(&local).or_else(|| indexed(name)).map(Ok);
-        }
-        short(name)
+        self.assets
+            .indexed_file_with(&self.canvases, from, name, require_dot, short)
     }
 
     /// Local pictures inside one link, with source ranges including the '!'.
@@ -416,18 +376,14 @@ impl Vault {
     }
 
     pub fn image_bytes(&self, path: &str) -> Result<Vec<u8>> {
-        let file = fs::File::open(self.image_path(path)?).map_err(err)?;
+        let input = self.image_path(path)?;
+        let file = self.open_move_input(&input)?;
         let limit = if path.to_ascii_lowercase().ends_with(".svg") {
             2 << 20
         } else {
             16 << 20
         };
-        let mut bytes = Vec::new();
-        file.take(limit + 1).read_to_end(&mut bytes).map_err(err)?;
-        if bytes.len() as u64 > limit {
-            return Err("Слишком большой файл изображения".into());
-        }
-        Ok(bytes)
+        access::read_stable_bytes(&input, file, limit, "Слишком большой файл изображения")
     }
 }
 

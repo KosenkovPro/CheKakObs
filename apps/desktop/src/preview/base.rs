@@ -1,4 +1,5 @@
 use super::*;
+use crate::bases::compact::{EmptyLanes, Grid};
 use card::{Destination, Navigation};
 use vault::bases::{Cover, Marker, Presentation};
 mod covers;
@@ -10,6 +11,7 @@ pub(crate) struct Snapshot {
     pub style: Presentation,
     pub widths: Vec<f32>,
     pub group_label: Option<String>,
+    pub empty_lanes: EmptyLanes,
     pub summaries: std::collections::BTreeMap<usize, Vec<String>>,
     covers: covers::Covers,
     pub random_sample: Option<String>,
@@ -91,6 +93,12 @@ impl Desk {
         let (path, name) = match target {
             PreviewTarget::File(path, _) if self.v.is_base(path) => (path.clone(), None),
             PreviewTarget::BaseView(path, _, name) => (path.clone(), name.clone()),
+            PreviewTarget::Fragment(path, part) if self.v.is_base(path) => {
+                match vault::bases::view_fragment(part) {
+                    Ok(name) => (path.clone(), name),
+                    Err(message) => return Some(Err(message)),
+                }
+            }
             PreviewTarget::Link(from, link) => {
                 let path = match self.v.base_target(from, link)? {
                     Ok(p) => p,
@@ -127,6 +135,7 @@ impl Desk {
         let lang = self.appearance.language;
         let mut body = div().flex().flex_col().gap_1().text_sm();
         let kind = match base.presentation {
+            "kanban" => lang.text("Канбан", "Kanban"),
             "cards" => lang.text("Карточки", "Cards"),
             "list" => lang.text("Список", "List"),
             _ => lang.text("Таблица", "Table"),
@@ -138,7 +147,14 @@ impl Desk {
                 .gap_1()
                 .text_xs()
                 .text_color(self.muted_text())
-                .child(self.glyph(Icon::Table, 14.))
+                .child(self.glyph(
+                    if base.presentation == "kanban" {
+                        Icon::SelectColumns
+                    } else {
+                        Icon::Table
+                    },
+                    14.,
+                ))
                 .child(format!(
                     "{kind} · {} · {}",
                     base.total,
@@ -152,13 +168,17 @@ impl Desk {
                     .child(lang.text("Часть данных недоступна", "Some data unavailable")),
             );
         }
-        if base.total == 0 && base.summaries.is_empty() {
+        if base.total == 0 && base.summaries.is_empty() && base.empty_lanes.is_empty() {
             return body.child(
                 div()
                     .py_2()
                     .child(lang.text("Нет результатов", "No results")),
             );
         }
+        let lane = match base.style {
+            Presentation::Cards { width, .. } if base.presentation == "kanban" => Some(width),
+            _ => None,
+        };
         let cards = matches!(base.style, Presentation::Cards { .. });
         let table = matches!(base.style, Presentation::Table);
         let width = base.widths.iter().sum::<f32>();
@@ -170,7 +190,7 @@ impl Desk {
         let mut grid = div()
             .flex_none()
             .flex()
-            .when(cards, |d| {
+            .when(cards && lane.is_none(), |d| {
                 d.w_full().flex_wrap().items_start().content_start().gap_2()
             })
             .when(!cards, |d| d.flex_col())
@@ -230,13 +250,20 @@ impl Desk {
             }
             line
         };
+        let mut grid = Grid::new(grid, lane, 8., &base.empty_lanes);
         let first = pages.indices().next();
         for i in pages.indices() {
             let item = &base.rows[i];
             if let Some(range) = &item.range
                 && (i == range.start || first == Some(i))
             {
+                grid = grid.boundary(i, self, 28.);
                 let key = base.group_label.as_deref().unwrap_or_default();
+                let prefix = if lane.is_some() {
+                    String::new()
+                } else {
+                    format!("{key} · ")
+                };
                 let value = item
                     .group
                     .as_deref()
@@ -255,12 +282,12 @@ impl Desk {
                             if item.group_icons.is_empty() && item.group_html.is_empty() {
                                 div()
                                     .truncate()
-                                    .child(format!("{key} · {value} ({})", range.len()))
+                                    .child(format!("{prefix}{value} ({})", range.len()))
                             } else {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .child(format!("{key} · "))
+                                    .child(prefix)
                                     .child(
                                         self.formula_strip(
                                             value,
@@ -371,7 +398,7 @@ impl Desk {
                     };
                 }
                 let cell = if let Some(paths) = item.images.get(&column) {
-                    cell.child(base.image_strip(paths))
+                    cell.child(base.image_strip(paths, self))
                 } else if decorated {
                     cell.child(self.formula_strip(value, icons, runs, self.normal_text(), 15.))
                 } else {
@@ -514,18 +541,29 @@ impl Desk {
             };
             grid = grid.child(row);
         }
-        if base.group_label.is_none()
-            && base.rows.len() == base.total
-            && pages.index + 1 == pages.count()
+        let last = pages.index + 1 == pages.count() && base.rows.len() == base.total;
+        if last {
+            grid = grid.boundary(base.total, self, 28.);
+        }
+        let (grid, board_width) = grid.finish();
+        if let Some(width) = board_width {
+            body = body.w(px(width)).min_w_full().flex_none();
+        }
+        body = body.child(grid);
+        if (base.group_label.is_none() || base.total == 0)
+            && last
             && let Some(values) = base.summaries.get(&0)
         {
-            grid = grid.child(summary(values));
+            body = body.child(summary(values));
         }
-        body.child(grid)
+        body
     }
 }
 
 impl Snapshot {
+    pub(super) fn horizontal(&self) -> bool {
+        matches!(self.style, Presentation::Table) || self.presentation == "kanban"
+    }
     pub(super) fn appearance(&self) -> serde_json::Value {
         use serde_json::json;
         match &self.style {
@@ -552,6 +590,7 @@ impl Item {
         match &self.cover {
             Some(Cover::Image(path)) => json!({"kind":"image","path":path}),
             Some(Cover::Color(c)) => json!({"kind":"color","color":format!("#{c:06x}")}),
+            Some(Cover::Remote(url)) => json!({"kind":"remote","url":url}),
             Some(Cover::Unavailable) => json!({"kind":"unavailable"}),
             None => serde_json::Value::Null,
         }
@@ -574,12 +613,14 @@ impl Content {
         let mut table = doc.table?;
         let presentation = match table.presentation {
             Presentation::Table => "table",
+            Presentation::Cards { .. } if table.kanban => "kanban",
             Presentation::Cards { .. } => "cards",
             Presentation::List { .. } => "list",
         };
         let total = table.rows.len();
         let mut rows = Vec::new();
         let mut bytes = table.headers.iter().map(String::len).sum::<usize>();
+        let empty_lanes = EmptyLanes::capture(&table, 0, total.min(4800));
         let ranges = (0..total.min(4800))
             .map(|i| table.group_range(i))
             .collect::<Vec<_>>();
@@ -598,7 +639,7 @@ impl Content {
             if cancel() {
                 return Err("Предпросмотр закрыт".into());
             }
-            if let Some(Cover::Image(p)) = &row.cover {
+            if let Some(Cover::Image(p) | Cover::Remote(p)) = &row.cover {
                 bytes += p.len();
             }
             bytes += std::mem::size_of_val(row.group_icons.as_slice());
@@ -672,6 +713,7 @@ impl Content {
             text: String::new(),
             lines: Vec::new(),
             picture: None,
+            media: None,
             pages: pages::Pages::base(rows.len(), omitted || rows.len() < total),
             canvas: None,
             base: Some(Snapshot {
@@ -683,6 +725,7 @@ impl Content {
                 style: table.presentation,
                 widths: table.widths,
                 group_label: table.group_label,
+                empty_lanes,
                 summaries,
                 covers: Default::default(),
                 total,

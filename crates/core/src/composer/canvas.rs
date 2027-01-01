@@ -28,9 +28,9 @@ impl Rewriter<'_> {
                 .entry((source, fragment.to_owned()))
                 .or_insert_with(|| {
                     let headings = if source {
-                        source_outline.get_or_insert_with(|| outline(remaining))
+                        source_outline.get_or_insert_with(|| navigation_outline(remaining))
                     } else {
-                        dest_outline.get_or_insert_with(|| outline(result))
+                        dest_outline.get_or_insert_with(|| navigation_outline(result))
                     };
                     self.routes.reference_changed(source, fragment, headings)
                 })
@@ -42,13 +42,13 @@ impl Rewriter<'_> {
 pub(super) fn heading_warnings(
     vault: &Vault,
     req: &ComposeRequest,
-    before: &[references::Heading],
-    after: &[references::Heading],
+    before: &[references::NavigationHeading],
+    after: &[references::NavigationHeading],
     index: usize,
     check: impl Fn() -> Result<()>,
 ) -> Result<Vec<String>> {
-    let old = before[index].title.to_lowercase();
-    let new = after[index].title.to_lowercase();
+    let old = references::heading_key(&before[index].title);
+    let new = references::heading_key(&after[index].title);
     let mut cache = std::collections::HashMap::new();
     scan(vault, vault, req, check, |file, subpath| {
         if file != req.from {
@@ -68,7 +68,7 @@ pub(super) fn heading_warnings(
         }
         // Only this heading changed. A fragment can name it directly, through
         // a parent chain or by a literal hash in a hand-written title.
-        let literal = decoded.trim().to_lowercase();
+        let literal = references::heading_key(decoded.trim());
         if literal != old
             && literal != new
             && !references::heading_fragment_parts(fragment)
@@ -76,8 +76,8 @@ pub(super) fn heading_warnings(
         {
             return false;
         }
-        let changed = references::heading_range(before, fragment)
-            != references::heading_range(after, fragment);
+        let changed = references::navigation_range(before, fragment)
+            != references::navigation_range(after, fragment);
         cache.insert(fragment.to_owned(), changed);
         changed
     })

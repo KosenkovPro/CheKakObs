@@ -1,5 +1,6 @@
 use super::{MAX_BYTES, MAX_SOURCES};
-use std::{io::Read, path::PathBuf};
+use crate::file_paths::key;
+use std::path::{Path, PathBuf};
 
 pub const READ_ERROR: &str = "Invalid CSS files";
 
@@ -18,7 +19,8 @@ pub fn read_files(paths: Vec<PathBuf>) -> Result<Vec<(String, String)>, &'static
             .ok_or(READ_ERROR)?;
         if path
             .extension()
-            .is_none_or(|x| !x.eq_ignore_ascii_case("css")) || name.chars().any(|c| {
+            .is_none_or(|x| !x.eq_ignore_ascii_case("css"))
+            || name.contains([':', '\\']) || name.chars().any(|c| {
             c.is_control()
                 || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{2028}'|'\u{2029}')
         }) {
@@ -35,12 +37,23 @@ pub fn read_files(paths: Vec<PathBuf>) -> Result<Vec<(String, String)>, &'static
                 return Err(READ_ERROR);
             }
         }
-        let mut text = String::new();
-        std::fs::File::open(&path)
-            .map_err(|_| READ_ERROR)?
-            .take(remaining as u64 + 1)
-            .read_to_string(&mut text)
+        // Canonicalize only the parent. The final component must be opened
+        // without following a link, even if it changed after the picker closed.
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let selected = parent.canonicalize().map_err(|_| READ_ERROR)?.join(name);
+        if path
+            .components()
+            .chain(selected.components())
+            .any(|p| p.as_os_str().eq_ignore_ascii_case(".obsidian"))
+        {
+            return Err(READ_ERROR);
+        }
+        let bytes = crate::access::external_bytes_limited(&selected, remaining as u64)
             .map_err(|_| READ_ERROR)?;
+        let text = String::from_utf8(bytes).map_err(|_| READ_ERROR)?;
         if text.contains('\0') {
             return Err(READ_ERROR);
         }
@@ -48,11 +61,14 @@ pub fn read_files(paths: Vec<PathBuf>) -> Result<Vec<(String, String)>, &'static
         sources.push((name.to_owned(), text));
     }
     sources.sort_by_cached_key(|(name, _)| {
-        (!name.eq_ignore_ascii_case("theme.css"), name.to_lowercase())
+        (
+            !name.eq_ignore_ascii_case("theme.css"),
+            key(name).into_owned(),
+        )
     });
     if sources
         .windows(2)
-        .any(|pair| pair[0].0.to_lowercase() == pair[1].0.to_lowercase())
+        .any(|pair| key(&pair[0].0) == key(&pair[1].0))
     {
         return Err(READ_ERROR);
     }

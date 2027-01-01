@@ -348,6 +348,7 @@ pub(crate) enum LinkOpen {
     Current,
     Beside,
     Split,
+    Below,
     Window,
 }
 
@@ -363,7 +364,7 @@ impl LinkPlaces {
         match mode {
             LinkOpen::Current => true,
             LinkOpen::Beside => self.beside,
-            LinkOpen::Split => self.split,
+            LinkOpen::Split | LinkOpen::Below => self.split,
             LinkOpen::Window => self.window,
         }
     }
@@ -379,7 +380,7 @@ impl Desk {
             Some(Ok(file)) => {
                 let (kind, path) = file.destination();
                 LinkPlaces {
-                    beside: false,
+                    beside: self.can_open_document_tab(&path),
                     split: LinkOpen::supports_split(kind) && self.can_split_quick_file(&path),
                     window: self.can_window_document(kind, &path),
                 }
@@ -391,7 +392,7 @@ impl Desk {
                 }
                 // Do not advertise a destination that a row cannot honor.
                 let mut places = LinkPlaces {
-                    beside: false,
+                    beside: true,
                     split: true,
                     window: true,
                 };
@@ -399,10 +400,11 @@ impl Desk {
                     let Ok((_, kind)) = self.v.selected_file_link(from, target, &path) else {
                         return LinkPlaces::default();
                     };
+                    places.beside &= self.can_open_document_tab(&path);
                     places.split &=
                         LinkOpen::supports_split(kind) && self.can_split_quick_file(&path);
                     places.window &= self.can_window_document(kind, &path);
-                    if !places.window && !places.split {
+                    if !places.window && !places.split && !places.beside {
                         break;
                     }
                 }
@@ -447,6 +449,7 @@ impl Desk {
             "tab" => LinkOpen::Beside,
             "window" => LinkOpen::Window,
             "split" => LinkOpen::Split,
+            "below" => LinkOpen::Below,
             _ => return Err("Unknown destination"),
         };
         if mode != LinkOpen::Current && !self.link_places(&from, &target).allows(mode) {
@@ -457,14 +460,17 @@ impl Desk {
 }
 
 impl LinkOpen {
+    pub(crate) fn supports_tab(kind: vault::FileKind) -> bool {
+        Self::supports_split(kind)
+    }
+
     pub(crate) fn supports_split(kind: vault::FileKind) -> bool {
         use vault::FileKind::*;
-        matches!(kind, Note | Canvas | Base | Pdf)
+        matches!(kind, Note | Canvas | Base | Pdf | Video | Audio | Image)
     }
 
     pub(crate) fn supports_window(kind: vault::FileKind) -> bool {
-        use vault::FileKind::*;
-        Self::supports_split(kind) || matches!(kind, Audio | Video | Image)
+        Self::supports_split(kind)
     }
 
     pub(crate) fn property_modifiers(
@@ -474,7 +480,7 @@ impl LinkOpen {
         let mut m = Modifiers::default();
         match pane {
             None | Some("default") => {}
-            Some("tab") if kind == vault::FileKind::Note => m.control = true,
+            Some("tab") if Self::supports_tab(kind) => m.control = true,
             Some("split") if Self::supports_split(kind) => {
                 m.control = true;
                 m.alt = true;
@@ -490,7 +496,7 @@ impl LinkOpen {
     }
 
     pub(crate) fn from_modifiers(m: Modifiers, editing: bool) -> Self {
-        if m.control || m.platform {
+        if crate::hotkeys::primary(m) {
             if m.alt && m.shift {
                 return Self::Window;
             }
@@ -508,13 +514,22 @@ impl LinkOpen {
         match self {
             Self::Current => Cmd::Link(from, target),
             Self::Beside => Cmd::LinkBeside(from, target),
-            Self::Split => Cmd::SplitLink(from, target),
+            Self::Split => Cmd::SplitLink(from, target, false),
+            Self::Below => Cmd::SplitLink(from, target, true),
             Self::Window => Cmd::WindowLink(from, target),
         }
     }
 }
 
 impl Cmd {
+    pub(crate) fn property_below(from: String, link: vault::properties::PropertyLink) -> Self {
+        if link.daily.is_some() {
+            Self::FollowSplit(link.path, String::new(), true)
+        } else {
+            Self::SplitLink(from, link.target, true)
+        }
+    }
+
     pub(crate) fn property_link(
         from: String,
         link: vault::properties::PropertyLink,
@@ -524,11 +539,11 @@ impl Cmd {
             if link.kind == vault::FileKind::MissingNote {
                 return Self::PrepareDaily(date, link.path);
             }
-            return if m.control || m.platform {
+            return if crate::hotkeys::primary(m) {
                 if m.alt && m.shift {
                     Self::FollowWindow(link.path, String::new())
                 } else if m.alt {
-                    Self::FollowSplit(link.path, String::new())
+                    Self::FollowSplit(link.path, String::new(), false)
                 } else {
                     Self::FollowBeside(link.path, String::new())
                 }
@@ -654,7 +669,7 @@ impl Desk {
             .refresh(&v, &self.collapsed, !self.term.is_empty());
         cx.notify();
         if self.tree_cache.as_ref().is_some_and(|cache| {
-            cache.order != self.workspace.tree_order.unwrap_or_default()
+            cache.order != self.explorer_order()
                 || cache.show_other_files != self.workspace.show_other_files
                 || !cache.matches(&v, &self.collapsed)
         }) {
@@ -680,8 +695,8 @@ impl Desk {
         let viewport = self.search_viewport();
         let collapsed = self.collapsed.clone();
         let index = self.search_index.clone();
-        let settings = self.workspace.search.clone();
-        let order = self.workspace.tree_order.unwrap_or_default();
+        let settings = self.search_preferences();
+        let order = self.explorer_order();
         let show_other_files = self.workspace.show_other_files;
         let (tx, rx) = async_channel::bounded(4);
         let task = cx.background_executor().spawn(async move {
@@ -1134,7 +1149,7 @@ impl Desk {
     pub(super) fn new_note(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         let origin = self.note_origin();
         match Arc::make_mut(&mut self.v)
-            .untitled_in(&self.workspace.new_note_folder, origin.as_deref())
+            .untitled_localized(&self.workspace.new_note_folder, origin.as_deref(), self.appearance.language)
         {
             Ok(p) => {
                 for (i, _) in p.match_indices('/') {
@@ -1279,6 +1294,10 @@ impl Desk {
             w.prevent_default();
             if e.keystroke.key == "escape" {
                 self.review_action(conflict::Action::Close, w, cx)
+            } else if !e.is_held
+                && let Some(redo) = crate::hotkeys::history_redo(&e.keystroke)
+            {
+                self.review_action(conflict::Action::ReplayChoice(redo), w, cx);
             }
             return;
         }
@@ -1288,11 +1307,7 @@ impl Desk {
             }
             if let Some(input) = panel.path_input() {
                 let key = &e.keystroke;
-                if key.key == "f"
-                    && (key.modifiers.control || key.modifiers.platform)
-                    && !key.modifiers.alt
-                    && !key.modifiers.shift
-                {
+                if hotkeys::chord(key).as_deref() == Some("Ctrl+F") {
                     cx.stop_propagation();
                     w.prevent_default();
                     input.update(cx, |f, cx| f.focus(w, cx));
@@ -1339,7 +1354,16 @@ impl Desk {
             if e.keystroke.key == "escape" {
                 cx.stop_propagation();
                 w.prevent_default();
-                self.close_publish(w, cx)
+                self.close_publish(w, cx);
+                return;
+            }
+            #[cfg(unix)]
+            if let Some(panel) = self.publish.as_ref()
+                && !panel.busy
+                && panel.visual.as_ref().is_some_and(|v| v.key(e))
+            {
+                cx.stop_propagation();
+                w.prevent_default();
             }
             return;
         }
@@ -1389,7 +1413,12 @@ impl Desk {
         if self.graph_input_history_key(e, w, cx) {
             return;
         }
-        if let Some(i) = self.active_web_reader()
+        if let Some(i) = self.web.active
+            && self
+                .web
+                .items
+                .get(i)
+                .is_some_and(|p| p.host.is_none() && p.video.is_none())
             && !self.web_obscured()
             && !self.mcp_dialog_open()
             && self.web_find_key(i, e, self.view_focus.is_focused(w), w, cx)
@@ -1468,7 +1497,7 @@ impl Desk {
             && self.graph.is_none()
             && self.review.is_none()
             && hotkeys::chord(&e.keystroke).as_deref() == Some("Ctrl+F")
-            && self.resolve_shortcut("Ctrl+F").is_none()
+            && self.shortcut_free("Ctrl+F")
         {
             cx.stop_propagation();
             w.prevent_default();
@@ -1517,7 +1546,7 @@ impl Desk {
                 return;
             }
             if r.plan.is_some() && matches!(k.key.as_str(), "pageup" | "pagedown") {
-                let file = k.modifiers.control || k.modifiers.platform;
+                let file = crate::hotkeys::primary(k.modifiers);
                 if !file || !e.is_held {
                     self.turn_rename_page(k.key.as_str() == "pagedown", file, cx);
                 }
@@ -1557,7 +1586,7 @@ impl Desk {
             && matches!(k.key.as_str(), "pageup" | "pagedown")
             && !self.jump_busy(cx)
         {
-            let file = k.modifiers.control || k.modifiers.platform;
+            let file = crate::hotkeys::primary(k.modifiers);
             if !file || !e.is_held {
                 self.turn_undo_page(k.key.as_str() == "pagedown", file, cx);
             }
@@ -1630,7 +1659,7 @@ impl Desk {
                     } else if k.key == "escape" {
                         self.action(Cmd::Outline, w, cx)
                     } else {
-                        if k.modifiers.control || k.modifiers.platform {
+                        if crate::hotkeys::primary(k.modifiers) {
                             self.outline_open(true, w, cx)
                         } else {
                             self.outline_enter(w, cx)
@@ -1779,7 +1808,7 @@ impl Desk {
         if self.wiki_key(e, w, cx) {
             return;
         }
-        if self.wiki.popup.is_none() && self.vim_key(false, e, w, cx) {
+        if self.wiki.popup.is_none() && self.vim_key(None, e, w, cx) {
             return;
         }
         if self.wiki.popup.is_none() && self.start_slash(e, w, cx) {
@@ -1903,7 +1932,7 @@ impl Desk {
                     | Cmd::InsertQuery
                     | Cmd::InsertBaseBlock
                     | Cmd::CopyBlockLink(_)
-                    | Cmd::CopyFragmentUri(_)
+                    | Cmd::CopyFragmentUri(..)
                     | Cmd::CursorLink(_)
                     | Cmd::CursorTag(_)
                     | Cmd::PasteClipboard
@@ -1980,7 +2009,7 @@ mod link_open_tests {
 
     #[test]
     fn split_link_gesture_and_property_destinations_agree() {
-        for kind in [Note, Canvas, Base, Pdf] {
+        for kind in [Note, Canvas, Base, Pdf, Video, Audio, Image] {
             let m = LinkOpen::property_modifiers(kind, Some("split")).unwrap();
             for editing in [true, false] {
                 assert!(matches!(
@@ -1989,9 +2018,7 @@ mod link_open_tests {
                 ));
             }
         }
-        for kind in [MissingNote, Audio, Video, Image] {
-            assert!(LinkOpen::property_modifiers(kind, Some("split")).is_none());
-        }
+        assert!(LinkOpen::property_modifiers(MissingNote, Some("split")).is_none());
         for kind in [Pdf, Image, Audio, Video] {
             let m = LinkOpen::property_modifiers(kind, Some("window")).unwrap();
             assert!(matches!(
@@ -2000,6 +2027,16 @@ mod link_open_tests {
             ));
         }
         assert!(LinkOpen::property_modifiers(MissingNote, Some("window")).is_none());
+        for kind in [Image, Audio, Video, Pdf, Canvas, Base] {
+            let m = LinkOpen::property_modifiers(kind, Some("tab")).unwrap();
+            assert!(matches!(
+                LinkOpen::from_modifiers(m, false),
+                LinkOpen::Beside
+            ));
+        }
+        for kind in [Csv, MissingNote] {
+            assert!(LinkOpen::property_modifiers(kind, Some("tab")).is_none());
+        }
         let m = LinkOpen::property_modifiers(Note, Some("tab")).unwrap();
         assert!(matches!(
             LinkOpen::from_modifiers(m, false),
@@ -2014,9 +2051,9 @@ mod link_open_tests {
             alt: true,
             ..Default::default()
         };
-        assert!(matches!(
-            LinkOpen::from_modifiers(m, false),
-            LinkOpen::Split
-        ));
+        assert_eq!(
+            matches!(LinkOpen::from_modifiers(m, false), LinkOpen::Split),
+            cfg!(target_os = "macos")
+        );
     }
 }

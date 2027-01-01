@@ -744,24 +744,49 @@ impl Popout {
             } else {
                 block_tail = false;
             }
-            let indent = (line.depth + line.layout.quotes).min(16);
+            let quoted = line.layout.quotes;
+            let quote = (quoted > 0 && line.callout.is_none() && line.parent_callout.is_none())
+                .then(|| {
+                    reading::colors::quote(
+                        d.appearance.light,
+                        f32::from(d.appearance.note_font()),
+                        d.accent(),
+                    )
+                });
+            let indent = quote.map_or_else(
+                || (line.depth + quoted).min(16) as f32 * 16.,
+                |q| line.depth.min(16) as f32 * 14. + q.extra(quoted, 1.),
+            );
             let list_indent = reading::lists::indent(
                 line.layout.list_depth,
-                d.appearance.font,
+                d.appearance.note_font(),
                 d.appearance.light,
             );
+            if let Some(height) = reading::lists::paragraph_row(
+                line.layout,
+                reading::colors::tasks(d.appearance.light),
+                f32::from(d.appearance.note_font()),
+            ) {
+                let row = div()
+                    .id(("reader-row", i))
+                    .h(height)
+                    .flex_none()
+                    .ml(px(indent));
+                page = page.child(self.source_row(d, id, r, row, i, cx));
+                continue;
+            }
             let mut row = div()
                 .id(("reader-row", i))
                 .mt(reading::lists::gap(
                     line.layout,
-                    d.appearance.font,
+                    d.appearance.note_font(),
                     d.appearance.light,
                 ))
-                .ml(px(indent as f32 * 16.
+                .ml(px(indent
                     + list_indent
                     + reading::lists::plain_indent(
                         line.layout,
-                        d.appearance.font,
+                        d.appearance.note_font(),
                     )))
                 .when(
                     (list_indent > 0. || line.layout.plain_guides != 0)
@@ -769,7 +794,7 @@ impl Popout {
                     |s| {
                         s.relative().child(reading::lists::guides(
                             line.layout,
-                            d.appearance.font,
+                            d.appearance.note_font(),
                             d.appearance.light,
                         ))
                     },
@@ -781,6 +806,7 @@ impl Popout {
                     line.depth > 0 || line.layout.quotes > 0 || line.parent_callout.is_some(),
                     |b| b.border_l_2().border_color(d.selected()),
                 )
+                .when_some(quote, |b, q| q.nested(b, quoted, 1.))
                 .when(line.task.as_ref().is_some_and(|t| t.done), |b| {
                     b.text_color(reading::colors::completed_task(d.appearance.light))
                         .when(
@@ -789,10 +815,16 @@ impl Popout {
                         )
                 })
                 .when(line.heading, |b| {
-                    let em = f32::from(d.appearance.font);
+                    let em = f32::from(d.appearance.note_font());
+                    let style = reading::colors::tasks(d.appearance.light);
                     reading::lists::heading_text(
-                        b.mt_3(),
-                        reading::colors::tasks(d.appearance.light),
+                        b.mt(reading::lists::heading_margin(line, style, em)
+                            + reading::lists::gap(
+                                line.layout,
+                                d.appearance.note_font(),
+                                d.appearance.light,
+                            )),
+                        style,
                         line.heading_level,
                         em,
                         em * reading::lists::heading_scale(line.heading_level),
@@ -814,19 +846,21 @@ impl Popout {
                     i,
                     color,
                     d.appearance.light,
-                    d.appearance.font as f32,
+                    d.appearance.note_font() as f32,
                 );
                 if line.callout.is_some() {
                     row = row
                         .flex()
                         .gap_2()
                         .text_color(color)
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight(
+                            reading::colors::tasks(d.appearance.light).semibold_weight(),
+                        ))
                         .child(reading::callout_icons::element(
                             c,
                             d.appearance.light,
                             color,
-                            d.appearance.font as f32,
+                            d.appearance.note_font() as f32,
                         ));
                 }
             }
@@ -883,7 +917,7 @@ impl Popout {
                 let body = r.code.body(
                     &r.rows,
                     i,
-                    d.appearance.font,
+                    d.appearance.note_font(),
                     self.reader_run(d, i, line, 0..line.text.len(), cx),
                     cx,
                 );
@@ -987,7 +1021,7 @@ impl Popout {
                             &line.text,
                             task.done,
                             d.appearance.light,
-                            d.appearance.font,
+                            d.appearance.note_font(),
                             d.appearance.language,
                         )
                         .on_click(cx.listener(move |p, _, w, cx| {
@@ -1096,7 +1130,7 @@ impl Popout {
                         } else {
                             Err("Страница изменилась. Повторите действие в режиме чтения".into())
                         };
-                        if result.is_ok() && matches!(action, Action::Reveal | Action::Bookmark) {
+                        if result.is_ok() && matches!(action, Action::Reveal | Action::Bookmark | Action::BookmarkHeading) {
                             main.activate_window();
                         }
                         view.update(cx, |p, cx| {
@@ -1282,8 +1316,16 @@ impl Popout {
                     .highlights(&r.sources, i, range.clone())
             })
             .unwrap_or_default();
-        let text =
-            d.reader_range_selected(line, range.clone(), self.reader_find.as_ref(), selected);
+        let (text, overlay) = d.reader_range_selected(
+            line,
+            range.clone(),
+            self.reader_find.as_ref(),
+            selected,
+            self.id
+                .and_then(|id| self.readers.get(&id))
+                .and_then(|r| self.reader_selection.link_at(&r.sources, i, range.start)),
+            true,
+        );
         let layout = text.layout().clone();
         let origin = line.origin.clone();
         let generation = self.id.and_then(|id| {
@@ -1328,6 +1370,7 @@ impl Popout {
         }
         let hover_layout = layout.clone();
         let hover_page = generation.clone();
+        let leave_page = generation.clone();
         let spans = std::rc::Rc::new(spans);
         let links = spans.clone();
         let base = range.start;
@@ -1359,12 +1402,20 @@ impl Popout {
                             let Some((id, page)) = &hover_page else {
                                 return;
                             };
-                            let Ok(at) = hover_layout.index_for_position(e.position) else {
-                                return;
-                            };
-                            let Some((_, vault::Inline::Link { from, target })) =
-                                links.iter().find(|(r, _)| r.contains(&(base + at)))
-                            else {
+                            let link = hover_layout
+                                .index_for_position(e.position)
+                                .ok()
+                                .and_then(|at| links.iter().find(|(r, _)| r.contains(&(base + at))))
+                                .filter(|(_, action)| matches!(action, vault::Inline::Link { .. }));
+                            if p.reader_selection.hover_link(
+                                page,
+                                i,
+                                base,
+                                link.map(|(r, _)| r.start),
+                            ) {
+                                cx.notify();
+                            }
+                            let Some((_, vault::Inline::Link { from, target })) = link else {
                                 return;
                             };
                             let Some(reader) = p.readers.get(id).filter(|r| {
@@ -1393,7 +1444,16 @@ impl Popout {
                     },
                 )
                 .id(SharedString::from(format!("read-span-{i}-{}", range.start)))
+                .on_hover(cx.listener(move |p, over: &bool, _, cx| {
+                    if !*over
+                        && let Some((_, page)) = &leave_page
+                        && p.reader_selection.hover_link(page, i, base, None)
+                    {
+                        cx.notify();
+                    }
+                }))
                 .child(text)
+                .children(overlay)
                 .child(cursor),
         )
         .on_click(cx.listener(move |p, event: &ClickEvent, w, cx| {
@@ -1456,12 +1516,7 @@ impl Popout {
                     }
                 }
                 vault::Inline::Tag(tag) => {
-                    p.search_tag(
-                        tag,
-                        event.modifiers().control || event.modifiers().platform,
-                        w,
-                        cx,
-                    );
+                    p.search_tag(tag, crate::hotkeys::primary(event.modifiers()), w, cx);
                 }
                 _ => {}
             }

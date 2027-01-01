@@ -77,11 +77,18 @@ impl Popout {
         let extra_note = companion.is_some_and(note_panel);
         let primary_note = kind != RightTab::Tags && !(all && kind == RightTab::Properties);
         let doc = rail
-            .filter(|_| primary_note || extra_note)
-            .and_then(|r| r.source(d));
+            .filter(|_| primary_note)
+            .and_then(|r| r.source(d, kind));
         let note = doc.map(|t| t.e.entity_id());
         let path = doc.map(|t| t.n.path.as_str());
-        let pinned = note.is_some_and(|id| rail.is_some_and(|r| r.pinned_to(id)));
+        let pinned = note.is_some_and(|id| rail.is_some_and(|r| r.pinned_to(kind, id)));
+        let extra_kind = rail.filter(|_| extra_note).and_then(|r| r.companion);
+        let extra_doc = extra_kind.and_then(|k| rail?.source(d, k));
+        let other_id = extra_doc.map(|t| t.e.entity_id());
+        let other_path = extra_doc.map(|t| t.n.path.as_str());
+        let other_pinned = extra_kind
+            .zip(other_id)
+            .is_some_and(|(k, id)| rail.is_some_and(|r| r.pinned_to(k, id)));
         let mut dialogs = Vec::new();
         let mut add = |kind: &str, read: Option<&str>, pending: bool| {
             dialogs.push(json!({"kind":kind,"read":read,"pending":pending}));
@@ -116,6 +123,7 @@ impl Popout {
         let dragging = cx.has_active_drag();
         let busy = !dialogs.is_empty() || main_dialog || composing || jumping || dragging;
         let can_pin = visible && !busy && note.is_some();
+        let can_pin_other = visible && !busy && other_id.is_some();
         let widths = self.panel_widths(d, w).map(f32::from);
         let mut data = json!({
             "window":format!("{:?}",h.window_id()), "busy":busy,
@@ -135,9 +143,9 @@ impl Popout {
         );
         data["right"]["allProperties"] = json!(all);
         data["right"]["companion"] = json!(companion);
-        data["right"]["companionPath"] = json!(path.filter(|_| extra_note));
-        data["right"]["companionPinned"] = json!(extra_note && pinned);
-        data["right"]["canChangeCompanionPin"] = json!(extra_note && can_pin);
+        data["right"]["companionPath"] = json!(other_path);
+        data["right"]["companionPinned"] = json!(other_pinned);
+        data["right"]["canChangeCompanionPin"] = json!(can_pin_other);
         data["right"]["docked"] = json!(docked);
         data["right"]["bodyWidth"] = json!(if docked { widths[0] } else { widths[1] });
         data["stackMetrics"] = json!(
@@ -183,6 +191,7 @@ impl Popout {
                 format!("{:?}", self.search.input.entity_id()),
                 rail.map(|r| format!("{:?}", r.id())),
                 note.map(|n| format!("{n:?}")),
+                other_id.map(|n| format!("{n:?}")),
                 d.sidebar_tabs_snapshot()
             ])
             .to_string(),
@@ -340,19 +349,27 @@ impl Popout {
                 d.resize_rail(h, rail.unwrap().id(), width, w, cx);
             }
             "pin" | "unpin" => {
-                if !can_pin
-                    || !a["tab"].as_str().is_some_and(|key| {
-                        note_panel(key) && (Some(key) == active || Some(key) == companion)
-                    })
-                    || path != a["path"].as_str()
-                    || pinned == (op == "pin")
-                {
+                let tab = a["tab"].as_str().ok_or("Choose a visible note panel")?;
+                let (kind, can_pin, path, pinned, note) = if Some(tab) == companion {
+                    (
+                        extra_kind.ok_or("Companion unavailable")?,
+                        can_pin_other,
+                        other_path,
+                        other_pinned,
+                        other_id,
+                    )
+                } else if Some(tab) == active {
+                    (kind, can_pin, path, pinned, note)
+                } else {
+                    return Err("Choose a visible note panel");
+                };
+                if !can_pin || path != a["path"].as_str() || pinned == (op == "pin") {
                     return Err("Check current tab, path and pin state");
                 }
                 d.window_mentions
                     .get_mut(&h.window_id())
                     .unwrap()
-                    .set_pin(if op == "pin" { note } else { None });
+                    .set_pin(kind, if op == "pin" { note } else { None });
                 d.watch_backlinks(cx);
             }
             _ => return Err("Unknown panel action"),

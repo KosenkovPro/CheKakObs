@@ -8,6 +8,7 @@ pub(super) enum OpenMode {
     Default,
     Beside,
     Split,
+    Below,
     Window,
     Toggle,
 }
@@ -24,11 +25,11 @@ pub(super) enum Destination {
     PrepareNote(vault::graph::MissingSource),
     Link(String, String),
     Tag(String),
-    Fold(String, usize, String, bool),
+    Fold(String, usize, vault::board::CardFold, bool),
 }
 
 pub(super) fn placement_chord(m: gpui::Modifiers) -> bool {
-    (m.control || m.platform) && m.alt
+    crate::hotkeys::primary(m) && m.alt
 }
 
 impl Destination {
@@ -97,7 +98,7 @@ impl Destination {
             _ => return LinkPlaces::default(),
         };
         LinkPlaces {
-            beside: kind == FileKind::Note && desk.v.contains_note(path),
+            beside: desk.can_open_document_tab(path),
             split: crate::navigation::LinkOpen::supports_split(kind)
                 && desk.can_split_document(path),
             window: desk.can_window_document(kind, path),
@@ -113,7 +114,14 @@ impl Destination {
         } else {
             matches!(
                 self,
-                Self::Note(..) | Self::Link(..) | Self::Pdf(_) | Self::Canvas(_) | Self::Base(..)
+                Self::Note(..)
+                    | Self::Link(..)
+                    | Self::Pdf(_)
+                    | Self::Canvas(_)
+                    | Self::Base(..)
+                    | Self::Picture(_)
+                    | Self::Audio(..)
+                    | Self::Video(..)
             )
             .then_some(OpenMode::Split)
         }
@@ -121,13 +129,14 @@ impl Destination {
 
     pub(super) fn modes(&self) -> &'static [&'static str] {
         match self {
-            Self::Link(..) | Self::Note(..) => &["default", "beside", "window"],
-            Self::Pdf(_)
-            | Self::Canvas(_)
-            | Self::Base(..)
+            Self::Link(..)
+            | Self::Note(..)
             | Self::Picture(_)
             | Self::Audio(..)
-            | Self::Video(..) => &["default", "window"],
+            | Self::Video(..)
+            | Self::Pdf(_)
+            | Self::Canvas(_)
+            | Self::Base(..) => &["default", "beside", "window"],
             Self::Tag(_) => &["default", "toggle"],
             _ => &["default"],
         }
@@ -145,7 +154,14 @@ impl Destination {
         } else if m.control || m.platform {
             match self {
                 Self::Tag(_) => OpenMode::Toggle,
-                Self::Note(..) | Self::Link(..) => OpenMode::Beside,
+                Self::Note(..)
+                | Self::Link(..)
+                | Self::Picture(_)
+                | Self::Audio(..)
+                | Self::Video(..)
+                | Self::Pdf(_)
+                | Self::Canvas(_)
+                | Self::Base(..) => OpenMode::Beside,
                 _ => OpenMode::Default,
             }
         } else {
@@ -177,8 +193,14 @@ impl Destination {
                 json!({"kind":if matches!(self,Self::Base(..)){"base"}else{"note"},"path":path,"subpath":part})
             }
             Self::Link(from, target) => json!({"kind":"link","from":from,"target":target}),
-            Self::Fold(_, block, identifier, collapsed) => {
-                json!({"kind":"calloutFold","block":block,"identifier":identifier,"collapsed":collapsed})
+            Self::Fold(_, block, vault::board::CardFold::Heading(level), collapsed) => {
+                json!({"kind":"headingFold","block":block,"level":level,"collapsed":collapsed})
+            }
+            Self::Fold(_, block, vault::board::CardFold::List, collapsed) => {
+                json!({"kind":"listFold","block":block,"collapsed":collapsed})
+            }
+            Self::Fold(_, block, vault::board::CardFold::Callout(identifier), collapsed) => {
+                json!({"kind":"calloutFold","block":block,"identifier":identifier.as_ref(),"collapsed":collapsed})
             }
             Self::Tag(name) => json!({"kind":"tag","tag":name}),
         }
@@ -210,6 +232,27 @@ impl Destination {
             );
             return;
         }
+        if matches!(mode, OpenMode::Beside) {
+            let result = match &self {
+                Self::Picture(path) | Self::Canvas(path) => {
+                    Some(desk.open_document_tab(path, w, cx))
+                }
+                Self::Audio(path, time) => {
+                    Some(desk.new_media_tab(path.clone(), time.unwrap_or_default(), w, cx))
+                }
+                Self::Video(path, time) => Some(desk.new_media_tab(path.clone(), *time, w, cx)),
+                Self::Pdf(target) => Some(desk.pdf_tab_at(target.clone(), w, cx)),
+                Self::Base(path, part) => Some(desk.document_tab_at(path.clone(), part, w, cx)),
+                _ => None,
+            };
+            if let Some(result) = result {
+                if let Err(message) = result {
+                    desk.status = message;
+                    cx.notify();
+                }
+                return;
+            }
+        }
         if matches!(mode, OpenMode::Window) && !self.places(desk, cx).window {
             desk.status = desk
                 .appearance
@@ -222,33 +265,41 @@ impl Destination {
             cx.notify();
             return;
         }
-        if matches!(mode, OpenMode::Split) {
+        if matches!(mode, OpenMode::Split | OpenMode::Below) {
+            let down = matches!(mode, OpenMode::Below);
             if !self.places(desk, cx).split {
                 desk.status = desk
                     .appearance
                     .language
                     .text(
-                        "Документ недоступен для открытия справа",
-                        "Document unavailable for opening to the right",
+                        "Документ недоступен для открытия в новой группе",
+                        "Document unavailable for a new split",
                     )
                     .into();
                 cx.notify();
                 return;
             }
             let result = match self {
-                Self::Note(path, part) => return desk.action(Cmd::FollowSplit(path, part), w, cx),
+                Self::Note(path, part) => {
+                    return desk.action(Cmd::FollowSplit(path, part, down), w, cx);
+                }
                 Self::Link(from, target) => {
-                    return desk.action(Cmd::SplitLink(from, target), w, cx);
+                    return desk.action(Cmd::SplitLink(from, target, down), w, cx);
                 }
                 Self::Pdf(t) => {
                     // A Canvas preview carries the parsed page, selection and region.
-                    desk.quick_file_split(&t.path, false, w, cx)
+                    desk.quick_file_split(&t.path, down, w, cx)
                         .map(|()| desk.show_pdf(t, false, w, cx))
                 }
                 Self::Base(path, part) => {
-                    desk.split_file_link(vault::FileTarget::Base(path), &part, false, w, cx)
+                    desk.split_file_link(vault::FileTarget::Base(path), &part, down, w, cx)
                 }
-                Self::Canvas(path) => desk.quick_file_split(&path, false, w, cx),
+                Self::Canvas(path) => desk.quick_file_split(&path, down, w, cx),
+                Self::Picture(path) => desk.quick_file_split(&path, down, w, cx),
+                Self::Audio(path, time) => {
+                    desk.split_media_at(path, time.unwrap_or_default(), down, w, cx)
+                }
+                Self::Video(path, time) => desk.split_media_at(path, time, down, w, cx),
                 _ => return,
             };
             if let Err(message) = result {
@@ -407,7 +458,13 @@ mod placement_tests {
                 shift: true,
                 ..split
             };
+            if platform && !cfg!(target_os = "macos") {
+                assert!(!placement_chord(split));
+                assert!(!placement_chord(window));
+                continue;
+            }
             for target in [
+                Destination::Video("clip.mp4".into(), Default::default()),
                 Destination::Note("A.md".into(), "#Title".into()),
                 Destination::Canvas("Map.canvas".into()),
                 Destination::Base("List.base".into(), "#Table".into()),
@@ -436,9 +493,8 @@ mod placement_tests {
             for target in [
                 Destination::Picture("map.png".into()),
                 Destination::Audio("clip.wav".into(), None),
-                Destination::Video("clip.mp4".into(), Default::default()),
             ] {
-                assert!(target.placement(split).is_none());
+                assert!(matches!(target.placement(split), Some(OpenMode::Split)));
                 assert!(matches!(target.placement(window), Some(OpenMode::Window)));
             }
             let tag = Destination::Tag("work".into());

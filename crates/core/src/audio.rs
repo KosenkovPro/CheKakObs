@@ -1,9 +1,96 @@
 use super::*;
-use std::io::{BufReader, BufWriter, Read};
+use std::io::{BufReader, BufWriter, Read, Seek};
 use tempfile::NamedTempFile;
 
 const MAX_BYTES: u64 = 2_000_000_000;
+// hound writes the outer RIFF size before the inner data length. A crash
+// between these writes leaves a complete earlier prefix and an uncommitted
+// tail. Accept only the fixed mono PCM16 layout produced by our recorder.
+#[derive(Clone, PartialEq, Eq)]
+struct Checkpoint {
+    header: [u8; 44],
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+impl Checkpoint {
+    fn read(file: &mut fs::File) -> Result<Self> {
+        let meta = file.metadata().map_err(err)?;
+        let mut header = [0; 44];
+        file.rewind().map_err(err)?;
+        file.read_exact(&mut header).map_err(err)?;
+        let entry = Self {
+            header,
+            len: meta.len(),
+            modified: meta.modified().map_err(err)?,
+        };
+        let bytes = entry.bytes();
+        let rate = entry.rate();
+        let riff = entry.riff();
+        if &header[0..4] != b"RIFF"
+            || &header[8..16] != b"WAVEfmt "
+            || &header[36..40] != b"data"
+            || header[16..24] != [16, 0, 0, 0, 1, 0, 1, 0]
+            || header[32..36] != [2, 0, 16, 0]
+            || !(8000..=192000).contains(&rate)
+            || u32::from_le_bytes(header[28..32].try_into().unwrap()) != rate * 2
+            || bytes == 0
+            || bytes % 2 != 0
+            || u64::from(bytes) > MAX_BYTES
+            || riff % 2 != 0
+            || riff < bytes + 36
+            || u64::from(riff) + 8 > entry.len
+            || entry.len > MAX_BYTES + 44
+        {
+            return Err("Повреждён заголовок черновика WAV".into());
+        }
+        Ok(entry)
+    }
+    fn rate(&self) -> u32 {
+        u32::from_le_bytes(self.header[24..28].try_into().unwrap())
+    }
+    fn bytes(&self) -> u32 {
+        u32::from_le_bytes(self.header[40..44].try_into().unwrap())
+    }
+    fn riff(&self) -> u32 {
+        u32::from_le_bytes(self.header[4..8].try_into().unwrap())
+    }
+    fn header_for_copy(&self) -> [u8; 44] {
+        let mut header = self.header;
+        header[4..8].copy_from_slice(&(self.bytes() + 36).to_le_bytes());
+        header
+    }
+    fn verify(&self, file: &fs::File) -> Result<()> {
+        if Self::read(&mut file.try_clone().map_err(err)?)? != *self {
+            return Err("Черновик аудиозаписи изменился".into());
+        }
+        Ok(())
+    }
+}
+
+mod flac;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RecordingFormat {
+    #[default]
+    Wav,
+    Flac,
+}
+impl RecordingFormat {
+    pub(crate) fn is_wav(&self) -> bool {
+        *self == Self::Wav
+    }
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+        }
+    }
+}
+
 pub struct PreparedRecording {
+    format: RecordingFormat,
     root: PathBuf,
     stamp: String,
     tmp: NamedTempFile,
@@ -16,10 +103,53 @@ pub struct Recording {
     pub rate: u32,
     frames: u32,
     flushed: u32,
+    checkpoint: Option<Checkpoint>,
     _guard: fs::File,
 }
 
 impl Recording {
+    /// Keep a desktop draft recoverable if its writer or save task is dropped
+    /// before the owner can receive it. Explicit cancellation and successful
+    /// attachment publication retire the draft via discard.
+    pub fn preserve_draft(&mut self) {
+        self.file.disable_cleanup(true);
+    }
+
+    pub fn discard(mut self) -> Result<()> {
+        self.preserve_draft();
+        drop(self.writer.take());
+        let (original, path) = self.file.into_parts();
+        let checkpoint = self.checkpoint;
+        let same = |a: &fs::File, b: &fs::File| -> Result<()> {
+            let id = |f: &fs::File| {
+                same_file::Handle::from_file(f.try_clone().map_err(err)?).map_err(err)
+            };
+            if id(a)? != id(b)? {
+                return Err("Файл черновика записи был заменён".into());
+            }
+            if let Some(saved) = &checkpoint {
+                saved.verify(b)?;
+            }
+            Ok(())
+        };
+        #[cfg(windows)]
+        {
+            // The delete handle excludes existing writers. Keep a read-only
+            // pin while relinquishing our own writable handle.
+            let pin = fs::File::open(&path).map_err(err)?;
+            same(&pin, &original)?;
+            drop(original);
+            access::remove_verified(&path, |current| same(&pin, current))
+        }
+        #[cfg(not(windows))]
+        {
+            access::unique_input(&path, &original)?;
+            let suffix: String = (0..6).map(|_| fastrand::alphanumeric()).collect();
+            let isolated = path.with_file_name(format!("draft-{}-{suffix}.wav", self.stamp));
+            access::staged_remove(&path, &isolated, None, |current| same(&original, current))
+        }
+    }
+
     pub fn push(&mut self, samples: &[i16]) -> Result<()> {
         if (self.frames as u64 + samples.len() as u64) * 2 > MAX_BYTES {
             return Err("Достигнут предел размера WAV".into());
@@ -46,13 +176,22 @@ impl Recording {
         }
         Ok(())
     }
+    /// Number of bytes beyond the last committed sample in a recovered draft.
+    pub fn recovered_tail_bytes(&self) -> Option<u64> {
+        self.checkpoint
+            .as_ref()
+            .map(|c| c.len - 44 - u64::from(c.bytes()))
+    }
+    pub fn frame_count(&self) -> u32 {
+        self.frames
+    }
     pub fn seconds(&self) -> u32 {
         self.frames / self.rate
     }
     pub fn is_empty(&self) -> bool {
         self.frames == 0
     }
-    fn seal(&mut self) -> Result<()> {
+    fn seal(&mut self) -> Result<(fs::File, Checkpoint)> {
         if self.is_empty() {
             return Err("Нет аудиоданных".into());
         }
@@ -63,12 +202,19 @@ impl Recording {
             writer.finalize().map_err(err)?;
         }
         sync_file(self.file.as_file())?;
-        let reader =
-            hound::WavReader::new(BufReader::new(self.file.reopen().map_err(err)?)).map_err(err)?;
-        if reader.len() != self.frames || reader.spec().sample_rate != self.rate {
+        let mut source = self.file.reopen().map_err(err)?;
+        let checkpoint = Checkpoint::read(&mut source)?;
+        if checkpoint.bytes() / 2 != self.frames
+            || checkpoint.rate() != self.rate
+            || self
+                .checkpoint
+                .as_ref()
+                .is_some_and(|old| old != &checkpoint)
+            || (self.checkpoint.is_none() && checkpoint.riff() != checkpoint.bytes() + 36)
+        {
             return Err("Не удалось проверить WAV".into());
         }
-        Ok(())
+        Ok((source, checkpoint))
     }
 }
 
@@ -104,6 +250,7 @@ impl Vault {
             rate,
             frames: 0,
             flushed: 0,
+            checkpoint: None,
         })
     }
     /// A killed process leaves a draft in the per-vault profile. Use the last
@@ -145,38 +292,12 @@ impl Vault {
             if path.canonicalize().map_err(err)? != path {
                 continue;
             }
-            let mut f = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .map_err(err)?;
-            let mut header = [0u8; 44];
-            if f.read_exact(&mut header).is_err() {
+            let mut f = access::writable(&path)?;
+            let Ok(checkpoint) = Checkpoint::read(&mut f) else {
                 continue;
-            }
-            if &header[0..4] != b"RIFF"
-                || &header[8..16] != b"WAVEfmt "
-                || &header[36..40] != b"data"
-                || header[16..24] != [16, 0, 0, 0, 1, 0, 1, 0]
-                || header[32..36] != [2, 0, 16, 0]
-            {
-                continue;
-            }
-            let rate = u32::from_le_bytes(header[24..28].try_into().unwrap());
-            let bytes = u32::from_le_bytes(header[40..44].try_into().unwrap());
-            if !(8000..=192000).contains(&rate)
-                || bytes == 0
-                || bytes % 2 != 0
-                || bytes as u64 > MAX_BYTES
-                || bytes as u64 + 44 > f.metadata().map_err(err)?.len()
-            {
-                continue;
-            }
-            if u32::from_le_bytes(header[4..8].try_into().unwrap()) != bytes + 36
-                || u32::from_le_bytes(header[28..32].try_into().unwrap()) != rate * 2
-            {
-                continue;
-            }
+            };
+            let rate = checkpoint.rate();
+            let bytes = checkpoint.bytes();
             let file =
                 NamedTempFile::from_parts(f, tempfile::TempPath::try_from_path(path).map_err(err)?);
             return Ok(Recording {
@@ -187,6 +308,7 @@ impl Vault {
                 rate,
                 frames: bytes / 2,
                 flushed: bytes / 2,
+                checkpoint: Some(checkpoint),
                 _guard: guard,
             });
         }
@@ -213,14 +335,40 @@ impl Vault {
         self.commit_recording(prepared)
     }
     pub fn prepare_recording(&self, recording: &mut Recording) -> Result<PreparedRecording> {
+        self.prepare_recording_as(recording, RecordingFormat::Wav)
+    }
+    pub fn prepare_recording_as(
+        &self,
+        recording: &mut Recording,
+        format: RecordingFormat,
+    ) -> Result<PreparedRecording> {
         if self.root != recording.root || self.root.canonicalize().map_err(err)? != self.root {
             return Err("Хранилище изменилось".into());
         }
-        recording.seal()?;
-        let expected = 44 + u64::from(recording.frames) * 2;
-        let mut src = recording.file.reopen().map_err(err)?.take(expected);
+        let (source, checkpoint) = recording.seal()?;
+        let mut src = source.take(u64::from(checkpoint.bytes()));
         let mut tmp = NamedTempFile::new_in(&self.root).map_err(err)?;
+        if format == RecordingFormat::Flac {
+            let hash = flac::encode(&mut src, &mut tmp, recording.rate, recording.frames)?;
+            checkpoint.verify(src.get_ref())?;
+            sync_file(tmp.as_file())?;
+            flac::verify(
+                tmp.reopen().map_err(err)?,
+                recording.rate,
+                recording.frames,
+                hash,
+            )?;
+            return Ok(PreparedRecording {
+                root: self.root.clone(),
+                stamp: recording.stamp.clone(),
+                tmp,
+                format,
+            });
+        }
         let mut hash = blake3::Hasher::new();
+        let header = checkpoint.header_for_copy();
+        hash.update(&header);
+        write_bytes(&mut tmp, &header)?;
         let mut buf = vec![0; 65536];
         loop {
             let n = src.read(&mut buf).map_err(err)?;
@@ -233,7 +381,13 @@ impl Vault {
         if src.limit() != 0 {
             return Err("Неполная аудиозапись".into());
         }
+        checkpoint.verify(src.get_ref())?;
         sync_file(tmp.as_file())?;
+        let reader =
+            hound::WavReader::new(BufReader::new(tmp.reopen().map_err(err)?)).map_err(err)?;
+        if reader.len() != recording.frames || reader.spec().sample_rate != recording.rate {
+            return Err("Не удалось проверить копию WAV".into());
+        }
         let mut check = blake3::Hasher::new();
         check
             .update_reader(tmp.reopen().map_err(err)?)
@@ -242,6 +396,7 @@ impl Vault {
             return Err("Копия аудиозаписи не совпадает с исходником".into());
         }
         Ok(PreparedRecording {
+            format,
             root: self.root.clone(),
             stamp: recording.stamp.clone(),
             tmp,
@@ -257,13 +412,24 @@ impl Vault {
         rule: &str,
         source: Option<(&str, LinkFormat)>,
     ) -> Result<(String, String)> {
-        let PreparedRecording { root, stamp, tmp } = prepared;
+        let PreparedRecording {
+            root,
+            stamp,
+            tmp,
+            format,
+        } = prepared;
         if self.root != root || self.root.canonicalize().map_err(err)? != root {
             return Err("Хранилище изменилось".into());
         }
         // Reopening verifies the temporary path still refers to our file.
         tmp.reopen().map_err(err)?;
-        self.publish_attachment(tmp, &format!("Запись {stamp}"), "wav", rule, source)
+        self.publish_attachment(
+            tmp,
+            &format!("Запись {stamp}"),
+            format.extension(),
+            rule,
+            source,
+        )
     }
 }
 
@@ -342,6 +508,84 @@ mod tests {
         assert_eq!(audio.next_stereo().unwrap(), Some([0.25, -0.25]));
         assert_eq!(fs::read(root.join(path)).unwrap(), original);
     }
+    #[test]
+    fn audio_resume_keeps_exact_source_frame_and_checks_file_and_segment() {
+        let (_dir, mut v) = sample();
+        let mut audio = v.start_recording(16000).unwrap();
+        audio.push(&[0; 1600]).unwrap();
+        let path = v.publish_recording(&mut audio).unwrap();
+        let clip = v.playback(&path).unwrap();
+        let time = MediaTime::parse("#t=0.010,0.090").unwrap();
+        let pos = clip.version.position(801, clip.rate).unwrap();
+        let later = clip.version.position(900, clip.rate).unwrap();
+        assert!(later.advanced_from(pos));
+        assert!(!pos.advanced_from(later));
+        assert!(
+            !clip
+                .version
+                .position(900, 48000)
+                .unwrap()
+                .advanced_from(pos)
+        );
+        let saved = serde_json::to_string(&pos).unwrap();
+        let restored: AudioPosition = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.milliseconds(), 50);
+        assert_eq!(restored.checked_frame(&clip, time).unwrap(), 801);
+        assert!(!clip.version.position(1440, clip.rate).unwrap().valid(time));
+        assert!(
+            clip.version
+                .position(801, 8000)
+                .unwrap()
+                .checked_frame(&clip, MediaTime::default())
+                .is_err()
+        );
+        let mut changed = v.start_recording(16000).unwrap();
+        changed.push(&[0; 1800]).unwrap();
+        let other = v.publish_recording(&mut changed).unwrap();
+        assert!(
+            restored
+                .checked_frame(&v.playback(&other).unwrap(), time)
+                .is_err()
+        );
+    }
+    #[test]
+    fn flac_retains_every_sample_through_block_boundaries_and_tail() {
+        let (dir, mut v) = sample();
+        let mut clip = v.start_recording(44100).unwrap();
+        let mut pcm = vec![0i16; 4096];
+        pcm.extend((0..4096).map(|i| (i - 2048) as i16));
+        pcm.extend((0..4096).map(|i| if i % 2 == 0 { i16::MIN } else { i16::MAX }));
+        pcm.push(-1);
+        clip.push(&pcm).unwrap();
+        let prepared = v.prepare_recording_as(&mut clip, RecordingFormat::Flac).unwrap();
+        let name = v.commit_recording(prepared).unwrap();
+        assert!(name.ends_with(".flac"));
+        assert_eq!(&fs::read(dir.path().join(&name)).unwrap()[..4], b"fLaC");
+        let mut playback = v.playback(&name).unwrap();
+        assert_eq!(playback.rate, 44100);
+        for &s in &pcm {
+            assert_eq!(playback.next_mono().unwrap(), Some(f32::from(s) / 32768.));
+        }
+        assert_eq!(playback.next_mono().unwrap(), None);
+        playback.seek_frame(8192).unwrap();
+        assert_eq!(playback.next_mono().unwrap(), Some(-1.));
+    }
+
+    #[test]
+    fn abandoned_flac_export_can_be_recovered_and_saved_as_wav() {
+        let (_dir, mut v) = sample();
+        let mut clip = v.start_recording(16000).unwrap();
+        clip.preserve_draft();
+        clip.push(&[11, 12, 13]).unwrap();
+        drop(v.prepare_recording_as(&mut clip, RecordingFormat::Flac).unwrap());
+        drop(clip);
+        let mut retry = v.recover_recording().unwrap();
+        let path = v.publish_recording(&mut retry).unwrap();
+        assert!(path.ends_with(".wav"));
+        assert_eq!(v.playback(&path).unwrap().frames, 3);
+        retry.discard().unwrap();
+    }
+
     #[test]
     fn wav_roundtrip_embed_and_remove_link() {
         let (d, mut v) = sample();
@@ -423,6 +667,110 @@ mod tests {
             .map(|s| s.unwrap())
             .collect::<Vec<_>>();
         assert_eq!(samples, [1, 2, 3, -4, -5]);
+    }
+
+    #[test]
+    fn protected_draft_survives_abandoned_save_and_recovery() {
+        let (dir, mut vault) = sample();
+        let mut clip = vault.start_recording(16000).unwrap();
+        clip.preserve_draft();
+        clip.push(&[11, 12, 13]).unwrap();
+        let path = clip.file.path().to_owned();
+        let prepared = vault.prepare_recording(&mut clip).unwrap();
+        drop((clip, prepared));
+        assert!(path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let mut recovered = vault.recover_recording().unwrap();
+        recovered.preserve_draft();
+        assert_eq!(recovered.frame_count(), 3);
+        drop(recovered);
+        let mut retry = vault.recover_recording().unwrap();
+        retry.preserve_draft();
+        let name = vault.publish_recording(&mut retry).unwrap();
+        retry.discard().unwrap();
+        assert!(!path.exists());
+        assert_eq!(vault.playback(&name).unwrap().frames, 3);
+        assert!(vault.recover_recording().is_err());
+    }
+
+    #[test]
+    fn cancel_cannot_remove_replacement_at_draft_path() {
+        let (_dir, vault) = sample();
+        let mut clip = vault.start_recording(8000).unwrap();
+        clip.preserve_draft();
+        clip.push(&[1, 2]).unwrap();
+        clip.flush_fragment().unwrap();
+        let path = clip.file.path().to_owned();
+        let moved = path.with_extension("moved");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"other file").unwrap();
+        assert!(clip.discard().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"other file");
+        fs::remove_file(path).unwrap();
+        fs::remove_file(moved).unwrap();
+    }
+
+    #[test]
+    fn recovery_copies_only_confirmed_pcm_after_interrupted_header_update() {
+        let (dir, mut vault) = sample();
+        let mut clip = vault.start_recording(8000).unwrap();
+        clip.push(&[11, 12, 13, 14]).unwrap();
+        let path = clip.file.path().to_owned();
+        clip.preserve_draft();
+        drop(clip);
+        let mut bytes = fs::read(&path).unwrap();
+        // Outer length has advanced to four samples, data still commits two.
+        bytes[40..44].copy_from_slice(&4u32.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let mut recovered = vault.recover_recording().unwrap();
+        recovered.preserve_draft();
+        assert_eq!(recovered.recovered_tail_bytes(), Some(4));
+        assert_eq!(recovered.frame_count(), 2);
+        let prepared = vault.prepare_recording(&mut recovered).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let name = vault.commit_recording(prepared).unwrap();
+        let saved = fs::read(dir.path().join(name)).unwrap();
+        assert_eq!(saved.len(), 48);
+        assert_eq!(&saved[4..8], &40u32.to_le_bytes());
+        assert_eq!(&saved[44..], &bytes[44..48]);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        recovered.discard().unwrap();
+    }
+
+    #[test]
+    fn reject_invalid_or_changed_recovery_header() {
+        let (_dir, vault) = sample();
+        let mut clip = vault.start_recording(8000).unwrap();
+        clip.push(&[1, 2, 3]).unwrap();
+        let path = clip.file.path().to_owned();
+        clip.preserve_draft();
+        drop(clip);
+        let good = fs::read(&path).unwrap();
+        for (outer, data) in [
+            (40u32, 6u32),
+            (44, 6),
+            (41, 4),
+            (42, 3),
+            (42, 0),
+            (42, u32::MAX),
+        ] {
+            let mut bad = good.clone();
+            bad[4..8].copy_from_slice(&outer.to_le_bytes());
+            bad[40..44].copy_from_slice(&data.to_le_bytes());
+            fs::write(&path, &bad).unwrap();
+            assert!(vault.recover_recording().is_err());
+            assert_eq!(fs::read(&path).unwrap(), bad);
+        }
+        fs::write(&path, &good).unwrap();
+        let mut clip = vault.recover_recording().unwrap();
+        clip.preserve_draft();
+        let mut changed = good;
+        changed[40..44].copy_from_slice(&4u32.to_le_bytes());
+        fs::write(&path, &changed).unwrap();
+        assert!(vault.prepare_recording(&mut clip).is_err());
+        assert!(clip.discard().is_err());
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

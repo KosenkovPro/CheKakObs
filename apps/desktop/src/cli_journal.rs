@@ -31,8 +31,17 @@ pub(super) fn run(root: &Path, a: &Args, r: &mut VaultReader) -> Result<()> {
                 let (text, _) = r.read(&path)?;
                 (path, text)
             } else {
-                let path = a.get("path").ok_or("Укажите path=путь_шаблона.md")?;
-                (path.to_owned(), r.template_content(path, a.get("target"))?)
+                let path = match (a.get("name"), a.get("path")) {
+                    (Some(name), None) => r.resolve_template(name)?,
+                    (None, Some(path)) => path.to_owned(),
+                    _ => return Err("Для чтения шаблона укажите name или path".into()),
+                };
+                let text = match (a.get("target"), a.get("title"), a.has("resolve")) {
+                    (None, title, true) => r.template_resolved(&path, title.unwrap_or(""))?,
+                    (target, None, false) => r.template_content(&path, target)?,
+                    _ => return Err("Выберите target или resolve с необязательным title".into()),
+                };
+                (path, text)
             };
             if !json_output {
                 return write!(io::stdout().lock(), "{text}").map_err(|e| e.to_string());
@@ -50,31 +59,46 @@ pub(super) fn run(root: &Path, a: &Args, r: &mut VaultReader) -> Result<()> {
             }
         }
         "daily" | "unique" => {
+            if a.cmd == "daily"
+                && !a.has("confirm")
+                && let Some(path) = r.existing_daily(date)?
+            {
+                let args = super::cli_open::note_args(a, &path)?;
+                return super::cli_open::start(root, a, &args, Some(&path));
+            }
             let plan = if a.cmd == "unique" {
-                vault::JournalCreation::prepare_unique(r, a.get("confirm"))?
+                vault::JournalCreation::prepare_unique_with(
+                    r,
+                    a.get("name").unwrap_or(""),
+                    a.get("content").unwrap_or(""),
+                    a.get("confirm"),
+                )?
             } else {
                 vault::JournalCreation::prepare(r, date, a.get("confirm"))?
             };
-            let (path, template, content, token) = plan.preview();
-            if let Some(confirm) = a.get("confirm") {
-                let result = if json_output {
-                    json!({"operation":a.cmd,"path":path,"written":true}).to_string()
-                } else {
-                    format!("Создано · {path}")
-                };
-                plan.commit(confirm)?;
-                return writeln!(io::stdout().lock(), "{result}")
-                    .map_err(|e| format!("Запись выполнена, ошибка вывода · {e}"));
-            }
-            if json_output {
-                json!({"operation":a.cmd,"path":path,"template":template,"written":false,"insert":content,"token":token}).to_string()
-            } else {
-                format!(
-                    "Предпросмотр · {path}\nШаблон {template:?}\nСодержимое {content:?}\nДля создания повторите команду с confirm={token}"
-                )
-            }
+            return finish_creation(root, a, plan);
         }
         _ => return Err("Неизвестная команда журнала".into()),
+    };
+    writeln!(io::stdout().lock(), "{result}").map_err(|e| e.to_string())
+}
+
+pub(super) fn finish_creation(root: &Path, a: &Args, plan: vault::JournalCreation) -> Result<()> {
+    let (path, template, content, token) = plan.preview();
+    let open = super::cli_open::after_write(a, path)?;
+    if let Some(confirm) = a.get("confirm") {
+        let path = path.to_owned();
+        plan.commit(confirm)?;
+        let result = super::cli_open::written(root, a, &path, open);
+        return writeln!(io::stdout().lock(), "{result}")
+            .map_err(|e| format!("Запись выполнена, ошибка вывода · {e}"));
+    }
+    let result = if a.format == "json" {
+        json!({"operation":a.cmd,"path":path,"template":template,"written":false,"created":false,"willCreate":true,"insert":content,"token":token}).to_string()
+    } else {
+        format!(
+            "Предпросмотр · {path}\nШаблон {template:?}\nСодержимое {content:?}\nДля создания повторите команду с confirm={token}"
+        )
     };
     writeln!(io::stdout().lock(), "{result}").map_err(|e| e.to_string())
 }

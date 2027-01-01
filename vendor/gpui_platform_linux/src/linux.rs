@@ -1,4 +1,6 @@
 mod dispatcher;
+#[cfg(any(feature = "wayland", feature = "x11"))]
+mod clipboard_files;
 mod display_connection;
 mod headless;
 mod keyboard;

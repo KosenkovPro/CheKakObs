@@ -87,7 +87,7 @@ impl Fields {
 
     fn parse(source: &gpui_component::input::Rope) -> Option<Self> {
         let prefix = crate::properties::bounded_yaml_prefix(source, PREFIX_LIMIT)?;
-        let values = vault::properties::fields(&prefix).ok()?;
+        let values = vault::properties::panel_fields(&prefix).ok()?;
         if values.is_empty() {
             return None;
         }
@@ -330,7 +330,7 @@ impl Panel<'_> {
                 .p_2()
                 .rounded_md()
                 .bg(hover)
-                .font_family(crate::fonts::mono());
+                .map(crate::fonts::code_style);
             for &(i, _, _) in &self.fields.pages[page] {
                 let text = match find {
                     Some(f) => f.property_text(i, None, lines[i].clone()),
@@ -499,7 +499,7 @@ impl Panel<'_> {
                     ))
                 };
             }
-            if editable && field.list && end == field.values.len() {
+            if editable && (field.list || field.values.is_empty()) && end == field.values.len() {
                 let plus = div()
                     .px_1()
                     .text_color(d.muted_text())

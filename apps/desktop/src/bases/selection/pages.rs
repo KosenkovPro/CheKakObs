@@ -130,31 +130,28 @@ impl Selection {
 impl Change {
     pub(super) fn key(e: &KeyDownEvent) -> Option<Self> {
         let m = e.keystroke.modifiers;
-        if m.alt {
+        if m.alt || (m.platform && (!cfg!(target_os = "macos") || m.control)) {
             return None;
         }
+        let command = crate::hotkeys::primary(m);
+        if command && let Some(shortcut) = crate::hotkeys::chord(&e.keystroke) {
+            return Some(match shortcut.as_str() {
+                "Ctrl+Z" => Self::History(false),
+                "Ctrl+Shift+Z" | "Ctrl+Y" => Self::History(true),
+                "Ctrl+C" => Self::Copy(RangeCopy::Cells),
+                "Ctrl+Shift+C" => Self::Copy(RangeCopy::Markdown),
+                "Ctrl+V" => Self::Paste(RangeMode::Values),
+                "Ctrl+R" => Self::Paste(RangeMode::FillRight),
+                "Ctrl+Shift+R" => Self::Paste(RangeMode::FillLeft),
+                "Ctrl+D" => Self::Paste(RangeMode::FillDown),
+                "Ctrl+Shift+D" => Self::Paste(RangeMode::FillUp),
+                "Ctrl+A" => Self::Group,
+                "Ctrl+Shift+A" => Self::AllResults,
+                _ => return None,
+            });
+        }
         let k = e.keystroke.key.as_str();
-        let command = m.control || m.platform;
         Some(match (command, k) {
-            (true, "z") => Self::History(m.shift),
-            (true, "c") => Self::Copy(if m.shift {
-                RangeCopy::Markdown
-            } else {
-                RangeCopy::Cells
-            }),
-            (true, "v") if !m.shift => Self::Paste(RangeMode::Values),
-            (true, "r") => Self::Paste(if m.shift {
-                RangeMode::FillLeft
-            } else {
-                RangeMode::FillRight
-            }),
-            (true, "d") => Self::Paste(if m.shift {
-                RangeMode::FillUp
-            } else {
-                RangeMode::FillDown
-            }),
-            (true, "a") if m.shift => Self::AllResults,
-            (true, "a") => Self::Group,
             (true, "up" | "down" | "left" | "right") if m.shift => {
                 Self::Direction(matches!(k, "up" | "down"), matches!(k, "down" | "right"))
             }
@@ -164,8 +161,9 @@ impl Change {
             (false, "enter") if !m.shift && !e.is_held => Self::Activate,
             (false, "tab") => Self::Traverse(false, m.shift),
             (false, "enter") if m.shift => Self::Traverse(true, true),
-            (false, "space") if m.shift => Self::Rows,
-            (true, "space") if !m.shift && m.control => Self::Columns,
+            (false, "space" | " ") if m.shift => Self::Rows,
+            (false, "space" | " ") => Self::Links,
+            (true, "space" | " ") if !m.shift => Self::Columns,
             (false, "escape") => Self::Clear,
             (false, "left") => Self::Move(0, -1, m.shift),
             (false, "right") => Self::Move(0, 1, m.shift),

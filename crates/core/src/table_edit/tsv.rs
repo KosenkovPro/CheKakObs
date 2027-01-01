@@ -1,6 +1,6 @@
-use super::{FormatEdit, Range, Result, checked, escape_pipes};
+use super::{FormatEdit, Range, Result, escape_pipes};
 
-const MAX_LINE: usize = 8192;
+pub(super) const MAX_LINE: usize = 8192;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -101,8 +101,37 @@ fn parse_records(text: &str, markdown: bool) -> Result<Vec<Vec<String>>> {
     Ok(data)
 }
 
-/// With external TSV, insert at an empty line. Otherwise convert only complete
-/// selected lines. Preserve the newline following the last selected record.
+// A matching indentation alone is not proof of a shared list item.
+// Reject a selection that enters a child item or leaves its innermost quote.
+fn same_container(src: &str, range: Range<usize>) -> bool {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let body = crate::properties::body(src);
+    let offset = src.len() - body.len();
+    let mut enclosed = false;
+    for (event, span) in Parser::new_ext(body, Options::ENABLE_TABLES).into_offset_iter() {
+        let start = span.start + offset;
+        if start >= range.end {
+            break;
+        }
+        if span.end + offset <= range.start {
+            continue;
+        }
+        match event {
+            Event::Start(Tag::Item | Tag::BlockQuote(_)) => {
+                if start >= range.start || span.end + offset < range.end {
+                    return false;
+                }
+                enclosed = true;
+            }
+            Event::Start(Tag::CodeBlock(_) | Tag::Table(_) | Tag::HtmlBlock) => return false,
+            _ => {}
+        }
+    }
+    enclosed
+}
+
+/// Selecting from column zero keeps every field literal. Starting after
+/// an explicit Markdown prefix instead preserves the enclosing block.
 pub fn table_from_tsv(
     src: &str,
     selection: Range<usize>,
@@ -111,73 +140,96 @@ pub fn table_from_tsv(
     let selected = src
         .get(selection.clone())
         .ok_or("Положение курсора изменилось")?;
-    let start = src[..selection.start].rfind('\n').map_or(0, |i| i + 1);
-    let (end, tsv) = if let Some(tsv) = external {
-        let end = src[start..]
-            .find(['\r', '\n'])
-            .map_or(src.len(), |i| start + i);
-        if selection.end > end || !src[start..end].trim().is_empty() {
-            return Err("Поставьте курсор на пустую строку".into());
-        }
-        (end, tsv)
-    } else {
-        let body = selected
-            .strip_suffix("\r\n")
-            .or_else(|| selected.strip_suffix('\n'))
-            .unwrap_or(selected);
-        let end = selection.start + body.len();
-        if start != selection.start
-            || !(end == src.len() || src[end..].starts_with('\n') || src[end..].starts_with("\r\n"))
-            || body.is_empty()
-        {
-            return Err("Выделите полные строки текста для преобразования".into());
-        }
-        (end, selected)
-    };
-    let data = parse(tsv)?;
-    let width = data[0].len();
-    let nl = if src.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut text = String::new();
-    if start > 0
-        && src[..start]
-            .lines()
-            .next_back()
-            .is_some_and(|s| !s.trim().is_empty())
-    {
-        text.push_str(nl)
+    if let Some(tsv) = external {
+        let data = parse(tsv)?;
+        return super::insert::insert(src, selection, data.len(), data[0].len(), Some(&data), None);
     }
-    let header = start + text.len();
-    for (i, row) in data.iter().enumerate() {
-        if i > 0 {
-            text.push_str(nl)
+    let body = selected
+        .strip_suffix("\r\n")
+        .or_else(|| selected.strip_suffix('\n'))
+        .unwrap_or(selected);
+    let end = selection.start + body.len();
+    if body.is_empty()
+        || !(end == src.len() || src[end..].starts_with('\n') || src[end..].starts_with("\r\n"))
+    {
+        return Err("Выделите полные строки текста для преобразования".into());
+    }
+    let start = src[..selection.start].rfind('\n').map_or(0, |i| i + 1);
+    let prefix = &src[start..selection.start];
+    let indent = super::insert::continuation(prefix, prefix.len())?;
+    let data = if prefix.is_empty() {
+        parse(selected)?
+    } else {
+        if selected.len() > 4 * 1024 * 1024 {
+            return Err("Диапазон больше 4 МиБ".into());
         }
-        let before = text.len();
-        text.push('|');
-        for field in row {
-            text.push_str(field);
-            text.push('|');
+        if !same_container(src, selection.start..end) {
+            return Err("Выделите данные внутри одного пункта списка или цитаты".into());
         }
-        if text.len() - before > MAX_LINE {
-            return Err("Строка таблицы превысит 8192 байта".into());
+        let heading = src[start..end].lines().next().unwrap_or_default();
+        if crate::reading::checkbox(heading).is_some() {
+            return Err("Выберите данные под задачей на отдельной строке".into());
         }
-        if i == 0 {
-            text.push_str(nl);
-            text.push('|');
-            for _ in 0..width {
-                text.push_str(" --- |")
+        // Strip the exact container from physical lines before interpreting
+        // quoted TSV records. Whitespace within fields must survive verbatim.
+        let mut lines = selected.split_inclusive('\n');
+        let mut fields = String::with_capacity(selected.len());
+        fields.push_str(lines.next().unwrap_or_default());
+        for line in lines {
+            fields.push_str(
+                line.strip_prefix(indent.as_str())
+                    .ok_or("Продолжения строк должны иметь одинаковый отступ и маркеры цитаты")?,
+            );
+        }
+        parse(&fields)?
+    };
+    super::insert::insert(
+        src,
+        selection.start..end,
+        data.len(),
+        data[0].len(),
+        Some(&data),
+        Some(indent),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selected_records_preserve_containers_and_quoted_breaks() {
+        for (marker, indent) in [("> ", "> "), ("12. ", "    "), ("> - ", ">   ")] {
+            let src =
+                format!("{marker}Имя\tГде\r\n{indent}Ёж\t\"Лес\r\n{indent}и сад\"\r\n\r\nend");
+            let end = src.find("\r\n\r\n").unwrap();
+            for stop in [end, end + 2] {
+                let edit = table_from_tsv(&src, marker.len()..stop, None).unwrap();
+                let mut after = src.clone();
+                after.replace_range(edit.range, &edit.text);
+                assert_eq!(
+                    after,
+                    format!(
+                        "{marker}| Имя | Где |\r\n{indent}| --- | --- |\r\n{indent}| Ёж | Лес<br>и сад |\r\n\r\nend"
+                    )
+                );
+                assert_eq!(&after[edit.selections[0].0.clone()], "Имя");
             }
         }
+        let literal = "> A\tB\n> C\tD";
+        let edit = table_from_tsv(literal, 0..literal.len(), None).unwrap();
+        let mut out = literal.to_owned();
+        out.replace_range(edit.range, &edit.text);
+        assert!(out.starts_with("| > A | B |"));
+        for src in [
+            "- A\tB\n- C\tD",
+            "> A\tB\nC\tD",
+            "- [ ] A\tB",
+            "x A\tB",
+            "- A\tB\n  - C\tD",
+            "> A\tB\n> > C\tD",
+            "  A\tB\n  C\tD",
+        ] {
+            assert!(table_from_tsv(src, 2..src.len(), None).is_err());
+        }
     }
-    if end < src.len()
-        && src[end..]
-            .split_once('\n')
-            .is_some_and(|(_, tail)| tail.lines().next().is_some_and(|s| !s.trim().is_empty()))
-    {
-        text.push_str(nl);
-    }
-    let edit = checked(src, start..end, text, header, data.len() + 1, width, (0, 0))?;
-    if !edit.body_only(src) {
-        return Err("Таблица не может менять свойства заметки".into());
-    }
-    Ok(edit)
 }

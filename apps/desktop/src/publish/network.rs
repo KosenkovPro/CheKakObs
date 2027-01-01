@@ -40,6 +40,7 @@ impl Form {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Inspect,
+    Remember,
     Upload,
     Remove,
 }
@@ -115,10 +116,10 @@ impl Client {
     }
 
     fn change(&self, expected: &Review, action: Action, edition: &Edition) -> vault::Result<()> {
-        let mut builder = self.request(if action == Action::Remove {
-            "DELETE"
-        } else {
-            "PUT"
+        let mut builder = self.request(match action {
+            Action::Remove => "DELETE",
+            Action::Upload => "PUT",
+            Action::Inspect | Action::Remember => return Err("Доступно только сравнение".into()),
         });
         if let Some(page) = &expected.page {
             builder = builder.header("if-match", &page.tag);
@@ -157,6 +158,12 @@ fn execute(
     action: Action,
     expected: Option<Review>,
 ) -> vault::Result<(Review, String)> {
+    // Check the reviewed endpoint before even the authenticated comparison.
+    match (action, expected.as_ref()) {
+        (Action::Inspect, None) => {}
+        (Action::Upload | Action::Remove | Action::Remember, Some(review)) if review.url == url => {}
+        _ => return Err("Адрес изменился. Повторите сравнение".into()),
+    }
     let encoded = base64::engine::general_purpose::STANDARD.encode(format!("ckobs:{password}"));
     let mut auth =
         HeaderValue::from_str(&format!("Basic {encoded}")).map_err(|_| "Проверьте пароль")?;
@@ -181,10 +188,18 @@ fn execute(
     if expected.url != url || expected.page != page {
         return Err("Сайт изменился. Повторите сравнение".into());
     }
-    if action == Action::Upload {
+    if matches!(action, Action::Upload | Action::Remember) {
         plan.verify_publication(v, edition)?;
-        if page.as_ref().is_some_and(|p| p.same) {
-            return Ok((expected, "Изменений нет".into()));
+        let same = page.as_ref().is_some_and(|p| p.same);
+        if action == Action::Remember {
+            if !same {
+                return Err("Сайт отличается от просмотра. Повторите сравнение".into());
+            }
+            plan.remember_upload(v, edition, Some(&url))?;
+            return Ok((expected, String::new()));
+        }
+        if same {
+            return Err("Сайт уже совпадает. Повторите сравнение".into());
         }
     }
     client.change(&expected, action, edition)?;
@@ -195,12 +210,15 @@ fn execute(
         if page.is_some() {
             return Err("Снятие публикации не подтверждено".into());
         }
-        "Сайт снят с публикации".to_owned()
+        match plan.remember_removal(v, &url) {
+            Ok(()) => "Сайт снят с публикации".to_owned(),
+            Err(e) => format!("Сайт снят с публикации, локальный список не обновлён · {e}"),
+        }
     } else {
         if !page.as_ref().is_some_and(|p| p.same) {
             return Err("Содержимое после отправки не совпало с просмотром".into());
         }
-        match plan.remember_publication(v, edition) {
+        match plan.remember_upload(v, edition, Some(&url)) {
             Ok(()) => "Сайт опубликован. Содержимое проверено".to_owned(),
             Err(e) => format!("Сайт опубликован, выбор файлов не сохранён · {e}"),
         }
@@ -268,7 +286,7 @@ impl Desk {
             cx.notify();
             return;
         }
-        if action == Action::Upload
+        if matches!(action, Action::Upload | Action::Remember)
             && edition.strict_line_breaks() != self.workspace.strict_line_breaks
         {
             p.error = "Обновите просмотр после изменения настроек".into();
@@ -298,8 +316,16 @@ impl Desk {
                 match result {
                     Ok((review, message)) => {
                         form.review = Some(review);
+                        let message = if action == Action::Remember {
+                            s.appearance.language.text(
+                                "Совпадение подтверждено. Адрес и список файлов сохранены в профиле.",
+                                "Match verified. Site URL and file list saved in this profile.",
+                            ).to_owned()
+                        } else {
+                            message
+                        };
                         if action != Action::Inspect {
-                            form.done = Some(action == Action::Upload);
+                            form.done = Some(action != Action::Remove);
                             s.status = message.clone();
                         }
                         p.error = message;
@@ -404,9 +430,19 @@ impl Desk {
                         "Содержимое совпадает. Отправка не требуется.",
                         "Already up to date. No upload required.",
                     ));
+                    if e.files() > 0 {
+                        header = header.child(lang.text(
+                            "Можно повторно сверить сайт и заменить адрес и список файлов последней публикации в профиле. Пароль не сохраняется.",
+                            "Recheck the site and replace the last published URL and file list in this profile. The password is not saved.",
+                        ));
+                        actions = actions.child(
+                            button("pub-remember", lang.text("Сохранить совпадение", "Save verified match"))
+                                .on_click(cx.listener(|s, _, _, cx| s.send_publication(Action::Remember, cx))),
+                        );
+                    }
                 } else if e.files() > 0 {
-                    header=header.child(lang.text("После отправки все посетители смогут прочитать страницу и сохранить встроенные изображения. Проверьте список ниже.",
-                        "Everyone can read the page and save its embedded images after upload. Review the list below."));
+                    header=header.child(lang.text("После отправки все посетители смогут прочитать страницу и сохранить встроенные изображения. Проверьте список ниже. Адрес сайта и список файлов сохранятся в профиле без пароля.",
+                        "Everyone can read the page and save its embedded images after upload. Review the list below. The profile will retain the site URL and file list without the password."));
                     let label = if review.page.is_some() {
                         lang.text("Заменить сайт", "Replace site")
                     } else {

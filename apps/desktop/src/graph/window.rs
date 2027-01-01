@@ -76,46 +76,33 @@ impl Desk {
             .collect()
     }
 
-    pub(crate) fn graph_watches(&self, cx: &App) -> Vec<Arc<vault::graph::Snapshot>> {
+    pub(crate) fn graph_watches(&self, cx: &App) -> Vec<GraphWatch> {
         self.graph_tabs()
-            .filter(|g| self.graph_visible(g.query.entity_id()) && !g.loading && g.error.is_none())
-            .filter_map(|g| g.snapshot.clone())
+            .filter(|g| self.graph_visible(g.query.entity_id()))
             .chain(
                 self.graph_windows
                     .values()
-                    .filter_map(|link| link.view.read(cx).graph_watch()),
+                    .filter_map(|link| link.view.read(cx).graph.as_ref()),
             )
+            .filter_map(GraphWatch::capture)
             .collect()
     }
 
-    pub(crate) fn refresh_graph_watches(
-        &mut self,
-        stale: &[Arc<vault::graph::Snapshot>],
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn refresh_graph_watches(&mut self, stale: &[GraphWatch], cx: &mut Context<Self>) {
         if stale.is_empty() {
             return;
         }
-        let changed = |s: &Desk| {
-            s.graph_watch()
-                .is_some_and(|current| stale.iter().any(|old| Arc::ptr_eq(old, &current)))
-        };
+        let changed = |g: &Graph| stale.iter().any(|old| old.current(g));
         let redraw = self
             .graph_tabs()
-            .filter(|g| {
-                self.graph_visible(g.query.entity_id())
-                    && !g.loading
-                    && g.snapshot
-                        .as_ref()
-                        .is_some_and(|current| stale.iter().any(|old| Arc::ptr_eq(current, old)))
-            })
+            .filter(|g| self.graph_visible(g.query.entity_id()) && changed(g))
             .map(|g| g.query.entity_id())
             .collect::<Vec<_>>();
         for id in redraw {
             self.build_graph_for(id, true, cx);
         }
         for link in self.graph_windows.values() {
-            if changed(link.view.read(cx)) {
+            if link.view.read(cx).graph.as_ref().is_some_and(changed) {
                 link.view
                     .update(cx, |child, cx| child.build_graph(true, cx));
             }
@@ -317,8 +304,10 @@ impl Desk {
             self.graph_opening = source;
         }
         let lease = Rc::downgrade(&self.window_openings);
+        let cli_focus = self.cli_focus.clone();
         let pending = cx.open_window(options, move |win, cx| {
             let view = cx.new(|cx| {
+                cli_focus.track(win, cx);
                 let mut child = Desk::build(
                     vault,
                     appearance,
@@ -476,7 +465,7 @@ impl Desk {
                     return;
                 };
                 let Ok(Some(cmd)) = host.parent.read_with(cx, |owner, _| {
-                    match hotkeys::resolve(&owner.workspace, &chord)? {
+                    match hotkeys::resolve_window(&owner.workspace, &owner.layouts, &chord)? {
                         Cmd::Quick if owner.workspace.quick_switcher => Some(Cmd::Quick),
                         c @ (Cmd::Close
                         | Cmd::CloseWindow
@@ -510,7 +499,7 @@ impl Desk {
             .size_full()
             .flex()
             .flex_col()
-            .font_family(crate::fonts::ui())
+            .map(crate::fonts::ui_style)
             .text_sm()
             .bg(self.tab_surface())
             .text_color(self.css_color(

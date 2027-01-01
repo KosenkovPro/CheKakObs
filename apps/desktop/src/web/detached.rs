@@ -20,6 +20,13 @@ impl Desk {
         self.detach_page(i, w, cx)
     }
     pub(super) fn detach_page(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.can_open_attachment_window(i) {
+            if let Err(message) = self.open_attachment_window(i, w, cx) {
+                self.status = message;
+                cx.notify();
+            }
+            return;
+        }
         self.detach_with_mode(i, false, w, cx)
     }
     pub(super) fn video_fullscreen(
@@ -29,12 +36,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(p) = self
-            .web
-            .items
-            .get(i)
-            .filter(|p| p.video.is_some() && !p.opening)
-        else {
+        let Some(p) = self.web.items.get(i).filter(|p| p.is_video() && !p.opening) else {
             return;
         };
         if let Some(host) = p.host {
@@ -70,7 +72,7 @@ impl Desk {
             return;
         }
         let Some((display_id, bounds)) = placement::restore(
-            None,
+            p.window_placement.as_ref(),
             crate::placement::parent_display(w, cx),
             [940., 660.],
             cx,
@@ -99,8 +101,10 @@ impl Desk {
             }),
             ..Default::default()
         };
+        let cli_focus = self.cli_focus.clone();
         let pending = cx.open_window(options, move |w, cx| {
             let view = cx.new(|cx| {
+                cli_focus.track(w, cx);
                 if let Some(parent) = desk.upgrade() {
                     cx.observe(&parent, |_, _, cx| cx.notify()).detach();
                     let handle = w.window_handle();
@@ -157,8 +161,18 @@ impl Desk {
                     s.status = p.message.clone();
                     return;
                 };
-                let _ = handle.update(cx, |_, w, _| {
+                let _ = handle.update(cx, |_, w, cx| {
+                    p.window_placement =
+                        placement::capture(w, cx).or_else(|| p.window_placement.take());
                     if p.text_only || p.portable.is_some() {
+                        #[cfg(unix)]
+                        if let Some(surface) = &p.visual.surface
+                            && !surface.transfer(w)
+                        {
+                            p.message = "WebKit · не удалось перенести представление".into();
+                            w.remove_window();
+                            return;
+                        }
                         p.find = None;
                         p.host = Some(w.window_handle());
                         if fullscreen && !w.is_fullscreen() {
@@ -183,11 +197,15 @@ impl Desk {
                     w.remove_window();
                 });
                 if p.host.is_none() {
+                    p.window_placement = None;
                     let caption = s.appearance.language.text(
                         "Не удалось перенести вкладку в окно",
                         "Could not move tab to window",
                     );
-                    s.status = format!("{caption} · {}", p.message);
+                    s.status = format!(
+                        "{caption} · {}",
+                        super::messages::display(&p.message, s.appearance.language)
+                    );
                 }
             });
         })
@@ -236,7 +254,15 @@ impl Desk {
             return false;
         }
         p.find = None;
+        #[cfg(unix)]
+        if let Some(surface) = &p.visual.surface
+            && !surface.transfer(w)
+        {
+            p.message = "WebKit · не удалось вернуть представление".into();
+            return false;
+        }
         p.host = None;
+        p.window_placement = None;
         p.fullscreen.set(false);
         // A system close returns the controller without replacing a background
         // document. An explicit return also reveals the original tab if safe.
@@ -254,9 +280,7 @@ impl Desk {
                 self.view_focus.focus(w, cx);
             }
         }
-        if self.web.active != Some(i)
-            && (self.graph.is_some() || !self.parked_pages().any(|page| page == i))
-        {
+        if !self.displayed_pages().any(|page| page == i) {
             self.web.items[i].hide();
         }
         true
@@ -369,9 +393,9 @@ impl Render for Detached {
             s.tab_visits.web(self.key.clone());
         }
         let video = p.video.is_some();
-        let reading = p.text.is_some();
+        let reading = p.reader_visible();
         let fullscreen = video && w.is_fullscreen();
-        let free_f11 = video && s.resolve_shortcut("F11").is_none();
+        let free_f11 = video && s.shortcut_free("F11");
         p.fullscreen.set(fullscreen);
         let mut bar = div().flex().flex_none().items_center().p_1().bg(s.panel());
         if p.video.is_none() {
@@ -383,10 +407,14 @@ impl Render for Detached {
                     b.child(self.button(2, "→", Op::Forward, cx))
                 })
                 .child(self.button(3, "↻", Op::Reload, cx))
-                .when(!p.text_only, |b| {
+                .child(self.button(8, "↗", Op::External, cx))
+                .when(p.can_find_page(), |b| {
+                    b.child(self.button(12, lang.text("Найти", "Find"), Op::Find, cx))
+                })
+                .when(p.can_toggle_reader(), |b| {
                     b.child(self.button(
                         4,
-                        if p.text.is_some() {
+                        if p.showing_reader() {
                             lang.text("Страница", "Page")
                         } else {
                             lang.text("Чтение", "Reader")
@@ -402,27 +430,51 @@ impl Render for Detached {
                     p.blocked
                 )));
             }
-            if p.text.is_some() {
-                bar = bar.child(self.button(
-                    5,
-                    if p.selected().is_some() {
-                        lang.text("Сохранить выделение", "Save selection")
-                    } else {
-                        lang.text("Сохранить копию", "Save copy")
-                    },
-                    Op::Save,
-                    cx,
-                ))
+            if reading {
+                bar = bar
+                    .when(s.can_save_reader(i, cx), |bar| {
+                        bar.child(self.button(
+                            5,
+                            if p.selected().is_some() {
+                                lang.text("Сохранить выделение", "Save selection")
+                            } else {
+                                lang.text("Сохранить копию", "Save copy")
+                            },
+                            Op::Save(p.reader_target()),
+                            cx,
+                        ))
+                    })
+                    .when(s.can_clip_reader(i, cx), |bar| {
+                        bar.child(self.button(
+                            13,
+                            if p.selected().is_some() {
+                                lang.text("Вырезка выделения…", "Clip selection…")
+                            } else {
+                                lang.text("Вырезка…", "Clip…")
+                            },
+                            Op::Clip(p.reader_target()),
+                            cx,
+                        ))
+                    })
             }
         }
         let shortcut = hotkeys::Command::lookup(&Cmd::Close).and_then(|cmd| {
-            cmd.keys(&s.workspace)
-                .into_iter()
-                .find(|key| matches!(hotkeys::resolve(&s.workspace, key), Some(Cmd::Close)))
+            cmd.keys(&s.workspace).into_iter().find(|key| {
+                matches!(
+                    hotkeys::resolve_window(&s.workspace, &s.layouts, key),
+                    Some(Cmd::Close)
+                )
+            })
         });
         let label = shortcut.map_or_else(
             || lang.text("Вернуть вкладку", "Dock tab").to_string(),
-            |key| format!("{}  {key}", lang.text("Вернуть вкладку", "Dock tab")),
+            |key| {
+                format!(
+                    "{}  {}",
+                    lang.text("Вернуть вкладку", "Dock tab"),
+                    hotkeys::display_chord(key)
+                )
+            },
         );
         bar = bar
             .child(
@@ -489,7 +541,7 @@ impl Render for Detached {
             )
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
-                if reading
+                if !video
                     && s.desk
                         .update(cx, |d, cx| {
                             let Some(i) = d.web.locate(&s.key) else {
@@ -501,7 +553,7 @@ impl Render for Detached {
                 {
                     return;
                 }
-                if reading
+                if !video
                     && s.focus.is_focused(w)
                     && s.desk
                         .update(cx, |d, cx| {
@@ -532,10 +584,9 @@ impl Render for Detached {
                 let Some(key) = hotkeys::chord(&event.keystroke) else {
                     return;
                 };
-                let Ok(Some(cmd)) = s
-                    .desk
-                    .read_with(cx, |d, _| hotkeys::resolve(&d.workspace, &key))
-                else {
+                let Ok(Some(cmd)) = s.desk.read_with(cx, |d, _| {
+                    hotkeys::resolve_window(&d.workspace, &d.layouts, &key)
+                }) else {
                     return;
                 };
                 let op = match cmd {

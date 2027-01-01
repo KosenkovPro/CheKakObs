@@ -12,34 +12,64 @@ type MoveResult = (
 );
 use gpui_component::menu::PopupMenu;
 use vault::{LinkPolicy, relocated};
+// A destination viewer can outlive a removed file, even when the source
+// has no open tab. Apply the same rule to forward and inverse moves.
+fn occupies_destination(path: &str, moves: &[(String, String)]) -> bool {
+    moves
+        .iter()
+        .any(|(old, new)| old != new && relocated(path, new, old).is_some())
+}
+
 pub(super) fn menu_item(
     menu: PopupMenu,
     desk: &WeakEntity<Desk>,
     path: &str,
     cx: &App,
 ) -> PopupMenu {
-    if !desk.upgrade().is_some_and(|s| {
-        let s = s.read(cx);
-        s.can_move_tree() && (s.v.movable_entry(path) || s.v.contains_note(path))
-    }) {
+    let Some(owner) = desk.upgrade() else {
+        return menu;
+    };
+    let s = owner.read(cx);
+    let lang = s.appearance.language;
+    if !s.can_move_tree() || !s.v.movable_entry(path) {
         return menu;
     }
-    let owner = desk.clone();
-    let name = path.to_owned();
-    let multiple = desk.upgrade().is_some_and(|s| {
-        let s = s.read(cx);
-        s.selection.files.contains(path) && s.selection.files.len() > 1
-    });
-    menu.item(
-        PopupMenuItem::new(if multiple {
-            "Переместить выбранные…"
-        } else {
-            "Переименовать или переместить…"
+    let item = |label: &'static str, browse: bool| {
+        let owner = desk.clone();
+        let name = path.to_owned();
+        let source = Arc::downgrade(&s.v);
+        PopupMenuItem::new(label).on_click(move |_, w, cx| {
+            let _ = owner.update(cx, |s, cx| {
+                // Multiple rows use tree_menu::file_items. Never promote a stale
+                // single-folder action to a batch after a selection change.
+                if !source.ptr_eq(&Arc::downgrade(&s.v))
+                    || !s.term.is_empty()
+                    || !s.tree_rows_current()
+                    || !tree_selection::selectable(&s.v, &name, &s.collapsed)
+                    || (s.selection.files.contains(&name) && s.selection.files.len() > 1)
+                    || !s.can_move_tree()
+                    || !s.v.movable_entry(&name)
+                    || s.mcp_dialog_open()
+                    || s.jump_busy(cx)
+                {
+                    return;
+                }
+                if browse {
+                    s.review_folder_picker(name.clone(), None, w, cx);
+                } else {
+                    s.action(Cmd::RenameEntry(name.clone()), w, cx);
+                }
+            });
         })
-        .on_click(move |_, w, cx| {
-            let _ = owner.update(cx, |s, cx| s.action(Cmd::RenameEntry(name.clone()), w, cx));
-        }),
-    )
+    };
+    menu.item(item(
+        lang.text("Переименовать папку…", "Rename folder…"),
+        false,
+    ))
+    .item(item(
+        lang.text("Переместить папку в…", "Move folder to…"),
+        true,
+    ))
 }
 enum Revision {
     Ready(String),
@@ -52,11 +82,19 @@ pub(crate) struct LayoutImpact {
     pub(crate) last: bool,
     pub(crate) recent: bool,
     pub(crate) warning: Option<String>,
+    pub(crate) bookmark_warning: Option<String>,
 }
 
 impl LayoutImpact {
-    fn preview(before: &vault::Layouts, plan: &vault::RenamePlan) -> Self {
-        Self::for_moves(before, &plan.moves())
+    fn preview(
+        before: &vault::Layouts,
+        workspace: &vault::Workspace,
+        plan: &vault::RenamePlan,
+    ) -> Self {
+        let moves = plan.moves();
+        let mut impact = Self::for_moves(before, &moves);
+        impact.bookmark_warning = workspace.bookmark_move_warning(&moves);
+        impact
     }
 
     pub(crate) fn for_moves(before: &vault::Layouts, moves: &[(String, String)]) -> Self {
@@ -71,6 +109,7 @@ impl LayoutImpact {
                 last: before.last != next.last,
                 recent: before.recent != next.recent,
                 warning: None,
+                bookmark_warning: None,
             },
             Ok(None) => Self::default(),
             Err(message) => Self {
@@ -174,6 +213,39 @@ impl Desk {
         };
         self.rename_input(t.n.path.clone(), Revision::Ready(t.n.rev.clone()), w, cx);
     }
+    pub(super) fn review_kanban_move(
+        &mut self,
+        request: vault::bases::KanbanMove,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_move_tree()
+            || self.rename.is_some()
+            || self.deleting.is_some()
+            || self.jump_busy(cx)
+            || self.mcp_dialog_open()
+            || !self.sync(w, cx)
+        {
+            return false;
+        }
+        let path = request.path().to_owned();
+        let dest = request.destination().to_owned();
+        let v = self.v.clone();
+        let job = cx
+            .background_executor()
+            .spawn(async move { request.revision(&v) });
+        self.rename_input(path, Revision::Loading(job), w, cx);
+        if let Some(r) = &mut self.rename {
+            // Moving a Kanban card only requests a review, even with auto-links enabled.
+            r.review_destination = true;
+            r.input
+                .update(cx, |q, cx| q.set_value(format!("./{dest}"), w, cx));
+            self.plan_move(w, cx);
+            return true;
+        }
+        false
+    }
+
     fn rename_input(
         &mut self,
         source: String,
@@ -233,6 +305,25 @@ impl Desk {
         let group = (self.selection.files.len() > 1 && self.selection.files.contains(&path))
             .then(|| self.selection.files.clone());
         self.begin_entry_group(path, group, w, cx)
+    }
+
+    pub(super) fn review_folder_picker(
+        &mut self,
+        path: String,
+        group: Option<BTreeSet<String>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.rename.is_some() || self.picker.is_some() || !self.can_move_tree() {
+            return false;
+        }
+        self.review_window_entry(path, group, None, w, cx);
+        if self.rename.is_none() {
+            return false;
+        }
+        self.browse_destination(w, cx);
+        cx.notify();
+        self.picker.is_some()
     }
 
     pub(super) fn review_window_entry(
@@ -610,6 +701,7 @@ impl Desk {
         let dest = dest.to_owned();
         let v = self.v.clone();
         let layouts = self.layouts.clone();
+        let workspace = self.workspace.clone();
         r.conflicts = None;
         r.review_page = 0;
         r.rejected_write = None;
@@ -639,7 +731,7 @@ impl Desk {
                 };
                 let impact = result
                     .as_ref()
-                    .map(|plan| LayoutImpact::preview(&layouts, plan))
+                    .map(|plan| LayoutImpact::preview(&layouts, &workspace, plan))
                     .unwrap_or_default();
                 (rev, result, impact, conflicts)
             })
@@ -697,7 +789,8 @@ impl Desk {
                 let auto = !r.review_destination
                     && self.v.auto_links().unwrap_or(false)
                     && plan.warnings().is_empty()
-                    && r.layouts.warning.is_none();
+                    && r.layouts.warning.is_none()
+                    && r.layouts.bookmark_warning.is_none();
                 r.changes = None;
                 r.versions = None;
                 r.review_page = 0;
@@ -706,7 +799,7 @@ impl Desk {
                 r.plan = Some(plan);
                 self.status = "Проверьте изменения ссылок".into();
                 if auto {
-                    self.commit_move(LinkPolicy::Once, w, cx)
+                    self.start_reviewed_move(LinkPolicy::Once, true, w, cx)
                 }
             }
             Err(e) => self.status = e,
@@ -715,6 +808,16 @@ impl Desk {
     pub(super) fn commit_move(
         &mut self,
         policy: LinkPolicy,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_reviewed_move(policy, false, w, cx)
+    }
+
+    fn start_reviewed_move(
+        &mut self,
+        policy: LinkPolicy,
+        automatic: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -751,11 +854,7 @@ impl Desk {
             )
             .chain(self.files_out.keys().map(String::as_str))
             .chain(self.file_openings.keys().map(String::as_str))
-            .find(|path| {
-                moves
-                    .iter()
-                    .any(|(old, new)| old != new && relocated(path, new, old).is_some())
-            })
+            .find(|path| occupies_destination(path, &moves))
             .map(str::to_owned);
         if let Some(path) = occupied {
             self.status = format!("Закройте вкладку назначения «{path}» перед переносом");
@@ -804,7 +903,11 @@ impl Desk {
                 } else {
                     p.rewritten_paths()
                 };
-                let warning = v.apply_reviewed_rename(p, policy)?;
+                let warning = if automatic {
+                    v.apply_automatic_rename(p)?
+                } else {
+                    v.apply_reviewed_rename(p, policy)?
+                };
                 Ok((moves, format!("{new} · {report}"), warning, changes))
             },
             w,
@@ -846,21 +949,19 @@ impl Desk {
             move |v| {
                 let (moves, changes) = v
                     .undo_moves_guarded(expected.as_deref(), |moves| {
-                        for path in &open {
-                            for (old, new) in moves {
-                                let Some(target) = relocated(path, old, new) else {
-                                    continue;
-                                };
-                                if protected.contains(path) {
-                                    return Err(format!(
-                                        "Сначала проверьте связанную заметку «{path}»"
-                                    ));
-                                }
-                                if &target != path && open.contains(&target) {
-                                    return Err(format!(
-                                        "Закройте вкладку назначения «{target}» перед отменой"
-                                    ));
-                                }
+                        if let Some(path) = open.iter().find(|p| occupies_destination(p, moves)) {
+                            return Err(format!(
+                                "Закройте вкладку назначения «{path}» перед отменой"
+                            ));
+                        }
+                        for path in &protected {
+                            if moves
+                                .iter()
+                                .any(|(old, new)| relocated(path, old, new).is_some())
+                            {
+                                return Err(format!(
+                                    "Сначала проверьте связанную заметку «{path}»"
+                                ));
                             }
                         }
                         Ok(())
@@ -988,6 +1089,7 @@ impl Desk {
                 match result {
                     Ok(((moves, status, preference, changes), before, saved)) => {
                         if !changes.is_empty() {
+                            s.cancel_search_rebuild();
                             s.search_index = s.search_index.after_rewrite(&changes);
                             s.forget_graph_rewrites(&changes, cx);
                         }
@@ -1170,18 +1272,10 @@ impl Desk {
                 let Some(candidate) = rule.relocated(moves) else {
                     continue;
                 };
-                if candidate
-                    .template
-                    .as_ref()
-                    .is_some_and(|path| path.len() > 4096)
-                    || self.v.check_clip_rule(&next.journal, &candidate).is_err()
-                {
-                    skipped_rules += 1;
-                    continue;
-                }
                 *rule = candidate;
-                changed = true;
             }
+            skipped_rules = next.restore_invalid_clip_moves(&self.workspace, &self.v);
+            changed |= next.clip_rules != self.workspace.clip_rules;
         }
         self.selection = Default::default();
         self.relocate_graph_views(moves, cx);
@@ -1231,7 +1325,6 @@ impl Desk {
                     preview.relocate(old, new);
                 }
             }
-            changed |= self.workspace.bookmarks_enabled && next.relocate_bookmarks(old, new);
             for entry in self.back.iter_mut().chain(&mut self.ahead) {
                 let path = entry.path_mut();
                 if let Some(next) = relocated(path, old, new) {
@@ -1243,10 +1336,16 @@ impl Desk {
         self.recent_documents
             .retain(|path| seen.insert(path.clone()));
         let mut warning = String::new();
+        match next.relocate_bookmark_paths(moves) {
+            Ok(updated) => changed |= updated,
+            Err(e) => warning.push_str(&format!(" · Закладки не обновлены · {e}")),
+        }
         if changed {
             match self.v.save_workspace(&self.workspace, &next) {
                 Ok(()) => self.workspace = next,
-                Err(e) => warning = format!(" · Настройки путей или закладки не обновлены · {e}"),
+                Err(e) => warning.push_str(&format!(
+                    " · Настройки путей или закладки не обновлены · {e}"
+                )),
             }
         }
         if skipped_rules > 0 {
@@ -1367,10 +1466,10 @@ impl Desk {
             panel = panel.child(self.omitted_moves(r, cx));
         }
         if let Some(p) = &r.plan {
+            let lang = self.appearance.language;
             panel = panel
                 .child(if let Some(group) = &r.group {
                     let roots = p.batch_moves().len();
-                    let lang = self.appearance.language;
                     format!(
                         "{} · {}   {} · {roots}   {} · {}   {}",
                         lang.text("Выбрано", "Selected"),
@@ -1389,16 +1488,19 @@ impl Desk {
                     format!("{}  →  {}", p.from(), p.to())
                 })
                 .child(format!(
-                    "Обновить ссылки?   Ссылок · {}   Файлов · {}",
+                    "{}   {} · {}   {} · {}",
+                    lang.text("Обновить ссылки?", "Update links?"),
+                    lang.text("Ссылок", "Links"),
                     p.count(),
+                    lang.text("Файлов", "Files"),
                     p.files().count()
                 ));
             for (kind, from, to) in self.workspace.destination_changes(p) {
                 let label = match kind {
-                    vault::Destination::Note => "Новые заметки",
-                    vault::Destination::Attachment => "Вложения",
-                    vault::Destination::Canvas => "Холсты",
-                    vault::Destination::Web => "Веб-копии",
+                    vault::Destination::Note => lang.text("Новые заметки", "New notes"),
+                    vault::Destination::Attachment => lang.text("Вложения", "Attachments"),
+                    vault::Destination::Canvas => lang.text("Холсты", "Canvases"),
+                    vault::Destination::Web => lang.text("Веб-копии", "Web clips"),
                 };
                 panel = panel.child(div().text_sm().child(format!("{label} · {from} → {to}")));
             }
@@ -1410,10 +1512,56 @@ impl Desk {
                 .count();
             if rule_count > 0 {
                 panel = panel.child(div().text_sm().child(format!(
-                    "Папки и шаблоны веб-вырезок · Затронуто правил {rule_count} · Обновятся только доступные"
+                    "{} · {rule_count} · {}",
+                    lang.text("Правила веб-вырезок", "Web Clipper rules"),
+                    lang.text(
+                        "Обновятся только доступные",
+                        "Only available rules will be updated"
+                    )
                 )));
             }
-            let lang = self.appearance.language;
+            let bookmarks = self.workspace.planned_bookmarks(p);
+            let fields = self.workspace.journal.planned_fields(p);
+            if bookmarks > 0 || !fields.is_empty() {
+                let mut affected = Vec::new();
+                if bookmarks > 0 {
+                    affected.push(format!(
+                        "{} · {bookmarks}",
+                        lang.text("Закладки", "Bookmarks")
+                    ));
+                }
+                for field in fields {
+                    affected.push(
+                        match field {
+                            "dailyFolder" => lang.text("Папка дневника", "Daily notes folder"),
+                            "dailyTemplate" => lang.text("Шаблон дневника", "Daily note template"),
+                            "templateFolder" => lang.text("Папка шаблонов", "Templates folder"),
+                            "uniqueFolder" => {
+                                lang.text("Папка уникальных заметок", "Unique notes folder")
+                            }
+                            "uniqueTemplate" => {
+                                lang.text("Шаблон уникальной заметки", "Unique note template")
+                            }
+                            "composerTemplate" => {
+                                lang.text("Шаблон компоновщика", "Composer template")
+                            }
+                            "excluded" => lang.text("Исключённые пути", "Excluded paths"),
+                            _ => field,
+                        }
+                        .to_owned(),
+                    );
+                }
+                panel = panel.child(div().text_sm().child(affected.join(" · ")));
+            }
+            if let Some(message) = &r.layouts.bookmark_warning {
+                panel = panel.child(div().text_sm().text_color(self.accent()).child(format!(
+                    "{} · {message}",
+                    lang.text(
+                        "Закладки останутся без изменений",
+                        "Bookmarks will stay unchanged"
+                    )
+                )));
+            }
             if let Some(message) = &r.layouts.warning {
                 panel = panel.child(div().text_sm().text_color(self.accent()).child(format!(
                     "{} · {message}",
@@ -1715,5 +1863,23 @@ impl Desk {
             Cmd::Cancel,
             cx,
         )))
+    }
+}
+
+#[cfg(test)]
+mod move_destination_tests {
+    use super::occupies_destination;
+
+    #[test]
+    fn undo_protects_destination_even_without_a_source_tab() {
+        let moves = [
+            ("New/".into(), "Old/".into()),
+            ("B.md".into(), "A.md".into()),
+        ];
+        assert!(occupies_destination("Old/sub/file.pdf", &moves));
+        assert!(occupies_destination("A.md", &moves));
+        assert!(!occupies_destination("Old-copy/file.pdf", &moves));
+        assert!(!occupies_destination("New/sub/file.pdf", &moves));
+        assert!(!occupies_destination("A.md.bak", &moves));
     }
 }

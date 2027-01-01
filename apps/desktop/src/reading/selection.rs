@@ -25,10 +25,12 @@ type PointInText = (usize, usize);
 pub(crate) struct Selection {
     page: Weak<Page>,
     token_page: Weak<Page>,
+    hovered_link: Option<(Weak<Page>, usize, usize, usize)>,
     generation: u64,
     anchor: PointInText,
     head: PointInText,
     multiple: Vec<multiple::Span>,
+    requested_ranges: Option<Arc<multiple::RequestedRanges>>,
     dragging: bool,
     pub(crate) layouts: Layouts,
     preferred_x: Option<Pixels>,
@@ -39,6 +41,35 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
+    pub(crate) fn link_at(&self, page: &Arc<Page>, line: usize, run: usize) -> Option<usize> {
+        self.hovered_link
+            .as_ref()
+            .and_then(|(owner, i, start, byte)| {
+                (*i == line && *start == run && owner.ptr_eq(&Arc::downgrade(page)))
+                    .then_some(*byte)
+            })
+    }
+
+    pub(crate) fn hover_link(
+        &mut self,
+        page: &Weak<Page>,
+        line: usize,
+        run: usize,
+        byte: Option<usize>,
+    ) -> bool {
+        let current = self
+            .hovered_link
+            .as_ref()
+            .and_then(|(owner, i, start, byte)| {
+                (*i == line && *start == run && owner.ptr_eq(page)).then_some(*byte)
+            });
+        if current == byte {
+            return false;
+        }
+        self.hovered_link = byte.map(|at| (page.clone(), line, run, at));
+        true
+    }
+
     fn bounds(&self, page: &Arc<Page>) -> Option<(PointInText, PointInText)> {
         if self.cells.is_some()
             || self.head == self.anchor
@@ -206,6 +237,7 @@ impl Selection {
                     }
                     s.cells = None;
                     s.multiple.clear();
+                    s.requested_ranges = None;
                     s.page = initial.clone();
                     s.head = point;
                     s.begin_drag(e.position);
@@ -503,7 +535,7 @@ impl Selection {
         ));
         let fragments = self.fragment_count(page);
         if fragments > 1 {
-            hash.update(format!("{:?}", self.multiple));
+            hash.update(format!("{:?}:{:?}", self.multiple, self.requested_ranges));
         }
         let cell_selection = self.rectangle(page).map(|r| r.corners());
         let endpoints = self.page.ptr_eq(&Arc::downgrade(page)).then(|| {
@@ -614,6 +646,9 @@ impl Selection {
             .iter()
             .filter(|key| a.get(**key).is_some())
             .count();
+        if a.get("ranges").is_some() && a["operation"] != "selectRanges" {
+            return Err("Use ranges only with selectRanges");
+        }
         if a.get("direction").is_some()
             && !matches!(
                 a["operation"].as_str(),
@@ -669,6 +704,19 @@ impl Selection {
             Some("openSelection") if count == 0 => {
                 self.editor_target(page, rows, hidden)
                     .ok_or("Select literal text or cells in one complete table")?;
+            }
+            Some("selectRanges") if count == 0 => {
+                if self.dragging {
+                    return Err("Finish dragging before replacing the selection");
+                }
+                let text = scroll
+                    .painted_source()
+                    .ok_or("Wait for the reading page to paint")?;
+                self.select_ranges(&a["ranges"], &text, page, rows, hidden)?;
+                return Ok(
+                    json!({"done":true,"selectedFragments":self.fragment_count(page),
+                    "endpoints":[self.anchor,self.head]}),
+                );
             }
             Some("selectMarkdown")
                 if count == 2 && a.get("anchorRow").is_none() && a.get("headRow").is_none() =>
@@ -828,7 +876,7 @@ impl Selection {
             }
             _ => {
                 return Err(
-                    "Use selectSource or selectMarkdown with absolute byte offsets, revealPosition with headRow and head, select or selectCells with two positions, selectCell/Column with anchorRow and anchor, selectRow/Table with anchorRow, selectAll, find, openSelection, moveCell, extend, scroll, scrollTo, revealStart, revealEnd, clear, copy or copyHtml without positions",
+                    "Use selectRanges with ranges, selectSource or selectMarkdown with absolute byte offsets, revealPosition with headRow and head, select or selectCells with two positions, selectCell/Column with anchorRow and anchor, selectRow/Table with anchorRow, selectAll, find, openSelection, moveCell, extend, scroll, scrollTo, revealStart, revealEnd, clear, copy or copyHtml without positions",
                 );
             }
         }
