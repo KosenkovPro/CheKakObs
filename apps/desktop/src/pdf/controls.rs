@@ -8,12 +8,31 @@ pub(super) struct PageEntry {
 }
 
 impl PageEntry {
+    pub(super) fn token(&self, cx: &App) -> String {
+        crate::mcp_session::digest_hex(&format!(
+            "{:?}",
+            (
+                self.input.entity_id(),
+                self.zoom,
+                self.input.read(cx).value(),
+                self.composing(cx)
+            )
+        ))
+    }
+
     pub(super) fn composing(&self, cx: &App) -> bool {
         self.input.read(cx).is_composing()
     }
 }
 
 impl Desk {
+    pub(super) fn dismiss_pdf_entry(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.pdf.entry = None;
+        self.pdf.message.clear();
+        self.view_focus.focus(w, cx);
+        cx.notify();
+    }
+
     pub(super) fn edit_pdf_page(
         &mut self,
         digit: Option<&str>,
@@ -110,10 +129,8 @@ impl Desk {
             let text = text.trim();
             if entry.zoom {
                 if let Some(code) = parse_zoom(text) {
-                    self.pdf.entry = None;
-                    self.pdf.message.clear();
                     self.pdf.set_zoom(code);
-                    self.view_focus.focus(w, cx);
+                    self.dismiss_pdf_entry(w, cx);
                 } else {
                     self.pdf.message = self
                         .appearance
@@ -154,13 +171,10 @@ impl Desk {
                 cx.notify();
             }
         } else {
-            self.pdf.entry = None;
-            self.pdf.message.clear();
-            self.view_focus.focus(w, cx);
+            self.dismiss_pdf_entry(w, cx);
             if close {
                 self.close_pdf(w, cx);
             }
-            cx.notify();
         }
         true
     }

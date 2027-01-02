@@ -145,6 +145,7 @@ impl Desk {
             "loading":cache.is_none(),"error":cache.and_then(|c|c.result.as_ref().err()),
             "viewport":self.pdf_viewport(t),"revealingAnnotation":pdf.reveal_mark.get(),"editingPage":pdf.entry.as_ref().is_some_and(|e| !e.zoom),
             "editingZoom":pdf.entry.as_ref().is_some_and(|e| e.zoom),
+            "entryToken":pdf.entry.as_ref().filter(|e| !e.composing(cx)).map(|e|e.token(cx)),
             "message":pdf.message,"spread":pdf.spread(),"facingPage":pdf.partner(t),"continuous":pdf.continuous(),"fitWidth":pdf.zoom==vault::PdfState::FIT_WIDTH,"fitHeight":pdf.zoom==vault::PdfState::FIT_HEIGHT,"zoomLevel":(pdf.zoom<=5).then_some(pdf.zoom),"zoomPercent":vault::PdfState::zoom_percent(pdf.zoom),"scroll":pdf.position(),
             "sidebarState":self.pdf_sidebar_state(t),
             "sidebar":pdf.sidebar.is_some(),"annotations":pdf.browse_annotations,
@@ -220,6 +221,8 @@ impl Desk {
         check_parameters(
             a,
             match op {
+                "submitEntry" => &["page", "zoomPercent"],
+                "cancelEntry" => &[],
                 "copyClipboard" => &["page", "token", "format", "overwriteClipboard"],
                 "selectHit" | "showHits" => &["index", "token"],
                 "hideHits" => &["token"],
@@ -267,13 +270,48 @@ impl Desk {
             .find
             .as_ref()
             .is_some_and(|f| f.input.read(cx).is_composing())
-            || self.pdf.entry.is_some()
+            || (self.pdf.entry.is_some() && !matches!(op, "submitEntry" | "cancelEntry"))
             || self.picker.is_some()
             || self.review.is_some()
             || self.move_progress.is_some()
             || self.recovery_in_progress()
         {
             return Err("Finish current input or dialog first");
+        }
+        if matches!(op, "submitEntry" | "cancelEntry") {
+            let entry = self
+                .pdf
+                .entry
+                .as_ref()
+                .filter(|e| !e.composing(cx) && a["token"] == e.token(cx))
+                .ok_or("PDF input changed. Read desktop_pdf for a fresh entryToken.")?;
+            if op == "cancelEntry" {
+                self.dismiss_pdf_entry(w, cx);
+            } else if stale || stamp.is_none() {
+                return Err("PDF changed. Refresh viewer first.");
+            } else if entry.zoom {
+                check_parameters(a, &["zoomPercent"])?;
+                let code = a["zoomPercent"]
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .and_then(vault::PdfState::zoom_code)
+                    .ok_or("Expected integer zoomPercent from 25 to 400")?;
+                self.pdf.set_zoom(code);
+                self.dismiss_pdf_entry(w, cx);
+            } else {
+                check_parameters(a, &["page"])?;
+                let target = a["page"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| {
+                        self.pdf
+                            .page_count(t)
+                            .is_some_and(|max| (1..=max).contains(n))
+                    })
+                    .ok_or("Expected a valid one-based PDF page")?;
+                self.goto_pdf_page(target, w, cx);
+            }
+            return self.mcp_pdf_state(cx);
         }
         if op == "close" {
             self.close_pdf(w, cx);

@@ -182,6 +182,11 @@ const cases = [
   "tsvCommands",
   "clockCommands",
   "indexCommands",
+  "pdfEntry",
+  "popoutCommands",
+  "attachmentCommands",
+  "canvasGroupCommands",
+  "templateCommands",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -416,6 +421,49 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
             " alpha bravo charlie delta.\n"
           ).repeat(1536),
       );
+  }
+  if (scenario === "pdfEntry") {
+    await writeFile(join(root, "Lab.pdf"), syntheticPdf());
+  }
+  if (scenario === "attachmentCommands") {
+    for (const name of ["A.pdf", "B.pdf"])
+      await writeFile(join(root, name), syntheticPdf());
+  }
+  if (scenario === "canvasGroupCommands") {
+    await writeFile(
+      join(root, "Group.canvas"),
+      JSON.stringify({
+        nodes: [
+          {
+            type: "group",
+            id: "g",
+            label: "Lab group",
+            x: -60,
+            y: -60,
+            width: 500,
+            height: 400,
+          },
+          {
+            type: "text",
+            id: "n",
+            x: 0,
+            y: 0,
+            width: 150,
+            height: 120,
+            text: "Example",
+          },
+        ],
+        edges: [],
+      }),
+    );
+  }
+  if (scenario === "templateCommands") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "Head\n\n- first\n- second\n- third\n\n7. first\n9. second\n\nBody text\n\n[[Topic|Caption]]\n\nEnd\n",
+    );
+    await mkdir(join(root, "Templates"));
+    await writeFile(join(root, "Templates", "Body.md"), "## {{title}} / Lab\n");
   }
   let canvasSource;
   if (scenario === "canvas") {
@@ -3795,6 +3843,228 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       await delay(200);
       assert.equal((await call("desktop_search")).query, "");
       console.log("indexCommands OK");
+    } else if (scenario === "pdfEntry") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const doc = "Lab.pdf";
+      await call("desktop_open_document", { path: doc });
+      const read = () => call("desktop_pdf", { path: doc });
+      async function ready(predicate) {
+        let state;
+        for (let i = 0; i < 120; i++) {
+          state = await read();
+          assert(!state.error);
+          if (!state.loading && state.viewport && predicate(state))
+            return state;
+          await delay(100);
+        }
+        assert.fail(
+          "PDF page " +
+            state.page +
+            " zoom " +
+            state.zoomPercent +
+            " editing " +
+            state.editingPage +
+            "/" +
+            state.editingZoom,
+        );
+      }
+      const act = (operation, token, fields = {}, fail = false) =>
+        call(
+          "desktop_pdf_navigate",
+          { path: doc, operation, token, ...fields },
+          fail,
+        );
+      await ready((s) => s.pages === 3 && s.page === 1);
+      await execute("pdf-go-to-page");
+      const page = await ready((s) => s.editingPage && s.entryToken);
+      assert(!page.editingZoom);
+      await act("submitEntry", page.entryToken, { page: 4 }, true);
+      await act("submitEntry", page.entryToken, { zoomPercent: 130 }, true);
+      assert.equal((await read()).page, 1);
+      await act("submitEntry", page.entryToken, { page: 2 });
+      await ready((s) => !s.editingPage && s.page === 2);
+      await execute("pdf-go-to-page");
+      const reopened = await ready((s) => s.editingPage && s.entryToken);
+      assert.notEqual(reopened.entryToken, page.entryToken);
+      await act("cancelEntry", page.entryToken, {}, true);
+      await act("cancelEntry", reopened.entryToken);
+      await ready((s) => !s.editingPage && s.page === 2 && !s.entryToken);
+      await execute("pdf-zoom-percent");
+      const zoom = await ready((s) => s.editingZoom && s.entryToken);
+      await act("submitEntry", zoom.entryToken, { page: 1 }, true);
+      await act("submitEntry", zoom.entryToken, { zoomPercent: 137 });
+      await ready((s) => !s.editingZoom && s.zoomPercent === 137);
+      await execute("pdf-zoom-percent");
+      const again = await ready((s) => s.editingZoom && s.entryToken);
+      await act("submitEntry", zoom.entryToken, { zoomPercent: 150 }, true);
+      await act("cancelEntry", again.entryToken);
+      await ready(
+        (s) => !s.editingZoom && !s.entryToken && s.zoomPercent === 137,
+      );
+      await execute("pdf-first-page");
+      await ready((s) => s.page === 1);
+      assert.equal(await readFile(join(root, doc), "utf8"), syntheticPdf());
+      console.log("pdfEntry OK");
+    } else if (scenario === "popoutCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await execute("popout");
+      await delay(600);
+      const views = () => call("desktop_views");
+      const before = await views();
+      const item = before.views.find(
+        (v) => v.window !== "main" && v.path === path,
+      );
+      assert(item?.view && item.kind === "note");
+      assert(before.windowStates[item.window].allowed);
+      assert.equal(
+        before.windowStates[item.window].screen,
+        before.windowStates.main.screen,
+      );
+      await call("desktop_execute", { view: item.view, id: "close-window" });
+      await delay(400);
+      const result = await views();
+      assert.deepEqual(Object.keys(result.windowStates), ["main"]);
+      assert(result.views.some((t) => t.path === path && t.window === "main"));
+      await call(
+        "desktop_execute",
+        { view: item.view, id: "close-window" },
+        true,
+      );
+      assert((await views()).windowStates.main);
+      console.log("popoutCommands OK");
+    } else if (scenario === "attachmentCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      for (const name of ["A.pdf", "B.pdf"]) {
+        await call("desktop_open_document", { path: name });
+        await delay(600);
+      }
+      const views = () => call("desktop_views");
+
+      const size = {};
+      for (const axis of ["right", "down"]) {
+        await execute("spread-files-" + axis);
+        await delay(400);
+        const s = await views();
+        assert.equal(s.mainGroups.length, 2);
+        const a = s.views.find((v) => v.path === "A.pdf" && v.visible);
+        const b = s.views.find((v) => v.path === "B.pdf" && v.visible);
+        assert(a && b);
+        assert.notEqual(a.group, b.group);
+        const current = await call("desktop_pdf", { path: "B.pdf" });
+        size[axis] = current.viewport.size;
+        await execute("merge-groups");
+        await delay(300);
+        assert.equal((await views()).mainGroups.length, 1);
+      }
+      assert(
+        size.right[0] < size.down[0] && size.right[1] > size.down[1],
+        JSON.stringify(size),
+      );
+      console.log("attachmentCommands OK");
+    } else if (scenario === "canvasGroupCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const doc = "Group.canvas";
+      const source = await readFile(join(root, doc), "utf8");
+      await call("desktop_open_document", { path: doc });
+      const read = () => call("desktop_canvas", { path: doc });
+      let c = await read();
+      for (let i = 0; i < 100 && !c.viewport; i++) {
+        await delay(80);
+        c = await read();
+      }
+      assert(c.viewport);
+      await execute("canvas-jump-group");
+      c = await read();
+      assert.equal(c.groupJump.count, 1);
+      assert.match(c.groupJump.items[0].label, /Lab group/);
+      await call("desktop_canvas_options", {
+        path: doc,
+        revision: c.revision,
+        operation: "groupChoose",
+        token: c.groupJump.token,
+        groupIndex: c.groupJump.items[0].groupIndex,
+      });
+      c = await read();
+      assert.equal(c.primaryNodeId, "g");
+      assert.equal(c.groupJump.open, false);
+      await execute("canvas-export-image");
+      c = await read();
+      assert(c.options.pngExport.pixels.every((x) => x > 0));
+      const option = async (
+        operation,
+        token = c.options.token,
+        fail = false,
+      ) => {
+        await call(
+          "desktop_canvas_options",
+          { path: doc, revision: c.revision, operation, token },
+          fail,
+        );
+        c = await read();
+      };
+      const old = c.options.token;
+      await option("pngPrivacy");
+      assert.equal(c.options.pngExport.privacy, true);
+      await option("pngCancel", old, true);
+      await option("pngZoom");
+      assert.equal(c.options.pngExport.zoomPercent, 25);
+      await option("pngCancel");
+      assert.equal(c.options.open, false);
+      assert.equal(await readFile(join(root, doc), "utf8"), source);
+      console.log("canvasGroupCommands OK");
+    } else if (scenario === "templateCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+      const args = {
+        section: "templates",
+        source: JSON.stringify({ folder: "Templates" }),
+      };
+      const preview = await call("desktop_journal_settings", args);
+      assert(preview.canSave);
+      await call("desktop_save_journal_settings", {
+        ...args,
+        token: preview.token,
+        reviewed: true,
+      });
+      await select(0);
+      await execute("templates");
+      await delay(200);
+      const p = await call("desktop_picker");
+      assert.equal(p.rows[0].path, "Templates/Body.md");
+      assert.equal(p.rows[0].target, "Edit.md");
+      await call("desktop_choose", { index: 0, token: p.token });
+      await delay(200);
+      const inserted = await clean();
+      assert.equal(inserted.text, "## Edit / Lab\n" + initial);
+      assert.equal(
+        await readFile(join(root, "Edit.md"), "utf8"),
+        inserted.text,
+      );
+      assert.equal(
+        await readFile(join(root, "Templates", "Body.md"), "utf8"),
+        "## {{title}} / Lab\n",
+      );
+      await call("desktop_undo", { token: inserted.token });
+      assert.equal((await clean()).text, initial);
+      console.log("templateCommands OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
