@@ -56,6 +56,32 @@ pub(super) fn xid(window: &Window) -> Option<u32> {
     }
 }
 
+// GTK creates a native child with the visual of its default X screen.
+// A parent on another root (e.g. Xvfb screen 1) cannot use that visual.
+// Fall back to the existing offscreen renderer for that parent.
+#[cfg(target_os = "linux")]
+pub(super) fn same_x_screen(window: &Window, parent: u32) -> Option<bool> {
+    use gtk::glib::prelude::Cast;
+    use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+    use x11rb::{protocol::xproto::ConnectionExt, xcb_ffi::XCBConnection};
+
+    let root = gtk::gdk::Display::default()?
+        .default_screen()
+        .root_window()?
+        .downcast::<gdkx11::X11Window>()
+        .ok()?;
+    let display = window.display_handle().ok()?;
+    let RawDisplayHandle::Xcb(raw) = display.as_raw() else {
+        return None;
+    };
+    // SAFETY: GPUI owns the connection throughout this synchronous geometry
+    // query. Dropping this wrapper neither closes it nor drains its events.
+    let conn =
+        unsafe { XCBConnection::from_raw_xcb_connection(raw.connection?.as_ptr(), false) }.ok()?;
+    let geometry = conn.get_geometry(parent).ok()?.reply().ok()?;
+    Some(u32::try_from(root.xid()).ok()? == geometry.root)
+}
+
 #[cfg(target_os = "linux")]
 fn move_view(child: &mut Native, window: &Window) -> Option<()> {
     use gtk::{glib::prelude::Cast, prelude::WidgetExt};

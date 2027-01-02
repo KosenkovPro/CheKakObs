@@ -84,6 +84,12 @@ const cases = [
   "preferenceCommands",
   "panelCommands",
   "propertyCommands",
+  "cursorCommands",
+  "headingCommands",
+  "taskCommands",
+  "foldCommands",
+  "dialogCommands",
+  "exportPreview",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -161,6 +167,30 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
   if (scenario === "pdfCommands" || scenario === "pdfSearchCommands") {
     await writeFile(join(root, "Lab.pdf"), syntheticPdf());
   }
+  if (scenario === "cursorCommands") {
+    await writeFile(
+      join(root, "Cursor.md"),
+      "alpha (beta)\nalpha delta\nalpha gamma\nalpha final",
+    );
+  }
+  if (scenario === "headingCommands") {
+    await writeFile(
+      join(root, "Cursor.md"),
+      "# Top\nIntro [[План]] #one\n## Left\nOne [[План]] #two\n### Child\nBody\n## Right\nEnd\n# Bottom\nDone",
+    );
+  }
+  if (scenario === "taskCommands") {
+    await writeFile(
+      join(root, "Cursor.md"),
+      "# Tasks\n- [ ] A\n- [x] B\n- [!] C\n- [ ] D\n- [X] E\n- [!] F",
+    );
+  }
+  if (scenario === "foldCommands") {
+    await writeFile(
+      join(root, "Cursor.md"),
+      "# A\n1\n## B\n2\n### C\n3\n#### D\n4\n##### E\n5\n###### F\n6",
+    );
+  }
   let canvasSource;
   if (scenario === "canvas") {
     const board = "Lab.canvas";
@@ -223,7 +253,16 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
           .map((k) => [k, process.env[k]]),
       ),
     },
-    stderr: "inherit",
+    stderr: "pipe",
+  });
+  // GTK may report an invalid child surface even when the MCP call succeeds.
+  let critical = false,
+    tail = "";
+  transport.stderr.setEncoding("utf8").on("data", (chunk) => {
+    process.stderr.write(chunk);
+    const message = tail + chunk;
+    critical ||= /(?:Gdk|Gtk|GLib-GObject)-CRITICAL/.test(message);
+    tail = message.slice(-32);
   });
   const passed = new Set(),
     refused = new Set(),
@@ -1543,6 +1582,288 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       assert.equal((await call("desktop_property_list")).total, 1);
 
       console.log("propertyCommands OK");
+    } else if (scenario === "cursorCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Cursor.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function select(anchor, head = anchor) {
+        await call("desktop_select", {
+          token: (await editor()).token,
+          anchor,
+          head,
+        });
+      }
+      const run = async (id) => {
+        console.log(id);
+        await execute(id);
+        return editor();
+      };
+      await select(0, 5);
+      async function verify(id, line, column, count, fragments) {
+        const c = (await run(id)).cursor;
+        assert.deepEqual(
+          [c.line, c.column, c.selections, c.selectedFragments],
+          [line, column, count, fragments],
+          id,
+        );
+      }
+      await verify("select-next-occurrence", 2, 6, 2, 2);
+      await verify("skip-occurrence", 3, 6, 2, 2);
+      await verify("skip-prev-occurrence", 2, 6, 2, 2);
+      await verify("select-prev-occurrence", 4, 6, 3, 3);
+      await verify("select-all-occurrences", 4, 6, 4, 4);
+      await verify("reverse-selections", 4, 1, 4, 4);
+      await verify("keep-primary", 4, 1, 1, 1);
+      await verify("undo-selection", 4, 1, 4, 4);
+      await verify("redo-selection", 4, 1, 1, 1);
+      await select(0, 35);
+      await verify("split-selection-lines", 3, 11, 3, 3);
+      await verify("cursor-line-starts", 3, 1, 3, 0);
+      await verify("cursor-previous", 2, 1, 3, 0);
+      await verify("cursor-next", 3, 1, 3, 0);
+      await select(0, 35);
+      await verify("cursor-line-ends", 3, 11, 3, 0);
+      await select(16);
+      await verify("cursor-above", 2, 4, 2, 0);
+      await verify("cursor-below", 2, 4, 3, 0);
+      await verify("select-line", 4, 1, 1, 1);
+      await select(6);
+      await verify("match-bracket", 1, 13, 1, 0);
+      await select(8);
+      await verify("expand-brackets", 1, 12, 1, 1);
+      assert.equal((await editor()).dirty, false);
+      assert.equal(
+        await readFile(join(root, "Cursor.md"), "utf8"),
+        "alpha (beta)\nalpha delta\nalpha gamma\nalpha final",
+      );
+      console.log("cursorCommands OK");
+    } else if (scenario === "headingCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Cursor.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function select(anchor, head = anchor) {
+        await call("desktop_select", {
+          token: (await editor()).token,
+          anchor,
+          head,
+        });
+      }
+      const run = async (id) => {
+        console.log(id);
+        await execute(id);
+        return editor();
+      };
+      await select(0);
+      async function verify(id, line, column, count, fragments) {
+        const c = (await run(id)).cursor;
+        assert.deepEqual(
+          [c.line, c.column, c.selections, c.selectedFragments],
+          [line, column, count, fragments],
+          id,
+        );
+      }
+      await verify("heading-next", 3, 1, 1, 0);
+      await verify("heading-next", 5, 1, 1, 0);
+      await verify("heading-parent", 3, 1, 1, 0);
+      await verify("heading-previous", 1, 1, 1, 0);
+      await verify("section-next", 9, 1, 1, 0);
+      await verify("section-previous", 1, 1, 1, 0);
+      await verify("section-select", 1, 1, 1, 1);
+      await verify("section-select-body", 2, 1, 1, 1);
+      await select(0);
+      await verify("link-next", 2, 15, 1, 1);
+      await verify("link-next", 4, 13, 1, 1);
+      await verify("link-previous", 2, 15, 1, 1);
+      await select(15);
+      await verify("select-link", 2, 15, 1, 1);
+      await verify("tag-next", 2, 20, 1, 1);
+      await verify("tag-next", 4, 18, 1, 1);
+      await verify("tag-previous", 2, 20, 1, 1);
+      assert.equal((await editor()).dirty, false);
+      assert.equal(
+        await readFile(join(root, "Cursor.md"), "utf8"),
+        (await editor()).text,
+      );
+      console.log("headingCommands OK");
+    } else if (scenario === "taskCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Cursor.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function select(anchor, head = anchor) {
+        await call("desktop_select", {
+          token: (await editor()).token,
+          anchor,
+          head,
+        });
+      }
+      const run = async (id) => {
+        console.log(id);
+        await execute(id);
+        return editor();
+      };
+
+      async function verify(id, line, column, count, fragments) {
+        const c = (await run(id)).cursor;
+        assert.deepEqual(
+          [c.line, c.column, c.selections, c.selectedFragments],
+          [line, column, count, fragments],
+          id,
+        );
+      }
+      for (const [kind, line] of [
+        ["open", 2],
+        ["done", 3],
+        ["custom", 4],
+      ]) {
+        await select(0);
+        await verify("task-next-" + kind, line, 4, 1, 0);
+        await verify("task-next-" + kind, line + 3, 4, 1, 0);
+        await verify("task-previous-" + kind, line, 4, 1, 0);
+        await verify("task-select-" + kind, line, 6, 2, 2);
+      }
+      await verify("task-select-statuses", 4, 5, 2, 2);
+      assert.equal((await editor()).dirty, false);
+      console.log("taskCommands OK");
+    } else if (scenario === "foldCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Cursor.md" });
+      await delay(400);
+      const folds = () => call("desktop_folds");
+      for (let i = 0; i < 60 && !(await folds()).sectionsReady; i++)
+        await delay(60);
+      assert.equal((await folds()).total, 6);
+      async function verify(id, levels) {
+        await execute(id);
+        const result = await folds();
+        assert.deepEqual(
+          result.folds.filter((x) => x.folded).map((x) => x.headingLevel),
+          levels,
+          id,
+        );
+      }
+      const all = [1, 2, 3, 4, 5, 6];
+      await verify("toggle-fold", [1]);
+      await verify("toggle-fold", []);
+      await verify("fold-branch", all);
+      await verify("unfold-branch", []);
+      await verify("fold-more", [1]);
+      await verify("fold-less", []);
+      await verify("collapse-reading", all);
+      await verify("expand-reading", []);
+      for (const level of all) await verify("fold-level-" + level, [level]);
+      assert.equal((await call("desktop_editor")).dirty, false);
+      console.log("foldCommands OK");
+    } else if (scenario === "dialogCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const dialogs = async () => (await call("desktop_state")).dialogs;
+      for (const [id, kind] of [
+        ["palette", "palette"],
+        ["go-to-line", "goTo"],
+        ["go-to-heading", "goTo"],
+        ["go-to-block", "goTo"],
+        ["daily-date", "calendar"],
+        ["new-folder", "newFolder"],
+        ["new-base", "newBase"],
+        ["insert-base", "newBase"],
+        ["new-canvas", "newCanvas"],
+        ["recent-tabs", "recentTabs"],
+        ["find-tabs", "openTabs"],
+        ["quick", "quick"],
+        ["move-current-note", "destination"],
+        ["rename", "rename"],
+        ["history", "history"],
+        ["drafts", "drafts"],
+        ["trash", "trash"],
+        ["delete", "delete"],
+        ["merge-note", "composition"],
+        ["export-note", "publication"],
+      ]) {
+        console.log("checking", id);
+        await execute(id);
+        let d;
+        for (let i = 0; i < 60; i++) {
+          await delay(80);
+          d = (await dialogs()).at(-1);
+          if (d?.kind === kind && !d.pending) break;
+        }
+        assert.equal(d?.kind, kind, id);
+        assert.equal(d.pending, false);
+        const cancel = async (tool, operation) => {
+          const read = "desktop_" + tool;
+          let state;
+          for (let i = 0; i < 60; i++) {
+            state = await call(read);
+            if (!state.busy && !state.pending) break;
+            await delay(80);
+          }
+          assert(!state.busy && !state.pending, tool);
+          const control =
+            tool === "picker" ? "desktop_dismiss" : read + "_control";
+          await call(control, { token: state.token, operation });
+        };
+        if (kind === "destination") {
+          assert.equal((await call("desktop_rename")).busy, true);
+          await cancel("picker");
+          if ((await dialogs()).length) await cancel("rename", "cancel");
+        } else if (d.controls.includes("desktop_dismiss"))
+          await cancel("picker");
+        else if (d.read === "desktop_rename") await cancel("rename", "cancel");
+        else if (d.read === "desktop_recovery")
+          await cancel("recovery", "close");
+        else if (d.read === "desktop_composition")
+          await cancel("composition", "cancel");
+        else if (d.read === "desktop_publish") await cancel("publish", "close");
+        else assert.fail(id);
+        assert.deepEqual(await dialogs(), [], id);
+      }
+
+      console.log("dialogCommands OK");
+    } else if (scenario === "exportPreview") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await execute("export-note");
+      async function until(predicate) {
+        let state;
+        for (let i = 0; i < 180; i++) {
+          state = await call("desktop_publish");
+          if (state.error)
+            assert.fail(JSON.stringify(state.error).slice(0, 320));
+          if (!state.busy && predicate(state)) return state;
+          await delay(200);
+        }
+        assert.fail("Export preview timeout " + state.mode);
+      }
+      const preview = await until((s) => s.edition?.printable);
+      assert.equal(preview.mode, "review");
+      assert(preview.actions.includes("pdfPreview"));
+      await call("desktop_publish_control", {
+        token: preview.token,
+        operation: "pdfPreview",
+      });
+      const proof = await until((s) => s.mode === "pdfPreview");
+      console.log(
+        proof.edition.pdfPages,
+        proof.edition.bytes,
+        proof.edition.sheetMatches,
+      );
+      assert.equal(proof.edition.pdfPage, 1);
+      assert.ok(proof.edition.pdfPages >= 1);
+      assert.ok(proof.edition.bytes > 0);
+      assert.equal(proof.edition.sheetMatches, true);
+      await call("desktop_publish_control", {
+        token: proof.token,
+        operation: "close",
+      });
+
+      console.log("exportPreview OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
@@ -1782,19 +2103,20 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     }
     assert.equal(await readFile(join(root, path), "utf8"), text);
     console.log("BOM, YAML, CRLF OK");
-    // Only completed scenarios contribute. Never persist tokens, paths or document content.
-    const report = {
-      scenario,
-      passed: [...passed].sort(),
-      refused: [...refused].sort(),
-      commands: [...dispatched].sort(),
-    };
-    await writeFile(
-      join(base, "sdk-actions.json"),
-      JSON.stringify(report, null, 2),
-    );
-    console.log("SDK actions", JSON.stringify(report));
   } finally {
     await client.close();
   }
+  assert(!critical, "Desktop reported a GTK critical error during " + scenario);
+  // Only completed scenarios contribute. Never persist tokens, paths or document content.
+  const report = {
+    scenario,
+    passed: [...passed].sort(),
+    refused: [...refused].sort(),
+    commands: [...dispatched].sort(),
+  };
+  await writeFile(
+    join(base, "sdk-actions.json"),
+    JSON.stringify(report, null, 2),
+  );
+  console.log("SDK actions", JSON.stringify(report));
 }

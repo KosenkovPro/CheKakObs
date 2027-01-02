@@ -80,6 +80,10 @@ fn embed(
     };
     let (view, frame) = if let Some(xid) = xid
         && gtk::gdk::Display::default()?.type_().name() == "GdkX11Display"
+        && u32::try_from(xid)
+            .ok()
+            .and_then(|id| relocate::same_x_screen(w, id))
+            == Some(true)
     {
         // SAFETY: Xlib and XCB address the same X11 window by XID. The borrowed
         // GPUI handle remains live through construction on the owning UI thread.
