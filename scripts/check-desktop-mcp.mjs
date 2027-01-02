@@ -73,6 +73,9 @@ const cases = [
   "pdf",
   "canvas",
   "bases",
+  "panels",
+  "ribbon",
+  "tree",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -141,6 +144,11 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
         'filters: file.ext == "md"\nviews:\n  - type: table\n    name: List\n    order: [file.name, id]\n  - type: cards\n    name: Board\n';
     await writeFile(join(root, db), source);
     await writeFile(join(root, "Another.md"), "---\nid: 22\n---\n# Test\n");
+  }
+  if (scenario === "tree") {
+    await mkdir(join(root, "Folder"));
+    await writeFile(join(root, "Folder", "Child.md"), "# Child");
+    await writeFile(join(root, "B.md"), "# B");
   }
   let canvasSource;
   if (scenario === "canvas") {
@@ -217,6 +225,20 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     return v.structuredContent;
   };
   const execute = (id) => call("desktop_execute", { id });
+  function controller(name, state = name + "s") {
+    const read = () => call("desktop_" + state);
+    const act = async (operation, args = {}, fail = false) => {
+      console.log(name, operation);
+      await call(
+        "desktop_" + name + "_control",
+        { operation, token: (await read()).token, ...args },
+        fail,
+      );
+      await delay(90);
+      return read();
+    };
+    return [read, act];
+  }
   async function menu() {
     let offset = 0,
       ids = new Set();
@@ -936,6 +958,145 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       assert.equal(b.sourceVisible, false);
       assert.equal(await readFile(join(root, db), "utf8"), source);
       console.log("Bases sorting, views, search, source and stale tokens OK");
+    } else if (scenario === "panels") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const [panels, panel] = controller("panel");
+      const initial = await panels();
+      for (const side of ["left", "right"]) {
+        const start = initial[side];
+        const stale = (await panels()).token;
+        const hidden = await panel("hide", { side });
+        assert.equal(hidden[side].expanded, false);
+        await panel("show", { side, token: stale }, true);
+        assert.equal((await panel("show", { side }))[side].expanded, true);
+        const width = start.width + 30;
+        assert.equal(
+          (await panel("resize", { side, width }))[side].width,
+          width,
+        );
+        assert.equal(
+          (await panel("resetWidth", { side }))[side].width,
+          start.width,
+        );
+        for (const tab of [
+          ...start.tabs.filter((t) => t !== start.active),
+          start.active,
+        ]) {
+          const next = await panel("select", { side, tab });
+          assert.equal(next[side].active, tab);
+        }
+      }
+      assert.equal(
+        (await panel("pin", { side: "right", tab: "properties", path })).right
+          .pinned,
+        true,
+      );
+      assert.equal(
+        (await panel("unpin", { side: "right", tab: "properties", path })).right
+          .pinned,
+        false,
+      );
+      assert.equal(
+        (await panel("swapSides", { side: "left" })).swapped,
+        !initial.swapped,
+      );
+      assert.equal(
+        (await panel("swapSides", { side: "left" })).swapped,
+        initial.swapped,
+      );
+
+      console.log("panels OK");
+    } else if (scenario === "ribbon") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const [ribbon, act] = controller("ribbon", "ribbon");
+      const start = await ribbon();
+      const [first, second] = start.items;
+      const id = first.id;
+      const item = (r) => r.items.find((x) => x.id === id);
+      assert.equal(item(await act("hide", { id })).hidden, true);
+      await act("show", { id, token: start.token }, true);
+      assert.equal(item(await act("show", { id })).visible, true);
+      assert.equal(item(await act("down", { id })).index, 1);
+      assert.equal(item(await act("up", { id })).index, 0);
+      assert.equal(
+        item(await act("last", { id })).index,
+        start.items.length - 1,
+      );
+      assert.equal(
+        item(await act("before", { id, before: second.id })).index,
+        0,
+      );
+      assert.equal((await act("focus", { id })).focusedId, id);
+      assert.equal((await act("returnToDocument", { id })).focusedId, null);
+      await execute("toggle-ribbon");
+      await delay(150);
+      assert.equal((await ribbon()).shown, false);
+      assert.equal((await act("showRibbon")).shown, true);
+      await execute("focus-ribbon");
+      await delay(150);
+      assert.equal((await ribbon()).focusedId, id);
+      await act("returnToDocument", { id });
+
+      console.log("ribbon OK");
+    } else if (scenario === "tree") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const [tree, act] = controller("tree", "tree");
+
+      const folder = "Folder/";
+      for (const order of [
+        "Reverse",
+        "ModifiedNewest",
+        "ModifiedOldest",
+        "CreatedNewest",
+        "CreatedOldest",
+        "Name",
+      ]) {
+        assert.equal((await act("sort", { order })).order, order);
+      }
+      assert.equal(
+        (await act("followActive", { enabled: true })).followActive,
+        true,
+      );
+      assert.equal(
+        (await act("followActive", { enabled: false })).followActive,
+        false,
+      );
+      await act("expandAll");
+      assert.ok((await tree()).items.some((x) => x.path === "Folder/Child.md"));
+      await act("collapseAll");
+      assert.ok(
+        !(await tree()).items.some((x) => x.path === "Folder/Child.md"),
+      );
+      await act("expand", { path: folder });
+      assert.equal((await act("select", { path })).selectedCount, 1);
+      assert.equal((await act("toggle", { path: "B.md" })).selectedCount, 2);
+      assert.equal((await act("clear")).selectedCount, 0);
+      await execute("tree-select-files");
+      await delay(120);
+      assert.equal((await tree()).selectedCount, 3);
+      await act("clear");
+      for (const operation of [
+        "selectFolderNotes",
+        "selectFolderFiles",
+        "selectBranchNotes",
+        "selectBranchFiles",
+      ]) {
+        assert.equal((await act(operation, { path: folder })).selectedCount, 1);
+        await act("clear");
+      }
+      await act("collapseBranch", { path: folder });
+      await act("expandBranch", { path: folder });
+      assert.equal((await act("focusPanel")).focused, true);
+      assert.equal(
+        (await act("navigate", { direction: "first" })).cursor,
+        folder,
+      );
+      assert.equal((await act("returnFocus")).focused, false);
+
+      console.log("tree OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {

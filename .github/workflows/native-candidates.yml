@@ -4,6 +4,12 @@ run-name: Native candidates for ${{ github.sha }}
 on:
   workflow_dispatch:
     inputs:
+      only:
+        description: 'Build one macOS artifact for a targeted retry, or all platforms'
+        type: choice
+        options: [all, macos-arm64, macos-x64]
+        default: all
+        required: true
       cargo_jobs:
         description: 'Cargo parallelism per runner (choose 2 for a memory-constrained retry)'
         type: choice
@@ -32,24 +38,16 @@ env:
 
 jobs:
   package:
-    if: inputs.accepted_set == ''
+    if: inputs.accepted_set == '' && (inputs.only == 'all' || inputs.delivery == 'artifacts')
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: windows-x64
-            runner: windows-2025
-            suffix: zip
-          - target: linux-x64
-            runner: ubuntu-24.04
-            suffix: tar.gz
-          - target: macos-x64
-            runner: macos-15-intel
-            suffix: tar.gz
-          - target: macos-arm64
-            runner: macos-26
-            suffix: tar.gz
-    runs-on: ${{ matrix.runner }}
+        target: >-
+          ${{ fromJSON(inputs.only == 'macos-arm64' && '["macos-arm64"]' ||
+                      inputs.only == 'macos-x64' && '["macos-x64"]' ||
+                      '["windows-x64","linux-x64","macos-x64","macos-arm64"]') }}
+    runs-on: >-
+      ${{ fromJSON('{"windows-x64":"windows-2025","linux-x64":"ubuntu-24.04","macos-x64":"macos-15-intel","macos-arm64":"macos-26"}')[matrix.target] }}
     timeout-minutes: 300
     steps:
       - name: Support long paths on the Windows runner
@@ -184,12 +182,13 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ matrix.target }}
-          path: target/candidates/CheKakObs-v1.0.1-${{ matrix.target }}.${{ matrix.suffix }}
+          path: target/candidates/CheKakObs-v1.0.1-${{ matrix.target }}.${{ matrix.target == 'windows-x64' && 'zip' || 'tar.gz' }}
           if-no-files-found: error
           overwrite: true
           compression-level: 0
 
   stage:
+    if: inputs.only == 'all'
     needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -239,7 +238,7 @@ jobs:
 
   release:
     if: >-
-      always() && !cancelled() && github.ref == 'refs/heads/main' && inputs.delivery != 'artifacts' &&
+      always() && !cancelled() && inputs.only == 'all' && github.ref == 'refs/heads/main' && inputs.delivery != 'artifacts' &&
       (inputs.delivery != 'stable' || inputs.accepted_set != '') &&
       ((inputs.accepted_set == '' && needs.stage.result == 'success') ||
        (inputs.accepted_set != '' && needs.stage.result == 'skipped'))
