@@ -190,6 +190,7 @@ const cases = [
   ...(process.env.CK_NULL_AUDIO === "1" && isolatedClipboard()
     ? ["recorderCommands"]
     : []),
+  "pairedCommands",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -472,6 +473,18 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     await writeFile(
       join(root, "Edit.md"),
       "Head\n\n- first\n- second\n- third\n\n7. first\n9. second\n\nBody text\n\n[[Topic|Caption]]\n\nEnd\n",
+    );
+  }
+  if (scenario === "pairedCommands") {
+    await writeFile(join(root, "Edit.md"), "See [[Target#^Needle]]");
+    await writeFile(
+      join(root, "Target.md"),
+      "\uFEFF# Lab\r\n\r\nNeedle body.\r\n",
+    );
+    await writeFile(join(root, "Again.md"), "See [[Second#^Needle]]");
+    await writeFile(
+      join(root, "Second.md"),
+      "\uFEFF# Lab\r\n\r\nNeedle body.\r\n",
     );
   }
   let canvasSource;
@@ -4199,6 +4212,87 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       assert.equal((await player()).state, "idle");
 
       console.log("recorderCommands OK");
+    } else if (scenario === "pairedCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      for (const redo of [false, true]) {
+        const from = redo ? "Again.md" : "Edit.md",
+          to = redo ? "Second.md" : "Target.md";
+        await call("desktop_open", { path: from });
+        await delay(400);
+        const editor = () => call("desktop_editor");
+        async function clean() {
+          for (let i = 0; i < 80; i++) {
+            const s = await editor();
+            if (!s.dirty && !s.saving) return s;
+            await delay(100);
+          }
+          assert.fail("autosave");
+        }
+        const initial = (await clean()).text;
+        const select = async (anchor, head = anchor) =>
+          call("desktop_select", {
+            token: (await editor()).token,
+            anchor,
+            head,
+          });
+        await focusMain(from);
+        await select(initial.indexOf("]]"));
+        const read = () => call("desktop_link_completions");
+        const action = async (operation, args = {}, fail = false) => {
+          const { token, path, revision } = await read();
+          return call(
+            "desktop_link_completion_control",
+            { operation, token, path, revision, ...args },
+            fail,
+          );
+        };
+        await action("open");
+        let s;
+        for (let i = 0; i < 80; i++) {
+          s = await read();
+          if (!s.pending && s.items.length) break;
+          await delay(70);
+        }
+        assert(s.items[0].writesPair);
+        const { index, destination, target } = s.items[0];
+        const pick = { index, destination, target };
+        const preview = await action("preview", pick);
+        assert.equal(destination, to);
+        assert.equal(preview.marker.path, to);
+        assert(preview.marker.text.includes("^"));
+        const source = () => readFile(join(root, from), "utf8");
+        const ref = () => readFile(join(root, to), "utf8");
+        const original = "\uFEFF# Lab\r\n\r\nNeedle body.\r\n";
+        const marked = original.replace(
+          "body.",
+          "body. ^" + target.split("^")[1],
+        );
+        const linked = "See [[" + target + "]]";
+        assert.equal(await ref(), original);
+        await action("accept", { ...pick, review: preview.review });
+        assert.equal((await clean()).pairedUndoDestination, to);
+        assert.equal(await source(), linked);
+        assert.equal(await ref(), marked);
+        if (redo) {
+          await call("desktop_undo", { token: (await editor()).token });
+          assert.equal((await clean()).pairedRedoDestination, to);
+          assert.equal(await source(), initial);
+          assert.equal(await ref(), original);
+        }
+        const id = redo ? "redo-link-only" : "undo-link-only";
+        await call("desktop_editor_command", {
+          id,
+          token: (await editor()).token,
+        });
+        const result = await clean();
+        assert.equal(result.pairedUndoDestination, null);
+        assert.equal(result.pairedRedoDestination, null);
+        assert.equal(result.text, redo ? linked : initial);
+        assert.equal(await source(), result.text);
+        assert.equal(await ref(), redo ? original : marked);
+      }
+      console.log("pairedCommands OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
