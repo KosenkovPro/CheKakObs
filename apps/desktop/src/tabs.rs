@@ -1339,7 +1339,7 @@ impl Desk {
                         ),
                     )
                     .when(!other, |d| {
-                        #[cfg(all(test, windows))]
+                        #[cfg(test)]
                         let d = if vertical && t.n.path == "A.md" {
                             smoke::toolbar_point(d, 185100)
                         } else if t.n.path == "Лоцман.md" {

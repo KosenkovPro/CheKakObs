@@ -5,7 +5,7 @@
     const tooLarge = [0, true, ""];
     const selection = fullPage ? ["", "", ""] : readSelection(false);
     if (!selection.length) return [tooLarge, ["", "", ""]];
-    const body = document.body;
+    let body = document.body;
     if (!body) return [[0, false, ""], selection];
     const escape = s => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;")
         .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
@@ -13,6 +13,23 @@
         "blockquote","li","pre","tr","td","th","h1","h2","h3","h4","h5","h6","dt","dd","a","img"]);
     const excluded = new Set(["script","style","iframe","noscript","textarea","template",
         "xmp","noembed","object","embed","input","select","button","canvas","svg","audio","video","datalist"]);
+    // A reader should prefer the main content. Find and explicit selections
+    // need the whole page, including header and footer text.
+    if (!fullPage && !selection[0]) {
+        const mains = body.querySelectorAll('main, [role="main"]');
+        if (mains.length === 1) {
+            const main = mains[0];
+            let visible = main.getClientRects().length > 0;
+            for (let node = main; visible && node; node = node.parentElement) {
+                const style = getComputedStyle(node);
+                visible = !node.hidden && !excluded.has(node.localName)
+                    && !(node.localName === "details" && !node.open)
+                    && style.display !== "none" && style.visibility !== "hidden"
+                    && style.visibility !== "collapse" && style.contentVisibility !== "hidden";
+            }
+            if (visible && main.firstChild) body = main;
+        }
+    }
     const attribute = (node, key, max) => {
         const value = node.getAttribute(key);
         return value && value.length <= max ? ' ' + key + '="' + escape(value) + '"' : "";
@@ -72,6 +89,10 @@
                 node = up;
             }
             node = node === body ? null : node.nextSibling;
+        }
+        if (body !== document.body && characters === 0) {
+            body = document.body;
+            return capture(plain);
         }
         return html.length > budget ? overflow : [plain ? 2 : 0, false, html];
     };

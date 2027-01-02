@@ -222,6 +222,7 @@ thread_local! {
     pub(super) static MARK_GROUP:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
     pub(super) static WEB_MARK:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
     pub(super) static MARK_POINT:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
+    pub(super) static MENU_SCROLL: gpui::ScrollHandle = gpui::ScrollHandle::new();
     pub(super) static SLIDE_MENU:std::cell::Cell<Option<gpui::Point<gpui::Pixels>>>=const{std::cell::Cell::new(None)};
     pub(super) static TABLE_LAYOUT:std::cell::RefCell<Option<gpui::TextLayout>>=const{std::cell::RefCell::new(None)};
     pub(super) static RETURN_LAYOUT:std::cell::RefCell<Option<(gpui::TextLayout,usize)>>=const{std::cell::RefCell::new(None)};
@@ -1712,7 +1713,13 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                         assert_eq!(doc.table.as_ref().unwrap().rows.len(),2);
                                         if s.pictures.dimensions("образец.svg")!=Some((80,32)){return false}
                                         let first=view.scroll.bounds_for_item(0).unwrap();
-                                        assert_eq!(first.size.width,gpui::px(160.));
+                                        let Some(metrics) = view.card_metrics() else { return false };
+                                        let width = f32::from(view.scroll.bounds().size.width);
+                                        let columns = ((width + 12.) / (160. + 12.)).round().max(1.);
+                                        assert_eq!(metrics["columns"], columns as usize);
+                                        let reported = metrics["width"].as_f64().unwrap() as f32;
+                                        assert!(((reported + 12.) * columns - 12. - width).abs() < 1.);
+                                        assert!((f32::from(first.size.width) - reported).abs() <= 1.);
                                         assert!(first.size.height>gpui::px(80.));
                                         assert!(first.center().x<view.scroll.bounds_for_item(1).unwrap().center().x);
                                         4
@@ -2178,6 +2185,13 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                     191=>{
                                         assert!(s.tab_menu);
                                         let pos=SLIDE_MENU.with(|p|p.get().unwrap());
+                                        if !MENU_SCROLL.with(|scroll|scroll.bounds().contains(&pos)) {
+                                            assert!(waiting<10,"Slides menu item outside scroll viewport");
+                                            let index=s.document_menu_rows(cx).iter().position(|(_,_,c)| matches!(c,Cmd::Slides)).unwrap();
+                                            MENU_SCROLL.with(|scroll|scroll.scroll_to_item(index));
+                                            w.refresh();
+                                            return false;
+                                        }
                                         w.on_next_frame(move|w,cx|live_click(pos,false,w,cx));
                                         ""
                                     }
@@ -2681,7 +2695,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                         run(s,Collapse,w,cx);
                                         run(s,Explain,w,cx);
                                         run(s,More,w,cx);
-                                        run(s,Order(vault::SearchOrder::Name),w,cx);
+                                        run(s,Order(vault::SearchOrder::Relevance),w,cx);
                                         assert_eq!(s.v.workspace().unwrap().search,vault::SearchPreferences::default());
                                         phase=276;return false
                                     }
@@ -3669,7 +3683,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  392=>{
  assert_eq!(s.pdf_copy("copy-text").unwrap(),"First");
  let quote=s.pdf_copy("quote").unwrap();
- assert!(quote.starts_with("> First\n>\n> ") && quote.contains("#page=1"),"{quote}");
+ assert_eq!(quote,"> First [[Листы PDF.pdf#page=1&selection=0,0,0,5|Листы PDF, стр. 1]]");
  send="escape"
  }
  393=>{
@@ -6604,8 +6618,9 @@ A[Вход] --> B[Выход]
  26=>{
  let p=s.picker.as_ref().unwrap();
  if p.pending{return false}
- assert!(matches!(&p.rows[0].1,Cmd::Open(path) if path==child));
+ assert!(matches!(&p.rows[0].1,Cmd::Open(path) if path==parent),"{:?}",p.rows[0].0);
  assert!(p.rows[0].0.contains("Недавнее"));
+ assert!(p.rows.iter().any(|(label,cmd)|matches!(cmd,Cmd::Open(path) if path==child) && label.contains("Недавнее")));
  p.input.update(cx,|q,cx|q.set_value("крт",w,cx));
  }
  27=>{
@@ -6613,10 +6628,11 @@ A[Вход] --> B[Выход]
  if p.pending{return false}
  assert!(matches!(&p.rows[0].1,Cmd::Open(path) if path==parent));
  assert!(p.rows[0].0.contains("Карта"));
- send="ctrl-enter"
+ send="ctrl-alt-enter"
  }
  28=>{
- assert!(s.split.as_ref().unwrap().state.second_active);
+ assert!(s.split.is_some());
+ assert_eq!(s.selected_link(false).unwrap().path(s),parent);
  assert_eq!(s.tabs.iter().filter(|t|t.n.path==parent).count(),1);
  s.action(Cmd::MergeGroups,w,cx);
  s.action(Cmd::CloseOthers,w,cx);

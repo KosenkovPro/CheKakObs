@@ -219,7 +219,7 @@ impl View {
         self.path == path && self.mcp_idle() && !self.interrupted_range
     }
 
-    pub(super) fn card_metrics(&self) -> Option<serde_json::Value> {
+    pub(crate) fn card_metrics(&self) -> Option<serde_json::Value> {
         let layout = self.cards.borrow();
         if self.source
             || layout.pending

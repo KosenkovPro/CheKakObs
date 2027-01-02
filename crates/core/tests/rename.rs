@@ -3,8 +3,13 @@ use vault::{LinkPolicy::*, Vault};
 #[test]
 fn f2_once_skip_and_undo_across_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let originals =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../DebugVault/Originals");
+    let originals = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        if std::env::var("CK_SYNTHETIC_CI").as_deref() == Ok("1") {
+            "../../target/ci-fixture"
+        } else {
+            "../../../DebugVault/Originals"
+        },
+    );
     for name in ["Ёж 42.md", "Обзор.md"] {
         fs::copy(originals.join(name), dir.path().join(name)).unwrap();
     }

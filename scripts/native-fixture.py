@@ -11,7 +11,7 @@ tags: [проба]
 date: 2026-12-15
 custom: "007" # сохранить
 ---
-[[А]] / [[Проекты/А|проект]] / [[Проекты/А#Раздел]] / [[Проекты/А#^block-id]]
+[[А]] · [[Проекты/А|проект]] · [[Проекты/А#Раздел]] · [[Проекты/А#^block-id]]
 
 [Пробел](Ёж%2042.md) и [[Фантом]]
 
@@ -40,16 +40,32 @@ custom: "007" # сохранить
 views:
   - type: table
     name: Заметки
-    order: [file.name, file.folder, custom]
-""",
+    order:
+      - file.name
+      - file.folder
+      - custom""",
 }
 cards = [
     dict(id="a", type="file", file="Проекты/А.md", x=0, y=0, width=280, height=200),
     dict(id="b", type="text", text="**Связь**", x=360, y=0, width=200, height=150),
 ]
 edge = dict(id="c", fromNode="a", fromSide="right", toNode="b", toSide="left")
-notes["Доска.canvas"] = json.dumps(dict(nodes=cards, edges=[edge]), ensure_ascii=False)
+notes["Доска.canvas"] = json.dumps(dict(nodes=cards, edges=[edge]), ensure_ascii=False, separators=(",", ":"))
 for name, text in notes.items():
     path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+
+# Independent expectations for replay and journal tests on hosted runners.
+expected = {
+    "Обзор.md": notes["Обзор.md"].replace("2042.md", "2043.md") + " — тест 🧭\n\nИзвне LAB37",
+    "Проекты/А.md": notes["Проекты/А.md"].replace("- [ ]", "- [x]"),
+    "Реестр.base": notes["Реестр.base"] + "\n",
+    "Доска.canvas": json.dumps(dict(nodes=cards, edges=[edge]), ensure_ascii=False, indent=2),
+    "LabTemplates/Проба.md": "Заголовок {{title}} · Дата {{date:YYYYMMDD}} · Часы {{time:HH:mm}}",
+    "2026-12-15.md": "Заголовок 2026-12-15 · Дата 20261215 · Часы 02:29",
+}
+for name, text in expected.items():
+    path = root.with_name("ci-expected") / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(text.encode("utf-8"))

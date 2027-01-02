@@ -1116,6 +1116,17 @@ impl Desk {
             let cmd = item.action();
             let dedicated = matches!(cmd, Cmd::Folder | Cmd::LocalLinkHistory(_))
                 || cmd.pdf_clipboard_format().is_some();
+            // Check routing even for commands requiring a different view.
+            // Never dispatch actions with the availability guard disabled.
+            let args = json!({"id":item.id});
+            let routed = resolve_command(self, &args, self.command_view(), |_| !dedicated);
+            if dedicated {
+                assert!(routed.is_err(), "{}", item.id);
+            } else {
+                let action = routed.unwrap_or_else(|err| panic!("{}: {err}", item.id));
+                assert_eq!(hotkeys::Command::lookup(&action).unwrap().id, item.id);
+                assert!(resolve_command(self, &args, self.command_view(), |_| false).is_err());
+            }
             assert_eq!(
                 ids.contains(item.id),
                 !dedicated && self.enabled(&cmd),

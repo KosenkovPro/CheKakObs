@@ -135,6 +135,8 @@ jobs:
           PACKAGE: CheKakObs-v1.0.1-${{ matrix.target }}
           CK_SECOND: '1'
           CK_SYNTHETIC_CI: '1'
+          # Avoid overlapping subprocess creation with advisory lock tests.
+          RUST_TEST_THREADS: '1'
         run: |
           set -euo pipefail
           export CK_CANDIDATE_BUILD_DIR="$PWD/target/candidate-build"

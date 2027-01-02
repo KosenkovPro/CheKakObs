@@ -3139,7 +3139,7 @@ impl Desk {
         };
         let accent = self.accent();
         let button = div().id(id);
-        #[cfg(all(test, windows))]
+        #[cfg(test)]
         let button = button.when(
             tree_file
                 || matches!(c, Cmd::Collapse(_))

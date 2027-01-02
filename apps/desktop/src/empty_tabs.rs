@@ -777,7 +777,7 @@ impl Desk {
                         ),
                     )
                     .when(i == 0, |d| {
-                        #[cfg(all(test, windows))]
+                        #[cfg(test)]
                         let d = smoke::toolbar_point(
                             d,
                             if spine.is_some() {

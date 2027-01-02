@@ -20,6 +20,8 @@ impl Desk {
             .rounded_lg()
             .shadow_lg()
             .p_1();
+        #[cfg(test)]
+        let menu = crate::smoke::MENU_SCROLL.with(|scroll| menu.track_scroll(scroll));
         menu.children(
             self.document_menu_rows(cx)
                 .into_iter()

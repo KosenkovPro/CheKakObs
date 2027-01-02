@@ -795,11 +795,20 @@ impl Desk {
                     && (t.opening
                         || t.e.read(cx).is_composing()
                         || t.e.read(cx).value().as_ref() != t.n.text
-                        || t.conflict.is_some()
-                        || self.v.changed(&t.n.path, &t.n.rev))
+                        || t.conflict.is_some())
             })
         {
             return Err("Сохраните изменения и обновите упоминания".into());
+        }
+        if self
+            .tabs
+            .iter()
+            .chain(self.linked_sources.values())
+            .any(|t| {
+                (t.n.path == source || t.n.path == target) && self.v.changed(&t.n.path, &t.n.rev)
+            })
+        {
+            return Err("Конфликт версий на диске. Обновите заметку и упоминания".into());
         }
         let save = || self.v.link_mentions_with(hits, self.workspace.links);
         let next = if let Some(t) = self.tabs.iter().find(|t| t.n.path == source) {

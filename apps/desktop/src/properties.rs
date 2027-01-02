@@ -505,8 +505,8 @@ impl Desk {
             .child(
                 div()
                     .id("expand-value")
-                    .when(cfg!(all(test, windows)), |d| {
-                        #[cfg(all(test, windows))]
+                    .when(cfg!(test), |d| {
+                        #[cfg(test)]
                         let d = smoke::toolbar_point(d, 80111);
                         d
                     })
@@ -530,7 +530,7 @@ impl Desk {
                         }
                     })),
             );
-        #[cfg(all(test, windows))]
+        #[cfg(test)]
         let controls = smoke::toolbar_point(controls, 80109);
         div()
             .flex()
@@ -847,8 +847,8 @@ impl Desk {
                             )),
                         )
                     })
-                    .when(cfg!(all(test, windows)), |d| {
-                        #[cfg(all(test, windows))]
+                    .when(cfg!(test), |d| {
+                        #[cfg(test)]
                         let d = if id == 1 {
                             smoke::toolbar_point(d, 80108)
                         } else if id == 2 {
@@ -891,8 +891,8 @@ impl Desk {
                 values = values.child(
                     div()
                         .id(("append-property", index))
-                        .when(cfg!(all(test, windows)), |d| {
-                            #[cfg(all(test, windows))]
+                        .when(cfg!(test), |d| {
+                            #[cfg(test)]
                             let d = smoke::toolbar_point(d, 80112);
                             d
                         })

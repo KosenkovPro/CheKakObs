@@ -11,8 +11,24 @@ const ORIGINALS: [&str; 8] = [
     "Реестр.base",
 ];
 
+fn expected() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        if std::env::var("CK_SYNTHETIC_CI").as_deref() == Ok("1") {
+            "../../target/ci-expected"
+        } else {
+            "../../../DebugVault/CKObsLab"
+        },
+    )
+}
+
 fn originals() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../DebugVault/Originals")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        if std::env::var("CK_SYNTHETIC_CI").as_deref() == Ok("1") {
+            "../../target/ci-fixture"
+        } else {
+            "../../../DebugVault/Originals"
+        },
+    )
 }
 
 fn lab() -> (tempfile::TempDir, Vault) {
@@ -120,8 +136,7 @@ fn c01_e01_w04_w05() {
     let json: serde_json::Value =
         serde_json::from_slice(&fs::read(d.path().join("Доска.canvas")).unwrap()).unwrap();
     let reference: serde_json::Value =
-        serde_json::from_slice(&fs::read("../../../DebugVault/CKObsLab/Доска.canvas").unwrap())
-            .unwrap();
+        serde_json::from_slice(&fs::read(expected().join("Доска.canvas")).unwrap()).unwrap();
     assert_eq!(json, reference);
     let board = Vault::open(d.path())
         .unwrap()
@@ -186,7 +201,7 @@ fn c05_c06_c07_e02_e04_e05() {
     assert!(v.save(&n.path, &rev, "local").is_err());
     assert_eq!(
         v.read(&n.path).unwrap().text,
-        fs::read_to_string("../../../DebugVault/CKObsLab/Обзор.md").unwrap()
+        fs::read_to_string(expected().join("Обзор.md")).unwrap()
     );
     assert!(
         Vault::open(d.path())
@@ -209,7 +224,7 @@ fn e06_w02() {
     assert_eq!(v.search("task-done:маяк", 0), std::slice::from_ref(&n.path));
     assert_eq!(
         fs::read(d.path().join(n.path)).unwrap(),
-        fs::read("../../../DebugVault/CKObsLab/Проекты/А.md").unwrap()
+        fs::read(expected().join("Проекты/А.md")).unwrap()
     )
 }
 #[test]
@@ -251,7 +266,7 @@ fn c08_c09_reopen_and_ignore_plugins() {
     for p in ["Доска.canvas", "Реестр.base", "образец.svg"] {
         assert_eq!(
             fs::read(d.path().join(p)).unwrap(),
-            fs::read(Path::new("../../../DebugVault/Originals").join(p)).unwrap()
+            fs::read(originals().join(p)).unwrap()
         );
     }
 }
@@ -1834,10 +1849,7 @@ fn w05_base_table_preserves_original_and_quoted_digits() {
     assert_eq!(raw.len(), 150);
     let mut after = raw.clone();
     after.push(b'\n');
-    assert_eq!(
-        after,
-        fs::read("../../../DebugVault/CKObsLab/Реестр.base").unwrap()
-    );
+    assert_eq!(after, fs::read(expected().join("Реестр.base")).unwrap());
     assert!(
         v.tree(&Default::default(), 0)
             .contains(&"Реестр.base".into())

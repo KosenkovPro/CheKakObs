@@ -1311,7 +1311,13 @@ mod tests {
     #[test]
     fn c08_daily_and_template_bytes() {
         let d = tempfile::tempdir().unwrap();
-        let lab = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../DebugVault/CKObsLab");
+        let lab = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            if std::env::var("CK_SYNTHETIC_CI").as_deref() == Ok("1") {
+                "../../target/ci-expected"
+            } else {
+                "../../../DebugVault/CKObsLab"
+            },
+        );
         let target = "2026-12-15.md";
         let path = "LabTemplates/Проба.md";
         let mut j = Journal::default();

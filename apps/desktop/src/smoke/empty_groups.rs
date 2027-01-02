@@ -59,7 +59,16 @@ pub(super) fn advance(step: &mut usize, s: &mut Desk, w: &mut Window, cx: &mut C
             assert!(s.split.is_none());
             assert_eq!(s.empty_tabs, [true, false]);
             s.action(Cmd::Close, w, cx);
+            assert_eq!(s.empty_tabs.len(), 1);
+            // After merging, a note may be the nearest visual neighbour.
+            s.action(Cmd::SelectEmpty(0), w, cx);
             s.action(Cmd::Close, w, cx);
+            assert!(s.tabs.iter().any(|t| t.n.path == "Лоцман.md"));
+            s.edit_note("Лоцман.md".into(), w, cx);
+            // Give the drag source and destination room on narrow monitors.
+            assert!(s.left && s.right);
+            s.action(Cmd::ToggleLeft, w, cx);
+            s.action(Cmd::ToggleRight, w, cx);
             assert!(s.empty_tabs.is_empty());
             assert_eq!(s.tabs[s.active].n.path, "Лоцман.md");
             eprintln!("Empty groups plus, two real drops, switch, close and merge OK");
@@ -143,6 +152,8 @@ pub(super) fn advance(step: &mut usize, s: &mut Desk, w: &mut Window, cx: &mut C
             assert_eq!(s.empty_tabs, [true, false]);
             s.action(Cmd::SelectEmpty(1), w, cx);
             s.action(Cmd::Close, w, cx);
+            assert_eq!(s.empty_tabs.len(), 1);
+            s.action(Cmd::SelectEmpty(0), w, cx);
             assert_eq!(s.empty_tabs, [true]);
             s.action(Cmd::Stack, w, cx);
             assert!(!s.is_stack(false));
@@ -156,6 +167,8 @@ pub(super) fn advance(step: &mut usize, s: &mut Desk, w: &mut Window, cx: &mut C
             assert!(s.empty_tabs.is_empty());
             s.action(Cmd::Close, w, cx);
             assert_eq!(s.tabs[s.active].n.path, "Лоцман.md");
+            s.action(Cmd::ToggleLeft, w, cx);
+            s.action(Cmd::ToggleRight, w, cx);
             eprintln!("Empty tab insertion, visible order, cycle and replacement OK");
         }
         _ => unreachable!(),
