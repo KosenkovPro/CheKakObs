@@ -1044,6 +1044,15 @@ fn menu_from_end(w: &mut Window, steps: usize) {
 fn scripted_key(key: &'static str, w: &mut Window, cx: &mut App) {
     #[cfg(windows)]
     synthetic_input::SCRIPTED.set(true);
+    // GPUI binds these editor actions to different keys on macOS, not
+    // just a different modifier. Keep the same action for each test step.
+    #[cfg(target_os = "macos")]
+    let key = match key {
+        "ctrl-y" => "cmd-shift-z",
+        "ctrl-home" => "cmd-up",
+        "ctrl-end" => "cmd-down",
+        other => other,
+    };
     let stroke = Keystroke::parse(key).unwrap();
     #[cfg(target_os = "macos")]
     let stroke = {
