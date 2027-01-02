@@ -472,10 +472,9 @@ pub(crate) fn inspect() -> Installation {
     let outcome = std::env::current_exe()
         .map_err(|_| "executable")
         .and_then(|exe| {
-            if exe
-                .file_name()
-                .is_none_or(|name| name != env!("CARGO_BIN_NAME"))
-            {
+            // The native-ui integration target has no installed binary identity.
+            let host = option_env!("CARGO_BIN_NAME").ok_or("name")?;
+            if exe.file_name().is_none_or(|name| name != host) {
                 return Err("name");
             }
             let bin = exe.parent().ok_or("executable")?;
