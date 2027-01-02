@@ -169,6 +169,12 @@ const cases = [
   "groupCommands",
   "linkCommands",
   "linkedCommands",
+  "listCommands",
+  "footnoteCommands",
+  "pasteCommands",
+  "graphCommands",
+  "findCommands",
+  "bookmarksExtra",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -321,6 +327,43 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     await writeFile(join(root, "Links.md"), "See [[Target]] for details.");
     await writeFile(join(root, "Target.md"), "# Target\n");
   }
+  if (scenario === "listCommands") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "# Head\n\n- first\n- second\n- third\n    - child\n\n7. first\n9. second\n\n## Second\nBody text\n\n[[Topic|Caption]]\n\nEnd\n",
+    );
+  }
+  if (scenario === "footnoteCommands") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "Text [^n] and ^[inline note].\n\n[^n]: Description here\n",
+    );
+    await writeFile(join(root, "Missing.md"), "Text [^n]\n");
+  }
+  if (scenario === "pasteCommands") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "# Sample\n\nBody\n\n![[image.png|120]]\n",
+    );
+    await writeFile(join(root, "Lab.pdf"), syntheticPdf());
+  }
+  if (scenario === "graphCommands") {
+    await writeFile(join(root, "In.md"), "[[План]]");
+    await writeFile(join(root, "More.md"), "[[In]]");
+    await writeFile(join(root, "Alone.md"), "No links");
+  }
+  if (scenario === "findCommands") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nlabel: sample\r\n---\r\nOne sample two\r\nEnd sample\r\n",
+    );
+  }
+  if (scenario === "bookmarksExtra") {
+    await writeFile(
+      join(root, "Copy.md"),
+      "# Top\nSample text ^lab\n\n```js\nlet a = 1;\n```\n",
+    );
+  }
   let canvasSource;
   if (scenario === "canvas") {
     const board = "Lab.canvas";
@@ -435,6 +478,26 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       return read();
     };
     return [read, act];
+  }
+  async function focusMain(file) {
+    const view = (await call("desktop_views")).views.find(
+      (x) => x.path === file,
+    ).view;
+    await call("desktop_focus_view", { view });
+    if (process.platform === "linux" && process.env.CK_SYNTHETIC_CI === "1") {
+      require("node:child_process").execFileSync("python3", [
+        "scripts/focus-xvfb.py",
+        String(transport.pid),
+      ]);
+    }
+    for (let i = 0; i < 50; i++) {
+      if ((await call("desktop_views")).windowStates.main.active) break;
+      await delay(100);
+    }
+    assert.ok(
+      (await call("desktop_views")).windowStates.main.active,
+      "Main window did not take focus",
+    );
   }
   async function menu() {
     let offset = 0,
@@ -1650,24 +1713,7 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     } else if (scenario === "propertyCommands") {
       await call("desktop_open", { path });
       await delay(400);
-      const view = (await call("desktop_views")).views.find(
-        (x) => x.path === path,
-      ).view;
-      await call("desktop_focus_view", { view });
-      if (process.platform === "linux" && process.env.CK_SYNTHETIC_CI === "1") {
-        require("node:child_process").execFileSync("python3", [
-          "scripts/focus-xvfb.py",
-          String(transport.pid),
-        ]);
-      }
-      for (let i = 0; i < 50; i++) {
-        if ((await call("desktop_views")).windowStates.main.active) break;
-        await delay(100);
-      }
-      assert.ok(
-        (await call("desktop_views")).windowStates.main.active,
-        "Main window did not take focus",
-      );
+      await focusMain(path);
       await execute("note-properties");
       await delay(120);
       const info = await call("desktop_property_list");
@@ -2691,6 +2737,449 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       );
       assert.equal(result.windowStates[detached.window].allowed, true);
       console.log("linkedCommands OK");
+    } else if (scenario === "listCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+      const changes = [
+        ["list-continue", "first", 5, 0, "first\n  "],
+        ["list-enter", "second", 6, 0, "second\n- "],
+        ["list-indent", "- second", 3, 0, "    - second"],
+        ["list-outdent", "    - child", 7, 0, "- child"],
+        ["list-backspace", "- second", 2, 0, "second"],
+        ["renumber-list", "9. second", 3, 0, "8. second"],
+        ["delete-line", "Body text\n", 0, 0, ""],
+        ["insert-wikilink", "Body", 0, 4, "[[Body]]"],
+        ["insert-embed", "Body", 0, 4, "![[Body]]"],
+        ["insert-tag", "Body", 0, 4, "#Body"],
+        ["remove-link", "[[Topic|Caption]]", 3, 0, "Caption"],
+        ["insert-horizontal-rule", "End", 0, 0, "End\n***\n"],
+        ["insert-callout", "Body text", 0, 9, "> [!note]\n> Body text"],
+        [
+          "insert-toc",
+          "# Head\n\n",
+          7,
+          0,
+          "# Head\n\n+ [[#Head|Head]]\n    + [[#Head#Second|Second]]\n\n",
+        ],
+        [
+          "insert-base-block",
+          "End",
+          0,
+          0,
+          "```base\nviews:\n  - type: table\n    name: Таблица\n    order:\n      - file.name\n```\nEnd",
+        ],
+      ];
+      const start =
+        scenario === first && process.argv[3]
+          ? changes.findIndex((row) => row[0] === process.argv[3])
+          : 0;
+      assert(start >= 0);
+      for (const [id, before, offset, length, after] of changes.slice(start)) {
+        console.log(id);
+        const at = initial.indexOf(before);
+        assert(at >= 0);
+        await select(at + offset, at + offset + length);
+        await execute(id);
+        const changed = await clean();
+        const expected = initial.replace(before, after);
+        assert.equal(changed.text, expected, id);
+        assert.equal(
+          await readFile(join(root, "Edit.md"), "utf8"),
+          expected,
+          id,
+        );
+        await call("desktop_undo", { token: changed.token });
+        assert.equal((await clean()).text, initial, id);
+        assert.equal(
+          await readFile(join(root, "Edit.md"), "utf8"),
+          initial,
+          id,
+        );
+      }
+      console.log("listCommands OK");
+    } else if (scenario === "footnoteCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+      await focusMain("Edit.md");
+      await select(7);
+      await execute("visit-footnote");
+      for (let i = 0; i < 60 && (await editor()).cursor.line !== 3; i++)
+        await delay(80);
+      assert.equal((await editor()).cursor.line, 3);
+      await select(7);
+      await execute("select-footnote-labels");
+      assert.equal((await editor()).cursor.selectedFragments, 2);
+      for (const [id, anchor, head, expected] of [
+        ["rename-footnote", 7, 7, initial.replaceAll("[^n]", "[^ref]")],
+        [
+          "footnote-to-inline",
+          7,
+          7,
+          "Text ^[Description here] and ^[inline note].\n\n",
+        ],
+        [
+          "footnote-to-end",
+          17,
+          17,
+          "Text [^n] and [^1].\n\n[^n]: Description here\n\n[^1]: inline note\n",
+        ],
+        ["inline-footnote", 0, 4, initial.replace("Text", "^[Text]")],
+        [
+          "insert-footnote",
+          4,
+          4,
+          initial.replace("Text", "Text[^1]") + "\n[^1]: \n",
+        ],
+      ]) {
+        console.log(id);
+        await select(anchor, head);
+        if (id === "rename-footnote")
+          await call("desktop_editor_command", {
+            token: (await editor()).token,
+            id,
+            text: "ref",
+          });
+        else await execute(id);
+        const result = await clean();
+        assert.equal(result.text, expected, id);
+        assert.equal(await readFile(join(root, "Edit.md"), "utf8"), expected);
+        await call("desktop_undo", { token: result.token });
+        assert.equal((await clean()).text, initial);
+      }
+      await call("desktop_open", { path: "Missing.md" });
+      await delay(300);
+      await select(7);
+      await execute("define-footnote");
+      const result = await clean();
+      assert.equal(result.text, "Text [^n]\n\n[^n]: \n");
+      await call("desktop_undo", { token: result.token });
+      assert.equal((await clean()).text, "Text [^n]\n");
+      console.log("footnoteCommands OK");
+    } else if (scenario === "pasteCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+      const link = "https://example.invalid/path";
+      const checks = [
+        [
+          "paste-lines",
+          { text: "A\nB" },
+          initial.replace("Body", "A\nBody\nB"),
+        ],
+        [
+          "paste-plain",
+          { text: "Example 🧭" },
+          initial.replace("Body", "Example 🧭"),
+        ],
+        [
+          "paste-link",
+          { text: link },
+          initial.replace("Body", "[Body](" + link + ")"),
+        ],
+        [
+          "paste-html",
+          { text: "<strong>Example</strong>" },
+          initial.replace("Body", "**Example**"),
+        ],
+        [
+          "rename-heading-local",
+          { text: "Renamed" },
+          initial.replace("Sample", "Renamed"),
+        ],
+        [
+          "image-size",
+          { width: 333, height: 222 },
+          initial.replace("|120", "|333x222"),
+        ],
+        ...[240, 480, 720].map((width) => [
+          "image-width-" + width,
+          {},
+          initial.replace("|120", "|" + width),
+        ]),
+        ["image-size-reset", {}, initial.replace("|120", "")],
+        [
+          "attach-file",
+          { attachments: ["Lab.pdf"] },
+          initial.replace("Body", "![[Lab.pdf]]"),
+        ],
+      ];
+      const start =
+        scenario === first && process.argv[3]
+          ? checks.findIndex((row) => row[0] === process.argv[3])
+          : 0;
+      assert(start >= 0);
+      for (const [id, args, expected] of checks.slice(start)) {
+        console.log(id);
+        if (id === "paste-lines") {
+          await select(10);
+          await execute("cursor-below");
+        } else if (id.startsWith("image")) await select(21);
+        else if (id.startsWith("rename")) await select(3);
+        else await select(10, 14);
+        const token = (await editor()).token;
+        if (id === "attach-file")
+          await call(
+            "desktop_editor_command",
+            { id, token, attachments: ["missing.pdf"] },
+            true,
+          );
+        await call("desktop_editor_command", { id, token, ...args });
+        for (let i = 0; i < 80; i++) {
+          const current = await editor();
+          if (!current.saving && !current.dirty && current.text === expected)
+            break;
+          if (current.text !== initial && current.text !== expected) break;
+          await delay(80);
+        }
+        const result = await clean();
+        assert.equal(result.text, expected, id);
+        assert.equal(await readFile(join(root, "Edit.md"), "utf8"), expected);
+        await call("desktop_undo", { token: result.token });
+        assert.equal((await clean()).text, initial);
+      }
+      assert.equal(
+        await readFile(join(root, "Lab.pdf"), "utf8"),
+        syntheticPdf(),
+      );
+      console.log("pasteCommands OK");
+    } else if (scenario === "graphCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      async function ready(window) {
+        for (let i = 0; i < 100; i++) {
+          const g = await call("desktop_graph", window ? { window } : {});
+          if (g.ready && !g.loading) return g;
+          await delay(60);
+        }
+        assert.fail("graph not ready");
+      }
+      async function act(operation, args = {}, window) {
+        const { token } = await ready(window);
+        await call("desktop_graph_control", {
+          operation,
+          token,
+          ...(window ? { window } : {}),
+          ...args,
+        });
+        await delay(80);
+      }
+      await execute("graph");
+      await delay(200);
+      const g = await ready();
+      assert.deepEqual(
+        [g.local, g.nodes, g.edges, g.orphans],
+        [null, 4, 2, true],
+      );
+      await act("orphans");
+      assert.equal((await ready()).nodes, 3);
+      await act("orphans");
+      await act("close");
+      await delay(120);
+      await execute("local-graph");
+      await delay(220);
+      const l = await ready();
+      assert.deepEqual(
+        [l.local, l.nodes, l.edges, l.depth, l.incoming],
+        [path, 2, 1, 1, true],
+      );
+      await act("depth", { value: 2 });
+      assert.equal((await ready()).nodes, 3);
+      await act("close");
+      await execute("local-graph-window");
+      await delay(500);
+      const windows = () => call("desktop_graph", { part: "windows" });
+      let popup;
+      for (let i = 0; i < 80; i++) {
+        const w = await windows();
+        if (!w.opening && w.total === 1) {
+          popup = w.items[0];
+          break;
+        }
+        await delay(80);
+      }
+      assert.equal(popup.local, path);
+      assert(popup.canDock);
+      assert.equal((await ready(popup.window)).local, path);
+      await act("close", {}, popup.window);
+      for (let i = 0; i < 80 && (await windows()).total; i++) await delay(80);
+      assert.equal((await windows()).total, 0);
+      console.log("graphCommands OK");
+    } else if (scenario === "findCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+      const find = () => call("desktop_find");
+      const act = async (operation, args = {}, fail = false) =>
+        call(
+          "desktop_find_control",
+          { path: "Edit.md", token: (await find()).token, operation, ...args },
+          fail,
+        );
+      for (const [id, count, scope] of [
+        ["find-in-note", 3, null],
+        ["find-in-selection", 1, "selection"],
+        ["replace-in-note", 3, null],
+        ["find-in-body", 2, "body"],
+      ]) {
+        const pos = initial.indexOf("One");
+        await select(pos, id === "find-in-selection" ? pos + 14 : pos);
+        await execute(id);
+        await delay(180);
+        const v = await find();
+        assert.equal(v.selectionScope?.kind ?? null, scope, id);
+        if (id === "replace-in-note") assert(v.replaceMode);
+        await act("search", { query: "sample" });
+        await delay(150);
+        const f = await find();
+        assert.equal(f.total, count, id);
+        if (id === "find-in-body") {
+          const edit = { expectedCount: 2, replacement: "updated" };
+          await act("replaceAll", { ...edit, expectedCount: 3 }, true);
+          const preview = await act("previewReplaceAll", edit);
+          assert.deepEqual(
+            [
+              preview.matched,
+              preview.changed,
+              preview.firstLine,
+              preview.lastLine,
+            ],
+            [2, 2, 4, 5],
+          );
+          assert.equal((await editor()).text, initial);
+          await act("replaceAll", edit);
+        }
+        await act("close");
+      }
+      const after = await clean();
+      assert.equal(
+        after.text,
+        initial
+          .replace("One sample", "One updated")
+          .replace("End sample", "End updated"),
+      );
+      const disk = () => readFile(join(root, "Edit.md"), "utf8");
+      assert.equal(
+        await disk(),
+        "\uFEFF" + after.text.replaceAll("\n", "\r\n"),
+      );
+      await call("desktop_undo", { token: after.token });
+      assert.equal((await clean()).text, initial);
+      assert.equal(await disk(), "\uFEFF" + initial.replaceAll("\n", "\r\n"));
+      console.log("findCommands OK");
+    } else if (scenario === "bookmarksExtra") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const state = () => call("desktop_bookmarks");
+      await call("desktop_open", { path: "Copy.md" });
+      await delay(400);
+      await call("desktop_select", {
+        token: (await call("desktop_editor")).token,
+        anchor: 8,
+        head: 8,
+      });
+      await execute("tree-select-files");
+      await delay(150);
+      const tree = () => call("desktop_tree");
+      assert.equal((await tree()).selectedCount, 2);
+      await execute("tree-move-files");
+      await delay(200);
+      const r = await call("desktop_rename");
+      assert.equal(r.selectedRoots, 2);
+      assert.equal(r.phase, "input");
+      await call("desktop_rename_control", {
+        operation: "cancel",
+        token: r.token,
+      });
+      await execute("tree-clear-selection");
+      assert.equal((await tree()).selectedCount, 0);
+      await execute("tree-select-files");
+      await delay(120);
+      const action = async (operation, args = {}) =>
+        call("desktop_bookmark_control", {
+          operation,
+          token: (await state()).token,
+          ...args,
+        });
+      for (const [id, count, kind] of [
+        ["bookmark-selection", 2, null],
+        ["bookmark-tabs", 2, "file"],
+        ["bookmark-heading", 1, "heading"],
+        ["bookmark-block", 1, "block"],
+      ]) {
+        console.log(id);
+        await execute(id);
+        await delay(140);
+        const s = await state();
+        assert.equal(s.form.count, count);
+        if (!kind) {
+          await action("cancel");
+          assert.equal((await state()).total, 0);
+          continue;
+        }
+        if (count === 1) await action("set", { title: id });
+        await action("apply", { reviewed: true });
+        const saved = await state();
+        assert.equal(saved.total, s.total + count);
+        assert.equal(
+          saved.items.filter((i) => i.target.kind === kind).length,
+          count,
+        );
+      }
+      console.log("bookmarksExtra OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
