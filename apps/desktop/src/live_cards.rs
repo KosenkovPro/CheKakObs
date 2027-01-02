@@ -1197,7 +1197,7 @@ impl Cards {
         }
         true
     }
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(super) fn figures_verified(&self, light: bool) -> bool {
         let blocks = self.blocks.borrow();
         self.light.get() == light
@@ -1218,7 +1218,7 @@ impl Cards {
             .find(|h| h.item == Item::Task)
             .map(|h| h.area.center())
     }
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(super) fn last_link(&self) -> Option<Point<Pixels>> {
         self.hits
             .borrow()

@@ -2096,6 +2096,13 @@ impl Desk {
                             self.appearance.note_font(),
                             self.appearance.language,
                         )
+                        .map(|control| {
+                            #[cfg(all(test, windows))]
+                            if i == 0 && matches!(pane_target, PaneTarget::Branch(_)) {
+                                return crate::smoke::toolbar_point(control, 188298);
+                            }
+                            control
+                        })
                         .on_click(cx.listener(move |s, _, w, cx| {
                             cx.stop_propagation();
                             if !s.focus_reader(pane_target, w, cx) {

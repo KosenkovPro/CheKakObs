@@ -400,7 +400,7 @@ pub(super) fn tree_hit(
     hit::at(source, position, cx)
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 pub(super) fn destination(
     source: &Window,
     position: Point<Pixels>,

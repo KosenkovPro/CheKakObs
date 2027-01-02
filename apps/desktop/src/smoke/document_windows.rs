@@ -119,7 +119,8 @@ pub(super) fn advance(
             w.on_next_frame(move |w, cx| super::live_button(at, false, MouseButton::Right, w, cx));
         }
         1 | 2 => w.on_next_frame(move |w, cx| {
-            super::scripted_key(if i == 1 { "down" } else { "enter" }, w, cx)
+            // Open in new window is last, after pinning and reference actions.
+            super::scripted_key(if i == 1 { "up" } else { "enter" }, w, cx)
         }),
         3 | 4 | 6 => {
             file_tabs::check_window(s, path, w, cx);
@@ -140,7 +141,18 @@ pub(super) fn advance(
                                 );
                             }
                         } else if i == 3 {
-                            for k in ["3", "enter", "+", "+"] {
+                            child.pdf_key("3", other, cx);
+                            assert!(child.pdf_entry_key(
+                                &gpui::KeyDownEvent {
+                                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                },
+                                other,
+                                cx
+                            ));
+                            assert_eq!(child.pdf.active.as_ref().unwrap().page, 3);
+                            for k in ["+", "+"] {
                                 child.pdf_key(k, other, cx);
                             }
                         } else {

@@ -17,6 +17,13 @@ fn encoded(text: &str) -> String {
     windows,
     ignore = "Requires CK_SECOND=1 and an isolated desktop profile"
 )]
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Unix runs this GPUI entry point from the separate native-ui main thread harness"
+    )
+)]
 pub(crate) fn shorten_heading() {
     assert_eq!(std::env::var("CK_SECOND").as_deref(), Ok("1"));
     #[cfg(windows)]

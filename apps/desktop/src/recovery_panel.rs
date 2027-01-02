@@ -983,11 +983,14 @@ impl<T: Entry> List<T> {
             return false;
         }
         let stamp = list.stamp.clone();
-        let i = list.matches[0];
-        assert_eq!(
-            list.items[i].path(),
-            if T::TRASH { "A.md" } else { "Lost.md" }
-        );
+        let target = if T::TRASH { "A.md" } else { "Lost.md" };
+        // A background checkpoint may be newer than the missing note.
+        let i = list
+            .matches
+            .iter()
+            .copied()
+            .find(|&i| list.items[i].path() == target)
+            .expect("Expected recovery entry missing from results");
         if list.selected.is_none() {
             Self::act(d, &stamp, Action::Show(Some(i)), w, cx);
             return false;

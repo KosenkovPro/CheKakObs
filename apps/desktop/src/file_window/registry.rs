@@ -68,11 +68,11 @@ impl Windows {
     pub(super) fn drain(&mut self) -> impl Iterator<Item = Link> {
         std::mem::take(&mut self.0).into_values().flatten()
     }
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn len(&self) -> usize {
         self.values().count()
     }

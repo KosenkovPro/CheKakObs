@@ -99,6 +99,10 @@ impl Check {
                 assert_eq!(s.empty_index(), Some(0));
                 s.action(Cmd::SwitchGroup, w, cx);
                 s.open(path.into(), w, cx);
+                if s.preview() {
+                    s.action(Cmd::Read, w, cx);
+                }
+                assert!(!s.preview());
                 assert!(s.tabs[s.active].e.read(cx).value().as_ref() == "Проверка");
                 s.tabs[s.active]
                     .e

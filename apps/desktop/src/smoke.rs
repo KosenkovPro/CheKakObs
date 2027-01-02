@@ -9,6 +9,7 @@ use std::{
 mod base_position;
 #[cfg(windows)]
 mod base_rename;
+#[cfg(windows)]
 mod base_rows;
 #[cfg(windows)]
 mod base_windows;
@@ -20,6 +21,7 @@ mod card_edit;
 mod clients;
 #[cfg(windows)]
 mod core_modules;
+#[cfg(windows)]
 mod document_links;
 #[cfg(windows)]
 mod document_windows;
@@ -37,6 +39,7 @@ mod history;
 pub(super) mod hit_latency;
 #[cfg(windows)]
 mod image_preview;
+#[cfg(windows)]
 mod inline_bases;
 #[cfg(windows)]
 pub(super) mod input_bench;
@@ -154,6 +157,16 @@ fn click_modifiers(
     w: &mut Window,
     cx: &mut App,
 ) {
+    counted_click(position, button, modifiers, 1, w, cx);
+}
+fn counted_click(
+    position: gpui::Point<gpui::Pixels>,
+    button: gpui::MouseButton,
+    modifiers: gpui::Modifiers,
+    click_count: usize,
+    w: &mut Window,
+    cx: &mut App,
+) {
     use gpui::{MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
     w.dispatch_event(
         PlatformInput::MouseMove(MouseMoveEvent {
@@ -167,7 +180,7 @@ fn click_modifiers(
         PlatformInput::MouseDown(MouseDownEvent {
             button,
             position,
-            click_count: 1,
+            click_count,
             modifiers,
             first_mouse: false,
         }),
@@ -178,7 +191,7 @@ fn click_modifiers(
             PlatformInput::MouseUp(MouseUpEvent {
                 button,
                 position,
-                click_count: 1,
+                click_count,
                 modifiers,
             }),
             cx,
@@ -867,6 +880,13 @@ fn restart_window(desk: Entity<Desk>, dir: PathBuf, w: &mut Window, stage: Strin
 #[cfg_attr(
     windows,
     ignore = "Requires a second display and a native Windows desktop"
+)]
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "Unix runs this GPUI entry point from the separate native-ui main thread harness"
+    )
 )]
 pub(super) fn native_editor() {
     assert_eq!(std::env::var("CK_SECOND").as_deref(), Ok("1"));
@@ -1579,6 +1599,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                 s.v=vault::Vault::open(&clean).unwrap().into();
                                 s.workspace=s.v.workspace().unwrap();
                                 s.startup_with(Ok(Default::default()),w,cx);
+                                TREE_POINTS.with_borrow_mut(|p| p.remove(&188520));
                                 s.action(Cmd::Open("Реестр.base".into()),w,cx);
                                 phase=130;
                                 return false
@@ -1590,8 +1611,8 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                 let table=doc.table.as_ref().unwrap();
                                 assert_eq!(doc.views,["Заметки"]);
                                 assert_eq!(table.rows.len(),5);
-                                let Some(header)=view.scroll.bounds_for_item(0) else{return false};
-                                let pos=gpui::point(header.left()+gpui::px(55.),header.center().y);
+                                // The pinned header is outside the scrollable data rows.
+                                let Some(pos)=TREE_POINTS.with_borrow(|p| p.get(&188520).copied()) else{return false};
                                 w.on_next_frame(move|w,cx|live_click(pos,false,w,cx));
                                 cx.notify();phase=133;
                                 return false
@@ -1601,7 +1622,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                 let table=view.data.as_ref().unwrap().as_ref().unwrap().table.as_ref().unwrap();
                                 assert!(table.rows.windows(2).all(|p|p[0].cells[0]<=p[1].cells[0]));
                                 let idx=table.rows.iter().position(|r|r.cells==["Обзор","/","007"]).unwrap();
-                                let Some(row)=view.scroll.bounds_for_item(idx+1) else{return false};
+                                let Some(row)=view.scroll.bounds_for_item(idx) else{return false};
                                 let pos=gpui::point(row.left()+gpui::px(55.),row.center().y);
                                 assert!(view.scroll.bounds().contains(&pos));
                                 w.on_next_frame(move|w,cx|live_click(pos,false,w,cx));
@@ -7793,6 +7814,8 @@ A[Вход] --> B[Выход]
                                             s.open(format!("Длинная вкладка {i:02}.md"),w,cx);
                                         }
                                         assert_eq!(s.active,s.tabs.len()-1);
+                                        if s.preview() {s.action(Cmd::Read,w,cx);}
+                                        assert!(!s.preview());
                                         cx.notify();
                                         phase=85;
                                     }
@@ -8011,7 +8034,10 @@ A[Вход] --> B[Выход]
                                     122=>{
                                         let view=s.board.as_ref().unwrap();
                                         let pos=view.bounds.get().origin+view.screen(&view.data.nodes[0]).center();
-                                        w.on_next_frame(move|w,cx|live_click(pos,false,w,cx));
+                                        w.on_next_frame(move|w,cx| {
+                                            live_click(pos,false,w,cx);
+                                            w.on_next_frame(move|w,cx| counted_click(pos,gpui::MouseButton::Left,Default::default(),2,w,cx));
+                                        });
                                         cx.notify();
                                         phase=123;
                                     }

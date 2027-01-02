@@ -260,8 +260,13 @@ pub(super) fn advance(
             s.action(Cmd::GroupTab("A.md".into()), w, cx);
             assert!(!s.special_view() && s.other_file_path() == Some("C.base"));
             eprintln!("Two visible files Canvas, Base and PDF, body click, switch and restore OK");
+            // The note sits between Canvas and PDF. Closing it selects the
+            // neighbour on its right without moving the Base in the other group.
             s.action(Cmd::Close, w, cx);
-            assert!(s.group_tabs().is_empty() && s.board.is_some());
+            assert!(s.group_tabs().is_empty() && s.pdf.active.is_some());
+            assert_eq!(s.other_file_path(), Some("C.base"));
+            s.action(Cmd::Open("B.canvas".into()), w, cx);
+            assert!(s.board.is_some());
             s.action(Cmd::GroupTab("A.md".into()), w, cx);
             s.action(Cmd::Close, w, cx);
             assert!(s.tabs.is_empty() && s.base.is_some());
@@ -730,7 +735,17 @@ pub(super) fn advance(
             click_reader(s, 0, w);
         }
         65 => {
-            assert_eq!(fold(&s.page), Some(true));
+            assert_eq!(
+                fold(&s.page),
+                Some(true),
+                "branch={:?}, secondary={:?}, selection={}",
+                fold(&s.grid.branches[0].1.page),
+                fold(&s.split.as_ref().unwrap().page),
+                s.grid.branches[0]
+                    .1
+                    .selection
+                    .active(&s.grid.branches[0].1.embeds.sources)
+            );
             assert_eq!(fold(&s.grid.branches[0].1.page), Some(false));
             let i = s.grid.branches[0]
                 .1
@@ -941,6 +956,11 @@ pub(super) fn advance(
             assert!(s.preview(), "{}", s.status);
             let copy = &s.tabs[s.active].n.path;
             assert_ne!(copy, "Draft.md");
+            assert!(
+                s.page[0].task.as_ref().unwrap().done,
+                "Toggle failed: {}",
+                s.status
+            );
             assert_eq!(
                 fs::read(dir.join(copy)).unwrap(),
                 raw_draft("Локальная версия")
@@ -1346,7 +1366,17 @@ fn click_tool(id: usize, w: &mut Window) {
 fn click_reader(s: &Desk, i: usize, w: &mut Window) {
     let scroll = &s.grid.branches[0].1.scroll;
     let b = scroll.bounds_for_item(i).unwrap();
-    let at = point(b.left() + px(17.), b.center().y) + scroll.offset();
+    // Focus the pane on the free end of the heading, outside its fold control.
+    let x = if s.grid.branches[0].1.page[i].heading {
+        b.right() - px(36.)
+    } else {
+        b.left() + px(17.)
+    };
+    let at = if s.grid.branches[0].1.page[i].task.is_some() {
+        super::TREE_POINTS.with_borrow(|p| p[&188298])
+    } else {
+        point(x, b.center().y) + scroll.offset()
+    };
     assert!(
         scroll.bounds().contains(&at),
         "{at:?} {:?}",

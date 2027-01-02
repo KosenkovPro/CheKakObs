@@ -195,7 +195,11 @@ pub(super) fn pathless(s: &mut Desk, w: &mut Window, cx: &mut Context<Desk>) {
         .unwrap();
     assert_eq!(zoom["maximized"], true);
     assert_eq!(zoom["dividersVisible"], false);
-    assert_eq!(zoom["dividers"], groups["dividers"]);
+    let mut hidden = groups["dividers"].clone();
+    assert_eq!(hidden.as_array().unwrap().len(), 1);
+    assert_eq!(hidden[0]["menu"].as_array().unwrap().len(), 3);
+    hidden[0]["menu"] = serde_json::json!([]);
+    assert_eq!(zoom["dividers"], hidden);
     assert_eq!(zoom["titles"].as_array().unwrap().len(), 2);
     assert_eq!(s.maximized_slot(), Some(1));
     let focus = serde_json::json!({"operation":"focus","group":1,"token":zoom["token"]});
@@ -214,6 +218,10 @@ pub(super) fn pathless(s: &mut Desk, w: &mut Window, cx: &mut Context<Desk>) {
     s.mcp_groups("desktop_group_control", &restore(&back["token"]), w, cx)
         .unwrap();
     assert!(!s.group_zoomed());
+    let restored = s
+        .mcp_groups("desktop_groups", &serde_json::json!({}), w, cx)
+        .unwrap();
+    assert_eq!(restored["dividers"], groups["dividers"]);
     assert!(s.save_session(w, cx), "{}", s.status);
     let saved = s.v.layouts().unwrap().last.unwrap();
     assert!(saved.tabs.is_empty());

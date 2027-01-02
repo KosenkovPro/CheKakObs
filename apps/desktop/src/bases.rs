@@ -1684,7 +1684,7 @@ impl Desk {
                             )).build(w, cx)
                         })
                         .when(i == 0, |d| {
-                            #[cfg(all(test, windows))]
+                            #[cfg(test)]
                             let d = smoke::toolbar_point(d, 188520);
                             d
                         })
