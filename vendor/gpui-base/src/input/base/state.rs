@@ -6409,13 +6409,18 @@ impl<M: InputModeKind> InputBaseState<M> {
         if !self.can_replace_exact_selection_edit(&range, &replacement, &selections) {
             return false;
         }
+        // A single replacement can span multiple cursors. Keep the transaction
+        // open so push_history cannot install a primary-only snapshot first.
+        // An empty replacement must not change the previous step's cursors.
         let before = self.selections.iter().copied().collect();
-        if !self.replace_exact_edit(range, replacement, window, cx) {
-            return false;
+        self.undo_manager.begin_transaction();
+        let applied = self.replace_exact_edit(range, replacement, window, cx);
+        if applied {
+            self.set_selections(selections, cx);
+            self.undo_manager.record_selections(before, self.selections.iter().copied().collect());
         }
-        self.set_selections(selections, cx);
-        self.undo_manager.record_selections(before, self.selections.iter().copied().collect());
-        true
+        self.undo_manager.commit_transaction();
+        applied
     }
 
     /// Apply a batch of edits as one atomic history transaction.

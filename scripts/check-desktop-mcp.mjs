@@ -197,6 +197,8 @@ const cases = [
   ...(isolatedClipboard() && process.env.CK_TEST_PORTAL === "1"
     ? ["folderPicker"]
     : []),
+  "noteInspection",
+  "multipleSelectionHistory",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -515,6 +517,24 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     await writeFile(
       join(root, "Edit.md"),
       "# Alpha\n\nStart\n\n## One\n\nFirst\n\n### Child\n\nNested\n\n## Two\n\nSecond\n\n> [!tip] Note\n> Tip body\n\n```js\nlet x = 1;\n```\n\n[[Alpha|Caption]]\n",
+    );
+  }
+  if (scenario === "noteInspection") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n",
+    );
+    await writeFile(join(root, "Target.md"), "# Destination\n\n[[Edit#Child]]");
+    await writeFile(join(root, "Lab.pdf"), syntheticPdf());
+  }
+  if (scenario === "multipleSelectionHistory") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "Head\n\n- first\n- second\n- third\n\n7. first\n9. second\n\nBody text\n\n[[Topic|Caption]]\n\nEnd\n",
     );
   }
   let canvasSource;
@@ -4636,6 +4656,197 @@ g.gtk_main()`,
       assert.equal(response.content[0].text, "Session folder changed");
       dispatched.add("folder");
       console.log("folderPicker OK");
+    } else if (scenario === "noteInspection") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+      const doc = "Edit.md",
+        on = { path: doc },
+        token = (await editor()).token;
+
+      const disk = () => readFile(join(root, doc), "utf8"),
+        raw = await disk();
+      assert.equal(raw, "\uFEFF" + initial.replaceAll("\n", "\r\n"));
+      assert.deepEqual((await call("list_notes", { filter: "Edit" })).paths, [
+        doc,
+      ]);
+      assert.deepEqual(
+        (await call("desktop_documents", { includeMedia: true })).documents,
+        [{ path: "Lab.pdf", kind: "pdf" }],
+      );
+      const note = await call("read_note", on);
+      assert.equal(note.text, initial);
+      assert.equal(note.revision, (await editor()).save.baseRevision);
+      assert.equal((await call("desktop_note_title")).title, "Edit");
+      const entries = (await call("desktop_save_states")).items;
+      assert.equal(
+        entries.find((x) => x.path === doc).save.baseRevision,
+        note.revision,
+      );
+      const task = (await call("note_tasks", on)).tasks[0];
+      assert.equal(task.done, false);
+      assert.equal(task.text, "Sample #todo");
+      assert.deepEqual((await call("note_properties", on)).properties, [
+        { name: "status", value: "active" },
+      ]);
+      assert.deepEqual((await call("note_backlinks", on)).backlinks, [
+        { source: "Target.md", count: 1 },
+      ]);
+      assert.deepEqual((await call("unresolved_links", on)).links, [
+        { source: doc, target: "Missing", count: 1 },
+      ]);
+      assert.deepEqual(
+        (await call("desktop_note_links")).items.map((x) => x.target),
+        ["Target", "Missing"],
+      );
+      const headings = (await call("note_outline", on)).headings;
+      assert.deepEqual(
+        headings.map((h) => h.title),
+        ["Home", "Child"],
+      );
+      assert.deepEqual(
+        (await call("desktop_editor_headings", { token })).items.map(
+          ({ title, line, level }) => ({ title, line, level }),
+        ),
+        headings,
+      );
+      assert.equal(
+        (await call("desktop_editor_code", { token })).items[0].language,
+        "js",
+      );
+      assert.equal(
+        (await call("desktop_editor_comments", { token })).items[0].preview,
+        "remark",
+      );
+      assert.equal(
+        (await call("desktop_editor_blocks", { token })).items[0].id,
+        "^lab",
+      );
+      const query = "Sample";
+      for (const [tool, key] of [
+        ["search_notes", "groups"],
+        ["desktop_search_vault", "items"],
+      ]) {
+        const result = await call(tool, { query });
+        assert.equal(result.matches, 1);
+        assert.equal(result[key][0].path, doc);
+        assert.equal(result[key][0].lines[0].line, task.line);
+      }
+      const p = await call("propose_edit", {
+        ...on,
+        revision: note.revision,
+        offset: initial.indexOf(query),
+        before: query,
+        after: "Draft",
+      });
+      assert.equal(p.before, query);
+      assert.equal(p.after, "Draft");
+      const opened = await call("desktop_propose_edit", p);
+      assert(opened.manualApproval && opened.pending && !opened.written);
+      assert.equal(opened.line, task.line);
+      const review = await call("desktop_proposal", { token: opened.token });
+      assert(review.current && review.canDismiss);
+      assert.deepEqual(review.proposal, p);
+      await call(
+        "desktop_dismiss_proposal",
+        { ...on, token: "0".repeat(64) },
+        true,
+      );
+      const closed = await call("desktop_dismiss_proposal", {
+        ...on,
+        token: review.token,
+      });
+      assert(closed.dismissed && !closed.written);
+      assert.equal(await disk(), raw);
+      assert.equal((await editor()).text, initial);
+
+      console.log("noteInspection OK");
+    } else if (scenario === "multipleSelectionHistory") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+      await focusMain("Edit.md");
+      const act = async (name, args = {}, fail = false) =>
+        call(
+          "desktop_" + name,
+          { token: (await editor()).token, ...args },
+          fail,
+        );
+      const a = initial.indexOf("first"),
+        b = initial.indexOf("second");
+      await act("go_to_line", { position: "3:3" });
+      assert.deepEqual((await editor()).selections, [{ anchor: a, head: a }]);
+      await act("select_many", { anchors: [a + 5, b], heads: [a, b + 6] });
+      await act("select_primary", { index: 1 });
+      const selected = [
+        { anchor: b, head: b + 6 },
+        { anchor: a + 5, head: a },
+      ];
+      assert.deepEqual((await editor()).selections, selected);
+      const after = ["Two", "One"];
+      await act("edit_selections", { before: ["wrong", "first"], after }, true);
+      assert.equal((await editor()).text, initial);
+      await act("edit_selections", { before: ["second", "first"], after });
+      const changed = await clean();
+      assert.equal(
+        changed.text,
+        initial.replace("first", "One").replace("second", "Two"),
+      );
+      assert.deepEqual(changed.selections, [
+        { anchor: b + 1, head: b + 1 },
+        { anchor: a + 3, head: a + 3 },
+      ]);
+      await act("undo");
+      const restored = await clean();
+      assert.equal(restored.text, initial);
+      assert.deepEqual(restored.selections, selected);
+      await act("redo");
+      const repeated = await clean();
+      assert.equal(repeated.text, changed.text);
+      assert.deepEqual(repeated.selections, changed.selections);
+      await act("undo");
+      assert.equal((await clean()).text, initial);
+      await select(0, 4);
+      await act("type_marker", { key: "*" });
+      assert.equal((await clean()).text, initial.replace("Head", "*Head*"));
+      await act("undo");
+      assert.equal((await clean()).text, initial);
+      await select(initial.indexOf("Body"));
+      await act("open_slash");
+      await delay(200);
+      const p = await call("desktop_picker");
+      assert(p.slash);
+      await call("desktop_slash_literal", { token: p.token, suffix: "space" });
+      assert.equal((await clean()).text, initial.replace("Body", "/ Body"));
+      await act("undo");
+      assert.equal((await clean()).text, initial);
+      console.log("multipleSelectionHistory OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {

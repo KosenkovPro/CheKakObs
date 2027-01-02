@@ -41,6 +41,11 @@ for (const file of files) {
   }
   assert(found, "No completed scenarios in " + file);
 }
+// An operation label is either a tool name or tool.operation. Count the
+// receiving tool once, even when it supports many different operations.
+const names = (labels) => new Set([...labels].map((label) => label.split(".")[0]));
+const successful = names(passed);
+const onlyRefused = [...names(refused)].filter((name) => !successful.has(name));
 const remaining = [...ids].filter((id) => !commands.has(id));
 console.log(
   JSON.stringify(
@@ -51,6 +56,9 @@ console.log(
       distinctCommands: commands.size,
       withoutDirectCommandEvidence: remaining.length,
       successfulToolOperations: passed.size,
+      distinctSuccessfulTools: successful.size,
+      successfulTools: [...successful].sort(),
+      toolsWithOnlyRefusals: onlyRefused.sort(),
       expectedRefusalOperations: refused.size,
       remaining,
     },
