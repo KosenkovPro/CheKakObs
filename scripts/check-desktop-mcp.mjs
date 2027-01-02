@@ -238,6 +238,9 @@ const cases = [
   "archiveReview",
   "localReader",
   "localMetadata",
+  "windowTransfer",
+  "nativeAlias",
+  "conflictKeepBoth",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -887,6 +890,12 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       "Alpha\n\n```query\ncontent:quartz\n```\n",
     );
     await writeFile(join(root, "Quartz.md"), "A quartz sample.\n");
+  }
+  if (scenario === "windowTransfer") {
+    await writeFile(join(root, "Second.md"), "# Second\n");
+  }
+  if (scenario === "conflictKeepBoth") {
+    await writeFile(join(root, "Edit.md"), "Alpha beta\n");
   }
   let canvasSource;
   if (scenario === "canvas") {
@@ -4674,6 +4683,32 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
         });
       await select(0);
 
+      const scan = {
+        token: (await info()).microphones.token,
+        operation: "scan",
+      };
+      await call("desktop_recorder_input", scan);
+      let inputs;
+      for (let n = 0; n < 100; n++) {
+        inputs = (await info()).microphones;
+        if (!inputs.pending) break;
+        await delay(80);
+      }
+      assert.equal(inputs.pending, false);
+      assert.notEqual(inputs.token, scan.token);
+      await call("desktop_recorder_input", scan, true);
+      await call("desktop_recorder_input", {
+        token: inputs.token,
+        operation: "system",
+      });
+      assert.equal((await info()).microphones.selected, null);
+      for (const format of ["flac", "wav"]) {
+        const { formatToken: token, canSetFormat } = await info();
+        assert(canSetFormat);
+        await call("desktop_recorder_format", { token, format });
+        assert.equal((await info()).outputFormat, format);
+        await call("desktop_recorder_format", { token, format }, true);
+      }
       await execute("record-start");
       await delay(4000);
       const playing = await info();
@@ -4744,6 +4779,18 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       await execute("audio-pause");
       const frozen = await player();
       assert(frozen.paused);
+      for (const percent of [37, frozen.volumePercent]) {
+        await call("desktop_playback_control", {
+          operation: "volume",
+          path: wav,
+          session: (await player()).session,
+          percent,
+        });
+        const current = await player();
+        assert.equal(current.volumePercent, percent);
+        assert.equal(current.frame, frozen.frame);
+        assert(current.paused);
+      }
       await execute("audio-copy-time");
       const ms = Math.floor((frozen.frame * 1000) / frozen.framesPerSecond);
       const stamp =
@@ -7444,6 +7491,56 @@ g.gtk_main()`,
         }
         await act("closeFind");
         assert.equal((await web()).find, null);
+        await act("clip");
+        const clip = () => call("desktop_clip");
+        const control = async (operation, args = {}) =>
+          call("desktop_clip_control", {
+            operation,
+            token: (await clip()).token,
+            ...args,
+          });
+        const entry = await clip();
+        assert.equal(entry.url, url);
+        assert.equal(entry.phase, "input");
+        await control("preview");
+        const review = await clip();
+        assert.equal(review.phase, "review");
+        await control("remember", { site: review.site });
+        await control("close");
+        const rules = await call("desktop_clip_rules");
+        assert.deepEqual(
+          rules.items.map((x) => x.site),
+          [review.site],
+        );
+        const remove = { site: review.site, token: rules.token };
+        await call("desktop_clip_forget", remove);
+        assert.equal((await call("desktop_clip_rules")).total, 0);
+        await call("desktop_clip_forget", remove, true);
+        await assert.rejects(readFile(join(root, review.path)), {
+          code: "ENOENT",
+        });
+        const secondUrl = url + "/other";
+        const second = await call("desktop_web_open", {
+          url: secondUrl,
+          mode: "reader",
+          paneType: "tab",
+          reviewed: true,
+        });
+        await delay(500);
+        const pages = (await call("desktop_views")).views;
+        const view = pages.find(
+          (p) => p.pagePosition === second.pagePosition,
+        ).view;
+        const before = pages.find(
+          (p) => p.pagePosition === opened.pagePosition,
+        ).view;
+        assert.equal(
+          (await call("desktop_move_page", { view, before })).changed,
+          true,
+        );
+        assert.equal((await web()).url, secondUrl);
+        await act("close");
+        assert.equal((await web()).url, url);
         await act("close");
         assert(
           !(await call("desktop_views")).views.some(
@@ -7512,6 +7609,195 @@ g.gtk_main()`,
       assert.equal(s.phase, "installReport");
 
       console.log("localMetadata OK");
+    } else if (scenario === "windowTransfer") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const tree = await call("desktop_tree");
+      for (const format of ["path", "absolute"]) {
+        const p = await call("desktop_tree_copy_preview", {
+          token: tree.token,
+          path,
+          format,
+        });
+        assert.equal(p.state, "preview");
+        if (format === "path") assert.equal(p.text, path);
+        else {
+          assert.equal(p.redacted, true);
+          assert(!("text" in p));
+        }
+      }
+      const views = () => call("desktop_views");
+      const note = async (path) =>
+        (await views()).views.find((x) => x.path === path);
+      const second = "Second.md";
+      if (isolatedClipboard()) {
+        await call("desktop_copy_view", {
+          view: (await note(path)).view,
+          format: "path",
+        });
+        assert.equal(readIsolatedClipboard(), path);
+      }
+      await call("desktop_open", { path: second });
+      await delay(400);
+      await call("desktop_window_move", {
+        view: (await note(second)).view,
+        operation: "detach",
+      });
+      await delay(700);
+      const otherView = (await views()).views.find(
+        (x) => x.window !== "main" && x.path === second,
+      );
+
+      assert.notEqual(otherView.window, "main");
+      await call("desktop_open", { path });
+      await delay(300);
+      await execute("menu");
+      const menu = await call("desktop_tab_menu");
+      const window = otherView.window;
+      assert(menu.items.some((item) => item.window === window));
+      await call("desktop_tab_menu_move", { token: menu.token, window });
+      await delay(400);
+      const moved = await views();
+      assert(moved.views.some((x) => x.window === window && x.path === path));
+      assert.equal(
+        moved.windowStates[window].screen,
+        moved.windowStates.main.screen,
+      );
+      await call("desktop_tab_menu_move", { token: menu.token, window }, true);
+
+      console.log("windowTransfer OK");
+    } else if (scenario === "nativeAlias") {
+      await call("desktop_open", { path });
+      await delay(400);
+      // The fixture is a JSON alias for a native command. No script or plugin code.
+      const id = "native-alias";
+      const builtin = { type: "newTab" };
+      const source = JSON.stringify({
+        api: 1,
+        id,
+        name: "Local",
+        author: "Lab",
+        version: "1.0.0",
+        commands: [{ id: "open", name: "New", action: builtin }],
+      });
+      async function change(operation, args = { id }) {
+        const { token } = await call("desktop_extensions", {
+          operation,
+          ...args,
+        });
+        await call("desktop_extension_control", {
+          operation,
+          ...args,
+          token,
+          reviewed: true,
+        });
+      }
+      await change("import", { source });
+      await change("enable");
+      const key = "package:" + id + ":open";
+      const palette = await call("desktop_palette", { filter: key });
+      const item = palette.items.find((x) => x.id === key);
+      assert(item?.enabled);
+      assert.deepEqual(item.builtin, builtin);
+      const request = {
+        id: key,
+        token: palette.token,
+        targetToken: item.targetToken,
+        reviewed: true,
+      };
+      const count = async () => (await call("desktop_views")).views.length;
+      const initial = await count();
+      await call(
+        "desktop_follow_shortcut",
+        { ...request, targetToken: "0".repeat(64) },
+        true,
+      );
+      assert.equal(await count(), initial);
+      const result = await call("desktop_follow_shortcut", request);
+      assert.deepEqual(result.builtin, builtin);
+      assert.equal(await count(), initial + 1);
+      await change("disable");
+      await call("desktop_follow_shortcut", request, true);
+      assert.equal(await count(), initial + 1);
+      await change("remove");
+      console.log("nativeAlias OK");
+    } else if (scenario === "conflictKeepBoth") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      assert.equal((await clean()).text, "Alpha beta\n");
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+
+      await select(0, 5);
+      await call("desktop_editor_command", {
+        token: (await editor()).token,
+        id: "bold",
+      });
+      const disk = "Changed externally\n";
+      await writeFile(join(root, "Edit.md"), disk);
+      const conflicts = () => call("desktop_conflicts");
+      let list;
+      for (let n = 0; n < 65; n++) {
+        list = await conflicts();
+        if (list.total || list.phase !== "list") break;
+        await delay(100);
+      }
+
+      assert.equal(list.items[0].save.phase, "conflict");
+      const action = async (operation, args = {}, fail = false) =>
+        call(
+          "desktop_conflict_control",
+          {
+            operation,
+            token: (await conflicts()).token,
+            path: "Edit.md",
+            ...args,
+          },
+          fail,
+        );
+      await action("inspect");
+      await delay(400);
+      const review = await conflicts();
+      assert.equal(review.phase, "compare");
+      assert.deepEqual(
+        review.items.map((x) => x.text),
+        [disk.trim(), "**Alpha** beta"],
+      );
+      await action("choose", { block: 1, side: "disk" });
+      assert.equal((await conflicts()).manualChoices, 1);
+      await action("undoChoice");
+      assert.equal((await conflicts()).manualChoices, 0);
+      const both = await action("keepBoth");
+      let receipt;
+      for (let n = 0; n < 100; n++) {
+        const state = await call("desktop_conflicts", {
+          writeId: both.lastWrite.id,
+        });
+        receipt = state.lastWrite;
+        if (receipt?.state !== "writing") break;
+        await delay(80);
+      }
+      assert.equal(receipt.id, both.lastWrite.id);
+      assert.equal(receipt.state, "saved");
+      assert.notEqual(receipt.path, "Edit.md");
+      assert.equal(await readFile(join(root, "Edit.md"), "utf8"), disk);
+      assert.equal(
+        await readFile(join(root, receipt.path), "utf8"),
+        "**Alpha** beta\n",
+      );
+      assert.equal((await conflicts()).total, 0);
+      console.log("conflictKeepBoth OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
