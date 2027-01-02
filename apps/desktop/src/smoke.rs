@@ -1044,7 +1044,22 @@ fn menu_from_end(w: &mut Window, steps: usize) {
 fn scripted_key(key: &'static str, w: &mut Window, cx: &mut App) {
     #[cfg(windows)]
     synthetic_input::SCRIPTED.set(true);
-    w.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+    let stroke = Keystroke::parse(key).unwrap();
+    #[cfg(target_os = "macos")]
+    let stroke = {
+        // Use the advertised Mac gesture, keeping physical Control for
+        // tab cycling and shortcuts reserved by the OS.
+        let mut native = stroke.clone();
+        if stroke.modifiers.control {
+            native.modifiers.control = false;
+            native.modifiers.platform = true;
+            if crate::hotkeys::chord(&native).is_none() {
+                native = stroke;
+            }
+        }
+        native
+    };
+    w.dispatch_keystroke(stroke, cx);
     #[cfg(windows)]
     synthetic_input::SCRIPTED.set(false);
 }
@@ -1126,6 +1141,20 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
     if let Ok(stage) = std::env::var("CK_TEST_BOARD_STAGE") {
         return restart_window(desk, dir, w, stage);
     }
+    #[cfg(target_os = "macos")]
+    {
+        let initial = desk.clone();
+        w.on_next_frame(move |w, cx| {
+            initial.update(cx, |s, cx| s.focus_document(w, cx));
+            exercise_editor(desk, dir, w);
+            w.refresh();
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    exercise_editor(desk, dir, w);
+}
+
+fn exercise_editor(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
     w.on_next_frame(move |w, cx| {
         let file = dir.join("A.md");
         #[cfg(windows)]
