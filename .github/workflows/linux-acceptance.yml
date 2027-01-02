@@ -1,0 +1,82 @@
+name: Verify Linux installers
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Native candidates run ID with successful Linux regression
+        required: true
+        type: string
+permissions:
+  actions: read
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Match Linux regression and original archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.source }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          api="repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          sha=$(gh api "$api" | jq -er 'select(.head_branch=="main" and .event=="workflow_dispatch" and .path==".github/workflows/native-candidates.yml") | .head_sha')
+          git merge-base --is-ancestor "$sha" "$GITHUB_SHA"
+          gh api "$api/jobs" | jq -e '.jobs[] | select((.name | startswith("package (linux-x64,")) and .conclusion=="success")'
+          out=target/linux-sets/1.0.1
+          gh run download "$RUN_ID" -n native-linux-x64 -D "$out"
+          gh run download "$RUN_ID" -n regression-linux-x64 -D target/verification
+          mapfile -t reports < <(find target/verification -name native-regression.json)
+          test "${#reports[@]}" = 1
+          jq -er --arg sha "$sha" 'select(.nativeRuns >= 1 and .nativeMarker=="CheKakObs native-ui passed on x86_64-unknown-linux-gnu") |
+            .package | select(.commit==$sha and .platform=="linux-x64" and .version=="1.0.1" and .archive=="CheKakObs-v1.0.1-linux-x64.tar.gz") |
+            .archiveSha256 + "  " + .archive' "${reports[0]}" > "$out/SHA256SUMS.txt"
+          (cd "$out" && sha256sum --strict -c SHA256SUMS.txt)
+          echo "Linux source $sha from run $RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build and verify both payloads
+        run: |
+          command -v zstd || sudo apt-get install -y zstd
+          docker pull "$(python3 scripts/linux-packages.py --builder-image)"
+          python3 scripts/linux-packages.py --linux-only
+          (cd target/linux-sets/1.0.1 && sha256sum --strict -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-installers
+          path: target/linux-sets/1.0.1/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu, arch]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: linux-installers
+          path: target/packages
+      - name: Install in an isolated distribution and run desktop MCP
+        env:
+          DISTRO: ${{ matrix.system }}
+        run: |
+          set -euo pipefail
+          (cd target/packages && sha256sum --strict -c SHA256SUMS.txt)
+          mkdir -p target/lab/scripts
+          cp scripts/check-desktop-mcp.mjs scripts/check-linux-install.sh target/lab/scripts/
+          npm install --prefix target/lab/target/mcp-sdk --ignore-scripts --no-audit --no-fund @modelcontextprotocol/sdk@1.32.3
+          image=ubuntu:24.04
+          if [[ "$DISTRO" == arch ]]; then image=$(python3 scripts/linux-packages.py --builder-image); fi
+          docker run --rm -v "$PWD/target/packages:/packages:ro" -v "$PWD/target/lab:/lab:ro" "$image" bash /lab/scripts/check-linux-install.sh "$DISTRO"

@@ -12,6 +12,53 @@ import { mkdir, mkdtemp, writeFile, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
+function syntheticPdf() {
+  const objs = [
+    "<< /Type /Catalog /Pages 2 0 R /Outlines 11 0 R >>",
+    "<< /Type /Pages /Count 3 /Kids [4 0 R 6 0 R 8 0 R] >>",
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  for (let i = 0; i < 3; i++) {
+    const body =
+      "BT /F1 24 Tf 60 700 Td (Test Page " +
+      (i + 1) +
+      ") Tj 0 -60 Td (Lab entry) Tj ET\n";
+    objs.push(
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents " +
+        (5 + 2 * i) +
+        " 0 R " +
+        (i === 0 ? "/Annots [10 0 R] " : "") +
+        ">>",
+    );
+    objs.push(
+      "<< /Length " + body.length + " >>\nstream\n" + body + "endstream",
+    );
+  }
+  objs.push(
+    "<< /Type /Annot /Subtype /Highlight /Rect [60 697 195 720] /QuadPoints [60 720 195 720 60 697 195 697] /C [1 1 0] /Contents (Lab highlight) >>",
+    "<< /Type /Outlines /First 12 0 R /Last 12 0 R /Count 1 >>",
+    "<< /Title (Second) /Parent 11 0 R /Dest [6 0 R /Fit] >>",
+  );
+  let raw = "%PDF-1.4\n";
+  const offsets = ["0000000000 65535 f "];
+  objs.forEach((value, i) => {
+    offsets.push(String(raw.length).padStart(10, "0") + " 00000 n ");
+    raw += i + 1 + " 0 obj\n" + value + "\nendobj\n";
+  });
+  const start = raw.length;
+  return (
+    raw +
+    "xref\n0 " +
+    offsets.length +
+    "\n" +
+    offsets.join("\n") +
+    "\ntrailer\n<< /Size " +
+    offsets.length +
+    " /Root 1 0 R >>\nstartxref\n" +
+    start +
+    "\n%%EOF\n"
+  );
+}
 const cases = [
   "commands",
   "vault",
@@ -24,6 +71,7 @@ const cases = [
   "tabs",
   "table",
 ];
+cases.push("pdf");
 const first = process.argv[2] || cases[0];
 assert(
   cases.includes(first),
@@ -85,6 +133,8 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     for (let i = 2; i <= 9; i++)
       await writeFile(join(root, "Tab" + i + ".md"), "# Tab " + i);
   }
+  if (scenario === "pdf")
+    await writeFile(join(root, "Lab.pdf"), syntheticPdf());
   const client = new Client({ name: "desktop-interop", version: "1.0" });
   const installed = process.env.CK_TEST_CANDIDATE;
   const bin = installed
@@ -577,6 +627,156 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
         assert.equal((await stableTable()).text, tableText, id);
       }
       console.log(tests.length - index, "table operations and undo OK");
+    } else if (scenario === "pdf") {
+      const doc = "Lab.pdf";
+      const pdf = () => call("desktop_pdf", { path: doc });
+      const act = (operation, args = {}, fail = false) =>
+        call("desktop_pdf_navigate", { path: doc, operation, ...args }, fail);
+      await call("desktop_open_document", { path: doc });
+      await delay(800);
+      async function ready(predicate = () => true) {
+        let v;
+        for (let i = 0; i < 120; i++) {
+          v = await pdf();
+          if (v.error) assert.fail(JSON.stringify(v.error));
+          if (!v.loading && v.viewport && predicate(v)) return v;
+          await delay(120);
+        }
+        assert.fail(
+          "PDF timeout " +
+            JSON.stringify({ ...v, commands: null }).slice(0, 800),
+        );
+      }
+      assert.equal((await ready()).pages, 3);
+      async function run(op, predicate, params = {}) {
+        console.log("checking", op);
+        await act(op, params);
+        return ready(predicate);
+      }
+      const page = (n) => (s) => s.page === n;
+      await run("last", page(3));
+      await run("previous", page(2));
+      await run("first", page(1));
+      await run("next", page(2));
+      const last = await run("page", page(3), { page: 3 });
+      const position = (s) => ({ page: s.page, token: s.viewport.token });
+      const back = await run("historyBack", page(2), position(last));
+      await act("historyForward", position(last), true);
+      await run("historyForward", page(3), position(back));
+      await run("first", page(1));
+      const large = await run(
+        "zoomIn",
+        (s) => s.zoomLevel > 0 && s.viewport.rasterPercent > 0,
+      );
+      await run(
+        "zoomOut",
+        (s) =>
+          s.viewport.fit ||
+          s.viewport.rasterPercent < large.viewport.rasterPercent,
+      );
+      await run("fitWidth", (s) => s.fitWidth);
+      await run("fitHeight", (s) => s.fitHeight);
+      await run("fit", (s) => s.viewport.fit);
+      for (const [op, spread] of [
+        ["twoPageOdd", "odd"],
+        ["twoPageEven", "even"],
+        ["singlePage", "single"],
+      ]) {
+        await run(op, (s) => s.spread === spread && !s.continuous);
+      }
+      await run("continuous", (s) => s.continuous);
+      await run("singlePage", (s) => s.spread === "single" && !s.continuous);
+      await run("sidebar", (s) => s.sidebar);
+      await run("sidebar", (s) => !s.sidebar);
+      await run("annotations", (s) => s.annotations);
+      await run("annotations", (s) => !s.annotations);
+      await run("region", (s) => s.region);
+      await run("region", (s) => !s.region);
+      const result = await run("search", (s) => s.search && !s.search.pending, {
+        query: "Lab",
+      });
+      assert.equal(result.search.matches, 3);
+      await run("nextHit", (s) => s.search.index === 1 && s.page === 2);
+      await run("previousHit", (s) => s.search.index === 0 && s.page === 1);
+      const results = () => call("desktop_pdf", { path: doc, part: "results" });
+      const rt = async () => ({ token: (await results()).token });
+      await run("showHits", (s) => s.search.resultsOpen, {
+        ...(await rt()),
+        index: 0,
+      });
+      await run("selectHit", (s) => s.search.index === 2 && s.page === 3, {
+        ...(await rt()),
+        index: 2,
+      });
+      await run("hideHits", (s) => !s.search.resultsOpen, await rt());
+      const current = await ready();
+      const options = {
+        caseSensitive: true,
+        wholeWords: true,
+        diacritics: true,
+        highlightAll: false,
+        expanded: true,
+      };
+      await run(
+        "setSearchOptions",
+        (s) =>
+          !s.search.pending &&
+          Object.entries(options).every(([key, v]) => s.search[key] === v),
+        { token: current.search.optionsToken, ...options },
+      );
+      await run("closeSearch", (s) => !s.search?.searchOpen);
+      await run("first", (s) => s.page === 1);
+      await run("textLayer", (s) => s.search && !s.search.pending);
+      const layer = await call("desktop_pdf_text", {
+        path: doc,
+        page: 1,
+        format: "page-text",
+      });
+      assert(layer.text.includes("Test Page 1"));
+      await run("selectText", (s) => s.search?.selectionPage === 1, {
+        page: 1,
+        start: 0,
+        end: 4,
+        token: layer.token,
+      });
+      await run("revealSelection", (s) => s.search?.selectionPage === 1, {
+        page: 1,
+      });
+      await run("clearSelection", (s) => !s.search?.selectionPage, { page: 1 });
+      const base = await ready();
+      const zoomed = await run(
+        "setZoom",
+        (s) => s.viewport.rasterPercent === 150,
+        { ...position(base), zoomPercent: 150 },
+      );
+      const top = await run("scroll", (s) => s.viewport.offset[1] === 0, {
+        ...position(zoomed),
+        x: 0,
+        y: 0,
+      });
+      const line = await run(
+        "lineDown",
+        (s) => s.viewport.offset[1] > 0,
+        position(top),
+      );
+      const above = await run(
+        "lineUp",
+        (s) => s.viewport.offset[1] === 0,
+        position(line),
+      );
+      const nextScreen = await run(
+        "screenDown",
+        (s) => s.viewport.offset[1] > 40,
+        position(above),
+      );
+      await run(
+        "screenUp",
+        (s) => s.viewport.offset[1] === 0,
+        position(nextScreen),
+      );
+      await run("fit", (s) => s.viewport.fit);
+      assert.equal(await readFile(join(root, doc), "utf8"), syntheticPdf());
+      console.log("PDF navigation, search and text OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {

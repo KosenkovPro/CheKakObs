@@ -155,18 +155,20 @@ Description: Local Markdown workspace with Canvas, Bases and MCP
                    env={**os.environ, "SOURCE_DATE_EPOCH": epoch, "TZ": "UTC"}, check=True)
 
 
-def package(work):
+def package(work, *, linux_only=False):
     sums = OUT / "SHA256SUMS.txt"
     original = sums.read_bytes()
     lines = original.decode("utf-8").splitlines(True)
     names = {f"CheKakObs-v{VERSION}-{suffix}" for suffix in (
         "windows-x64.zip", "macos-x64.tar.gz", "macos-arm64.tar.gz", "linux-x64.tar.gz"
     )}
+    if linux_only:
+        names = {ARCHIVE.name}
     if (len(lines) != len(names) or {line[66:].rstrip("\n") for line in lines} != names
             or any(not re.fullmatch(r"[a-f0-9]{64}  [A-Za-z0-9._+-]+\n", line) for line in lines)
             or checksum(ARCHIVE) not in lines
             or any(os.path.lexists(OUT / name) for name in (DEB, ARCH))):
-        raise ValueError("Expected a fresh four-archive set without installers")
+        raise ValueError("Expected a fresh checked archive set without installers")
     arch = work / "arch"
     deb = work / "deb"
     arch.mkdir()
@@ -215,5 +217,11 @@ if __name__ == "__main__":
         raise SystemExit(0)
     if sys.platform != "linux":
         raise SystemExit("Linux packaging requires a Linux host")
+    if sys.argv[1:] not in ([], ["--linux-only"]):
+        raise SystemExit("Expected --builder-image, --linux-only or no arguments")
+    standalone = sys.argv[1:] == ["--linux-only"]
+    if standalone:
+        OUT = ROOT / "target/linux-sets" / VERSION
+        ARCHIVE = OUT / (PREFIX + ".tar.gz")
     with tempfile.TemporaryDirectory(dir=OUT.parent) as temp:
-        package(Path(temp))
+        package(Path(temp), linux_only=standalone)
