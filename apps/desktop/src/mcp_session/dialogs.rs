@@ -10,7 +10,12 @@ impl Desk {
             rows.push(json!({"kind":kind,"read":read,"controls":controls,"pending":pending}));
         };
         if self.opening_vault.is_some() {
-            add("openingVault", None, &[], true);
+            add(
+                "openingVault",
+                Some("desktop_new_vault"),
+                &["desktop_new_vault_control"],
+                true,
+            );
         }
         if let Some(form) = &self.new_vault {
             add(

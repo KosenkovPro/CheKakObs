@@ -26,6 +26,16 @@ for (const scenario of cases.slice(cases.indexOf(first))) {
     profile = join(base, "profile");
   await mkdir(root);
   await mkdir(profile);
+  // BLAKE3("recent-vaults") identifies the isolated local preference file.
+  const recents = join(profile, "CheKakObs", "appearance",
+    "bdf99415c75d1dcc1755c4a349be1e7aafa1222a1c24bed9aa314539fa87cf8b");
+  const history = join(recents, "settings.json");
+  const other = join(base, "Второе");
+  if (scenario === "vault") {
+    await mkdir(other);
+    await mkdir(recents, {recursive:true});
+    await writeFile(history, JSON.stringify([root,other]));
+  }
   const path = "План.md",
     text =
       "\uFEFF---\r\nid: 007\r\n---\r\n# План\r\n- [ ] Проверить #работа/тест";
@@ -177,6 +187,32 @@ for (const scenario of cases.slice(cases.indexOf(first))) {
       await menu();
       console.log("tab and split OK");
     } else if (scenario === "vault") {
+      const closed = await call("desktop_new_vault");
+      assert.equal(closed.open, false);
+      assert.equal(closed.recentCount, 2);
+      assert(closed.actions.includes("openRecent"));
+      assert(closed.actions.includes("clearRecent"));
+      assert(closed.actions.includes("forgetRecent"));
+      assert(!JSON.stringify(closed).includes("Второе"));
+      assert(!JSON.stringify(closed).includes(root));
+      assert(!JSON.stringify(closed).includes("Синтетика"));
+      assert(closed.actions.includes("openFolder"));
+      const control = "desktop_new_vault_control";
+      await call(control, {operation:"clearRecent", token:closed.token}, true);
+      await call(control, {operation:"cancelOpening", token:closed.token}, true);
+      await call(control, {operation:"forgetRecent", index:0, reviewed:true,
+        token:"0".repeat(64)}, true);
+      if (closed.currentIndex != null) {
+        await call(control, {operation:"openRecent", index:closed.currentIndex,
+          token:closed.token, reviewed:true}, true);
+      }
+      assert.deepEqual(await call("desktop_new_vault"), closed);
+      await writeFile(history, JSON.stringify([other,root]));
+      const moved = await call("desktop_new_vault");
+      assert.notEqual(moved.token, closed.token);
+      await call(control, {operation:"forgetRecent", index:1, reviewed:true,
+        token:closed.token}, true);
+      assert.deepEqual(JSON.parse(await readFile(history,"utf8")), [other,root]);
       await call("desktop_new_vault_control", { operation: "open" });
       const state = await call("desktop_new_vault");
       assert(state.actions.includes("chooseParent"));

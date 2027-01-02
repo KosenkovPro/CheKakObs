@@ -30,6 +30,7 @@ impl LoadProgress {
 }
 
 pub(super) struct Opening {
+    request_id: usize,
     cancelled: Arc<AtomicBool>,
     initial: Option<Initial>,
     visited: Arc<LoadProgress>,
@@ -369,7 +370,9 @@ impl Desk {
         let visited = Arc::new(LoadProgress::default());
         let route = self.route_vaults && initial.as_ref().is_none_or(|i| i.guard.is_none());
         let cancelled = Arc::new(AtomicBool::new(false));
+        static NEXT_REQUEST: AtomicUsize = AtomicUsize::new(0);
         self.opening_vault = Some(Opening {
+            request_id: NEXT_REQUEST.fetch_add(1, Ordering::Relaxed),
             cancelled: cancelled.clone(),
             initial,
             visited: visited.clone(),

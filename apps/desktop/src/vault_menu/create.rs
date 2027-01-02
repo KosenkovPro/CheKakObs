@@ -159,6 +159,112 @@ impl Desk {
         .detach();
     }
 
+    fn mcp_recent_vaults(
+        &mut self,
+        read: bool,
+        op: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use serde_json::json;
+        let busy = self.mcp_dialog_open() || self.jump_busy(cx) || cx.has_active_drag();
+        let recent = self.v.recent_vaults();
+        let mut actions = Vec::new();
+        if !busy {
+            actions.extend(["open", "openFolder"]);
+        }
+        let Ok(paths) = recent else {
+            return if read {
+                Ok(json!({"open":false,"openingVault":false,"actions":actions,"recentCount":null}))
+            } else {
+                Err("Recent vaults unavailable")
+            };
+        };
+        // Bind the index to the exact local order without returning paths or a reusable ID.
+        let token =
+            crate::mcp_session::digest_hex(&format!("recent:{:p}:{paths:?}", self.vault_session));
+        let current = paths.iter().position(|p| self.v.is_current_vault(p));
+        if !busy && !paths.is_empty() {
+            actions.extend(["forgetRecent", "clearRecent"]);
+            if paths.len() > usize::from(current.is_some()) {
+                actions.push("openRecent");
+            }
+        }
+        if read {
+            return Ok(json!({"open":false,"openingVault":false,"actions":actions,
+                "recentCount":paths.len(),"currentIndex":current,"token":token}));
+        }
+        if !actions.contains(&op) || a["token"] != token || a["reviewed"] != true {
+            return Err("Check recent vaults and refresh desktop_new_vault");
+        }
+        let lang = self.appearance.language;
+        let mut expected = json!({"operation":op,"token":token,"reviewed":true});
+        let (target, question) = if op == "clearRecent" {
+            (
+                None,
+                lang.text("Очистить список недавних хранилищ?", "Clear recent vaults?"),
+            )
+        } else {
+            let index = a["index"]
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .ok_or("Supply a recent vault index")?;
+            expected["index"] = json!(index);
+            let path = paths.get(index).ok_or("Unknown recent vault index")?;
+            let prompt = if op == "openRecent" {
+                if current == Some(index) {
+                    return Err("Vault already open");
+                }
+                lang.text(
+                    "Открыть хранилище и завершить текущий сеанс?",
+                    "Open vault and end this session?",
+                )
+            } else {
+                lang.text(
+                    "Убрать из недавних? Файлы сохранятся.",
+                    "Forget recent vault? Files will be kept.",
+                )
+            };
+            (Some(path), prompt)
+        };
+        if *a != expected {
+            return Err("Unexpected recent vault arguments");
+        }
+        let label = target.map(|p| display_path(p)).unwrap_or_default();
+        if rfd::MessageDialog::new()
+            .set_parent(&*w)
+            .set_title("CheKakObs · MCP")
+            .set_description(format!("{question}\n\n{label}"))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            != rfd::MessageDialogResult::Yes
+        {
+            return Err("Local confirmation declined");
+        }
+        if !self.v.recent_vaults().is_ok_and(|fresh| fresh == paths) {
+            return Err("Recent vaults changed");
+        }
+        match target {
+            Some(path) if op == "openRecent" => {
+                self.switch_vault(Some(path.clone()), w, cx);
+                return self
+                    .opening_vault
+                    .as_ref()
+                    .map(|_| json!({"openingVault":true}))
+                    .ok_or("Vault switch blocked");
+            }
+            Some(path) => self.v.forget_recent_vault(&paths, path),
+            None => self.v.clear_recent_vaults(&paths),
+        }
+        .map_err(|_| "Could not update recent vaults")?;
+        if self.v.name().is_none() {
+            self.start_vaults = self.v.recent_vaults().unwrap_or_default();
+        }
+        cx.notify();
+        Ok(json!({"updated":true}))
+    }
+
     pub(crate) fn mcp_new_vault(
         &mut self,
         tool: &str,
@@ -171,8 +277,23 @@ impl Desk {
         let read = tool == "desktop_new_vault";
         let op = a["operation"].as_str().unwrap_or_default();
         let Some(form) = self.new_vault.as_ref() else {
-            if read {
-                return Ok(json!({"open":false,"openingVault":self.opening_vault.is_some()}));
+            if let Some(opening) = &self.opening_vault {
+                let token = digest_hex(&format!(
+                    "opening:{:p}:{}",
+                    opening.cancelled, opening.request_id
+                ));
+                if read {
+                    return Ok(json!({"open":false,"openingVault":true,"token":token,
+                        "actions":["cancelOpening"]}));
+                }
+                if op != "cancelOpening" || a != &json!({"operation":op,"token":token}) {
+                    return Err("Refresh desktop_new_vault before cancelling");
+                }
+                self.cancel_vault_open(w, cx);
+                return Ok(json!({"open":false,"openingVault":false}));
+            }
+            if read || matches!(op, "openRecent" | "forgetRecent" | "clearRecent") {
+                return self.mcp_recent_vaults(read, op, a, w, cx);
             }
             if op == "openFolder"
                 && a.as_object().is_some_and(|o| o.len() == 1)
