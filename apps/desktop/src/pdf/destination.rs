@@ -10,16 +10,16 @@ pub(super) fn content_bounds(pixels: &[u8], width: u32, height: u32) -> Option<[
         return None;
     }
     let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
-    let ink = |p: &[u8]| p[3] != 0 && p[..3] != [255; 3];
+    let ink = |p: &[u8; 4]| p[3] != 0 && p[..3] != [255; 3];
     for (y, row) in pixels.chunks_exact(stride).enumerate() {
-        let Some(first) = row.chunks_exact(4).position(ink) else {
+        let Some(first) = row.as_chunks::<4>().0.iter().position(ink) else {
             continue;
         };
         l = l.min(first);
         t = t.min(y);
         b = y + 1;
         if r < w
-            && let Some(last) = row.chunks_exact(4).rposition(ink)
+            && let Some(last) = row.as_chunks::<4>().0.iter().rposition(ink)
         {
             r = r.max(last + 1);
         }

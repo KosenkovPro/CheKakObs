@@ -153,9 +153,22 @@ fn move_attachments_and_undo_after_restart() {
     let (a, b) = ("Docs/A.md", "Archive/Sub/A.md");
     fs::write(root.join(a), raw).unwrap();
     let mut v = Vault::open(root).unwrap();
+    let malformed = v.plan_rename(a, b).unwrap();
+    for path in ["Docs/C.canvas", "Docs/B.base"] {
+        assert!(
+            malformed
+                .warnings()
+                .iter()
+                .any(|message| message.contains(path))
+        );
+    }
+    let canvas = r#"{"nodes":[],"edges":[]}"#;
+    let base = "views:\n  - type: table\n    name: Attachments\n";
+    fs::write(root.join("Docs/C.canvas"), canvas).unwrap();
+    fs::write(root.join("Docs/B.base"), base).unwrap();
     let plan = v.plan_rename(a, b).unwrap();
     assert_eq!(plan.count(), 8, "{:?}", plan.details());
-    assert!(plan.warnings().is_empty());
+    assert!(plan.warnings().is_empty(), "{:?}", plan.warnings());
     assert_eq!(fs::read(root.join(a)).unwrap(), raw.as_bytes());
     v.apply_rename(plan, Once).unwrap();
     assert_eq!(fs::read_to_string(root.join(b)).unwrap(), expected);
@@ -174,7 +187,12 @@ fn move_attachments_and_undo_after_restart() {
         "Docs/C.canvas",
         "Docs/B.base",
     ] {
-        assert_eq!(fs::read_to_string(root.join(name)).unwrap(), name);
+        let expected = match name {
+            "Docs/C.canvas" => canvas,
+            "Docs/B.base" => base,
+            _ => name,
+        };
+        assert_eq!(fs::read_to_string(root.join(name)).unwrap(), expected);
     }
 }
 #[test]

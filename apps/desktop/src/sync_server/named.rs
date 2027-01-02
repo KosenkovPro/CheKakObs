@@ -148,7 +148,10 @@ mod tests {
 
     #[test]
     fn named_restore_requires_same_head_and_recovers_tombstone() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("CKReader-")
+            .tempdir()
+            .unwrap();
         let root = tmp.path().join("archive");
         let path = "Список.md";
         let mut conn = db::open(&root, true).unwrap();
@@ -190,7 +193,10 @@ mod tests {
         assert!(select(&mut parse(&["file=A", "path=B.md"]), None).is_err());
         assert!(SyncHistory::validate_path("../Escape.md").is_err());
         assert!(SyncHistory::validate_path(".obsidian/hidden.md").is_err());
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempfile::Builder::new()
+            .prefix("CKReader-")
+            .tempdir()
+            .unwrap();
         std::fs::write(tmp.path().join("Here.md"), "ok").unwrap();
         assert_eq!(
             select(&mut parse(&["file=Here"]), Some(tmp.path())).unwrap(),

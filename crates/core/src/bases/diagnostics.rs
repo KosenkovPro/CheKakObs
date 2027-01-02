@@ -80,9 +80,10 @@ fn settings_error(root: &str, value: &Value) -> (String, String) {
             if matches!(key.as_str(), "type" | "name") {
                 continue;
             }
+            let unnamed = Value::String(String::new());
             let entries = [
                 ("type", &value["type"]),
-                ("name", &value["name"]),
+                ("name", value.get("name").unwrap_or(&unnamed)),
                 (key.as_str(), field),
             ];
             let probe = MapDeserializer::<_, serde_json::Error>::new(entries.into_iter());
@@ -139,7 +140,7 @@ fn parse(index: usize, value: &Value) -> Result<Settings, ViewIssue> {
             format!("Не поддерживается вид {kind}"),
         ));
     }
-    if value["name"].as_str().is_none() {
+    if value.get("name").is_some_and(|name| !name.is_string()) {
         return Err(ViewIssue::new(
             member(&root, "name"),
             "invalidName",

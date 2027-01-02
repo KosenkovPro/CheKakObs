@@ -19,7 +19,10 @@ views:
 
 #[test]
 fn base_item_uses_both_filters_and_preserves_input_encoding() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("CKReader-")
+        .tempdir()
+        .unwrap();
     let root = dir.path();
     fs::create_dir_all(root.join("Projects/A")).unwrap();
     fs::write(root.join(BASE), SOURCE).unwrap();
@@ -56,7 +59,10 @@ fn base_item_uses_both_filters_and_preserves_input_encoding() {
 
 #[test]
 fn base_item_does_not_guess_or_overwrite_after_preview() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("CKReader-")
+        .tempdir()
+        .unwrap();
     let root = dir.path();
     fs::create_dir(root.join("Projects")).unwrap();
     fs::write(root.join(BASE), SOURCE).unwrap();

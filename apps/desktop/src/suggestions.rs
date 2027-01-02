@@ -454,7 +454,7 @@ impl Desk {
                 &previous.buffer,
                 editor.read(cx).committed_text(),
             )
-            || &previous.buffer != t.n.text.as_str()
+            || previous.buffer != t.n.text.as_str()
         {
             return None;
         }
@@ -491,7 +491,7 @@ impl Desk {
                 .into());
         }
         let buffer = editor.read(cx).committed_text().clone();
-        let draft = &buffer != t.n.text.as_str();
+        let draft = buffer != t.n.text.as_str();
         let snapshot = draft.then(|| buffer.clone());
         let path = t.n.path.clone();
         let revision = t.n.rev.clone();

@@ -42,7 +42,7 @@ pub(crate) fn request(
                 format!("{:?}", w.window_handle().window_id()),
                 format!("{:?}", t.e.entity_id()),
                 t.n.path,
-                digest_hex(&t.e.read(cx).value().to_string()),
+                digest_hex(t.e.read(cx).value().as_ref()),
                 desk.workspace.strict_line_breaks,
                 desk.appearance.language
             ])

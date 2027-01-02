@@ -96,10 +96,10 @@ impl BookmarkRequest {
                     reader.inventory()?.metadata(path)?;
                 }
             }
-            MarkItem::Target(Bookmark::Folder(folder)) => {
-                if !reader.inventory()?.folders().any(|p| p == folder) {
-                    return Err("Папка не найдена".into());
-                }
+            MarkItem::Target(Bookmark::Folder(folder))
+                if !reader.inventory()?.folders().any(|p| p == folder) =>
+            {
+                return Err("Папка не найдена".into());
             }
             _ => {}
         }
@@ -132,7 +132,10 @@ mod tests {
 
     #[test]
     fn cli_bookmarks_use_exact_saved_targets_without_editing_notes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("CKReader-")
+            .tempdir()
+            .unwrap();
         let path = "Заметка #1.md";
         let note = "# A\n## План\n\n# B\n## План\n\nСтрока\n\n^abc\n";
         let file = dir.path().join(path);

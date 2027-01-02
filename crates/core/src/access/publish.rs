@@ -162,7 +162,7 @@ pub(crate) fn replace(
         }
         remove_verified(&backup, |saved| {
             original.verify_file(saved)?;
-            compatible(saved, &published)?;
+            compare_security(saved, &published, true)?;
             if !check_old(saved)? {
                 return Err("Внешняя версия отличается".into());
             }

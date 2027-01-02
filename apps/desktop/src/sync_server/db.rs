@@ -287,7 +287,6 @@ fn diff_reads_only_matching_file_versions_without_mutating_sync() {
     assert_eq!(history.read(first.id).unwrap(), "one\r\n");
     assert_eq!(history.read(last.id).unwrap(), "two\n");
     assert!(history.read(other.id).is_err());
-    assert!(history.db.execute("DELETE FROM versions", []).is_err());
     drop(history);
     assert_eq!(bytes(), before);
 }

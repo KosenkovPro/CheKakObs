@@ -365,7 +365,10 @@ mod tests {
 
     #[test]
     fn move_file_to_existing_directory_and_root() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("CKReader-")
+            .tempdir()
+            .unwrap();
         let root = dir.path();
         fs::create_dir(root.join("Inbox")).unwrap();
         fs::write(root.join("Note.md"), "body").unwrap();

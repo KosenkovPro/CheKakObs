@@ -95,7 +95,7 @@ enum Message {
         oneshot::Sender<crate::workspace_snapshot::Reply>,
     ),
     Probe(Keys, oneshot::Sender<Option<(usize, Arc<()>)>>),
-    Launch(Arc<()>, Request, oneshot::Sender<bool>),
+    Launch(Arc<()>, Box<Request>, oneshot::Sender<bool>),
 }
 
 fn isolated() -> bool {
@@ -352,7 +352,10 @@ async fn serve(mut pipe: transport::Server, tx: async_channel::Sender<Message>) 
         return Ok(());
     };
     let (answer, rx) = oneshot::channel();
-    if tx.try_send(Message::Launch(session, req, answer)).is_err() {
+    if tx
+        .try_send(Message::Launch(session, Box::new(req), answer))
+        .is_err()
+    {
         return Ok(());
     }
     pipe.write_u8(rx.await.unwrap_or(false) as u8).await?;
@@ -454,7 +457,7 @@ pub(crate) fn attach(w: &mut Window, cx: &mut Context<Desk>) -> State {
                                     }
 
                                     transport::restore(&handle);
-                                    if let Err(message) = desk.system_request(request, None, w, cx)
+                                    if let Err(message) = desk.system_request(*request, None, w, cx)
                                     {
                                         desk.status = message;
                                     }

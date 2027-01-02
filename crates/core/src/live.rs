@@ -857,7 +857,10 @@ mod tests {
         for preview in [false, true] {
             let (_, _, _, _, index) = indexed_editor_model(src, preview);
             let start = src.find("\n\n \n").unwrap() + 1;
-            assert_eq!(index.paragraph_breaks(), &[start..start + 3]);
+            assert_eq!(
+                index.paragraph_breaks(),
+                std::slice::from_ref(&(start..start + 3))
+            );
         }
     }
 

@@ -22,7 +22,7 @@ struct Panels {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Panel {
-    Tree(SidebarNode),
+    Tree(Box<SidebarNode>),
     Unsupported(serde::de::IgnoredAny),
 }
 
@@ -1153,7 +1153,7 @@ impl Vault {
         }
         let panels = source.panels;
         let mut read = |panel| match panel {
-            Some(Panel::Tree(tree)) => Some(tree),
+            Some(Panel::Tree(tree)) => Some(*tree),
             Some(Panel::Unsupported(_)) => {
                 skipped_panels += 1;
                 None

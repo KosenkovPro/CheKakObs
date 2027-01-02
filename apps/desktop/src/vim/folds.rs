@@ -46,7 +46,7 @@ impl State {
                     (end >= first && end < row && !map.is_buffer_line_hidden(end)).then_some(end)
                 })
                 .collect::<std::collections::BTreeSet<_>>();
-            ends.into_iter().rev().take(count).last()
+            ends.into_iter().rev().take(count).next_back()
         };
         let Some(target) = target else {
             return Action::None;

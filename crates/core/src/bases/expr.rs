@@ -123,7 +123,7 @@ impl<'a> Parser<'a> {
         Parser::parse(&text)?;
         Ok(Some(text))
     }
-    fn parse(source: &'a str) -> Result<Expr> {
+    pub(super) fn parse(source: &'a str) -> Result<Expr> {
         let tokens = Self::tokens(source)?;
         let mut parser = Self {
             tokens: tokens.into_iter().peekable(),

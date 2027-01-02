@@ -274,7 +274,8 @@ pub fn edit_link(
             | Event::InlineMath(_)
             | Event::DisplayMath(_)
             | Event::FootnoteReference(_) => protected.push(span),
-            Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
+            Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) => {
+                let span = crate::defined_links::reference_span(src, link_type, span);
                 let raw = &src[span.clone()];
                 if raw.ends_with("]()") && !raw.contains('\n') {
                     let start = span.start + usize::from(raw.starts_with('!'));

@@ -1383,8 +1383,12 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
             s.action(Cmd::PlanMove,w,cx);
             let editor_window = w.window_handle();
             cx.spawn_in(w, async move |this, cx| {
-                let originals =
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../DebugVault/Originals");
+                let fixture = if std::env::var("CK_SYNTHETIC_CI").as_deref() == Ok("1") {
+                    "../../target/ci-fixture"
+                } else {
+                    "../../../DebugVault/Originals"
+                };
+                let originals = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(fixture);
                 let lab = tempfile::tempdir().unwrap();
                 for path in [
                     "Обзор.md",

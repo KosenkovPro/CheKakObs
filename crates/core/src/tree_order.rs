@@ -219,7 +219,7 @@ impl Vault {
                 .map(|v| v.as_millisecond())
         };
         Ok(ExplorerMetadata {
-            bytes: meta.is_file().then(|| meta.len()),
+            bytes: meta.is_file().then_some(meta.len()),
             created_ms: millis(meta.created()),
             modified_ms: millis(meta.modified()),
         })

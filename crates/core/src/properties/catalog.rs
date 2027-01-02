@@ -63,13 +63,12 @@ impl CatalogKey {
     /// Empty values carry no type evidence. Never guess a mixed type.
     pub fn suggested_format(&self) -> Option<super::Format> {
         use super::Format;
-        if self.name.contains('.') {
-            if self.name.len() > 1024
+        if self.name.contains('.')
+            && (self.name.len() > 1024
                 || self.name.matches('.').count() > 16
-                || self.formats.iter().all(Option::is_none)
-            {
-                return None;
-            }
+                || self.formats.iter().all(Option::is_none))
+        {
+            return None;
         }
         for part in self.name.split('.') {
             super::changes::check_name(&[], part, None).ok()?;
@@ -307,7 +306,11 @@ pub fn preview_fields(text: &str) -> Result<Vec<super::Field>> {
 
 #[test]
 fn catalog_lists_nested_leaves_and_preserves_groups() {
-    let labels = kinds("---\na: {b: 1, c: [x, y]}\nstatus: 'active'\n---\n").unwrap();
+    // The YAML reader treats unquoted y as true. A disagreement with
+    // the lossless form parser must leave the entire mapping read-only.
+    let ambiguous = kinds("---\na: {b: 1, c: [x, y]}\nstatus: 'active'\n---\n").unwrap();
+    assert!(ambiguous.iter().all(|(_, _, format)| format.is_none()));
+    let labels = kinds("---\na: {b: 1, c: [x, 'y']}\nstatus: 'active'\n---\n").unwrap();
     assert!(labels.contains(&("a".into(), "Объект", None)));
     assert!(labels.contains(&("a.b".into(), "Число", Some(Format::Number))));
     assert!(labels.contains(&("a.c".into(), "Список", Some(Format::List))));

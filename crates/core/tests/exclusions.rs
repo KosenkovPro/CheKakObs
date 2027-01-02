@@ -36,10 +36,13 @@ fn shared_filters_before_counting_and_paging() {
             ..SearchRequest::block("маяк", 1)
         },
     ] {
+        // A nonzero relevance page verifies each displayed revision with
+        // one additional read. Excluded files must not enter either pass.
+        let verify = request.order == Some(vault::SearchOrder::Relevance);
         let r = engine.find_request(&v, request, || false, |_| {});
         assert_eq!((r.total, r.files, r.groups.len()), (2, 2, 1));
         assert_eq!(r.groups[0].path, "Я.md");
-        assert!(engine.stats().reads <= 2)
+        assert_eq!(engine.stats().reads, 2 + usize::from(verify));
     }
     assert_eq!(v.find("маяк", 0, false, || false).files, 6);
     for term in ["", "Пример"] {

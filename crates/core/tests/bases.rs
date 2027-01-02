@@ -480,7 +480,8 @@ views:
     let path = "Board.base";
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("Task.md");
-    let original = "\u{feff}---\r\nlabels: [\"А, Б\", old] # keep\r\nother: yes\r\n---\r\nBody\r\n";
+    let original =
+        "\u{feff}---\r\nlabels: [\"А, Б\", old] # keep\r\nother: 'yes'\r\n---\r\nBody\r\n";
     fs::write(&file, original).unwrap();
     fs::write(dir.path().join(path), source).unwrap();
     let v = Vault::open(dir.path()).unwrap();
@@ -494,7 +495,7 @@ views:
     plan.apply(&v, &ws).unwrap();
     let changed = fs::read_to_string(&file).unwrap();
     assert!(changed.starts_with("\u{feff}---\r\nlabels: "));
-    assert!(changed.ends_with(" # keep\r\nother: yes\r\n---\r\nBody\r\n"));
+    assert!(changed.ends_with(" # keep\r\nother: 'yes'\r\n---\r\nBody\r\n"));
     let v = Vault::open(dir.path()).unwrap();
     let doc = v.base(path, 0, || false).unwrap();
     assert_eq!(doc.table.as_ref().unwrap().row_group_choice(0), Some(1));
@@ -2252,7 +2253,11 @@ views:
     assert_eq!(table.rows[0].property_present(0), Some(true));
     let cell = vault.base_cell("Таблица.base", &doc, 0, 0).unwrap();
     assert!(cell.values_only);
-    assert!(cell.removal(None).is_err());
+    // Removing one leaf is safe while a sibling remains. Keep its comment.
+    let (span, replacement) = cell.removal(None).unwrap();
+    let mut removed = cell.note.text.clone();
+    removed.replace_range(span, &replacement);
+    assert_eq!(removed, source.replace("name: 'Лёд' ", ""));
     let (range, value) = cell
         .patch(vault::properties::Action::Value(0), "Снег")
         .unwrap();
@@ -2430,7 +2435,17 @@ views:
 fn p3_empty_column_order_preserves_review_and_other_views() {
     let path = "Таблица.base";
     let source = "\u{feff}views:\r\n  - type: table\r\n    name: А\r\n    order: [] # поля\r\n    custom: '007'\r\n  - type: list\r\n    name: Б\r\n    order: []\r\n";
-    let (dir, v) = sample(source);
+    // A view with unknown settings is not editable. Keep the opaque
+    // field in the sibling and verify the review still preserves it.
+    let (_blocked_dir, blocked) = sample(source);
+    let doc = blocked.base(path, 0, || false).unwrap();
+    assert!(
+        blocked
+            .plan_base_columns(path, &doc, &["file.name".into()])
+            .is_err()
+    );
+    let source = source.replace("    custom: '007'\r\n", "") + "    custom: '007'\r\n";
+    let (dir, v) = sample(&source);
     let doc = v.base(path, 0, || false).unwrap();
     let keys = ["file.name".to_owned(), "note.status".to_owned()];
     let plan = v.plan_base_columns(path, &doc, &keys).unwrap();

@@ -73,7 +73,7 @@ for (const angle of [0, 90, 180, 270]) {
 const [pages, sections] = extract(document(0, true), 0, true);
 assert.equal(pages, 1);
 assert.deepEqual(JSON.parse(sections.toString("utf8")), [
-  { title: "Ёж", page: 1, depth: 0 },
+  { title: "Ёж", page: 1, depth: 0, view: "Fit" },
   { title: "External", page: null, depth: 0 },
 ]);
 assert.deepEqual(JSON.parse(extract(document(0), 0, true)[1].toString("utf8")), []);

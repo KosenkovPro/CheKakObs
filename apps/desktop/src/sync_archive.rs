@@ -202,6 +202,11 @@ impl SyncHistory {
     ) -> Result<Self, String> {
         Self::validate_path(path)?;
         let db = snapshot(root)?;
+        #[cfg(test)]
+        {
+            assert!(db.is_readonly(rusqlite::MAIN_DB).unwrap());
+            assert!(db.execute("DELETE FROM versions WHERE 0", []).is_err());
+        }
         let stored = history_path(&db, path).map_err(|_| "Не удалось определить тип базы")?;
         let id = vault::pair::webdav::server_key_id(&stored)?;
         if let Some(key) = &key

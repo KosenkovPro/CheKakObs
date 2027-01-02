@@ -171,6 +171,11 @@ pub(crate) fn multiline_code(
         for (i, (_, inner)) in parts.iter().enumerate() {
             let mut s = &raw[inner.clone()];
             if i != 0 {
+                // pulldown-cmark replaces both bytes of CRLF with spaces in
+                // inline code. Preserve that width when matching source spans.
+                if raw[..inner.start].ends_with("\r\n") {
+                    normalized.push(' ');
+                }
                 normalized.push(' ');
                 if mode == 1 {
                     s = s.trim_start_matches([' ', '\t']);

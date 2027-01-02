@@ -49,7 +49,14 @@ thread_local! {
 }
 
 pub(super) fn set_zoom(percent: u16) {
-    if !(80..=150).contains(&percent) || WEB_ZOOM.replace(percent) == percent {
+    if !(80..=150).contains(&percent) {
+        return;
+    }
+    let previous = WEB_ZOOM.replace(percent);
+    #[cfg(not(unix))]
+    let _ = previous;
+    #[cfg(unix)]
+    if previous == percent {
         return;
     }
     #[cfg(unix)]
@@ -993,46 +1000,51 @@ impl Desk {
                     let result = job.await;
                     let Some(life) = alive.upgrade() else { return };
                     let _ = window.update(cx, |_, w, cx| {
-                        let launch = result.map_err(Event::Failed).and_then(|prepared| {
-                            let profile = prepared.profile.clone();
-                            let source = prepared.attach(time, saved_playback, cx);
-                            native::start(
-                                w,
-                                &profile,
-                                String::new(),
-                                sender.clone(),
-                                &life,
-                                native::Source::Video(Rc::new(source)),
-                            )
-                            .map_err(|e| Event::EngineFailed(format!("WebView2 · {e}")))
-                        });
+                        let launch =
+                            result
+                                .map_err(|e| Box::new(Event::Failed(e)))
+                                .and_then(|prepared| {
+                                    let profile = prepared.profile.clone();
+                                    let source = prepared.attach(time, saved_playback, cx);
+                                    native::start(
+                                        w,
+                                        &profile,
+                                        String::new(),
+                                        sender.clone(),
+                                        &life,
+                                        native::Source::Video(Rc::new(source)),
+                                    )
+                                    .map_err(|e| {
+                                        Box::new(Event::EngineFailed(format!("WebView2 · {e}")))
+                                    })
+                                });
                         if let Err(event) = launch {
-                            let _ = sender.send(event);
+                            let _ = sender.send(*event);
                         }
                     });
                 })
                 .detach();
-            } else if let Err(event) =
-                self.v
-                    .web_profile()
-                    .map_err(Event::Failed)
-                    .and_then(|path| {
-                        filter.replace(
-                            vault::web::Filter::parse(&self.workspace.web_domains)
-                                .map_err(Event::Failed)?,
-                        );
-                        native::start(
-                            w,
-                            &path,
-                            url.clone(),
-                            tx.clone(),
-                            &life,
-                            native::Source::Network(network),
-                        )
-                        .map_err(|e| Event::EngineFailed(format!("WebView2 · {e}")))
-                    })
+            } else if let Err(event) = self
+                .v
+                .web_profile()
+                .map_err(|e| Box::new(Event::Failed(e)))
+                .and_then(|path| {
+                    filter.replace(
+                        vault::web::Filter::parse(&self.workspace.web_domains)
+                            .map_err(|e| Box::new(Event::Failed(e)))?,
+                    );
+                    native::start(
+                        w,
+                        &path,
+                        url.clone(),
+                        tx.clone(),
+                        &life,
+                        native::Source::Network(network),
+                    )
+                    .map_err(|e| Box::new(Event::EngineFailed(format!("WebView2 · {e}"))))
+                })
             {
-                let _ = tx.send(event);
+                let _ = tx.send(*event);
             }
         }
         let text_only = video.is_none() && (cfg!(unix) || mode == LoadMode::Reader);
@@ -1391,7 +1403,7 @@ impl Desk {
             let life = p.life.clone();
             cx.defer(move |cx| {
                 let _ = host.update(cx, |_, window, cx| {
-                    let _ = desk.update(cx, |s, cx| {
+                    desk.update(cx, |s, cx| {
                         let Some(i) = s
                             .web
                             .items

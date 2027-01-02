@@ -5,6 +5,18 @@ use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 use std::ops::Range;
 
 pub(crate) type Link<'a> = (Range<usize>, usize, &'a str);
+// pulldown-cmark excludes the empty key from the event range.
+// Keep both the edit and the protected-markup check on the same span.
+pub(crate) fn reference_span(src: &str, kind: LinkType, mut span: Range<usize>) -> Range<usize> {
+    if kind == LinkType::Collapsed
+        && src[span.end..].starts_with("[]")
+        && !src[span.clone()].ends_with("][]")
+    {
+        span.end += 2;
+    }
+    span
+}
+
 #[derive(Default)]
 pub(crate) struct Defined<'a> {
     pub definitions: Vec<Range<usize>>,
@@ -89,7 +101,7 @@ impl<'a> Defined<'a> {
             if address.end > base + def.span.end {
                 continue;
             }
-            let span = base + r.start + usize::from(image)..base + r.end;
+            let span = reference_span(src, kind, base + r.start + usize::from(image)..base + r.end);
             let Some(label) = src.get(span.clone()) else {
                 continue;
             };

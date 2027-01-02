@@ -394,7 +394,10 @@ mod desktop_targets {
 
     #[test]
     fn structured_sources_stay_local_and_preserve_unknown_fields() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("CKReader-")
+            .tempdir()
+            .unwrap();
         let root = dir.path();
         fs::create_dir(root.join("Lab")).unwrap();
         let canvas = "Lab/Map.canvas";

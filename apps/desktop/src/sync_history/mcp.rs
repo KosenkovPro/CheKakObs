@@ -187,7 +187,7 @@ impl Browser {
                     .iter()
                     .skip(self.page * PAGE)
                     .take(PAGE)
-                    .find(|v| a["version"] == v.0.to_string())
+                    .find(|v| a["version"].as_str() == Some(v.0.to_string().as_str()))
                     .ok_or("Choose a displayed version")?
                     .0;
                 self.load(Some(id), false, cx);

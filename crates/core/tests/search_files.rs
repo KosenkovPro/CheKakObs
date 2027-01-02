@@ -32,7 +32,10 @@ fn lab() -> (tempfile::TempDir, Vault) {
 }
 #[test]
 fn local_canvas_backlinks_count_text_and_literal_file_nodes_only() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("CKReader-")
+        .tempdir()
+        .unwrap();
     let board = BOARD.replace("First", "[[Read#Intro]] [[Read|alias]] `[[Read]]`");
     fs::write(dir.path().join("Read.md"), "# Intro").unwrap();
     fs::write(dir.path().join("A.canvas"), board).unwrap();
@@ -446,7 +449,7 @@ fn graph_reveals_repeated_tag_spans_without_adding_weight() {
     {
         let hit = graph.source_at(0, i).unwrap().source_hit().unwrap();
         assert_eq!(hit.row, line);
-        assert_eq!(&text[hit.span], expected);
+        assert_eq!(&text[hit.selection_in(text).unwrap()], expected);
     }
     assert!(graph.source_at(0, 3).is_none());
     assert_eq!(graph.source_count(1), 0);

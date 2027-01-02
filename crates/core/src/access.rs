@@ -637,7 +637,7 @@ pub(super) fn rename_verified(file: &fs::File, destination: &Path) -> Result<()>
 }
 
 #[cfg(windows)]
-fn descriptor(file: &fs::File) -> std::io::Result<Vec<u32>> {
+fn descriptor(file: &fs::File, after_replace: bool) -> std::io::Result<Vec<u32>> {
     use std::{io, os::windows::io::AsRawHandle};
     use windows_sys::Win32::{
         Foundation::ERROR_INSUFFICIENT_BUFFER,
@@ -647,6 +647,51 @@ fn descriptor(file: &fs::File) -> std::io::Result<Vec<u32>> {
         },
     };
     let flags = DACL_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION;
+    if after_replace {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::{
+                Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+                GetSecurityDescriptorLength,
+            },
+        };
+        // The file-object API resolves inherited ACEs even on a legacy NTFS
+        // volume where the raw descriptor does not yet mark them inherited.
+        let mut sd = null_mut();
+        // SAFETY: the handle stays open. Only the descriptor output is requested.
+        let code = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                flags,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        if sd.is_null() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // SAFETY: copy exactly the reported bytes from the returned descriptor,
+        // then free the local allocation once. No borrowed pointers escape.
+        let (size, data) = unsafe {
+            let size = GetSecurityDescriptorLength(sd) as usize;
+            let mut data = vec![0u32; size.div_ceil(4)];
+            std::ptr::copy_nonoverlapping(sd.cast::<u8>(), data.as_mut_ptr().cast::<u8>(), size);
+            LocalFree(sd);
+            (size, data)
+        };
+        if size < 20 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        return Ok(data);
+    }
     let mut needed = 0;
     // SAFETY: the borrowed handle is live and a zero-length probe receives no data.
     let ok = unsafe {
@@ -684,12 +729,35 @@ fn descriptor(file: &fs::File) -> std::io::Result<Vec<u32>> {
 
 #[cfg(windows)]
 pub(super) fn compatible(original: &fs::File, replacement: &fs::File) -> Result<()> {
-    let read =
-        |file| descriptor(file).map_err(|e| format!("Не удалось проверить ACL заметки · {e}"));
+    compare_security(original, replacement, false)
+}
+
+#[cfg(windows)]
+fn compare_security(
+    original: &fs::File,
+    replacement: &fs::File,
+    after_replace: bool,
+) -> Result<()> {
+    let read = |file| {
+        descriptor(file, after_replace)
+            .map_err(|e| format!("Не удалось проверить ACL заметки · {e}"))
+    };
     single_file(original)?;
     single_file(replacement)?;
     check_streams(replacement)?;
-    if read(original)? != read(replacement)? {
+    let mut before = read(original)?;
+    let after = read(replacement)?;
+    if after_replace
+        && before != after
+        && let Some(header) = before.first_mut()
+    {
+        // ReplaceFileW may set AUTO_INHERITED on a regular file on NTFS.
+        // Control occupies bytes 2..4 of SECURITY_DESCRIPTOR_RELATIVE.
+        // Only permit addition of that bit after publication. Owner, group,
+        // protection, every ACE and all remaining bytes must still match.
+        *header |= u32::from(windows_sys::Win32::Security::SE_DACL_AUTO_INHERITED) << 16;
+    }
+    if before != after {
         return Err("Замена изменит владельца, группу или ACL заметки. Исходник сохранён".into());
     }
     Ok(())

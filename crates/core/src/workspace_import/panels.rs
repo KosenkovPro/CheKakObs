@@ -9,7 +9,7 @@ pub(super) struct Input {
 
 fn take_side(side: Option<Box<Panel>>, skipped: &mut usize) -> Option<SidebarNode> {
     match *side? {
-        Panel::Tree(tree) => Some(tree),
+        Panel::Tree(tree) => Some(*tree),
         Panel::Unsupported(_) => {
             *skipped += 1;
             None

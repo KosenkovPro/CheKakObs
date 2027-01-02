@@ -265,7 +265,9 @@ impl Desk {
                 }
             }
             _ => {
-                return Err("Choose an available action and review the destination before creation");
+                return Err(
+                    "Choose an available action and review the destination before creation",
+                );
             }
         }
         cx.notify();

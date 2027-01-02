@@ -91,7 +91,7 @@ impl CellFormat {
                     out.push('-')
                 }
                 for (i, c) in digits[..end].chars().enumerate() {
-                    if i != 0 && (end - i) % 3 == 0 {
+                    if i != 0 && (end - i).is_multiple_of(3) {
                         out.push('\u{202f}')
                     }
                     out.push(c);

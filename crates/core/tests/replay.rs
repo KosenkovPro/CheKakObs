@@ -801,7 +801,9 @@ fn nested_tag_catalog_search_and_graph_agree() {
     assert!(!folded.iter().any(|r| r.depth != 0));
     let flat = cat.rows(false, true, &Default::default());
     assert_eq!(flat.iter().find(|r| r.key == "город").unwrap().count, 1);
-    let find = |term| v.find(term, 0, true, || false);
+    let exact = v.find("tag:#город", 0, true, || false);
+    assert_eq!((exact.files, exact.total), (2, 3));
+    let find = |term| v.find(term, 0, false, || false);
     let result = find("tag:#город");
     assert_eq!((result.files, result.total), (2, 5));
     assert_eq!(result.groups[0].lines[0].row, 2);

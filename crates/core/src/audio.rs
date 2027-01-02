@@ -35,9 +35,9 @@ impl Checkpoint {
             || !(8000..=192000).contains(&rate)
             || u32::from_le_bytes(header[28..32].try_into().unwrap()) != rate * 2
             || bytes == 0
-            || bytes % 2 != 0
+            || !bytes.is_multiple_of(2)
             || u64::from(bytes) > MAX_BYTES
-            || riff % 2 != 0
+            || !riff.is_multiple_of(2)
             || riff < bytes + 36
             || u64::from(riff) + 8 > entry.len
             || entry.len > MAX_BYTES + 44
@@ -539,6 +539,7 @@ mod tests {
                 .checked_frame(&clip, MediaTime::default())
                 .is_err()
         );
+        drop(audio); // End the previous recording session and release its writer lock.
         let mut changed = v.start_recording(16000).unwrap();
         changed.push(&[0; 1800]).unwrap();
         let other = v.publish_recording(&mut changed).unwrap();

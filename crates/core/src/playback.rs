@@ -5,7 +5,7 @@ use std::{io::ErrorKind, sync::Arc, time::SystemTime};
 use symphonia::{
     core::{
         audio::SampleBuffer,
-        codecs::{CODEC_TYPE_OPUS, CodecParameters, Decoder},
+        codecs::{CODEC_TYPE_FLAC, CODEC_TYPE_OPUS, CodecParameters, Decoder},
         errors::Error,
         formats::{FormatReader, SeekMode, SeekTo},
         io::MediaSourceStream,
@@ -323,15 +323,40 @@ impl Playback {
             let lead = frame.saturating_sub(self.rate);
             let ts = u64::from(lead) * u64::from(self.base.denom)
                 / (u64::from(self.rate) * u64::from(self.base.numer));
-            self.format
-                .seek(
-                    SeekMode::Accurate,
-                    SeekTo::TimeStamp {
-                        ts: self.first.saturating_add(ts),
-                        track_id: self.track,
-                    },
-                )
-                .map_err(err)?;
+            // The FLAC packet parser can retain EOF or buffered packets
+            // across a seek to a frame boundary. Start a fresh demuxer on
+            // the same pinned file, never on a newly resolved vault path.
+            let flac = self
+                .format
+                .tracks()
+                .iter()
+                .any(|t| t.id == self.track && t.codec_params.codec == CODEC_TYPE_FLAC);
+            if flac {
+                use std::io::Seek;
+                let mut file = self.version.file.as_file().try_clone().map_err(err)?;
+                file.rewind().map_err(err)?;
+                let source = MediaSourceStream::new(Box::new(file), Default::default());
+                self.format = get_probe()
+                    .format(
+                        Hint::new().with_extension("flac"),
+                        source,
+                        &Default::default(),
+                        &Default::default(),
+                    )
+                    .map_err(err)?
+                    .format;
+            }
+            if !flac || ts != 0 {
+                self.format
+                    .seek(
+                        SeekMode::Accurate,
+                        SeekTo::TimeStamp {
+                            ts: self.first.saturating_add(ts),
+                            track_id: self.track,
+                        },
+                    )
+                    .map_err(err)?;
+            }
             self.decoder.reset();
         }
         self.skip_to = Some(frame);

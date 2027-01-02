@@ -498,6 +498,7 @@ struct Definition {
 struct View {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
     name: String,
     #[serde(default)]
     filters: Value,

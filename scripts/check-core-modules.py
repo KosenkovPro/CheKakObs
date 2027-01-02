@@ -16,6 +16,9 @@ if [r[1] for r in rows] != [f"{i:02}" for i in range(1, 30)]:
 settings = (src / "settings.rs").read_text(encoding="utf-8")
 hotkeys = (src / "command_catalog.rs").read_text(encoding="utf-8")
 smoke = (src / "smoke/core_modules.rs").read_text(encoding="utf-8")
+if "super::module_profile::round_trip(" not in smoke:
+    raise SystemExit("Native scenario no longer exercises module profile settings")
+smoke = (src / "smoke/module_profile.rs").read_text(encoding="utf-8").split("fn round_trip(", 1)[1]
 controls = re.findall(r"on\(p\.([\w.]+)\)\.into\(\),\s*Some\((\w+)\)", settings)
 commands = set(re.findall(r'^\s*"([\w-]+)"\s*,', hotkeys, re.M))
 seen = set()
@@ -40,7 +43,8 @@ if len(targets) != 29 or {key.replace("/", ".") for _, key in targets} != seen:
     raise SystemExit("Click targets must cover each module exactly once")
 for title, key in targets:
     field = re.escape(key.replace("/", "."))
-    if not re.search(rf'6,\s*"{re.escape(title)}",\s*"[^"]*"\.into\(\),\s*on\(p\.{field}\)', settings):
+    heading = rf'lang\.text\(\s*"{re.escape(title)}",\s*"[^"]+",?\s*\)'
+    if not re.search(rf'6,\s*{heading},\s*(?:(?!\bon\(p\.|\n\s*\),\s*\n\s*\().)+?,\s*on\(p\.{field}\)', settings, re.S):
         raise SystemExit(f"Wrong settings title or field for {title}")
 print(f"{len(rows)} modules, {len(seen)} controls, {len(targets)} click targets")
 

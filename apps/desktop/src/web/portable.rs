@@ -1328,7 +1328,7 @@ impl Player {
     pub(super) fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({"backend":self.backend(),"playing":self.running() && !self.paused.get(),"positionMs":self.position,
             "webViewError":self.webview_error,
-            "hasAudioTrack":self.image.as_ref().and_then(|_|self.format.has_audio_track),
+            "hasAudioTrack":self.image.as_ref().and(self.format.has_audio_track),
             "audioBackend":self.image.as_ref().and_then(|_|self.format.audio.backend()),
             "audioOutputActive":self.current_audio().map(AudioStatus::output_open),
             "audioStatus":self.current_audio(),

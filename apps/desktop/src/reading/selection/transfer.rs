@@ -369,7 +369,7 @@ mod tests {
                     .into_iter()
                     .find(|r| r.row == 2)
                     .unwrap(),
-                cells: vec![0..4],
+                cells: std::iter::once(0..4).collect(),
             });
             row
         };

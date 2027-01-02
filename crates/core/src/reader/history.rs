@@ -350,10 +350,13 @@ mod tests {
 
     #[test]
     fn deleted_base_history_preserves_yaml_and_requires_a_reviewed_copy() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempfile::Builder::new()
+            .prefix("CKReader-")
+            .tempdir()
+            .unwrap();
         let root = folder.path();
         let path = "Мой план.base";
-        let raw = "\u{feff}future: 007\r\nviews:\r\n  - type: table\r\n    name: First\r\n    custom: true\r\n";
+        let raw = "\u{feff}future: 007\r\nviews:\r\n  - type: table\r\n    name: First\r\n    order: [file.name]\r\n  - type: table\r\n    name: Other\r\n    custom: true\r\n";
         fs::write(root.join(path), raw).unwrap();
         let v = Vault::open(root).unwrap();
         let doc = v.base(path, 0, || false).unwrap();
@@ -429,7 +432,7 @@ mod tests {
         let path = "Схема.canvas";
         let original = "\u{feff}{\"future\":1.00,\"nodes\":[{\"id\":\"a\",\"x\":0,\"y\":0,\"width\":80,\"height\":90,\"type\":\"text\",\"text\":\"Порт\",\"extra\":true}]}\r\n";
         fs::write(root.join(path), original).unwrap();
-        let mut v = Vault::open(root).unwrap();
+        let v = Vault::open(root).unwrap();
         let board = v.board(path).unwrap();
         let plan = v
             .plan_card_text(&board.card_draft(path, "a").unwrap(), "Маяк")
@@ -491,7 +494,10 @@ mod tests {
 
     #[test]
     fn explicit_note_filename_includes_deleted_archive_names() {
-        let folder = tempfile::tempdir().unwrap();
+        let folder = tempfile::Builder::new()
+            .prefix("CKReader-")
+            .tempdir()
+            .unwrap();
         let root = folder.path();
         fs::create_dir(root.join("Old")).unwrap();
         let path = "Old/Note.md";

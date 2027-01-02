@@ -29,7 +29,7 @@ pub struct FormulaCatalog {
     pub(in crate::bases) referenced_properties: BTreeSet<String>,
 }
 
-fn names(value: &Value, properties: &mut BTreeSet<String>) -> Result<BTreeSet<String>> {
+fn names(expression: Result<Expr>, properties: &mut BTreeSet<String>) -> Result<BTreeSet<String>> {
     fn record(properties: &mut BTreeSet<String>, name: &str) {
         if !name.is_empty() && !name.chars().any(char::is_control) {
             properties.insert(format!("note.{name}"));
@@ -74,7 +74,7 @@ fn names(value: &Value, properties: &mut BTreeSet<String>) -> Result<BTreeSet<St
         }
     }
     let mut result = BTreeSet::new();
-    visit(&Expr::filter(value, 0)?, &mut result, properties);
+    visit(&expression?, &mut result, properties);
     Ok(result)
 }
 
@@ -147,7 +147,11 @@ impl FormulaCatalog {
                     expression: value.as_str().ok_or("Ожидалось выражение формулы")?.into(),
                     ..Default::default()
                 };
-                match names(value, &mut catalog.referenced_properties) {
+                // A named formula may define a standalone regex, unlike a filter.
+                match names(
+                    crate::bases::expr::Parser::parse(&info.expression),
+                    &mut catalog.referenced_properties,
+                ) {
                     Ok(found) => {
                         info.missing = found
                             .iter()
@@ -227,7 +231,7 @@ impl FormulaCatalog {
         Ok(catalog)
     }
     fn filter(&mut self, filter: &Value, view: Option<usize>) {
-        let Ok(found) = names(filter, &mut self.referenced_properties) else {
+        let Ok(found) = names(Expr::filter(filter, 0), &mut self.referenced_properties) else {
             self.incomplete = true;
             return;
         };
@@ -337,6 +341,7 @@ mod tests {
     #[test]
     fn named_pattern_completion_respects_dependencies() {
         let catalog = FormulaCatalog::read(&json!({
+            "views": [{"type":"table"}],
             "formulas": {"my digits": "/(?<num>[0-9]+)/g", "alias": "formula[\"my digits\"]"}
         }))
         .unwrap();

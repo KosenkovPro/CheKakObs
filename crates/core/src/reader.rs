@@ -253,7 +253,7 @@ impl VaultReader {
             if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
                 return Ok(format!(r"\\{unc}"));
             }
-            return Ok(path.strip_prefix(r"\\?\").unwrap_or(path).to_owned());
+            Ok(path.strip_prefix(r"\\?\").unwrap_or(path).to_owned())
         }
         #[cfg(not(windows))]
         Ok(path.to_owned())
@@ -491,7 +491,7 @@ impl VaultReader {
     fn normalize_text(text: &str) -> Result<String> {
         let body = text
             .strip_prefix('\u{feff}')
-            .unwrap_or(&text)
+            .unwrap_or(text)
             .replace("\r\n", "\n");
         if body.contains('\r')
             || text.contains("\r\n") && text.matches("\r\n").count() != text.matches('\n').count()
