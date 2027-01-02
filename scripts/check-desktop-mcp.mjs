@@ -225,6 +225,8 @@ const cases = [
   "baseRangeConflict",
   "baseRenameReview",
   "embeddedBaseViews",
+  "pictureDock",
+  ...(process.env.CK_FFMPEG ? ["silentVideo"] : []),
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -809,6 +811,65 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       );
     await writeFile(join(root, "Embed.md"), "# Notes\n\n![[Lab.base]]\n");
   }
+  if (scenario === "pictureDock") {
+    await writeFile(join(root, "Edit.md"), "# Gallery\n\n![[Lab.png|120]]\n");
+    const { deflateSync } = await import("node:zlib");
+    function chunk(type, payload) {
+      const bytes = Buffer.concat([Buffer.from(type), payload]);
+      let crc = -1;
+      for (const byte of bytes) {
+        crc ^= byte;
+        for (let i = 0; i < 8; i++)
+          crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+      }
+      const size = Buffer.alloc(4),
+        check = Buffer.alloc(4);
+      size.writeUInt32BE(payload.length);
+      check.writeUInt32BE(~crc >>> 0);
+      return Buffer.concat([size, bytes, check]);
+    }
+    const header = Buffer.alloc(13);
+    header.writeUInt32BE(2048);
+    header.writeUInt32BE(1536, 4);
+    header[8] = 8;
+    const pixels = Buffer.alloc(2049 * 1536);
+    for (let y = 0; y < 1536; y++)
+      pixels.fill(y % 256, y * 2049 + 1, (y + 1) * 2049);
+    await writeFile(
+      join(root, "Lab.png"),
+      Buffer.concat([
+        Buffer.from("89504e470d0a1a0a", "hex"),
+        chunk("IHDR", header),
+        chunk("IDAT", deflateSync(pixels)),
+        chunk("IEND", Buffer.alloc(0)),
+      ]),
+    );
+  }
+  if (scenario === "silentVideo") {
+    const ff = process.env.CK_FFMPEG;
+    assert((await import("node:path")).isAbsolute(ff));
+    require("node:child_process").execFileSync(
+      ff,
+      [
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x96:rate=10:duration=8",
+        "-an",
+        "-c:v",
+        "mpeg4",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        join(root, "Lab.mp4"),
+      ],
+      { windowsHide: true },
+    );
+  }
   let canvasSource;
   if (scenario === "canvas") {
     const board = "Lab.canvas";
@@ -880,6 +941,7 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       XDG_STATE_HOME: profile,
       HOME: profile,
       CK_SECOND: "1",
+      ...(scenario === "silentVideo" ? { CK_FFMPEG: process.env.CK_FFMPEG } : {}),
       ...(address ? { DBUS_SESSION_BUS_ADDRESS: address } : {}),
       // Keep host launchers and the desktop portal out of the synthetic test.
       ...(scenario === "launcherCommands"
@@ -6982,6 +7044,138 @@ g.gtk_main()`,
       assert(!(await block()).source);
       assert.deepEqual(await originals(), before);
       console.log("embeddedBaseViews OK");
+    } else if (scenario === "pictureDock") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const embeds = () => call("desktop_media_embeds"),
+        pic = (detached = false) =>
+          call("desktop_picture", { path: "Lab.png", detached }),
+        control = (operation, args = {}) =>
+          call("desktop_picture_control", {
+            path: "Lab.png",
+            operation,
+            ...args,
+          });
+      const e = await embeds();
+      const openArgs = {
+        path: "Lab.png",
+        row: e.items[0].row,
+        token: e.token,
+        operation: "open",
+      };
+      await call(
+        "desktop_open_embed",
+        { ...openArgs, path: "wrong.png" },
+        true,
+      );
+      await call("desktop_open_embed", openArgs);
+      async function waitPicture(detached = false) {
+        for (let i = 0; i < 80; i++) {
+          const state = await pic(detached);
+          assert.equal(state.error, null);
+          if (state.ready) return state;
+          await delay(100);
+        }
+        assert.fail("Image did not finish loading");
+      }
+      const initial = await waitPicture();
+      assert(initial.ready && initial.fit);
+      assert.deepEqual(initial.dimensions, [2048, 1536]);
+      await control("native");
+      await delay(250);
+      const native = await pic();
+      assert.equal(native.scale, 1);
+      assert(!native.fit);
+      assert(native.maxX > 15 && native.maxY > 25);
+      await control("pan", { x: 15, y: 25 });
+      await delay(200);
+      const pan = await pic();
+      assert.deepEqual([pan.x, pan.y], [15, 25]);
+      await control("zoomIn");
+      assert((await pic()).scale > 1);
+      await control("zoomOut");
+      assert.equal((await pic()).scale, 1);
+      await control("fit");
+      assert((await pic()).fit);
+      await control("detach");
+      const separate = await waitPicture(true);
+      assert(separate.ready);
+      assert.equal(separate.originWindow, null);
+      await control("dock", { detached: true });
+      assert.deepEqual((await waitPicture()).dimensions, initial.dimensions);
+      await control("close");
+      assert.equal((await call("desktop_status")).note.path, "Edit.md");
+      assert.equal((await embeds()).items[0].path, "Lab.png");
+      console.log("pictureDock OK");
+    } else if (scenario === "silentVideo") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const media = "Lab.mp4";
+      await call("desktop_open_document", { path: media });
+      await delay(600);
+      const videos = () => call("desktop_videos", { path: media });
+      const player = (await videos()).items[0].player,
+        at = { path: media, player };
+      const video = () => call("desktop_video", at),
+        act = (operation, args = {}, fail = false) =>
+          call("desktop_video_control", { ...at, operation, ...args }, fail);
+      async function until(test) {
+        let s;
+        for (let i = 0; i < 100; i++) {
+          s = await video();
+          assert(!s.engineFailed && !s.error, JSON.stringify(s));
+          if (test(s)) return s;
+          await delay(100);
+        }
+        assert.fail(JSON.stringify(s));
+      }
+      const initial = await until(
+        (s) => s.durationMs === 8000 && s.readyState >= 2,
+      );
+      assert.equal(initial.hasAudioTrack, false);
+      assert.equal(initial.playing, false);
+      await act("speed", { speedPercent: 150 });
+      await act("mute", { muted: true });
+      await act("seek", { positionMs: 2400 });
+      const seek = await until((s) => !s.seeking && s.timestampMs === 2400);
+      assert.equal(seek.speedPercent, 150);
+      assert(seek.muted);
+      const link = await call("desktop_video_link", {
+        ...at,
+        positionMs: seek.timestampMs,
+      });
+      assert(link.link.includes("Lab.mp4#t=2.400"));
+      assert.equal(
+        new URL(link.uri).searchParams.get("file"),
+        "Lab.mp4#t=2.400",
+      );
+      await act("seek", { positionMs: 8000 }, true);
+      await act("play");
+      await until((s) => s.playing && s.positionMs > 2500);
+      await act("pause");
+      const paused = await until((s) => !s.playing);
+      await delay(250);
+      assert.equal((await video()).positionMs, paused.positionMs);
+      const move = async (operation) => {
+        const current = (await videos()).items[0];
+        await call("desktop_video_window", {
+          path: media,
+          player: current.player,
+          operation,
+        });
+        await delay(400);
+        return (await videos()).items;
+      };
+      const detached = await move("detach");
+      assert.equal(detached.length, 1);
+      assert.equal(detached[0].location, "window");
+      const docked = await move("dock");
+      assert.equal(docked[0].location, "tab");
+      assert.equal(docked[0].state.playing, false);
+      assert.equal((await move("close")).length, 0);
+      console.log("silentVideo OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
