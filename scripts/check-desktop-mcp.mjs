@@ -243,6 +243,7 @@ const cases = [
   "conflictKeepBoth",
   "localSyncHistory",
   "graphDetails",
+  ...(isolatedClipboard() ? ["queryClipboard"] : []),
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -898,6 +899,13 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
   }
   if (scenario === "conflictKeepBoth") {
     await writeFile(join(root, "Edit.md"), "Alpha beta\n");
+  }
+  if (scenario === "queryClipboard") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "Alpha\n\n```query\ncontent:quartz\n```\n",
+    );
+    await writeFile(join(root, "Quartz.md"), "A quartz sample.\n");
   }
   let canvasSource;
   if (scenario === "canvas") {
@@ -8164,6 +8172,96 @@ g.gtk_main()`,
       const { token } = await read();
       await call("desktop_graph_control", { operation: "close", token });
       console.log("graphDetails OK");
+    } else if (scenario === "queryClipboard") {
+      await call("desktop_open", { path });
+      await delay(400);
+      assert(isolatedClipboard());
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const read = () => call("desktop_query_blocks");
+      async function waitBlock(check) {
+        for (let i = 0; i < 100; i++) {
+          const q = await read(),
+            block = q.blocks[0];
+          if (block && !block.pending && check(block)) {
+            await delay(80);
+            if ((await read()).token === q.token)
+              return { row: block.row, token: q.token };
+          }
+          await delay(80);
+        }
+        assert.fail("Query block timeout");
+      }
+      const ready = () => waitBlock((b) => b.files === 2);
+      const act = async (operation, opts = {}) => {
+        console.log("query", operation);
+        await call("desktop_query_control", {
+          operation,
+          ...(await ready()),
+          ...opts,
+        });
+      };
+      await act("collapseAll");
+      await waitBlock((b) => b.collapsedFiles === 2);
+      await act("expandAll");
+      await waitBlock((b) => b.collapsedFiles === 0);
+      const first = (await call("desktop_query_blocks", await ready()))
+        .items[0];
+      for (const operation of ["collapse", "expand"]) {
+        await act(operation, { group: first.group, path: first.path });
+        await waitBlock(
+          (b) => b.collapsedFiles === (operation === "collapse" ? 1 : 0),
+        );
+      }
+      await act("toggleSort");
+      await waitBlock((b) => b.sortMenu);
+      await act("sort", { order: "NameDescending" });
+      await waitBlock((b) => b.order === "NameDescending");
+      await act("refresh");
+      await ready();
+      for (const [format, operation] of Object.entries({
+        paths: "copyPaths",
+        absolute: "copyAbsolutePaths",
+        uris: "copyUris",
+        obsidianUris: "copyObsidianUris",
+        wiki: "copyLinks",
+        markdown: "copyMarkdown",
+        numberedWiki: "copyNumberedWiki",
+        numberedMarkdown: "copyNumberedMarkdown",
+        plainWiki: "copyPlainWiki",
+        plainMarkdown: "copyPlainMarkdown",
+        bulletPaths: "copyBulletPaths",
+        numberedPaths: "copyNumberedPaths",
+      })) {
+        if (!(await read()).blocks[0].copyMenu) await act("toggleCopy");
+        const params = await waitBlock((b) => b.copyReady);
+        const preview = await call("desktop_query_blocks", {
+          ...params,
+          format,
+        });
+        assert.equal(preview.total, 2);
+        assert.deepEqual(preview.items.map((x) => x.path).sort(), [
+          "Edit.md",
+          "Quartz.md",
+        ]);
+        await act(operation, { token: preview.token });
+        const actual = readIsolatedClipboard();
+        assert.equal(actual.split("\n").length, 2);
+        assert.equal(actual, preview.items.map((x) => x.copyText).join("\n"));
+      }
+      if ((await read()).blocks[0].copyMenu) await act("toggleCopy");
+      await act("copyQuery");
+      assert.equal(readIsolatedClipboard(), "```query\ncontent:quartz\n```");
+      for (const operation of ["copyUri", "copyObsidianUri"]) {
+        await act(operation);
+        const uri = new URL(readIsolatedClipboard());
+        assert.equal(
+          uri.protocol,
+          operation === "copyUri" ? "chekakobs:" : "obsidian:",
+        );
+        assert.equal(uri.searchParams.get("query"), "content:quartz");
+      }
+      console.log("queryClipboard OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
