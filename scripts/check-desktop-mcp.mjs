@@ -175,6 +175,10 @@ const cases = [
   "graphCommands",
   "findCommands",
   "bookmarksExtra",
+  "tableShape",
+  "blockCommands",
+  "deckCommands",
+  "stackCommands",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -363,6 +367,27 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       join(root, "Copy.md"),
       "# Top\nSample text ^lab\n\n```js\nlet a = 1;\n```\n",
     );
+  }
+  if (scenario === "tableShape") {
+    await writeFile(join(root, "Table.md"), tableText);
+  }
+  if (scenario === "blockCommands") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "# Alpha\n\nStart\n\n## One\n\nFirst\n\n### Child\n\nNested\n\n## Two\n\nSecond\n\n> [!tip] Note\n> Tip body\n\n```js\nlet x = 1;\n```\n\n[[Alpha|Caption]]\n",
+    );
+    await writeFile(join(root, "Ref.md"), "\uFEFF[[Edit#One|Jump]]\r\n");
+  }
+  if (scenario === "deckCommands") {
+    await writeFile(
+      join(root, "Deck.md"),
+      "# First\n\n---\n\n# Second\n\n---\n\n# Third\n",
+    );
+    await writeFile(join(root, "Source.md"), "[[Deck]]\n");
+  }
+  if (scenario === "stackCommands") {
+    for (let i = 0; i < 64; i++)
+      await writeFile(join(root, "Stack" + i + ".md"), "# " + i + "\n");
   }
   let canvasSource;
   if (scenario === "canvas") {
@@ -3180,6 +3205,346 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
         );
       }
       console.log("bookmarksExtra OK");
+    } else if (scenario === "tableShape") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Table.md" });
+      await delay(400);
+      const table = () => call("desktop_table");
+      const range = async (
+        row = 2,
+        column = 0,
+        endRow = row,
+        endColumn = column,
+      ) =>
+        call("desktop_table_control", {
+          token: (await table()).token,
+          operation: "select",
+          table: 0,
+          row,
+          column,
+          endRow,
+          endColumn,
+        });
+      const act = async (id) => {
+        console.log(id);
+        await execute("table-" + id);
+        return (await table()).selection;
+      };
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      async function undo() {
+        await call("desktop_undo", { token: (await clean()).token });
+        assert.equal((await clean()).text, tableText);
+      }
+
+      const pick = async (n) =>
+        call("desktop_select", {
+          token: (await clean()).token,
+          anchor: n,
+          head: n,
+        });
+      async function checkText(expected) {
+        assert.equal((await clean()).text, expected);
+        assert.equal(await readFile(join(root, "Table.md"), "utf8"), expected);
+      }
+      await pick(tableText.indexOf("Eve") + 1);
+      const added = await act("next-down");
+      assert.deepEqual([added.activeRow, added.activeColumn], [4, 0]);
+      await checkText(tableText + "\n|  |  |  |");
+      await undo();
+      await pick(tableText.indexOf("Eve") + 1);
+      await act("cell-break");
+      await checkText(tableText.replace("Eve", "E<br>ve"));
+      await undo();
+      await range();
+      await act("align-right");
+      await checkText(tableText.replace("---", "---:"));
+      await range();
+      await act("align-default");
+      await checkText(tableText);
+      for (const cmd of ["insert", "size"]) {
+        await pick(tableText.indexOf("Eve"));
+        await act("delete");
+        await checkText("");
+        await pick(0);
+        await execute("table-" + cmd);
+        if (cmd === "size") {
+          await delay(200);
+          const e = await editor();
+          assert.equal(e.tablePicker.valid, true);
+          await call("desktop_insert_table", {
+            token: e.token,
+            rows: 2,
+            columns: 4,
+          });
+        }
+        await checkText(
+          cmd === "size"
+            ? "|  |  |  |  |\n| --- | --- | --- | --- |\n|  |  |  |  |"
+            : "|  |  |\n| --- | --- |\n|  |  |",
+        );
+        await call("desktop_undo", { token: (await clean()).token });
+        await checkText("");
+        await undo();
+      }
+      if (isolatedClipboard()) {
+        await range(1, 2);
+        await act("copy-cells");
+        assert.equal(readIsolatedClipboard(), "X");
+        for (const [cmd, name, qty] of [
+          ["replace", "X", "X"],
+          ["prepend", "XAda", "X1"],
+          ["append", "AdaX", "1X"],
+        ]) {
+          await range(2, 0, 2, 1);
+          await act(cmd + "-text");
+          await checkText(tableText.replace("Ada | 1", name + " | " + qty));
+          await undo();
+        }
+      }
+      console.log("tableShape OK");
+    } else if (scenario === "blockCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+
+      for (const [id, part, value] of [
+        ["select-code-block", "let", "```js\nlet x = 1;\n```"],
+        ["callout-select", "Tip body", "tip"],
+        ["code-language", "let", "js"],
+        ["edit-link-caption", "Caption", "Caption"],
+        ["edit-link", "Caption", "Alpha"],
+      ]) {
+        await select(initial.indexOf(part) + 1);
+        await execute(id);
+        const e = await editor();
+        assert.deepEqual(
+          e.selections,
+          [
+            {
+              anchor: initial.lastIndexOf(value),
+              head: initial.lastIndexOf(value) + value.length,
+            },
+          ],
+          id,
+        );
+        assert.equal(e.text, initial);
+      }
+      const one = initial.indexOf("## One"),
+        two = initial.indexOf("## Two");
+      const swapped =
+        initial.slice(0, one) +
+        initial.slice(two) +
+        "\n" +
+        initial.slice(one, two - 1);
+      for (const [cmd, pos] of [
+        ["up", two],
+        ["down", one],
+      ]) {
+        await select(pos + 4);
+        await execute("section-move-" + cmd);
+        assert.equal((await clean()).text, swapped);
+        assert.equal(await readFile(join(root, "Edit.md"), "utf8"), swapped);
+        await call("desktop_undo", { token: (await clean()).token });
+        assert.equal((await clean()).text, initial);
+      }
+      await select(one + 4);
+      await execute("rename-heading");
+      const read = async (args = {}) => call("desktop_composition", args);
+      async function wait(phase, args = {}) {
+        for (let i = 0; i < 120; i++) {
+          const r = await read(args);
+          if (r.phase === phase) return r;
+          if (r.error || r.phase === "failed") assert.fail(r.error || r.phase);
+          await delay(90);
+        }
+        assert.fail("Heading timeout: " + phase);
+      }
+      const op = async (operation, args = {}, fail = false) =>
+        call(
+          "desktop_composition_control",
+          { token: (await read()).token, operation, ...args },
+          fail,
+        );
+      assert.equal((await wait("input")).previousHeadingTitle, "One");
+      await op("search", { query: "First section" });
+      await op("planHeading");
+      const review = await wait("review");
+
+      assert.equal(review.placement, "renameHeading");
+      assert.equal(review.headingLine, 5);
+      assert.equal(review.headingTitle, "First section");
+      assert.equal(review.fileCount, 2);
+      assert.equal(review.detailCount, 1);
+      assert.equal(review.warningCount, 0);
+      const args = {
+        source: "Edit.md",
+        destination: "Edit.md",
+        fileCount: 2,
+        warningCount: 0,
+      };
+      await op("apply", { ...args, fileCount: 1 }, true);
+      const ref = () => readFile(join(root, "Ref.md"), "utf8");
+      assert.equal(await ref(), "\uFEFF[[Edit#One|Jump]]\r\n");
+      assert.equal(await readFile(join(root, "Edit.md"), "utf8"), initial);
+      const { resultToken } = await op("apply", args);
+      assert(resultToken);
+      await wait("applied", { resultToken });
+      assert.equal(await ref(), "\uFEFF[[Edit#First section|Jump]]\r\n");
+      assert.equal(
+        await readFile(join(root, "Edit.md"), "utf8"),
+        initial.replace("## One", "## First section"),
+      );
+      console.log("blockCommands OK");
+    } else if (scenario === "deckCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Deck.md" });
+      await delay(400);
+      const key = "alwaysUpdateLinks";
+      const value = async () =>
+        (await call("desktop_settings")).settings.find((x) => x.key === key)
+          .value;
+      if ((await value()) === "false")
+        await call("desktop_set_setting", {
+          key,
+          expected: "false",
+          value: "true",
+        });
+      assert.equal(await value(), "true");
+      await execute("ask-links");
+      assert.equal(await value(), "false");
+      await execute("document-backlinks");
+      await delay(550);
+      const footer = await call("desktop_backlinks", { surface: "footer" });
+      assert.equal(footer.path, "Deck.md");
+      assert.equal(footer.matches, 1);
+      assert.equal(footer.items[0].source, "Source.md");
+      await execute("document-backlinks");
+      await call("desktop_backlinks", { surface: "footer" }, true);
+      await execute("linked-backlinks");
+      await delay(300);
+      const panels = await call("desktop_linked_panels");
+      assert.equal(panels.items[0].path, "Deck.md");
+      assert(panels.items[0].visible);
+      await execute("slides");
+      await delay(250);
+      const read = () => call("desktop_slides");
+      const op = async (operation, args = {}) => {
+        await call("desktop_slide_control", {
+          token: (await read()).token,
+          operation,
+          ...args,
+        });
+        await delay(140);
+        return read();
+      };
+      const first = await read();
+      assert.equal(first.count, 3);
+      assert.equal(first.items.find((i) => i.heading === 1).text, "First");
+      assert.equal(
+        (await op("next")).items.find((i) => i.heading === 1).text,
+        "Second",
+      );
+      await call(
+        "desktop_slide_control",
+        { token: first.token, operation: "next" },
+        true,
+      );
+      assert.equal((await op("overview")).phase, "overview");
+      assert.equal((await op("highlight", { number: 3 })).highlightedNumber, 3);
+      assert.equal(
+        (await op("openHighlighted")).items.find((i) => i.heading === 1).text,
+        "Third",
+      );
+      assert.equal((await op("close")).phase, "closed");
+      console.log("deckCommands OK");
+    } else if (scenario === "stackCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const state = () => call("desktop_state");
+      await execute("menu");
+      assert((await state()).tabMenuOpen);
+      assert(
+        (await call("desktop_tab_menu")).items.some(
+          (x) => x.id === "pin" && x.canExecute,
+        ),
+      );
+      await execute("menu");
+      assert.equal((await state()).tabMenuOpen, false);
+      await execute("quick-file-menu");
+      const picker = await call("desktop_picker");
+      assert.equal(picker.fileMenuPath, path);
+      assert.equal(picker.fileMenuStale, false);
+      await call("desktop_dismiss", { token: picker.token });
+      assert.equal((await state()).pickerOpen, false);
+      await execute("settings");
+      const pref = await call("desktop_preferences");
+      assert(pref.open && pref.pages.length);
+      await call("desktop_preferences_control", {
+        operation: "close",
+        token: pref.token,
+      });
+      assert(!(await state()).dialogs.some((x) => x.kind === "preferences"));
+      const panels = () => call("desktop_panels");
+      await execute("stack-tabs");
+      await delay(200);
+      assert((await panels()).stacked);
+      let n = 0;
+      for (; n < 64; n++) {
+        await call("desktop_open", { path: "Stack" + n + ".md" });
+        await delay(160);
+        if (
+          n >= 14 &&
+          n % 4 === 2 &&
+          (await panels()).mainStacks[0].hiddenLeft >= 4
+        )
+          break;
+      }
+      assert(n < 64);
+      const middle = "Stack" + Math.floor(n / 2) + ".md";
+      await call("desktop_open", { path: middle });
+      await delay(300);
+      const start = (await panels()).stackRange;
+      assert(start.start > 0);
+      for (const [cmd, shift] of [
+        ["pan-stack-left", -1],
+        ["pan-stack-right", 0],
+        ["pan-stack-left", -1],
+        ["center-stack", 0],
+      ]) {
+        await execute(cmd);
+        await delay(170);
+        const range = (await panels()).stackRange;
+        assert.equal(range.start, start.start + shift);
+        assert.equal(range.end, start.end + shift);
+        assert.equal(range.active, start.active);
+        assert.equal((await call("desktop_editor")).path, middle);
+      }
+      await execute("stack-tabs");
+      assert.equal((await panels()).stacked, false);
+      console.log("stackCommands OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
