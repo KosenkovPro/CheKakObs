@@ -212,6 +212,8 @@ const cases = [
   "hoverAndFollow",
   "referencePanels",
   "unlinkedSuggestion",
+  "templateCreationReview",
+  "titleAndRename",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -664,6 +666,24 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     await writeFile(
       join(root, "Edit.md"),
       "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Target sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n",
+    );
+    await writeFile(join(root, "Target.md"), "# Destination\n\n[[Edit#Child]]");
+  }
+  if (scenario === "templateCreationReview") {
+    await mkdir(join(root, "Templates"));
+    await writeFile(
+      join(root, "Templates", "Body.md"),
+      "---\nstatus: draft\n---\n## {{title}} / Lab\n",
+    );
+  }
+  if (scenario === "titleAndRename") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
         String.fromCharCode(96).repeat(3) +
         "js\r\nlet a = 1;\r\n" +
         String.fromCharCode(96).repeat(3) +
@@ -6019,6 +6039,150 @@ g.gtk_main()`,
       assert.equal(await readFile(file, "utf8"), expected);
 
       console.log("unlinkedSuggestion OK");
+    } else if (scenario === "templateCreationReview") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const args = {
+        section: "templates",
+        source: JSON.stringify({ folder: "Templates" }),
+      };
+      const preview = await call("desktop_journal_settings", args);
+      assert(preview.canSave);
+      await call("desktop_save_journal_settings", {
+        ...args,
+        token: preview.token,
+        reviewed: true,
+      });
+      const picker = () => call("desktop_picker");
+      const act = async (name, args = {}, fail = false) =>
+        call(
+          "desktop_" + name,
+          { token: (await picker()).token, ...args },
+          fail,
+        );
+      await execute("quick");
+      await delay(200);
+      await act("filter", { query: "Задача" });
+      await delay(200);
+      const made = await act("create");
+      await delay(350);
+      const editor = () => call("desktop_editor");
+      const initial = (await editor()).text;
+      await execute("templates");
+      await delay(200);
+      await act("preview_template", { index: 0 });
+      await delay(300);
+      assert(made.created);
+      assert.equal(made.path, "Задача.md");
+      assert.equal(initial, "");
+      const file = join(root, made.path),
+        expected = "---\nstatus: draft\n---\n## Задача / Lab\n";
+      const review = async () => {
+        const p = await picker();
+        assert(p.reviewing && !p.pending);
+        assert.equal(p.template.path, "Templates/Body.md");
+        assert.equal(p.template.target, made.path);
+        assert.equal(p.template.body, expected);
+        assert.equal(p.template.selectionCount, 1);
+        assert.equal(p.template.replacedSelections, 0);
+        return p.token;
+      };
+      const old = await review();
+      await act("template_back");
+      assert.equal((await picker()).rows[0].path, "Templates/Body.md");
+      await call("desktop_confirm_template", { token: old }, true);
+      assert.equal((await editor()).text, "");
+      assert.equal(await readFile(file, "utf8"), "");
+      await act("preview_template", { index: 0 });
+      await delay(250);
+      await call("desktop_confirm_template", { token: await review() });
+      for (
+        let i = 0;
+        i < 80 && (await readFile(file, "utf8")) !== expected;
+        i++
+      )
+        await delay(100);
+      assert.equal((await editor()).text, expected);
+      assert.equal(await readFile(file, "utf8"), expected);
+      assert.equal(
+        await readFile(join(root, "Templates", "Body.md"), "utf8"),
+        expected.replace("Задача", "{{title}}"),
+      );
+      await execute("quick");
+      await delay(200);
+      await act("filter", { query: "Задача" });
+      await delay(250);
+      assert.equal((await picker()).canCreate, false);
+      await act("create", {}, true);
+      assert.equal(await readFile(file, "utf8"), expected);
+      console.log("templateCreationReview OK");
+    } else if (scenario === "titleAndRename") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const title = () => call("desktop_note_title");
+      const toggle = async (operation) => {
+        await call("desktop_note_path_control", {
+          operation,
+          token: (await title()).token,
+        });
+        await delay(200);
+      };
+      const state = () => call("desktop_rename"),
+        op = async (operation, args = {}) =>
+          call("desktop_rename_control", {
+            operation,
+            token: (await state()).token,
+            ...args,
+          });
+      const orig = await readFile(join(root, "Edit.md")),
+        ref = await readFile(join(root, "Target.md"), "utf8");
+      assert((await title()).livePreview);
+      await toggle("toggleSourceMode");
+      assert.equal((await call("desktop_status")).note.mode, "source");
+      await toggle("toggleSourceMode");
+      assert.equal((await call("desktop_status")).note.mode, "live");
+      await call("desktop_edit_title", { token: (await title()).token });
+      await delay(200);
+      const start = await state();
+      assert(start.inline);
+      assert.equal(start.value, "Edit");
+      const destination = "Новое имя",
+        file = destination + ".md";
+      await op("focus", { anchor: 0, head: 4 });
+      await op("replaceSelection", { text: destination });
+      assert.equal((await state()).value, destination);
+      await op("undoInput");
+      assert.equal((await state()).value, "Edit");
+      await op("redoInput");
+      assert.equal((await state()).value, destination);
+      await op("plan", { destination });
+      for (let i = 0; i < 80 && (await state()).phase !== "review"; i++)
+        await delay(100);
+      const plan = await state();
+      assert.equal(plan.phase, "review");
+      assert.equal(plan.warningCount, 0);
+      assert.deepEqual(
+        plan.items.find((x) => x.kind === "move"),
+        { kind: "move", from: "Edit.md", to: file },
+      );
+      assert.equal(plan.items.find((x) => x.path === "Target.md").linkCount, 1);
+      await op("apply", { warningCount: 0, policy: "once" });
+      for (
+        let i = 0;
+        i < 80 && (await call("desktop_state")).dialogs.length;
+        i++
+      )
+        await delay(100);
+      assert.equal((await title()).path, file);
+      assert.deepEqual(await readFile(join(root, file)), orig);
+      assert.equal(
+        await readFile(join(root, "Target.md"), "utf8"),
+        ref.replace("[[Edit#Child]]", "[[Новое имя#Child]]"),
+      );
+      await assert.rejects(readFile(join(root, "Edit.md")), { code: "ENOENT" });
+      console.log("titleAndRename OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
