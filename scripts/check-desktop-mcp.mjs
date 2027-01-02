@@ -221,6 +221,10 @@ const cases = [
   "canvasReviewMove",
   "canvasLinkedTask",
   "canvasBasePreview",
+  "baseRangeReview",
+  "baseRangeConflict",
+  "baseRenameReview",
+  "embeddedBaseViews",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -775,6 +779,35 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
         edges: [],
       }),
     );
+  }
+  if (
+    ["baseRangeReview", "baseRangeConflict", "baseRenameReview"].includes(
+      scenario,
+    )
+  ) {
+    await writeFile(
+      join(root, "Lab.base"),
+      'filters: file.folder == "Rows"\ncustom: keep\nviews:\n  - type: table\n    name: List\n    order: [file.name, status]\n  - type: cards\n    name: Board\n',
+    );
+    await mkdir(join(root, "Rows"));
+    for (const name of ["Alpha", "Beta"])
+      await writeFile(
+        join(root, "Rows", name + ".md"),
+        "\uFEFF---\r\nstatus: active\r\nnumber: 7\r\n---\r\n# " + name + "\r\n",
+      );
+  }
+  if (scenario === "embeddedBaseViews") {
+    await writeFile(
+      join(root, "Lab.base"),
+      'filters: file.folder == "Rows"\ncustom: keep\nviews:\n  - type: table\n    name: List\n    order: [file.name, status]\n  - type: cards\n    name: Board\n',
+    );
+    await mkdir(join(root, "Rows"));
+    for (const name of ["Alpha", "Beta"])
+      await writeFile(
+        join(root, "Rows", name + ".md"),
+        "\uFEFF---\r\nstatus: active\r\nnumber: 7\r\n---\r\n# " + name + "\r\n",
+      );
+    await writeFile(join(root, "Embed.md"), "# Notes\n\n![[Lab.base]]\n");
   }
   let canvasSource;
   if (scenario === "canvas") {
@@ -6746,6 +6779,209 @@ g.gtk_main()`,
       assert.equal((await sample()).name, "Tiles");
       assert.equal(await readFile(file, "utf8"), original);
       console.log("canvasBasePreview OK");
+    } else if (
+      scenario === "baseRangeReview" ||
+      scenario === "baseRangeConflict"
+    ) {
+      await call("desktop_open", { path });
+      await delay(400);
+      const doc = "Lab.base",
+        file = join(root, doc),
+        original = await readFile(file, "utf8");
+      await call("desktop_open_document", { path: doc });
+      await delay(400);
+      const read = async () => {
+        for (let i = 0; i < 80; i++) {
+          const b = await call("desktop_base", { path: doc });
+          assert(!b.viewIssue, JSON.stringify(b.viewIssue));
+          if (!b.rowsPending && !b.checking && b.tableHeader) return b;
+          await delay(100);
+        }
+        assert.fail("pending");
+      };
+      const initial = await read();
+      const plan = async (tool, opts) =>
+        call("desktop_" + tool + "_plan", {
+          path: doc,
+          token: (await read()).token,
+          ...opts,
+        });
+      const apply = async ({ path, plan, approval }, fail = false) =>
+        call(
+          "desktop_document_apply",
+          { path, plan, approval, reviewed: true },
+          fail,
+        );
+      const [a, b] = initial.table.rows;
+      const nav = async (args) =>
+        call("desktop_base_navigate", {
+          path: doc,
+          token: (await read()).token,
+          ...args,
+        });
+      const cell = async () =>
+        plan("cell", {
+          operation: "set",
+          row: a.index,
+          column: 1,
+          property: "status",
+          notePath: a.path,
+          noteRevision: (await call("read_note", { path: a.path })).revision,
+          item: 0,
+          value: "done",
+        });
+      const range = async () => {
+        await nav({
+          rangeAction: "rectangle",
+          cellRow: a.index,
+          cellColumn: 1,
+          cellPath: a.path,
+          endRow: b.index,
+          endColumn: 1,
+          endPath: b.path,
+        });
+        return plan("range", { mode: "values", tsv: "first\nsecond" });
+      };
+      const paths = [a.path, b.path];
+      assert.deepEqual(paths, ["Rows/Alpha.md", "Rows/Beta.md"]);
+      const content = () =>
+        Promise.all(paths.map((p) => readFile(join(root, p), "utf8")));
+      const [alpha, beta] = await content();
+      function review(p) {
+        assert.equal(p.nextOffset, null);
+        assert.equal(p.totalBytes, Buffer.byteLength(p.review));
+        return JSON.parse(p.review);
+      }
+      const single = await cell(),
+        change = review(single);
+      assert.equal(change.target, a.path);
+      assert.equal(change.before, "status: active");
+      assert.equal(change.after, "status: done");
+      await apply(single);
+      const done = alpha.replace("active", "done");
+      assert.deepEqual(await content(), [done, beta]);
+      await delay(400);
+      const paste = await range(),
+        diff = review(paste);
+      assert.equal(diff.changeCount, 2);
+      assert.deepEqual(diff.pasteArea.rowPaths, paths);
+      assert.deepEqual(
+        diff.notes.map((x) => x.changes),
+        [
+          [{ key: "status", before: "done", after: "first" }],
+          [{ key: "status", before: "active", after: "second" }],
+        ],
+      );
+      if (scenario === "baseRangeConflict") {
+        const external = beta.replace("active", "external");
+        await writeFile(join(root, b.path), external);
+        await apply(paste, true);
+        await delay(400);
+        assert.deepEqual(await content(), [done, external]);
+      } else {
+        await apply(paste);
+        assert.deepEqual(await content(), [
+          alpha.replace("active", "first"),
+          beta.replace("active", "second"),
+        ]);
+        await apply(paste, true);
+      }
+      assert.equal(await readFile(file, "utf8"), original);
+      console.log(scenario + " OK");
+    } else if (scenario === "baseRenameReview") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const doc = "Lab.base",
+        file = join(root, doc),
+        original = await readFile(file, "utf8");
+      await call("desktop_open_document", { path: doc });
+      await delay(400);
+      const read = async () => {
+        for (let i = 0; i < 80; i++) {
+          const b = await call("desktop_base", { path: doc });
+          assert(!b.viewIssue, JSON.stringify(b.viewIssue));
+          if (!b.rowsPending && !b.checking && b.tableHeader) return b;
+          await delay(100);
+        }
+        assert.fail("pending");
+      };
+      const initial = await read();
+      const plan = async (tool, opts) =>
+        call("desktop_" + tool + "_plan", {
+          path: doc,
+          token: (await read()).token,
+          ...opts,
+        });
+      const apply = async ({ path, plan, approval }, fail = false) =>
+        call(
+          "desktop_document_apply",
+          { path, plan, approval, reviewed: true },
+          fail,
+        );
+      assert.equal(initial.views[0], "List");
+      const rename = await plan("base", { operation: "rename", name: "Tasks" });
+      assert.equal(rename.nextOffset, null);
+      const diff = JSON.parse(rename.review);
+      assert.deepEqual(diff.extraFields, ["custom"]);
+      const expected = original.replace("name: List", 'name: "Tasks"');
+      assert.equal(diff.preview, expected);
+      assert.equal(diff.evaluation.viewLinks.targets[0].links.count, 0);
+      assert.equal(await readFile(file, "utf8"), original);
+      await apply(rename);
+      assert.equal(await readFile(file, "utf8"), expected);
+      assert.deepEqual((await read()).views, ["Tasks", "Board"]);
+      console.log("baseRenameReview OK");
+    } else if (scenario === "embeddedBaseViews") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Embed.md" });
+      await delay(400);
+      const read = (opts = {}) => call("desktop_base_embeds", opts);
+      const block = async () => {
+        for (let i = 0; i < 80; i++) {
+          const s = await read(),
+            b = s.blocks?.[0];
+          if (b?.snapshot && !b.pending && !b.rowsPending && !b.checking)
+            return b;
+          await delay(100);
+        }
+        assert.fail("pending embed");
+      };
+      const ctl = async (operation, args = {}) => {
+        const s = await read();
+        await call("desktop_base_embed_control", {
+          token: s.token,
+          row: s.blocks[0].row,
+          operation,
+          ...args,
+        });
+        await delay(250);
+      };
+      const originals = () =>
+        Promise.all(
+          ["Lab.base", "Embed.md"].map((p) => readFile(join(root, p))),
+        );
+      const before = await originals(),
+        first = await block();
+      assert.equal(first.file, "Lab.base");
+      assert.equal(first.viewKind, "table");
+      assert.equal(first.total, 2);
+      await ctl("view", { viewIndex: 1 });
+      assert.equal((await block()).viewKind, "cards");
+      await ctl("view", { viewIndex: 0 });
+      assert.equal((await block()).viewKind, "table");
+      await ctl("sort", { column: 0, descending: true });
+      const sorted = await block();
+      assert.equal(sorted.sortColumn, 0);
+      assert(sorted.descending);
+      await ctl("restoreOrder");
+      assert.equal((await block()).sortColumn, null);
+      await ctl("source");
+      assert((await block()).source);
+      await ctl("table");
+      assert(!(await block()).source);
+      assert.deepEqual(await originals(), before);
+      console.log("embeddedBaseViews OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
