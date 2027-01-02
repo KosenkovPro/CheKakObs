@@ -59,6 +59,73 @@ function syntheticPdf() {
     "\n%%EOF\n"
   );
 }
+function isolatedClipboard() {
+  if (
+    process.platform !== "linux" ||
+    process.env.CK_SYNTHETIC_CI !== "1" ||
+    process.env.WAYLAND_DISPLAY
+  )
+    return false;
+  const display = process.env.DISPLAY,
+    auth = process.env.XAUTHORITY;
+  if (!/^:\d+$/.test(display) || !auth?.includes("/xvfb-run.")) return false;
+  const fs = require("node:fs");
+  return fs
+    .readdirSync("/proc")
+    .filter((p) => /^\d+$/.test(p))
+    .some((pid) => {
+      try {
+        if (fs.readFileSync("/proc/" + pid + "/comm", "utf8").trim() !== "Xvfb")
+          return false;
+        const args = fs
+          .readFileSync("/proc/" + pid + "/cmdline", "utf8")
+          .split("\0");
+        return (
+          /(^|\/)Xvfb$/.test(args[0]) &&
+          args[1] === display &&
+          args.includes("-auth") &&
+          args[args.indexOf("-auth") + 1] === auth
+        );
+      } catch {
+        return false;
+      }
+    });
+}
+function readIsolatedClipboard(html = false) {
+  assert(isolatedClipboard());
+  const read = require("node:child_process").execFileSync(
+    "python3",
+    [
+      "-c",
+      `import ctypes as c
+g=c.CDLL("libgtk-3.so.0")
+g.gtk_init(None,None)
+g.gdk_atom_intern_static_string.restype=c.c_void_p
+g.gtk_clipboard_get.restype=c.c_void_p
+g.gtk_clipboard_wait_for_text.restype=c.c_char_p
+import sys
+a=g.gdk_atom_intern_static_string(b'CLIPBOARD')
+clip=g.gtk_clipboard_get(c.c_void_p(a))
+if sys.argv[1]=="html":
+    g.gtk_clipboard_wait_for_contents.restype=c.c_void_p
+    g.gtk_selection_data_get_data_with_length.restype=c.c_void_p
+    target=c.c_void_p(g.gdk_atom_intern_static_string(b'text/html'))
+    selection=c.c_void_p(g.gtk_clipboard_wait_for_contents(c.c_void_p(clip),target))
+    if not selection:
+        sys.exit("No HTML selection")
+    size=c.c_int()
+    data=g.gtk_selection_data_get_data_with_length(selection,c.byref(size))
+    if not data or not 0<size.value<1048576:
+        sys.exit("Invalid HTML selection")
+    sys.stdout.buffer.write(c.string_at(data,size.value))
+else:
+    sys.stdout.buffer.write(g.gtk_clipboard_wait_for_text(c.c_void_p(clip)) or b'')`,
+      html ? "html" : "text",
+    ],
+    { env: { ...process.env, GDK_BACKEND: "x11" }, timeout: 6000 },
+  );
+  return read.toString();
+}
 const cases = [
   "commands",
   "vault",
@@ -90,6 +157,10 @@ const cases = [
   "foldCommands",
   "dialogCommands",
   "exportPreview",
+  "pdfSelection",
+  ...(isolatedClipboard() ? ["clipboardCommands"] : []),
+  "tableSelection",
+  "tableFill",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -190,6 +261,21 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       join(root, "Cursor.md"),
       "# A\n1\n## B\n2\n### C\n3\n#### D\n4\n##### E\n5\n###### F\n6",
     );
+  }
+  if (scenario === "pdfSelection") {
+    await writeFile(join(root, "Lab.pdf"), syntheticPdf());
+  }
+  if (scenario === "clipboardCommands") {
+    await writeFile(
+      join(root, "Copy.md"),
+      "# Top\nSample text ^lab\n\n```js\nlet a = 1;\n```\n",
+    );
+  }
+  if (scenario === "tableSelection") {
+    await writeFile(join(root, "Table.md"), tableText);
+  }
+  if (scenario === "tableFill") {
+    await writeFile(join(root, "Table.md"), tableText);
   }
   let canvasSource;
   if (scenario === "canvas") {
@@ -1864,6 +1950,289 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       });
 
       console.log("exportPreview OK");
+    } else if (scenario === "pdfSelection") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const doc = "Lab.pdf";
+      await call("desktop_open_document", { path: doc });
+      const nav = (operation, args = {}, fail = false) =>
+        call("desktop_pdf_navigate", { path: doc, operation, ...args }, fail);
+      const ready = async (check) => {
+        for (let i = 0; i < 100; i++) {
+          const s = await call("desktop_pdf", { path: doc });
+          if (!s.loading && s.viewport && check(s)) return s;
+          await delay(80);
+        }
+        assert.fail("PDF did not settle");
+      };
+      await ready((s) => s.page === 1);
+      await nav("textLayer");
+      await ready((s) => s.search && !s.search.pending);
+      const layer = await call("desktop_pdf_text", {
+        path: doc,
+        page: 1,
+        format: "page-text",
+      });
+      await nav("selectText", {
+        page: 1,
+        start: 0,
+        end: 4,
+        token: layer.token,
+      });
+      const selected = await ready((s) => s.search?.selectionPage === 1);
+      const useClipboard = isolatedClipboard();
+      console.log("Isolated Xvfb clipboard", useClipboard);
+      const copied = new Set();
+      const check = async (state) => {
+        for (const { id, clipboardFormat: format } of state.commands) {
+          if (!format || copied.has(id)) continue;
+          const { token, text, nextOffset } = await call("desktop_pdf_text", {
+            path: doc,
+            page: 1,
+            format,
+          });
+          assert(text && nextOffset == null, id);
+          const args = { page: 1, token, format };
+          await nav("copyClipboard", args, true);
+          if (useClipboard) {
+            const res = await nav("copyClipboard", {
+              ...args,
+              overwriteClipboard: true,
+            });
+            assert.equal(res.copied, true);
+            assert.equal(res.bytes, Buffer.byteLength(text));
+            assert.equal(readIsolatedClipboard(), text, id);
+            console.log("verified", id);
+            dispatched.add(id);
+          }
+          copied.add(id);
+        }
+      };
+      await check(selected);
+      await execute("pdf-reveal-selection");
+      await ready((s) => s.search?.selectionPage === 1);
+      await execute("pdf-clear-selection");
+      await ready((s) => !s.search?.selectionPage);
+      await nav("selectRegion", {
+        page: 1,
+        left: 900,
+        top: 900,
+        right: 6200,
+        bottom: 4000,
+      });
+      await check(await ready((s) => s.rectangle));
+      await nav("region");
+      await execute("pdf-next-annotation");
+      await check(await ready((s) => s.annotation === "10R"));
+      await execute("pdf-previous-annotation");
+      await ready((s) => s.annotation === "10R");
+      assert.equal(copied.size, 14);
+
+      console.log("pdfSelection OK");
+    } else if (scenario === "clipboardCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      assert(isolatedClipboard());
+      await call("desktop_open", { path: "Copy.md" });
+      await delay(400);
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", {
+          token: (await call("desktop_editor")).token,
+          anchor,
+          head,
+        });
+      await select(7);
+      async function copy(id, expected) {
+        await execute(id);
+        const actual = readIsolatedClipboard();
+        assert.equal(actual, expected, id);
+      }
+      const original = await readFile(join(root, "Copy.md"), "utf8");
+
+      await copy("copy-path", join(root, "Copy.md"));
+      await copy("copy-vault-path", "Copy.md");
+      await copy("copy-note-link", "[[Copy]]");
+      for (const [id, protocol, fragment] of [
+        ["copy-uri", "chekakobs", ""],
+        ["copy-obsidian-uri", "obsidian", ""],
+        ["copy-section-uri", "chekakobs", "#Top"],
+        ["copy-block-uri", "chekakobs", "#^lab"],
+        ["copy-section-obsidian-uri", "obsidian", "#Top"],
+        ["copy-block-obsidian-uri", "obsidian", "#^lab"],
+      ]) {
+        await execute(id);
+        const url = new URL(readIsolatedClipboard());
+        assert.equal(url.protocol, protocol + ":");
+        assert.equal(url.host, "open");
+        assert.equal(url.searchParams.get("vault"), "Синтетика");
+        assert.equal(url.searchParams.get("file"), "Copy.md" + fragment);
+      }
+      await copy("copy-block-link", "[[Copy#^lab]]");
+      await copy("copy-block-embed", "![[Copy#^lab]]");
+      await copy("section-copy-body", original.slice(6));
+      await copy("section-copy", original);
+      await copy("copy-line", "Sample text ^lab\n");
+      await select(34);
+      await copy("copy-code-block", "let a = 1;\n");
+      await select(6, 12);
+      await copy("copy-selection", "Sample");
+      assert.equal(await readFile(join(root, "Copy.md"), "utf8"), original);
+      const editor = () => call("desktop_editor");
+      await execute("cut-selection");
+      assert.equal(readIsolatedClipboard(), "Sample");
+      assert.equal((await editor()).text, original.replace("Sample", ""));
+      await execute("paste-plain");
+      assert.equal((await editor()).text, original);
+      await select(7);
+      await execute("cut-line");
+      assert.equal(readIsolatedClipboard(), "Sample text ^lab\n");
+      assert.equal(
+        (await editor()).text,
+        original.replace("Sample text ^lab\n", ""),
+      );
+      for (let i = 0; i < 80; i++) {
+        const current = await editor();
+        if (!current.saving && !current.dirty) break;
+        await delay(100);
+      }
+      assert.equal(
+        await readFile(join(root, "Copy.md"), "utf8"),
+        original.replace("Sample text ^lab\n", ""),
+      );
+      await select(6);
+      await execute("paste-clipboard");
+      for (let i = 0; i < 80; i++) {
+        const current = await editor();
+        if (!current.saving && !current.dirty && current.text === original)
+          break;
+        await delay(100);
+      }
+      assert.equal((await editor()).text, original);
+      assert.equal(await readFile(join(root, "Copy.md"), "utf8"), original);
+
+      console.log("clipboardCommands OK");
+    } else if (scenario === "tableSelection") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Table.md" });
+      await delay(400);
+      const table = () => call("desktop_table");
+      const range = async (
+        row = 2,
+        column = 0,
+        endRow = row,
+        endColumn = column,
+      ) =>
+        call("desktop_table_control", {
+          token: (await table()).token,
+          operation: "select",
+          table: 0,
+          row,
+          column,
+          endRow,
+          endColumn,
+        });
+      const act = async (id) => {
+        console.log(id);
+        await execute("table-" + id);
+        return (await table()).selection;
+      };
+      for (const [id, count] of [
+        ["select-row", 3],
+        ["select-column", 4],
+        ["select-all", 12],
+      ]) {
+        await range();
+        const selected = await act(id);
+        assert.equal(selected.cellCount, count, id);
+        assert(selected.wholeCells);
+      }
+      if (isolatedClipboard()) {
+        for (const mode of ["", "-text", "-html"]) {
+          for (const [scope, expected] of [
+            ["-row", "Ada\t1\tY"],
+            ["-column", "Name\nBob\nAda\nEve"],
+            ["-all", "Name\tQty\tKind\nBob\t2\tX\nAda\t1\tY\nEve\t3\tZ"],
+            [mode ? "" : "-cells", "Ada"],
+          ]) {
+            await range();
+            const id = "copy" + scope + mode;
+            await act(id);
+            assert.equal(readIsolatedClipboard(), expected, id);
+            if (mode === "-html") {
+              const html = readIsolatedClipboard(true);
+              assert(html.includes("<table>"));
+              const cells = [
+                ...html.matchAll(/<t[dh][^>]*>([^<]*)<\/t[dh]>/g),
+              ].map((m) => m[1]);
+              assert.deepEqual(cells, expected.split(/[\t\n]/), id);
+            }
+          }
+        }
+      }
+      assert.equal(await readFile(join(root, "Table.md"), "utf8"), tableText);
+      console.log("tableSelection OK");
+    } else if (scenario === "tableFill") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Table.md" });
+      await delay(400);
+      const table = () => call("desktop_table");
+      const range = async (
+        row = 2,
+        column = 0,
+        endRow = row,
+        endColumn = column,
+      ) =>
+        call("desktop_table_control", {
+          token: (await table()).token,
+          operation: "select",
+          table: 0,
+          row,
+          column,
+          endRow,
+          endColumn,
+        });
+      const act = async (id) => {
+        console.log(id);
+        await execute("table-" + id);
+        return (await table()).selection;
+      };
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      async function undo() {
+        await call("desktop_undo", { token: (await clean()).token });
+        assert.equal((await clean()).text, tableText);
+      }
+      for (const [id, first, second] of [
+        ["fill-down", "Bob | 2", "Bob | 2"],
+        ["fill-up", "Ada | 1", "Ada | 1"],
+        ["fill-left", "2 | 2", "1 | 1"],
+        ["fill-right", "Bob | Bob", "Ada | Ada"],
+        ["clear-cells", " | ", " | "],
+        ...(isolatedClipboard() ? [["cut-cells", " | ", " | "]] : []),
+      ]) {
+        await range(1, 0, 2, 1);
+        await act(id);
+        const expected = tableText
+          .replace("Bob | 2", first)
+          .replace("Ada | 1 | Y", second + " | Y");
+        if (id === "cut-cells")
+          assert.equal(readIsolatedClipboard(), "Bob\t2\nAda\t1");
+        assert.equal((await clean()).text, expected, id);
+        assert.equal(await readFile(join(root, "Table.md"), "utf8"), expected);
+        await undo();
+        assert.equal(await readFile(join(root, "Table.md"), "utf8"), tableText);
+      }
+
+      console.log("tableFill OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
