@@ -93,7 +93,7 @@ fn base() -> Result<PathBuf> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => return Err(err(e)),
         }
-        return Ok(modern);
+        Ok(modern)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     Ok(home)

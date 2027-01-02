@@ -332,7 +332,10 @@ fn canvas_markdown_scopes_end_at_the_field_boundary() {
 
 #[test]
 fn canvas_tags_agree_across_catalog_graph_and_local_cli() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("CKReader-")
+        .tempdir()
+        .unwrap();
     let root = dir.path();
     let path = "Board.canvas";
     let card = |id: &str, text: &str| serde_json::json!({"id":id,"type":"text","x":0,"y":0,"width":120,"height":120,"text":text});

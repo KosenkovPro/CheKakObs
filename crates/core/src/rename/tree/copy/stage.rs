@@ -125,12 +125,13 @@ impl CopyStage {
         }
         let mut out = options.open(path).map_err(err)?;
         let key = NoteLock::file_key(&out)?;
-        if let Err(e) = write(&mut out).and_then(|_| out.sync_all().map_err(err)) {
+        let result = write(&mut out).and_then(|_| out.sync_all().map_err(err));
+        #[cfg(windows)]
+        if result.is_err() {
             // Only our exclusive creation handle may discard partial output.
-            #[cfg(windows)]
             let _ = access::dispose(&out);
-            return Err(e);
         }
+        result?;
         self.files.insert(
             path.to_owned(),
             Created {

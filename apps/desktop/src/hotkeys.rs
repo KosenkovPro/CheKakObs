@@ -663,21 +663,30 @@ pub(super) fn score_normalized(
     wanted.peek()?;
     let mut gaps = 0;
     let mut prev = None;
-    let mut start = true;
-    let mut initials = true;
+    // Match word initials independently: a greedy subsequence can consume
+    // the next initial inside the preceding word (e.g. ВтД in Вставить текущую дату).
+    let mut initials = wanted.clone();
+    for word in title.split(|c: char| !c.is_alphanumeric()) {
+        if let Some(first) = word.chars().next()
+            && initials.peek() == Some(&first)
+        {
+            initials.next();
+            if initials.peek().is_none() {
+                return Some((3, len, 0));
+            }
+        }
+    }
     for (i, c) in title.chars().enumerate() {
         if wanted.peek() == Some(&c) {
-            initials &= start;
             if let Some(last) = prev {
                 gaps += i - last - 1
             }
             prev = Some(i);
             wanted.next();
             if wanted.peek().is_none() {
-                return Some((if initials { 3 } else { 4 }, len, gaps));
+                return Some((4, len, gaps));
             }
         }
-        start = !c.is_alphanumeric();
     }
     None
 }

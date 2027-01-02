@@ -734,7 +734,7 @@ mod tests {
             depth: 1,
             source_row: i as u32,
             text: "Жа".into(),
-            source_map: vec![(0..3, 10 + i * 4)],
+            source_map: vec![(0.."Жа".len(), 10 + i * ("Жа".len() + 1))],
             ..Default::default()
         });
         let selected = Selection {
@@ -746,7 +746,7 @@ mod tests {
         let visible = [false; 2];
         assert!(selected.source(&page, &rows, &visible).is_none());
         let (_, range) = selected.origin_selection(&page, &rows, &visible).unwrap();
-        assert_eq!((range.anchor, range.head), (16, 12));
+        assert_eq!((range.anchor, range.head), (17, 12));
         assert!(
             selected
                 .editor_target(&page, &rows, &[false, true])

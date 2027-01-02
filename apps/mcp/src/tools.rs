@@ -758,9 +758,9 @@ pub fn catalog(write: bool, desktop: bool) -> Vec<Value> {
         for mut navigation in [
             tool(
                 "desktop_sync_history_control",
-                "Use a fresh desktop_sync_history token and the same historyWindow. Select takes version from the visible versions. deletedOpen takes the displayed deletion ID from deletedNotes in version. Use deletedNext if deletedMore, deletedFirst for newest and deletedBack to return to the list. Compare with the previous version or return to text. Page and chunk take a zero-based index. Refresh selects the latest version. Lock drops the key, remote login and text sharing. While loginRequired, only close is available. During restoreReview all controls are disabled. Restore requires manual confirmation in the app. restoredVersion reports the last acknowledged server revision. Close removes this window. Re-read state after each action. No archive writes or credentials.",
+                "Use a fresh desktop_sync_history token and the same historyWindow. Select takes version from the visible versions. deletedOpen takes the displayed deletion ID from deletedNotes in version. Use deletedNext if deletedMore, deletedFirst for newest and deletedBack to return to the list. Compare with the previous version or return to text. Page and chunk take a zero-based index. Refresh selects the latest version. Lock drops the key, remote login and text sharing. While loginRequired, only close is available. For a locally shared version with restore.canReview, use reviewRestore with restore.source as version. Verify path and restore.current, source and deleted. During restoreReview use cancelRestore or confirmRestore with fresh token, same version and reviewed=true to create a new server version. The local note stays unchanged. restoredVersion reports the last acknowledged server revision. Close removes this window. Re-read state after each action. No credentials or local archive writes.",
                 &["historyWindow", "operation", "token"],
-                json!({"historyWindow":history_window,"token":token,"operation":op(&["page","chunk","select","compare","text","refresh","lock","close","deletedFirst","deletedNext","deletedOpen","deletedBack"]),"version":{"type":"string","minLength":1,"maxLength":19},"index":{"type":"integer","minimum":0,"maximum":100000}}),
+                json!({"historyWindow":history_window,"token":token,"operation":op(&["page","chunk","select","compare","text","refresh","lock","close","deletedFirst","deletedNext","deletedOpen","deletedBack","reviewRestore","confirmRestore","cancelRestore"]),"reviewed":{"type":"boolean","enum":[true]},"version":{"type":"string","minLength":1,"maxLength":19},"index":{"type":"integer","minimum":0,"maximum":100000}}),
             ),
             tool(
                 "desktop_canvas_nudge",
@@ -796,7 +796,8 @@ pub fn catalog(write: bool, desktop: bool) -> Vec<Value> {
                 }),
             ),
         ] {
-            navigation["annotations"] = json!({"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false});
+            let remote = navigation["name"] == "desktop_sync_history_control";
+            navigation["annotations"] = json!({"readOnlyHint":false,"destructiveHint":remote,"idempotentHint":false,"openWorldHint":remote});
             tools.push(navigation);
         }
         for mut action in [
@@ -1953,6 +1954,17 @@ mod backlink_read_schema {
                 if name.ends_with("_control") {
                     args["operation"] = json!("select");
                     args["version"] = json!("9007199254740993");
+                    assert!(valid(schema, &args));
+                    args["operation"] = json!("reviewRestore");
+                    assert!(valid(schema, &args));
+                    args["operation"] = json!("confirmRestore");
+                    args["reviewed"] = json!(false);
+                    assert!(!valid(schema, &args));
+                    args["reviewed"] = json!(true);
+                    assert!(valid(schema, &args));
+                    args.as_object_mut().unwrap().remove("reviewed");
+                    args.as_object_mut().unwrap().remove("version");
+                    args["operation"] = json!("cancelRestore");
                 } else {
                     args["includeText"] = json!(true);
                 }

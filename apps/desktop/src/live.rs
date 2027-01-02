@@ -3830,7 +3830,10 @@ mod tests {
             let all = decorate(&spans, &(0..src.len()), &[], light, 16.);
             assert_eq!(all.len(), 3);
             assert_eq!(all[0].style.color, shown[0].style.color);
-            assert!(all[1].style.background_color.is_some());
+            // Backgrounds are painted by the row layer, not by text runs.
+            assert_eq!(super::callouts::index(&spans).len(), 1);
+            assert!(all[1].style.font_weight.is_some());
+            assert!(all[1].style.color.is_some());
         }
     }
     #[test]

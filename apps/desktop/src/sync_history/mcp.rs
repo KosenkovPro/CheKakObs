@@ -62,7 +62,7 @@ impl Desk {
                 return Err("Refresh desktop_sync_history for this window");
             }
             if control {
-                browser.control(a, cx)
+                browser.control(a, &self.v, cx)
             } else {
                 browser.describe(window, token, a["includeText"] == true, cx)
             }
@@ -83,7 +83,11 @@ impl Browser {
             self.snapshot.locked,
             self.needs_login(),
             self.share_text,
-            self.review.is_some(),
+            self.review,
+            self.snapshot
+                .restore
+                .as_ref()
+                .map(|plan| (plan.current, plan.source, plan.deleted)),
             self.restored,
             self.snapshot.diff
         ]);
@@ -121,6 +125,13 @@ impl Browser {
             "chunk":self.chunk,"chunks":chunks,"shareText":self.share_text,"canReadText":readable,
             "restoreReview":self.review.is_some(),"restoredVersion":self.restored.map(|v|v.to_string()),
             "controlsAvailable":self.ready(cx)});
+        if let Some(plan) = &s.restore
+            && readable
+            && self.remote.is_some()
+        {
+            reply["restore"] = json!({"source":plan.source.to_string(),"current":plan.current.to_string(),
+            "deleted":plan.deleted,"canReview":self.ready(cx),"canConfirm":self.review.is_some() && self.inputs_ready(cx)});
+        }
         reply["deletedBrowser"] = json!(self.path.is_empty());
         reply["canReturnToDeleted"] = json!(self.from_deleted);
         if let Some(page) = &s.deleted {
@@ -146,8 +157,11 @@ impl Browser {
     }
 
     fn ready(&self, cx: &App) -> bool {
+        self.review.is_none() && self.inputs_ready(cx)
+    }
+
+    fn inputs_ready(&self, cx: &App) -> bool {
         !self.closing
-            && self.review.is_none()
             && !self.loading
             && !self.password.read(cx).is_composing()
             && self.password.read(cx).value().is_empty()
@@ -155,15 +169,22 @@ impl Browser {
             && self.secret.read(cx).value().is_empty()
     }
 
-    fn control(&mut self, a: &Value, cx: &mut Context<Self>) -> Reply {
-        if !self.ready(cx) {
-            return Err("History window busy");
-        }
+    fn control(&mut self, a: &Value, vault: &Arc<Vault>, cx: &mut Context<Self>) -> Reply {
         let op = a["operation"].as_str().ok_or("Missing operation")?;
+        let confirm = op == "confirmRestore";
+        if !self.inputs_ready(cx) || self.review.is_some() != (confirm || op == "cancelRestore") {
+            return Err("History window busy or review changed");
+        }
+        if confirm != a.get("reviewed").is_some() || (confirm && a["reviewed"] != true) {
+            return Err("Only confirmRestore requires reviewed=true");
+        }
         if self.needs_login() && op != "close" {
             return Err("Connect locally in the archive window first");
         }
-        if matches!(op, "select" | "deletedOpen") != a.get("version").is_some()
+        if matches!(
+            op,
+            "select" | "deletedOpen" | "reviewRestore" | "confirmRestore"
+        ) != a.get("version").is_some()
             || matches!(op, "page" | "chunk") != a.get("index").is_some()
         {
             return Err("Missing or unrelated arguments");
@@ -198,6 +219,29 @@ impl Browser {
                     return Err("No previous version");
                 }
                 self.load(Some(s.versions[i].0), op == "compare", cx);
+            }
+            "cancelRestore" => {
+                self.review = None;
+                self.generation = self.generation.wrapping_add(1);
+            }
+            "reviewRestore" | "confirmRestore" => {
+                let plan = s
+                    .restore
+                    .as_ref()
+                    .ok_or("No remote version ready for restoration")?;
+                if !self.share_text
+                    || s.locked
+                    || s.read_error.is_some()
+                    || self.error.is_some()
+                    || s.selected.and_then(|i| s.versions.get(i)).map(|v| v.0) != Some(plan.source)
+                    || a["version"].as_str() != Some(plan.source.to_string().as_str())
+                {
+                    return Err("Review the shared source version in this window first");
+                }
+                self.restore_for_vault(self.generation, confirm, vault.clone(), cx);
+                if (confirm && !self.loading) || (!confirm && self.review.is_none()) {
+                    return Err("Restore not started. Refresh the archive and sync state");
+                }
             }
             "refresh" => self.load(None, false, cx),
             "lock" if self.key.is_some() || self.remote.is_some() => self.lock_archive(cx),

@@ -142,15 +142,7 @@ pub(super) struct Browser {
 
 impl Browser {
     fn restore(&mut self, generation: u64, confirm: bool, cx: &mut Context<Self>) {
-        if self.loading || self.closing || self.generation != generation || self.error.is_some() {
-            return;
-        }
-        let (Some(remote), Some(plan), Some(parent), Some(session)) = (
-            self.remote.clone(),
-            self.snapshot.restore.clone(),
-            self.owner.upgrade(),
-            self.session.upgrade(),
-        ) else {
+        let (Some(parent), Some(session)) = (self.owner.upgrade(), self.session.upgrade()) else {
             return;
         };
         let desk = parent.read(cx);
@@ -158,6 +150,24 @@ impl Browser {
             return;
         }
         let vault = desk.v.clone();
+        self.restore_for_vault(generation, confirm, vault, cx);
+    }
+
+    // Both callers verify that the archive still belongs to the current desk.
+    fn restore_for_vault(
+        &mut self,
+        generation: u64,
+        confirm: bool,
+        vault: Arc<Vault>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.loading || self.closing || self.generation != generation || self.error.is_some() {
+            return;
+        }
+        let (Some(remote), Some(plan)) = (self.remote.clone(), self.snapshot.restore.clone())
+        else {
+            return;
+        };
         let Some(state) = vault.sync_state().ok().filter(|v| !v.paused) else {
             self.review = None;
             self.error = Some("Проверьте состояние синхронизации и обновите список".into());
