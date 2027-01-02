@@ -191,6 +191,12 @@ const cases = [
     ? ["recorderCommands"]
     : []),
   "pairedCommands",
+  "webCommands",
+  ...(isolatedClipboard() ? ["launcherCommands"] : []),
+  "readingRefresh",
+  ...(isolatedClipboard() && process.env.CK_TEST_PORTAL === "1"
+    ? ["folderPicker"]
+    : []),
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -487,6 +493,30 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       "\uFEFF# Lab\r\n\r\nNeedle body.\r\n",
     );
   }
+  if (scenario === "webCommands") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "Head\n\n- first\n- second\n- third\n\n7. first\n9. second\n\nBody text\n\n[[Topic|Caption]]\n\nEnd\n",
+    );
+    await writeFile(join(root, "Scratch.md"), "Scratch");
+  }
+  const launch = join(base, "launchers");
+  const log = join(base, "requests.txt");
+  if (scenario === "launcherCommands") {
+    await writeFile(join(root, "Copy.md"), "# Copy\n");
+
+    await mkdir(launch);
+
+    const adapter =
+      '#!/bin/sh\n[ "$#" -eq 1 ] || exit 1\nprintf "%s\\n" "$1" >> "$CK_LAUNCH_LOG"\n';
+    await writeFile(join(launch, "xdg-open"), adapter, { mode: 0o700 });
+  }
+  if (scenario === "readingRefresh") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "# Alpha\n\nStart\n\n## One\n\nFirst\n\n### Child\n\nNested\n\n## Two\n\nSecond\n\n> [!tip] Note\n> Tip body\n\n```js\nlet x = 1;\n```\n\n[[Alpha|Caption]]\n",
+    );
+  }
   let canvasSource;
   if (scenario === "canvas") {
     const board = "Lab.canvas";
@@ -517,6 +547,21 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
   }
   if (scenario === "pdf")
     await writeFile(join(root, "Lab.pdf"), syntheticPdf());
+  let portal, address;
+  if (scenario === "folderPicker") {
+    assert(isolatedClipboard());
+    await mkdir(join(base, "Other"));
+    portal = require("node:child_process").spawn(
+      "dbus-run-session",
+      ["--", "/usr/bin/python3", "scripts/test-folder-portal.py", base],
+      { stdio: ["pipe", "pipe", "inherit"], timeout: 95000 },
+    );
+    const [ready] = await require("node:events").once(portal.stdout, "data", {
+      signal: AbortSignal.timeout(6000),
+    });
+    address = ready.toString().trim();
+    assert(address.startsWith("unix:"));
+  }
   const client = new Client({ name: "desktop-interop", version: "1.0" });
   const installed = process.env.CK_TEST_CANDIDATE;
   const bin = installed
@@ -543,6 +588,15 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       XDG_STATE_HOME: profile,
       HOME: profile,
       CK_SECOND: "1",
+      ...(address ? { DBUS_SESSION_BUS_ADDRESS: address } : {}),
+      // Keep host launchers and the desktop portal out of the synthetic test.
+      ...(scenario === "launcherCommands"
+        ? {
+            PATH: launch,
+            CK_LAUNCH_LOG: log,
+            DBUS_SESSION_BUS_ADDRESS: "unix:path=" + join(base, "offline-bus"),
+          }
+        : {}),
       ...(scenario === "recorderCommands"
         ? {
             ALSA_CONFIG_PATH: "/tmp/sound/asound.conf",
@@ -4293,6 +4347,295 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
         assert.equal(await ref(), redo ? original : marked);
       }
       console.log("pairedCommands OK");
+    } else if (scenario === "webCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await execute("reveal-tree");
+      await delay(200);
+      const tree = await call("desktop_tree");
+      assert(tree.visible);
+      assert.equal(tree.cursor, path);
+      assert.equal(tree.active, path);
+      const web = (await call("desktop_settings")).settings.find(
+        (v) => v.key === "web",
+      );
+      if (web.value === "false")
+        await call("desktop_set_setting", {
+          key: "web",
+          expected: web.value,
+          value: "true",
+        });
+      await execute("web-viewer");
+      await delay(180);
+
+      assert(
+        (await call("desktop_state")).dialogs.some((d) => d.kind === "web"),
+      );
+      const picker = await call("desktop_picker");
+      await call("desktop_dismiss", { token: picker.token });
+      assert(!(await call("desktop_state")).pickerOpen);
+      if (isolatedClipboard()) {
+        await call("desktop_open", { path: "Edit.md" });
+        await delay(400);
+        const editor = () => call("desktop_editor");
+        async function clean() {
+          for (let i = 0; i < 80; i++) {
+            const s = await editor();
+            if (!s.dirty && !s.saving) return s;
+            await delay(100);
+          }
+          assert.fail("autosave");
+        }
+        const initial = (await clean()).text;
+        const select = async (anchor, head = anchor) =>
+          call("desktop_select", {
+            token: (await editor()).token,
+            anchor,
+            head,
+          });
+
+        const revision = (await clean()).save.baseRevision;
+        async function copy(txt) {
+          await call("desktop_open", { path: "Scratch.md" });
+          await delay(300);
+          const s = await clean();
+          await call("desktop_edit", {
+            token: s.token,
+            offset: 0,
+            before: s.text,
+            after: txt,
+          });
+          const saved = await clean();
+          assert.equal(saved.text, txt);
+          await select(0, txt.length);
+          await execute("copy-selection");
+          assert.equal(readIsolatedClipboard(), txt);
+          await call("desktop_open", { path: "Edit.md" });
+          await delay(300);
+        }
+        const clip = {
+          title: "Lab Clip",
+          url: "https://example.invalid/synthetic",
+          text: "Offline example",
+        };
+        await copy("CheKakObs-Clip/1\n" + JSON.stringify(clip));
+        await execute("import-web-clip");
+        await delay(200);
+        const read = () => call("desktop_clip");
+        const first = await read();
+        assert.equal(first.phase, "input");
+        assert.equal(first.title, clip.title);
+        await call("desktop_clip_control", {
+          operation: "preview",
+          token: first.token,
+        });
+        const preview = await read();
+        assert.equal(preview.phase, "review");
+        assert.equal(preview.path, "Lab Clip.md");
+        const content = preview.items.map((i) => i.text).join("");
+        assert(content.includes(clip.text) && content.includes(clip.url));
+        await call(
+          "desktop_clip_control",
+          { operation: "save", token: first.token, path: preview.path },
+          true,
+        );
+        await assert.rejects(readFile(join(root, preview.path)), {
+          code: "ENOENT",
+        });
+        await call("desktop_clip_control", {
+          operation: "save",
+          token: preview.token,
+          path: preview.path,
+        });
+        assert.equal(await readFile(join(root, preview.path), "utf8"), content);
+        const proposal = {
+          format: "CheKakObs-Edit/1",
+          path: "Edit.md",
+          revision,
+          before: "Head",
+          after: "New",
+          offset: 0,
+        };
+        await copy(JSON.stringify(proposal));
+        await execute("review-mcp-edit");
+        await delay(180);
+        const review = await call("desktop_proposal");
+        assert(review.current && review.manualApproval && !review.canDismiss);
+        assert.equal(review.source, "clipboard");
+        assert.deepEqual(review.proposal, proposal);
+        await call(
+          "desktop_dismiss_proposal",
+          { token: review.token, path: "Edit.md" },
+          true,
+        );
+        assert.equal(await readFile(join(root, "Edit.md"), "utf8"), initial);
+      }
+      console.log("webCommands OK");
+    } else if (scenario === "launcherCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      assert(isolatedClipboard());
+      await execute("tree-select-files");
+      await delay(200);
+      for (const [id, value] of [
+        ["tree-copy-paths", "Copy.md\nПлан.md"],
+        ["tree-copy-links", "[[Copy]]\n[[План]]"],
+      ]) {
+        await execute(id);
+        assert.equal(readIsolatedClipboard(), value);
+      }
+      await execute("tree-clear-selection");
+      const expected = [];
+      for (const [cmd, target] of [
+        ["store", "https://chekak.store/"],
+        ["open-note-external", join(root, path)],
+        ["reveal", root],
+      ]) {
+        await execute(cmd);
+        expected.push(target);
+        const content = expected.join("\n") + "\n";
+        let actual;
+        for (let i = 0; i < 80; i++) {
+          await delay(80);
+          actual = await readFile(log, "utf8").catch((e) => {
+            if (e.code !== "ENOENT") throw e;
+            return "";
+          });
+          if (actual === content) break;
+        }
+        assert.equal(actual, content, cmd);
+      }
+      console.log("launcherCommands OK");
+    } else if (scenario === "readingRefresh") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      await execute("read");
+      await delay(350);
+      const code = () => call("desktop_reading_code");
+      const before = await code();
+      assert.equal(before.blocks[0].language, "js");
+      const { index, wrap } = before.blocks[0];
+      await call("desktop_reading_code_control", {
+        index,
+        token: before.token,
+        wrap: !wrap,
+      });
+      await delay(200);
+      const changed = await code();
+      assert.equal(changed.blocks[0].wrap, !wrap);
+      await execute("refresh-reading");
+      await delay(350);
+      const after = await code();
+      assert.deepEqual(after.blocks, before.blocks);
+      assert.notEqual(after.token, changed.token);
+      await call(
+        "desktop_reading_code_control",
+        { index, token: changed.token, wrap: !wrap },
+        true,
+      );
+      await execute("read");
+      await delay(200);
+      if (isolatedClipboard()) {
+        await call("desktop_open", { path: "Edit.md" });
+        await delay(400);
+        const editor = () => call("desktop_editor");
+        async function clean() {
+          for (let i = 0; i < 80; i++) {
+            const s = await editor();
+            if (!s.dirty && !s.saving) return s;
+            await delay(100);
+          }
+          assert.fail("autosave");
+        }
+        const initial = (await clean()).text;
+        const select = async (anchor, head = anchor) =>
+          call("desktop_select", {
+            token: (await editor()).token,
+            anchor,
+            head,
+          });
+
+        await select(0);
+        const helper = require("node:child_process").spawn(
+          "python3",
+          [
+            "-c",
+            `import ctypes as c
+g=c.CDLL("libgtk-3.so.0")
+g.gtk_init(None,None)
+for name in ["gdk_atom_intern_static_string","gtk_clipboard_get","gdk_pixbuf_new"]:
+    getattr(g,name).restype=c.c_void_p
+clip=c.c_void_p(g.gtk_clipboard_get(c.c_void_p(g.gdk_atom_intern_static_string(b'CLIPBOARD'))))
+image=c.c_void_p(g.gdk_pixbuf_new(0,1,8,7,5))
+g.gdk_pixbuf_fill(image,c.c_uint(0x4070a0ff))
+g.gtk_clipboard_set_image(clip,image)
+print("ready",flush=True)
+g.gtk_main()`,
+          ],
+          { env: { ...process.env, GDK_BACKEND: "x11" }, timeout: 15000 },
+        );
+        try {
+          const [signal] = await require("node:events").once(
+            helper.stdout,
+            "data",
+            { signal: AbortSignal.timeout(6000) },
+          );
+          assert.equal(signal.toString().trim(), "ready");
+          await execute("paste-image");
+          let p;
+          for (let i = 0; i < 80; i++) {
+            await delay(80);
+            p = (await editor()).picturePaste;
+            if (!["pending", "idle"].includes(p.state)) break;
+          }
+          assert.equal(p.state, "inserted", p.error);
+          assert.equal(p.sequence, 1);
+          assert.deepEqual(p.paths, [p.path]);
+          const done = await clean();
+          assert.equal(done.text, "![[" + p.path + "]]" + initial);
+          const png = await readFile(join(root, p.path));
+          assert.equal(png.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+          assert.equal(png.readUInt32BE(16), 7);
+          assert.equal(png.readUInt32BE(20), 5);
+          await call("desktop_undo", { token: done.token });
+          assert.equal((await clean()).text, initial);
+        } finally {
+          helper.kill();
+        }
+      }
+      console.log("readingRefresh OK");
+    } else if (scenario === "folderPicker") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const open = () =>
+        call("desktop_new_vault_control", { operation: "openFolder" });
+      const before = await call("desktop_new_vault");
+      assert(before.actions.includes("openFolder"));
+      const cancelled = await open();
+      assert.equal(cancelled.openingVault, false);
+      assert.equal((await call("desktop_new_vault")).token, before.token);
+      assert.equal((await call("desktop_editor")).path, path);
+      const selected = await open();
+      assert.equal(selected.openingVault, true);
+      let response;
+      for (let i = 0; i < 80; i++) {
+        await delay(100);
+        response = await client.callTool({
+          name: "desktop_state",
+          arguments: {},
+        });
+        if (
+          response.isError &&
+          response.content[0].text === "Session folder changed"
+        )
+          break;
+      }
+      assert.equal(response.isError, true);
+      assert.equal(response.content[0].text, "Session folder changed");
+      dispatched.add("folder");
+      console.log("folderPicker OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
@@ -4533,6 +4876,7 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     assert.equal(await readFile(join(root, path), "utf8"), text);
     console.log("BOM, YAML, CRLF OK");
   } finally {
+    portal?.stdin.end();
     await client.close();
   }
   assert(!critical, "Desktop reported a GTK critical error during " + scenario);
