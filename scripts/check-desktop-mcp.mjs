@@ -205,6 +205,8 @@ const cases = [
   "tabHistory",
   "overflowTabs",
   "transferAndDrop",
+  "commandPickerSettings",
+  "quickTagSearch",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -588,6 +590,17 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       await writeFile(join(root, "Tab" + i + ".md"), "# Tab " + i + "\n");
   }
   if (scenario === "transferAndDrop") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n",
+    );
+    await writeFile(join(root, "Target.md"), "# Destination\n\n[[Edit#Child]]");
+  }
+  if (scenario === "quickTagSearch") {
     await writeFile(
       join(root, "Edit.md"),
       "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
@@ -5441,6 +5454,138 @@ g.gtk_main()`,
       await call("desktop_undo", { token: (await editor()).token });
       assert.equal((await clean()).text, initial);
       console.log("transferAndDrop OK");
+    } else if (scenario === "commandPickerSettings") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const palette = (filter = "outline") =>
+        call("desktop_palette", { filter });
+      const picker = (opts = {}) => call("desktop_picker", opts);
+      const act = async (name, args) =>
+        call("desktop_" + name, { token: (await picker()).token, ...args });
+      await execute("palette");
+      await delay(350);
+      const p = await picker();
+      assert(p.viewport.measured && p.viewport.maxScrollY > 0);
+      await act("picker_scroll", { scrollY: 170 });
+      await delay(150);
+      const scrolled = await picker();
+      assert(scrolled.viewport.scrollY > 0);
+      assert.equal(scrolled.selected, p.selected);
+      await act("picker_select", { index: 3 });
+      assert.equal((await picker()).selected, 3);
+      await act("filter", { query: "outline" });
+      await delay(180);
+      const row = (await picker()).rows.find((x) => x.command.id === "outline");
+      assert(row);
+      await act("picker_pin", { index: row.index, pinned: true });
+      assert.equal((await palette()).items[0].pinIndex, 0);
+      const btn = (await picker({ section: "buttons" })).rows.find((b) =>
+        b.query.startsWith("is:pinned"),
+      );
+      await act("picker_button", { index: btn.index });
+      await delay(180);
+      const q = await picker();
+      assert.equal(q.query, "is:pinned outline");
+      assert.deepEqual(
+        q.rows.map((x) => x.command.id),
+        ["outline"],
+      );
+      assert(q.rows[0].pinned && q.rows[0].canConfigureHotkey);
+      await act("picker_hotkey", { index: q.rows[0].index });
+      await delay(200);
+      for (let attempt = 0; ; attempt++) {
+        const settings = await call("desktop_preferences");
+        assert(settings.open && !settings.dirty);
+        assert.equal(settings.hotkeyFilter.query, row.command.title);
+        try {
+          await call("desktop_preferences_control", {
+            operation: "close",
+            token: settings.token,
+          });
+          break;
+        } catch (error) {
+          if (
+            attempt >= 10 ||
+            !error.message.includes(
+              "Refresh desktop_preferences before continuing",
+            )
+          )
+            throw error;
+          await delay(120);
+        }
+      }
+      assert.equal((await call("desktop_preferences")).open, false);
+      await call("desktop_palette_control", {
+        operation: "unpin",
+        token: (await palette()).token,
+        kind: "command",
+        id: "outline",
+      });
+      assert.equal((await palette()).items[0].pinIndex, null);
+
+      console.log("commandPickerSettings OK");
+    } else if (scenario === "quickTagSearch") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const quick = () => call("desktop_quick"),
+        qc = async (operation, args = {}) =>
+          call("desktop_quick_control", {
+            operation,
+            token: (await quick()).token,
+            ...args,
+          });
+      await execute("quick");
+      await delay(200);
+      await qc("filter", { query: "Target" });
+      await delay(200);
+      assert.equal((await quick()).linkPreview.copyWiki, "[[Target]]");
+      await qc("select", { path: "Target.md" });
+      await qc("open", { path: "Target.md" });
+      assert.equal((await call("desktop_status")).note.path, "Target.md");
+      await execute("tags");
+      await delay(400);
+      const tags = () => call("desktop_tags"),
+        tag = async (operation, args = {}) =>
+          call("desktop_tags_control", {
+            operation,
+            token: (await tags()).token,
+            ...args,
+          });
+      await tag("filter", { query: "todo" });
+      await delay(150);
+      const t = await tags();
+      assert.equal(t.items.length, 1);
+      assert.equal(t.items[0].name, "todo");
+      assert.equal(t.items[0].directCount, 1);
+      await tag("search", { index: t.items[0].index });
+      async function results() {
+        for (let i = 0; i < 80; i++) {
+          await delay(100);
+          const s = await call("desktop_search");
+          if (s.state === "ready") return s;
+        }
+        assert.fail("pending search");
+      }
+      const s = await results();
+      assert.equal(s.query, "tag:#todo");
+      assert.deepEqual(
+        s.items.map((x) => x.path),
+        ["Edit.md"],
+      );
+      const control = async (operation, args = {}) =>
+        call("desktop_search_control", {
+          operation,
+          token: (await results()).token,
+          ...args,
+        });
+      await control("fold", { path: "Edit.md", enabled: true });
+      assert((await results()).items[0].folded);
+      await control("fold", { path: "Edit.md", enabled: false });
+      assert(!(await results()).items[0].folded);
+      await control("open", { path: "Edit.md", hit: 0 });
+      await delay(250);
+      assert.equal((await call("desktop_status")).note.path, "Edit.md");
+      console.log("quickTagSearch OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
