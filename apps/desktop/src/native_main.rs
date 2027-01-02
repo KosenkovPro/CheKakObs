@@ -44,12 +44,25 @@ fn main() -> std::process::ExitCode {
         ] {
             command.env_remove(name);
         }
-        let status = command.status().expect("start isolated UI process");
-        return if status.success() {
-            ExitCode::SUCCESS
+        let output = command
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .expect("start isolated UI process");
+        let heading = args == ["--p0-heading"];
+        let marker = if heading {
+            "heading verified at close"
         } else {
-            ExitCode::FAILURE
+            "editor verified at close"
         };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        print!("{stdout}");
+        if !output.status.success() || !stdout.lines().any(|line| line == marker) {
+            eprintln!("UI child {} (expected {marker})", output.status);
+            return ExitCode::FAILURE;
+        }
+        let scenario = if heading { "P0 S01" } else { "native-ui" };
+        println!("CheKakObs {scenario} passed on {}", env!("CK_BUILD_TARGET"));
+        return ExitCode::SUCCESS;
     }
     let restart = args
         == [
@@ -70,7 +83,6 @@ fn main() -> std::process::ExitCode {
     assert!(isolated.starts_with(&root) && isolated != root);
     if args == ["--isolated-p0-heading"] {
         smoke::p0_heading::shorten_heading();
-        println!("CheKakObs P0 S01 passed on {}", env!("CK_BUILD_TARGET"));
         return ExitCode::SUCCESS;
     }
     // Bound a stalled display backend and report the child stage even if no frame arrives.
@@ -86,8 +98,5 @@ fn main() -> std::process::ExitCode {
         std::process::exit(1);
     });
     smoke::native_editor();
-    if !restart {
-        println!("CheKakObs native-ui passed on {}", env!("CK_BUILD_TARGET"));
-    }
     ExitCode::SUCCESS
 }

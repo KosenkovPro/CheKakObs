@@ -12,14 +12,27 @@ import { mkdir, mkdtemp, writeFile, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-const cases = ["commands", "vault", "pair", "publish", "editor", "format"];
+const cases = [
+  "commands",
+  "vault",
+  "pair",
+  "publish",
+  "editor",
+  "format",
+  "preferences",
+  "transform",
+  "tabs",
+  "table",
+];
 const first = process.argv[2] || cases[0];
 assert(
   cases.includes(first),
   "Specify the first scenario: " + cases.join(", "),
 );
 await mkdir(resolve("target/checks"), { recursive: true });
-for (const scenario of cases.slice(cases.indexOf(first))) {
+for (const scenario of process.env.CK_MCP_ONLY === "1"
+  ? [first]
+  : cases.slice(cases.indexOf(first))) {
   console.log("Checking", scenario);
   const base = await mkdtemp(resolve("target/checks/interop-")),
     root = join(base, "Синтетика"),
@@ -27,26 +40,67 @@ for (const scenario of cases.slice(cases.indexOf(first))) {
   await mkdir(root);
   await mkdir(profile);
   // BLAKE3("recent-vaults") identifies the isolated local preference file.
-  const recents = join(profile, "CheKakObs", "appearance",
-    "bdf99415c75d1dcc1755c4a349be1e7aafa1222a1c24bed9aa314539fa87cf8b");
+  const recents = join(
+    profile,
+    "CheKakObs",
+    "appearance",
+    "bdf99415c75d1dcc1755c4a349be1e7aafa1222a1c24bed9aa314539fa87cf8b",
+  );
   const history = join(recents, "settings.json");
   const other = join(base, "Второе");
   if (scenario === "vault") {
     await mkdir(other);
-    await mkdir(recents, {recursive:true});
-    await writeFile(history, JSON.stringify([root,other]));
+    await mkdir(recents, { recursive: true });
+    await writeFile(history, JSON.stringify([root, other]));
   }
+  const bodies = [
+    "Слово",
+    "# Тема",
+    "## Раздел",
+    "- [ ] Дело",
+    "- [x] Готово",
+    "моя строка",
+    "В\nА\nБ",
+    "Г\nД\nГ",
+    "[[Тема]]",
+    "[[Тема|ссылка]]",
+    "> [!note]+ Фикс",
+    "> [!note] Пример",
+    "> [!old] Стиль",
+    "    Отступ",
+    "\tТаб",
+  ];
+  const tableText =
+    "| Name | Qty | Kind |\n| --- | --- | --- |\n| Bob | 2 | X |\n| Ada | 1 | Y |\n| Eve | 3 | Z |";
   const path = "План.md",
     text =
-      "\uFEFF---\r\nid: 007\r\n---\r\n# План\r\n- [ ] Проверить #работа/тест";
+      scenario === "table"
+        ? "\uFEFF" + tableText.replaceAll("\n", "\r\n")
+        : scenario === "transform"
+          ? "\uFEFF" + bodies.join("\n\n").replaceAll("\n", "\r\n")
+          : "\uFEFF---\r\nid: 007\r\n---\r\n# План\r\n- [ ] Проверить #работа/тест";
   await writeFile(join(root, path), text);
+  if (scenario === "preferences") await mkdir(join(root, "Папка"));
+  if (scenario === "tabs") {
+    for (let i = 2; i <= 9; i++)
+      await writeFile(join(root, "Tab" + i + ".md"), "# Tab " + i);
+  }
   const client = new Client({ name: "desktop-interop", version: "1.0" });
   const installed = process.env.CK_TEST_CANDIDATE;
   const bin = installed
-    ? resolve(installed, process.platform === "darwin" ? "CheKakObs.app/Contents/MacOS"
-        : process.platform === "win32" ? "." : "bin")
+    ? resolve(
+        installed,
+        process.platform === "darwin"
+          ? "CheKakObs.app/Contents/MacOS"
+          : process.platform === "win32"
+            ? "."
+            : "bin",
+      )
     : resolve("target/release");
-  const command = join(bin, process.platform === "win32" ? "CheKakObs.exe" : "CheKakObs");
+  const command = join(
+    bin,
+    process.platform === "win32" ? "CheKakObs.exe" : "CheKakObs",
+  );
   const transport = new StdioClientTransport({
     command,
     args: ["--mcp-stdio", "--vault", root],
@@ -113,7 +167,417 @@ for (const scenario of cases.slice(cases.indexOf(first))) {
         ),
       );
     }
-    if (scenario === "editor" || scenario === "format") {
+    if (scenario === "preferences") {
+      const read = async () => (await call("desktop_settings")).settings;
+      const snapshot = await read();
+      const value = async (key) =>
+        (await read()).find((row) => row.key === key)?.value;
+      let count = 0;
+      for (const { key, value: initial, choices } of snapshot) {
+        const sample = {
+          fontSize: "18",
+          interfaceZoomPercent: "110",
+          lineHeightPercent: "150",
+          lineWidth: "880",
+          cursorMargin: "5",
+          newNoteFolder: "Папка",
+          attachmentFolder: "Папка",
+          canvasFolder: "Папка",
+          webFolder: "Папка",
+        };
+        const next = sample[key] ?? choices?.find((item) => item !== initial);
+        if (!next || key === "automaticHistoryCleanup") continue;
+        console.log("checking", key);
+        const change = (expected, value, fail = false) =>
+          call("desktop_set_setting", { key, expected, value }, fail);
+        await change(initial, next);
+        assert.equal(await value(key), next, key);
+        await change(initial, next, true);
+        await change(next, initial);
+        assert.equal(await value(key), initial, key);
+        count++;
+      }
+      const set = (key, expected, value, extra = {}, fail = false) =>
+        call("desktop_set_setting", { key, expected, value, ...extra }, fail);
+      const fonts = (await call("desktop_fonts")).items;
+      const family = fonts.find((x) => x.startsWith("DejaVu Sans")) || fonts[0];
+      assert(family);
+      for (const row of snapshot.filter((x) => x.key.endsWith("FontFamily"))) {
+        const { key, value: initial, fontOrder } = row;
+        await set(key, initial, family, { expectedOrder: [family] }, true);
+        await set(key, initial, family, { expectedOrder: fontOrder });
+        assert.equal(await value(key), family);
+        const after = (await read()).find((x) => x.key === key);
+        await set(key, family, initial, { expectedOrder: after.fontOrder });
+        assert.equal(await value(key), initial);
+        count++;
+      }
+      const cleanup = "automaticHistoryCleanup";
+      await set("retention", "Unlimited", "Week");
+      assert(
+        (await read()).find((x) => x.key === cleanup)
+          .requiresConfirmationToEnable,
+      );
+      await set(cleanup, "Off", "Week", {}, true);
+      await set(cleanup, "Off", "Week", { confirmAutomaticDeletion: true });
+      assert.equal(await value(cleanup), "Week");
+      await set(cleanup, "Week", "Off");
+      await set("retention", "Week", "Unlimited");
+      count++;
+      console.log("font and history OK");
+      const css = async (args) => {
+        const preview = await call("desktop_preview_css_colors", args);
+        assert(!preview.discardsSnippets);
+        const request = { ...args, token: preview.token, reviewed: true };
+        await call("desktop_apply_css_colors", request);
+        await call("desktop_apply_css_colors", request, true);
+      };
+      const themeName = "Lab";
+      await css({
+        operation: "themeInstall",
+        themeName,
+        source: ".theme-dark { --background-primary: #151621; }",
+      });
+      const theme = "colorTheme";
+      const chosen = "name:" + themeName;
+      assert.equal(await value(theme), chosen);
+      await set(theme, chosen, "default");
+      assert.equal(await value(theme), "default");
+      await set(theme, "default", chosen);
+      assert.equal(await value(theme), chosen);
+      await css({ operation: "themeRemove", themeName });
+      assert.equal(await value(theme), "default");
+      count++;
+      assert.equal(count, snapshot.length);
+      const values = (rows) =>
+        Object.fromEntries(rows.map((row) => [row.key, row.value]));
+      assert.deepEqual(values(await read()), values(snapshot));
+      console.log(count, "preferences changed, read and restored OK");
+    } else if (scenario === "transform") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const word = "Слово";
+      const transformations = [
+        ...["()", "[]", "{}", '""', "''", "«»", "``"].map((pair, i) => [
+          "surround-" +
+            [
+              "round",
+              "square",
+              "braces",
+              "double",
+              "single",
+              "angle",
+              "backtick",
+            ][i],
+          word,
+          pair[0] + word + pair[1],
+        ]),
+        ...Array.from({ length: 6 }, (_, i) => [
+          "heading-" + (i + 1),
+          word,
+          "#".repeat(i + 1) + " " + word,
+        ]),
+        ["heading-0", "# Тема", "Тема"],
+        ["bullet-list", word, "- " + word],
+        ["numbered-list", word, "1. " + word],
+        ["quote", word, "> " + word],
+        ["task", word, "- [ ] " + word],
+        ["task-complete", "- [ ] Дело", "- [x] Дело"],
+        ["task-reopen", "- [x] Готово", "- [ ] Готово"],
+        ["task-toggle-existing", "- [ ] Дело", "- [x] Дело"],
+        ["case-capitalize", "моя строка", "Моя Строка"],
+        ["reverse-lines", "В\nА\nБ", "Б\nА\nВ"],
+        ["sort-lines-ascending", "В\nА\nБ", "А\nБ\nВ"],
+        ["sort-lines-descending", "В\nА\nБ", "В\nБ\nА"],
+        ["unique-lines", "Г\nД\nГ", "Г\nД"],
+        ["join-lines", "В\nА\nБ", "В А Б"],
+        ["toggle-embed", "[[Тема]]", "![[Тема]]"],
+        ["remove-wiki-alias", "[[Тема|ссылка]]", "[[Тема]]"],
+        ["section-demote", "# Тема\n\n## Раздел", "## Тема\n\n### Раздел"],
+        ["section-promote", "## Раздел", "# Раздел"],
+        ...["expanded", "collapsed", "fixed"].map((state, i) => [
+          "callout-" + state,
+          i === 2 ? "> [!note]+ Фикс" : "> [!note] Пример",
+          i === 2
+            ? "> [!note] Фикс"
+            : "> [!note]" + (i ? "-" : "+") + " Пример",
+        ]),
+        ...[
+          "note",
+          "abstract",
+          "info",
+          "todo",
+          "tip",
+          "success",
+          "question",
+          "warning",
+          "failure",
+          "danger",
+          "bug",
+          "example",
+          "quote",
+        ].map((type) => [
+          "callout-" + type,
+          "> [!old] Стиль",
+          "> [!" + type + "] Стиль",
+        ]),
+        ["move-up", "А", "А\nВ"],
+        ["move-down", "А", "Б\nА"],
+        ["duplicate-line", "Слово", "Слово\nСлово"],
+        ["raw-line-duplicate", "Слово", "Слово\nСлово"],
+        ["raw-line-up", "А", "А\nВ"],
+        ["raw-line-down", "А", "Б\nА"],
+        ["indent-lines", "Слово", "    Слово"],
+        ["outdent-lines", "    Отступ", "Отступ"],
+        ["indent-to-tabs", "    Отступ", "\tОтступ"],
+        ["indent-to-spaces", "\tТаб", "    Таб"],
+        ["insert-line-above", "Слово", "\nСлово"],
+        ["insert-line-below", "Слово", "Слово\n"],
+        ["toggle-comment", "Слово", "%%Слово%%"],
+        ["insert-inline-math", "Слово", "$Слово$"],
+        ["insert-display-math", "Слово", "\x24\x24\nСлово\n\x24\x24"],
+        ["toggle-code-block", "Слово", "```\nСлово\n```"],
+        ["insert-query", "Слово", "```query\nСлово\n```"],
+        ["insert-mermaid", "Слово", "```mermaid\nСлово\n```"],
+      ];
+      const source = text.slice(1).replaceAll("\r\n", "\n");
+      const editor = () => call("desktop_editor");
+      async function saved(expected, id) {
+        for (let tries = 0; tries < 120; tries++) {
+          const s = await editor();
+          assert.equal(s.text, expected, id);
+          assert(!s.conflict, id);
+          if (!s.saving && !s.dirty) {
+            assert.equal(
+              await readFile(join(root, path), "utf8"),
+              "\uFEFF" + expected.replaceAll("\n", "\r\n"),
+              id,
+            );
+            return s;
+          }
+          await delay(100);
+        }
+        assert.fail("Autosave timed out: " + id);
+      }
+      const restart = scenario === first ? process.argv[3] : undefined;
+      const index = restart
+        ? transformations.findIndex((row) => row[0] === restart)
+        : 0;
+      assert(index >= 0, "Unknown transformation");
+      for (const [id, before, after] of transformations.slice(index)) {
+        console.log("checking", id);
+        const offset = source.indexOf(before);
+        assert(offset >= 0, id);
+        const state = await editor();
+        assert.equal(state.text, source);
+        await call("desktop_select", {
+          token: state.token,
+          anchor: offset,
+          head: offset + before.length,
+        });
+        if (id.startsWith("raw-line-")) assert((await execute(id)).dispatched);
+        else
+          await call("desktop_editor_command", {
+            id,
+            token: (await editor()).token,
+          });
+        const expected = source.replace(
+          before === "А" ? (id.endsWith("up") ? "В\nА" : "А\nБ") : before,
+          () => after,
+        );
+        const actual = await saved(expected, id);
+        await call("desktop_undo", { token: actual.token });
+        await saved(source, id);
+      }
+      console.log(
+        transformations.length - index,
+        "transformations and undo OK",
+      );
+    } else if (scenario === "tabs") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const tabs = async () => (await call("desktop_state")).tabs;
+      const active = async () => (await tabs()).find((t) => t.selected);
+      const groups = async () => (await call("desktop_views")).mainGroups;
+      const selected = async () => (await groups()).find((g) => g.active).group;
+      const checked = new Set();
+      async function verify(id, predicate) {
+        console.log("checking", id);
+        assert.equal((await execute(id)).dispatched, true);
+        for (let i = 0; i < 30; i++) {
+          await delay(80);
+          if (await predicate()) {
+            checked.add(id);
+            return;
+          }
+        }
+        assert.fail("Wrong state after " + id);
+      }
+      for (let i = 2; i <= 9; i++)
+        await call("desktop_open", { path: "Tab" + i + ".md" });
+      const paths = (await tabs()).map((t) => t.path);
+      assert.equal(new Set(paths).size, 9);
+      const choose = (i) => async () => (await active())?.path === paths[i];
+      for (let i = 0; i < 8; i++) await verify("tab-" + (i + 1), choose(i));
+      await verify("tab-last", choose(8));
+      await verify("prev-tab", choose(7));
+      await verify("next-tab", choose(8));
+      for (const wanted of [true, false]) {
+        await verify("pin", async () => (await active()).pinned === wanted);
+      }
+      for (const wanted of [true, false]) {
+        await verify("read", async () => (await active()).reading === wanted);
+      }
+      for (const axis of ["right", "down"]) {
+        await verify(
+          "split-" + axis,
+          async () => (await groups()).length === 2,
+        );
+        const first = await selected();
+        await verify("next-group", async () => (await selected()) !== first);
+        await verify(
+          "previous-group",
+          async () => (await selected()) === first,
+        );
+        if (first === 2)
+          await verify("switch-group", async () => (await selected()) === 1);
+        await verify(
+          "focus-group-" + axis,
+          async () => (await selected()) === 2,
+        );
+        await verify(
+          axis === "right" ? "focus-group-left" : "focus-group-up",
+          async () => (await selected()) === 1,
+        );
+        await verify(
+          "toggle-group-zoom",
+          async () => (await groups()).filter((g) => g.visible).length === 1,
+        );
+        await verify(
+          "toggle-group-zoom",
+          async () => (await groups()).filter((g) => g.visible).length === 2,
+        );
+        await verify("merge-groups", async () => (await groups()).length === 1);
+      }
+      await verify("tab-last", choose(8));
+      await verify("close", async () => (await tabs()).length === 8);
+      await verify(
+        "reopen",
+        async () => (await tabs()).length === 9 && (await choose(8)()),
+      );
+      await verify("tab-5", choose(4));
+      await verify("close-right", async () => (await tabs()).length === 5);
+      await verify(
+        "close-left",
+        async () => (await tabs()).length === 1 && (await choose(4)()),
+      );
+      await call("desktop_open", { path: paths[2] });
+      await verify(
+        "close-others",
+        async () => (await tabs()).length === 1 && (await choose(2)()),
+      );
+      for (let i = 2; i <= 9; i++) {
+        assert.equal(
+          await readFile(join(root, "Tab" + i + ".md"), "utf8"),
+          "# Tab " + i,
+        );
+      }
+      console.log(checked.size, "tab and group commands OK");
+    } else if (scenario === "table") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const table = () => call("desktop_table");
+      const editor = () => call("desktop_editor");
+      const start = (await editor()).text.indexOf("Ada");
+      await call("desktop_select", {
+        token: (await editor()).token,
+        anchor: start,
+        head: start,
+      });
+      const t = await table();
+      assert.equal(t.items[0].rows, 4);
+      assert.equal(t.items[0].columns, 3);
+      const h = ["Name", "Qty", "Kind"],
+        b = ["Bob", "2", "X"],
+        a = ["Ada", "1", "Y"],
+        e = ["Eve", "3", "Z"];
+      const empty = ["", "", ""];
+      const rows = [h, b, a, e];
+      const columns = (...cols) =>
+        rows.map((row) => cols.map((i) => row[i] ?? ""));
+      const sorted = [h, a, b, e],
+        descending = [h, e, b, a];
+      const tests = [
+        ["sort-ascending", sorted],
+        ["sort-descending", descending],
+        ["sort-visible-ascending", sorted],
+        ["sort-visible-descending", descending],
+        ["duplicate-row", [h, b, a, a, e]],
+        ["row-above", [h, b, empty, a, e]],
+        ["row-below", [h, b, a, empty, e]],
+        ["row-up", sorted],
+        ["row-down", [h, b, e, a]],
+        ["append-row", [...rows, empty]],
+        ["remove-row", [h, b, e]],
+        ["clear-row", [h, b, empty, e]],
+        ["duplicate-column", columns(0, 0, 1, 2)],
+        ["column-before", columns(-1, 0, 1, 2)],
+        ["column-after", columns(0, -1, 1, 2)],
+        ["column-right", columns(1, 0, 2)],
+        ["column-left", columns(1, 0, 2), 1],
+        ["append-column", columns(0, 1, 2, -1)],
+        ["remove-column", columns(1, 2)],
+        ["clear-column", [h, ...columns(-1, 1, 2).slice(1)]],
+        ["align-left", rows, 0, ":---"],
+        ["align-center", rows, 0, ":---:"],
+        ["align-right", rows, 0, "---:"],
+        ["transpose", h.map((_, i) => rows.map((r) => r[i]))],
+      ];
+      async function stableTable() {
+        for (let i = 0; i < 100; i++) {
+          const r = await editor();
+          assert(!r.conflict);
+          if (!r.dirty && !r.saving) {
+            assert.equal(
+              await readFile(join(root, path), "utf8"),
+              "\uFEFF" + r.text.replaceAll("\n", "\r\n"),
+            );
+            return r;
+          }
+          await delay(120);
+        }
+        assert.fail("Table autosave timeout");
+      }
+      const restart = scenario === first ? process.argv[3] : undefined;
+      const index = restart ? tests.findIndex((row) => row[0] === restart) : 0;
+      assert(index >= 0);
+      for (const [
+        operation,
+        data,
+        column = 0,
+        alignment = "---",
+      ] of tests.slice(index)) {
+        const id = "table-" + operation;
+        console.log("checking", id);
+        const separators = data[0].map((_, i) => (i === 0 ? alignment : "---"));
+        const expected = [data[0], separators, ...data.slice(1)]
+          .map((row) => "| " + row.join(" | ") + " |")
+          .join("\n");
+        await call("desktop_table_control", {
+          token: (await table()).token,
+          operation: "command",
+          id,
+          table: 0,
+          row: 2,
+          column,
+        });
+        const r = await stableTable();
+        assert.equal(r.text, expected, id);
+        await call("desktop_undo", { token: r.token });
+        assert.equal((await stableTable()).text, tableText, id);
+      }
+      console.log(tests.length - index, "table operations and undo OK");
+    } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
         for (let i = 0; i < 80; i++) {
@@ -122,8 +586,10 @@ for (const scenario of cases.slice(cases.indexOf(first))) {
           assert.equal(editor.path, path);
           assert.equal(editor.conflict, false);
           if (!editor.saving && !editor.dirty && editor.text === expected) {
-            assert.equal(await readFile(join(root, path), "utf8"),
-              "\uFEFF" + expected.replaceAll("\n", "\r\n"));
+            assert.equal(
+              await readFile(join(root, path), "utf8"),
+              "\uFEFF" + expected.replaceAll("\n", "\r\n"),
+            );
             return editor;
           }
         }
@@ -146,11 +612,15 @@ for (const scenario of cases.slice(cases.indexOf(first))) {
           console.log("checking", id);
           const editor = await stable(original);
           await call("desktop_select", {
-            token: editor.token, anchor: offset, head: offset + "Проверить".length,
+            token: editor.token,
+            anchor: offset,
+            head: offset + "Проверить".length,
           });
           const { token } = await call("desktop_editor");
           await call("desktop_editor_command", { token, id });
-          const changed = await stable(original.replace("Проверить", replacement));
+          const changed = await stable(
+            original.replace("Проверить", replacement),
+          );
           await call("desktop_undo", { token: changed.token });
           await stable(original);
         }
@@ -159,11 +629,17 @@ for (const scenario of cases.slice(cases.indexOf(first))) {
       }
       const begin = await stable(original);
       await call("desktop_select", {
-        token: begin.token, anchor: offset, head: offset + "Проверить".length,
+        token: begin.token,
+        anchor: offset,
+        head: offset + "Проверить".length,
       });
       const selected = await call("desktop_editor");
-      const edit = { token: selected.token, offset,
-        before: "Проверить", after: "Готово 🧭" };
+      const edit = {
+        token: selected.token,
+        offset,
+        before: "Проверить",
+        after: "Готово 🧭",
+      };
       await call("desktop_edit", edit);
       let current = await stable(next);
       await call("desktop_edit", edit, true);
@@ -198,21 +674,56 @@ for (const scenario of cases.slice(cases.indexOf(first))) {
       assert(!JSON.stringify(closed).includes("Синтетика"));
       assert(closed.actions.includes("openFolder"));
       const control = "desktop_new_vault_control";
-      await call(control, {operation:"clearRecent", token:closed.token}, true);
-      await call(control, {operation:"cancelOpening", token:closed.token}, true);
-      await call(control, {operation:"forgetRecent", index:0, reviewed:true,
-        token:"0".repeat(64)}, true);
+      await call(
+        control,
+        { operation: "clearRecent", token: closed.token },
+        true,
+      );
+      await call(
+        control,
+        { operation: "cancelOpening", token: closed.token },
+        true,
+      );
+      await call(
+        control,
+        {
+          operation: "forgetRecent",
+          index: 0,
+          reviewed: true,
+          token: "0".repeat(64),
+        },
+        true,
+      );
       if (closed.currentIndex != null) {
-        await call(control, {operation:"openRecent", index:closed.currentIndex,
-          token:closed.token, reviewed:true}, true);
+        await call(
+          control,
+          {
+            operation: "openRecent",
+            index: closed.currentIndex,
+            token: closed.token,
+            reviewed: true,
+          },
+          true,
+        );
       }
       assert.deepEqual(await call("desktop_new_vault"), closed);
-      await writeFile(history, JSON.stringify([other,root]));
+      await writeFile(history, JSON.stringify([other, root]));
       const moved = await call("desktop_new_vault");
       assert.notEqual(moved.token, closed.token);
-      await call(control, {operation:"forgetRecent", index:1, reviewed:true,
-        token:closed.token}, true);
-      assert.deepEqual(JSON.parse(await readFile(history,"utf8")), [other,root]);
+      await call(
+        control,
+        {
+          operation: "forgetRecent",
+          index: 1,
+          reviewed: true,
+          token: closed.token,
+        },
+        true,
+      );
+      assert.deepEqual(JSON.parse(await readFile(history, "utf8")), [
+        other,
+        root,
+      ]);
       await call("desktop_new_vault_control", { operation: "open" });
       const state = await call("desktop_new_vault");
       assert(state.actions.includes("chooseParent"));

@@ -4854,8 +4854,12 @@ fn run_session(
         };
         cx.open_window(options, move |w, cx| {
             let main_id = w.window_handle().window_id();
+            #[cfg(all(test, not(windows)))]
+            let fixture = folder.clone();
             cx.on_window_closed(move |cx, id| {
                 if main_id == id {
+                    #[cfg(all(test, not(windows)))]
+                    smoke::verify_close(fixture.as_deref().expect("missing UI fixture"));
                     #[cfg(target_os = "macos")]
                     gpui_platform_macos::clear_termination_guard();
                     cx.quit()

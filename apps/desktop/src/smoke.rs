@@ -322,6 +322,29 @@ fn web_fixture_split_request_and_preconnect() {
     assert!(response.starts_with("HTTP/1.1 302 Found\r\nLocation: /demo\r\n"));
 }
 static PASSED: AtomicBool = AtomicBool::new(false);
+
+// AppKit can terminate the process without returning from Application::run.
+// Report the actual last assertion at window close. The parent still requires
+// a successful child exit, and rechecks the fixture files after each restart.
+#[cfg(not(windows))]
+pub(super) fn verify_close(dir: &std::path::Path) {
+    use std::io::Write;
+    if p0_heading::requested(dir) {
+        p0_heading::verify_close(dir);
+        println!("heading verified at close");
+    } else {
+        assert!(
+            PASSED.load(Ordering::SeqCst),
+            "UI closed before completing the scenario"
+        );
+        if std::env::var_os("CK_TEST_BOARD_STAGE").is_some() {
+            println!("board process passed");
+        } else {
+            println!("editor verified at close");
+        }
+    }
+    std::io::stdout().flush().unwrap();
+}
 const EXAMPLE: &str = "~~~rust\n    // [[Parent]]\n~~~\nПосле";
 const BASE: &str = "# Полевой дневник · 0\n\nмаяк";
 const PARENT: &str = "![[Tasks]]\n\n> [!note]- Детали\n> Контроль";
@@ -455,8 +478,12 @@ fn check_restart() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
-            output.status.success() && log.contains("board process passed"),
-            "{stage}: {log}"
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line == "board process passed"),
+            "{stage}: {}: {log}",
+            output.status
         );
         println!("board process {stage} OK");
         assert_eq!(fs::read(dir.join("фон.png")).unwrap(), png);
@@ -934,6 +961,7 @@ pub(super) fn native_editor() {
         }
         run(Some(dir));
         assert!(PASSED.load(Ordering::SeqCst));
+        #[cfg(windows)]
         println!("board process passed");
         return;
     }
@@ -4051,8 +4079,10 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  s.action(Cmd::Review(Resolve::Merge),w,cx);
  }
  443=>{
- let Some(data)=&s.review.as_ref().unwrap().data else{return false};
- assert!(s.review.as_ref().unwrap().notice.contains("изменилась"));
+ let review=s.review.as_ref().unwrap();
+ if review.saving { return false; }
+ let Some(data)=&review.data else{return false};
+ assert!(review.notice.contains("изменилась"),"{}",review.notice);
  assert!(!root.join(dest).exists());
  assert_eq!(data.diff.chosen(),0);
  s.action(Cmd::Review(Resolve::Toggle(0)),w,cx);

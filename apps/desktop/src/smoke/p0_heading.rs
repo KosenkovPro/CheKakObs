@@ -62,6 +62,10 @@ pub(crate) fn shorten_heading() {
     fs::create_dir(&root).unwrap();
     fs::write(root.join(NAME), encoded(INITIAL)).unwrap();
     super::run(Some(root.clone()));
+    verify_close(&root);
+}
+
+pub(super) fn verify_close(root: &Path) {
     assert!(DONE.load(Ordering::SeqCst));
     assert!(fs::read(root.join(NAME)).unwrap() == encoded(SHORT).as_bytes());
 }

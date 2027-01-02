@@ -165,6 +165,12 @@ try {
             @('chekakobs-desktop','--test','native-ui','--','--run-native')
         }
         Invoke-CheKakCheck "native-$i" 'cargo' ($test + $native)
+        if (!$windowsHost -and $i -eq 1) {
+            Invoke-CheKakCheck 'heading' 'cargo' ($test + @('chekakobs-desktop','--test','native-ui','--','--p0-heading'))
+            if (!(Select-String -LiteralPath (Join-Path $logs 'heading.log') -Quiet -SimpleMatch "CheKakObs P0 S01 passed on $expectedTarget")) {
+                throw 'Missing heading replay result'
+            }
+        }
         if ($env:CK_P1_RUN) {
             Invoke-CheKakCheck 'p1-before' 'pwsh' @('-NoProfile','-File','scripts/c09.ps1','-P1Run',$env:CK_P1_RUN)
         }
