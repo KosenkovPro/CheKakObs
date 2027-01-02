@@ -245,6 +245,7 @@ const cases = [
   "graphDetails",
   "graphNavigation",
   ...(isolatedClipboard() ? ["queryClipboard"] : []),
+  "searchActions",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -902,6 +903,13 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     await writeFile(join(root, "Edit.md"), "Alpha beta\n");
   }
   if (scenario === "queryClipboard") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "Alpha\n\n```query\ncontent:quartz\n```\n",
+    );
+    await writeFile(join(root, "Quartz.md"), "A quartz sample.\n");
+  }
+  if (scenario === "searchActions") {
     await writeFile(
       join(root, "Edit.md"),
       "Alpha\n\n```query\ncontent:quartz\n```\n",
@@ -8359,6 +8367,95 @@ g.gtk_main()`,
         assert.equal(uri.searchParams.get("query"), "content:quartz");
       }
       console.log("queryClipboard OK");
+    } else if (scenario === "searchActions") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const search = (args = {}) => call("desktop_search", args);
+      async function waitFor(match) {
+        for (let i = 0; i < 100; i++) {
+          const s = await search();
+          if (match(s)) return s;
+          await delay(80);
+        }
+        assert.fail("search state timeout");
+      }
+      const act = async (operation, args = {}) => {
+        console.log("search", operation);
+        await call("desktop_search_control", {
+          operation,
+          token: (await search()).token,
+          ...args,
+        });
+        await delay(150);
+      };
+      await act("show");
+      const query = "content:quartz";
+      await act("search", { query, caseSensitive: false });
+      const ready = () =>
+        waitFor((s) => s.state === "ready" && s.items.length === 2);
+      const initial = await ready();
+      assert.equal(initial.query, query);
+      for (const key of ["explain", "extended"]) {
+        for (const enabled of [!initial[key], initial[key]]) {
+          await act(key, { enabled });
+          assert.equal((await ready())[key], enabled);
+        }
+      }
+      await act("menu", { menu: "sort" });
+      const menu = await ready();
+      assert.equal(menu.menu, "sort");
+      assert(menu.menuItems.length > 1);
+      await act("menuSelect", { index: 0 });
+      if ((await search()).menu) await act("menu", { menu: "closed" });
+      await act("order", { order: "NameDescending" });
+      assert.equal((await ready()).order, "NameDescending");
+      for (const enabled of [true, false]) {
+        await act("foldAll", { enabled });
+        assert((await ready()).items.every((x) => x.folded === enabled));
+      }
+      await act("navigate", { direction: "first" });
+      assert((await ready()).navigation);
+      await act("reveal", { path: "Quartz.md", hit: 0 });
+      await act("scroll", { pixels: 0 });
+      await act("select", { path: "Quartz.md", hit: 0 });
+      assert((await ready()).navigation);
+      if (isolatedClipboard()) {
+        await act("copy", { format: "paths" });
+        assert.deepEqual(readIsolatedClipboard().split("\n"), [
+          "Quartz.md",
+          "Edit.md",
+        ]);
+        await act("copyResult", { part: "path", path: "Quartz.md", hit: 0 });
+        assert.equal(readIsolatedClipboard(), "Quartz.md");
+        await act("copyQuery");
+        assert.equal(readIsolatedClipboard(), "```query\ncontent:quartz\n```");
+        for (const operation of ["copyUri", "copyObsidianUri"]) {
+          await act(operation);
+          const uri = new URL(readIsolatedClipboard());
+          assert.equal(
+            uri.protocol,
+            operation === "copyUri" ? "chekakobs:" : "obsidian:",
+          );
+          assert.equal(uri.searchParams.get("query"), query);
+        }
+      }
+      await act("refresh");
+      await ready();
+      await act("focus");
+      assert((await search()).focused);
+      await act("selectText", { start: 8, end: 14 });
+      await act("replaceSelection", { text: "sample" });
+      assert.equal((await search()).query, "content:sample");
+      await act("undoInput");
+      assert.equal((await search()).query, query);
+      await act("redoInput");
+      assert.equal((await search()).query, "content:sample");
+      await act("returnFocus");
+      assert(!(await search()).focused);
+      await act("clearQuery");
+      assert.equal((await search()).query, "");
+      await act("hide");
+      console.log("searchActions OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
