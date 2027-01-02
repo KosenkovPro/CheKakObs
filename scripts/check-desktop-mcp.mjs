@@ -218,6 +218,9 @@ const cases = [
   "exclusionReview",
   "settingsImportReview",
   "uriReviewAndOpen",
+  "canvasReviewMove",
+  "canvasLinkedTask",
+  "canvasBasePreview",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -711,6 +714,67 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
         "\r\n",
     );
     await writeFile(join(root, "Target.md"), "# Destination\n\n[[Edit#Child]]");
+  }
+  if (scenario === "canvasReviewMove" || scenario === "canvasLinkedTask") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF# Heading\r\n\r\n- [ ] Первый\r\n",
+    );
+    await writeFile(
+      join(root, "Lab.canvas"),
+      JSON.stringify({
+        custom: { version: 3 },
+        nodes: [
+          {
+            id: "a",
+            type: "text",
+            x: 0,
+            y: 0,
+            width: 220,
+            height: 180,
+            text: "First Lab",
+            extra: "preserve",
+          },
+          {
+            id: "b",
+            type: "file",
+            x: 380,
+            y: 0,
+            width: 220,
+            height: 180,
+            file: "Edit.md",
+          },
+        ],
+        edges: [
+          {
+            id: "ab",
+            fromNode: "a",
+            toNode: "b",
+            label: "connect",
+            custom: true,
+          },
+        ],
+      }),
+    );
+  }
+  if (scenario === "canvasBasePreview") {
+    await writeFile(
+      join(root, "Lab.canvas"),
+      JSON.stringify({
+        nodes: [
+          {
+            id: "a",
+            type: "text",
+            x: 0,
+            y: 0,
+            width: 490,
+            height: 420,
+            text: "~~~base\nviews:\n  - type: table\n    name: Primary\n  - type: cards\n    name: Tiles\n~~~",
+          },
+        ],
+        edges: [],
+      }),
+    );
   }
   let canvasSource;
   if (scenario === "canvas") {
@@ -6480,6 +6544,208 @@ g.gtk_main()`,
       assert.equal((await call("desktop_status")).note.path, target);
       assert.equal(await readFile(file, "utf8"), expected);
       console.log("uriReviewAndOpen OK");
+    } else if (scenario === "canvasReviewMove") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const doc = "Lab.canvas",
+        file = join(root, doc),
+        original = await readFile(file, "utf8");
+      await call("desktop_open_document", { path: doc });
+      await delay(400);
+      const read = (args = {}) =>
+        call("desktop_canvas", { path: doc, ...args });
+      const c = await read(),
+        revision = c.revision,
+        at = { path: doc, revision };
+      await call("desktop_canvas_navigate", { ...at, node: "a" });
+      await delay(200);
+      const nudge = async (operation) =>
+        call("desktop_canvas_nudge", {
+          ...at,
+          token: (await read()).movement.token,
+          operation,
+        });
+      const r = await read();
+      const [a, b] = r.items.map((x) => x.viewportRect);
+      const points = {
+        x: Math.round(a.x + a.width / 2),
+        y: Math.round(a.y),
+        endX: Math.round(b.x + b.width / 2),
+        endY: Math.round(b.y),
+      };
+      const wire = await call("desktop_canvas_wire", {
+        ...at,
+        token: r.movement.token,
+        ...points,
+      });
+      assert.equal(wire.wireAction, "connect");
+      assert.equal(wire.source.node, "a");
+      assert.equal(wire.target.node, "b");
+      await call("desktop_canvas_draft", {
+        ...at,
+        ...points,
+        operation: "wirePreview",
+        wireAction: wire.wireAction,
+        token: wire.token,
+      });
+      const d = (await read()).draft;
+      assert.equal(d.kind, "connection");
+      assert(d.preview && d.canPlan);
+      assert.equal(d.unknownFieldCount, 3);
+      await call("desktop_canvas_draft", {
+        ...at,
+        operation: "cancel",
+        token: d.token,
+        discard: true,
+      });
+      assert.equal((await read()).draft, null);
+      assert.equal(await readFile(file, "utf8"), original);
+      await nudge("right");
+      const m = (await read()).movement;
+      assert.equal(m.preview.dx, 1);
+      assert.equal(m.preview.id, "a");
+      const p = await call("desktop_canvas_plan", {
+        ...at,
+        operation: "movePreview",
+        token: m.token,
+      });
+      assert.equal(p.nextOffset, null);
+      assert.equal(p.totalBytes, Buffer.byteLength(p.review));
+      const diff = JSON.parse(p.review);
+      assert.equal(diff.preservedFields, 3);
+      assert.equal(diff.removedFields, 0);
+      assert.equal(diff.copiedFields, 0);
+      assert.deepEqual(diff.targets, [{ node: "a" }]);
+      assert.equal(diff.arrangementImpact.newOverlaps, 0);
+      assert(diff.preview.includes("x = 1"));
+      assert(diff.preview.includes("y = 0"));
+      for (const [i, field] of [
+        '"custom":{"version":3}',
+        '"extra":"preserve"',
+        '"custom":true',
+      ].entries())
+        assert(diff.extraFields[i].includes(field));
+      assert.equal(await readFile(file, "utf8"), original);
+      const apply = {
+        path: doc,
+        plan: p.plan,
+        approval: p.approval,
+        reviewed: true,
+      };
+      await call("desktop_document_apply", apply);
+      const expected = JSON.parse(original);
+      expected.nodes[0].x = 1;
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")), expected);
+      await call("desktop_document_apply", apply, true);
+      assert.deepEqual(JSON.parse(await readFile(file, "utf8")), expected);
+      console.log("canvasReviewMove OK");
+    } else if (scenario === "canvasLinkedTask") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const doc = "Lab.canvas",
+        file = join(root, doc),
+        original = await readFile(file, "utf8");
+      await call("desktop_open_document", { path: doc });
+      await delay(400);
+      const read = (args = {}) =>
+        call("desktop_canvas", { path: doc, ...args });
+      const c = await read(),
+        revision = c.revision,
+        at = { path: doc, revision };
+      const note = join(root, "Edit.md"),
+        before = await readFile(note, "utf8");
+      const tasks = await read({ revision, tasksFor: "b" });
+      assert.equal(tasks.notePath, "Edit.md");
+      const t = tasks.items[0];
+      assert(t.display.inPreview && !t.checked);
+      assert.equal(t.caption, "Первый");
+      const change = {
+        ...at,
+        node: "b",
+        notePath: tasks.notePath,
+        noteRevision: tasks.noteRevision,
+        line: t.line,
+        checked: true,
+      };
+      await call(
+        "desktop_canvas_note_task",
+        { ...change, notePath: path },
+        true,
+      );
+      assert.equal(await readFile(note, "utf8"), before);
+      await call("desktop_canvas_note_task", change);
+      const after = before.replace("[ ]", "[x]");
+      assert.equal(await readFile(note, "utf8"), after);
+      await call(
+        "desktop_canvas_note_task",
+        { ...change, checked: false },
+        true,
+      );
+      assert.equal(await readFile(note, "utf8"), after);
+      await delay(400);
+      const actions = await read({ revision, actionsFor: "b" });
+      const a = actions.items.find((x) => x.kind === "note");
+      assert.equal(a.path, "Edit.md");
+      await call("desktop_canvas_open", {
+        ...at,
+        node: "b",
+        index: a.index,
+        token: a.token,
+      });
+      await delay(300);
+      assert.equal((await call("desktop_status")).note.path, a.path);
+      assert.equal(await readFile(file, "utf8"), original);
+      console.log("canvasLinkedTask OK");
+    } else if (scenario === "canvasBasePreview") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const doc = "Lab.canvas",
+        file = join(root, doc),
+        original = await readFile(file, "utf8");
+      await call("desktop_open_document", { path: doc });
+      await delay(400);
+      const read = (args = {}) =>
+        call("desktop_canvas", { path: doc, ...args });
+      const c = await read(),
+        revision = c.revision,
+        at = { path: doc, revision };
+      const code = () => read({ revision, codeFor: "a" }),
+        preview = () => read({ revision, previewFor: "a" });
+      const sample = async () => {
+        for (let i = 0; i < 80; i++) {
+          const s = (await preview()).items[0]?.documents?.samples?.["0"];
+          if (s?.state === "ready") return s.sample;
+          await delay(100);
+        }
+        assert.fail("Canvas Bases timeout");
+      };
+      const initial = await sample();
+      assert.equal(initial.name, "Primary");
+      assert(initial.views[1].available);
+      await call("desktop_canvas_base_view", {
+        ...at,
+        sampleId: initial.sampleId,
+        viewIndex: 1,
+      });
+      assert.equal((await sample()).name, "Tiles");
+      const control = async (action) => {
+        const s = await code();
+        await call("desktop_canvas_code_control", {
+          ...at,
+          codeFor: "a",
+          codeToken: s.codeToken,
+          index: 0,
+          action,
+        });
+        return (await code()).items[0];
+      };
+      assert((await control("baseSource")).baseSource);
+      assert((await control("collapse")).folded);
+      assert(!(await control("expand")).folded);
+      assert(!(await control("basePreview")).baseSource);
+      assert.equal((await sample()).name, "Tiles");
+      assert.equal(await readFile(file, "utf8"), original);
+      console.log("canvasBasePreview OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
