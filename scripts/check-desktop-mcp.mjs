@@ -179,6 +179,9 @@ const cases = [
   "blockCommands",
   "deckCommands",
   "stackCommands",
+  "tsvCommands",
+  "clockCommands",
+  "indexCommands",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -388,6 +391,31 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
   if (scenario === "stackCommands") {
     for (let i = 0; i < 64; i++)
       await writeFile(join(root, "Stack" + i + ".md"), "# " + i + "\n");
+  }
+  if (scenario === "tsvCommands") {
+    await writeFile(join(root, "Table.md"), tableText);
+    await writeFile(join(root, "Edit.md"), "Item\tQty\nBob\t2\nAda\t1");
+    await writeFile(join(root, "Empty.md"), "");
+  }
+  if (scenario === "clockCommands") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "Head\n\n- first\n- second\n- third\n\n7. first\n9. second\n\nBody text\n\n[[Topic|Caption]]\n\nEnd\n",
+    );
+  }
+  if (scenario === "indexCommands") {
+    for (let i = 0; i < 128; i++)
+      await writeFile(
+        join(root, "Index" + i + ".md"),
+        "# Index " +
+          i +
+          "\n" +
+          (
+            "Synthetic example text for indexing " +
+            i +
+            " alpha bravo charlie delta.\n"
+          ).repeat(1536),
+      );
   }
   let canvasSource;
   if (scenario === "canvas") {
@@ -3545,6 +3573,228 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       await execute("stack-tabs");
       assert.equal((await panels()).stacked, false);
       console.log("stackCommands OK");
+    } else if (scenario === "tsvCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const markdown =
+        "| Item | Qty |\n| --- | --- |\n| Bob | 2 |\n| Ada | 1 |";
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+
+      await select(0, initial.length);
+      await execute("table-convert-tsv");
+      assert.equal((await clean()).text, markdown);
+      assert.equal(await readFile(join(root, "Edit.md"), "utf8"), markdown);
+      await call("desktop_undo", { token: (await clean()).token });
+      assert.equal((await clean()).text, initial);
+      if (isolatedClipboard()) {
+        await select(0, initial.length);
+        await execute("copy-selection");
+        assert.equal(readIsolatedClipboard(), initial);
+        await call("desktop_open", { path: "Empty.md" });
+        await delay(400);
+        await execute("table-paste-new");
+        assert.equal((await clean()).text, markdown);
+        assert.equal(await readFile(join(root, "Empty.md"), "utf8"), markdown);
+        await call("desktop_undo", { token: (await clean()).token });
+        assert.equal((await clean()).text, "");
+        await call("desktop_open", { path: "Table.md" });
+        await delay(400);
+        const table = () => call("desktop_table");
+        const range = async (
+          row = 2,
+          column = 0,
+          endRow = row,
+          endColumn = column,
+        ) =>
+          call("desktop_table_control", {
+            token: (await table()).token,
+            operation: "select",
+            table: 0,
+            row,
+            column,
+            endRow,
+            endColumn,
+          });
+        const act = async (id) => {
+          console.log(id);
+          await execute("table-" + id);
+          return (await table()).selection;
+        };
+        for (const id of ["paste-cells", "paste-transposed", "repeat-cells"]) {
+          await range(1, 0, 1, 1);
+          await act("copy-cells");
+          assert.equal(readIsolatedClipboard(), "Bob\t2");
+          if (id === "paste-cells") await range(2, 0, 2, 1);
+          else if (id === "paste-transposed") await range(2, 0, 3, 0);
+          else await range(2, 0, 3, 1);
+          await act(id);
+          const after = await clean();
+          const expected =
+            id === "paste-transposed"
+              ? tableText.replace("Ada", "Bob").replace("Eve", "2")
+              : tableText
+                  .replace("Ada | 1", "Bob | 2")
+                  .replace(
+                    "Eve | 3",
+                    id === "repeat-cells" ? "Bob | 2" : "Eve | 3",
+                  );
+          assert.equal(after.text, expected, id);
+          assert.equal(
+            await readFile(join(root, "Table.md"), "utf8"),
+            expected,
+          );
+          await call("desktop_undo", { token: after.token });
+          assert.equal((await clean()).text, tableText);
+        }
+      }
+      console.log("tsvCommands OK");
+    } else if (scenario === "clockCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+
+      for (const cmd of ["date", "time"]) {
+        const stamp = () => {
+          const t = new Date(),
+            pad = (v) => String(v).padStart(2, "0");
+          return cmd === "date"
+            ? [t.getFullYear(), pad(t.getMonth() + 1), pad(t.getDate())].join(
+                "-",
+              )
+            : pad(t.getHours()) + ":" + pad(t.getMinutes());
+        };
+        await select(0);
+        const before = stamp();
+        await execute(cmd);
+        const s = await editor();
+        assert(
+          [before, stamp()].some((v) => s.text === v + initial),
+          s.text,
+        );
+        await execute("save");
+        const end = await clean();
+        assert.equal(end.save.phase, "clean");
+        assert.equal(end.save.baseRevision, end.save.bufferRevision);
+        assert.equal(await readFile(join(root, "Edit.md"), "utf8"), s.text);
+        await call("desktop_undo", { token: end.token });
+        assert.equal((await clean()).text, initial);
+      }
+      async function recent() {
+        await execute("quick");
+        await delay(200);
+        const p = await call("desktop_picker");
+        assert.equal(p.rows.length, 2);
+        await call("desktop_dismiss", { token: p.token });
+        return p.rows.map((r) => r.label.trim()).sort();
+      }
+      const labels = await recent();
+      await execute("clear-recent-documents");
+      const after = await recent();
+      assert.deepEqual(after, ["Edit", "План"]);
+      assert(
+        labels.every(
+          (x, i) => x.startsWith(after[i]) && x.length > after[i].length,
+        ),
+      );
+      await execute("close-others");
+      await delay(200);
+      await execute("close");
+      await delay(200);
+      assert.equal((await call("desktop_state")).total, 0);
+      await execute("random-note");
+      await delay(400);
+      assert(["Edit.md", path].includes((await editor()).path));
+      assert.equal((await call("desktop_state")).total, 1);
+      console.log("clockCommands OK");
+    } else if (scenario === "indexCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const state = async () => (await call("desktop_state")).indexEvents;
+      async function until(fn) {
+        let s;
+        for (let i = 0; i < 220; i++) {
+          s = await state();
+          if (fn(s)) return s;
+          await delay(100);
+        }
+        assert.fail(JSON.stringify(s));
+      }
+      const before = await until((s) => s.canRefresh);
+      assert.equal(before.failed, false);
+      await execute("refresh-index");
+      const scanned = await until(
+        (s) => s.scans > before.scans && s.canRefresh && !s.scanning,
+      );
+      assert.equal(scanned.failed, false);
+      await execute("rebuild-search-index");
+      await execute("cancel-search-index");
+      const cancelled = await until((s) => s.searchBuild.canStart);
+      assert.equal(cancelled.failed, false);
+      assert.equal(cancelled.searchBuild.state, "cancelled");
+      await execute("rebuild-search-index");
+      const done = await until((s) => s.searchBuild.canStart);
+      assert.equal(done.failed, false);
+      assert(scanned.resets > before.resets);
+      assert.equal(done.searchBuild.state, "complete");
+      assert.equal(done.searchBuild.progress.unreadable, 0);
+      assert.equal(done.notes, 129);
+      assert.equal(done.searchStats.indexed, 129);
+      const e = await call("desktop_editor");
+      const at = e.text.indexOf("#работа") + 2;
+      assert(at > 1);
+      await call("desktop_select", { token: e.token, anchor: at, head: at });
+      await execute("search-cursor-tag");
+      const query = "tag:#работа/тест";
+      let results;
+      for (let i = 0; i < 100; i++) {
+        await delay(100);
+        results = await call("desktop_search");
+        if (results.state === "ready") break;
+      }
+      assert.equal(results.query, query);
+      assert.equal(results.total, 1);
+      assert.equal(results.items[0].count, 1);
+      await execute("bookmark-search");
+      const s = await call("desktop_bookmarks");
+      assert.equal(s.form.count, 1);
+      await call("desktop_bookmark_control", {
+        operation: "apply",
+        token: s.token,
+        reviewed: true,
+      });
+      const saved = (await call("desktop_bookmarks")).items[0].target;
+      assert.equal(saved.kind, "search");
+      assert.equal(saved.query, query);
+      await execute("toggle-cursor-tag");
+      await delay(200);
+      assert.equal((await call("desktop_search")).query, "");
+      console.log("indexCommands OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
