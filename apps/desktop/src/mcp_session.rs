@@ -154,6 +154,28 @@ impl Session {
     }
 
     pub(super) fn attach(self, w: &mut Window, cx: &mut Context<Desk>) {
+        // The Windows stdio SDK requests SW_HIDE for child processes. This
+        // server is explicitly windowed. Without a visible surface GPUI can
+        // skip layout, leaving viewport-dependent tools without coordinates.
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                IsWindowVisible, SW_SHOWNOACTIVATE, ShowWindowAsync,
+            };
+            if let Ok(handle) = HasWindowHandle::window_handle(&*w)
+                && let RawWindowHandle::Win32(raw) = handle.as_raw()
+            {
+                let hwnd = raw.hwnd.get() as _;
+                // SAFETY: GPUI owns the borrowed HWND. Queue the show request
+                // to avoid re-entering the window during initialization.
+                unsafe {
+                    if IsWindowVisible(hwnd) == 0 {
+                        ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+            }
+        }
         let Self { reader, guard } = self;
         let (tx, rx) = async_channel::bounded::<Request>(1);
         let window = w.window_handle();

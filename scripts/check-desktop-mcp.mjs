@@ -70,8 +70,10 @@ const cases = [
   "transform",
   "tabs",
   "table",
+  "pdf",
+  "canvas",
+  "bases",
 ];
-cases.push("pdf");
 const first = process.argv[2] || cases[0];
 assert(
   cases.includes(first),
@@ -132,6 +134,41 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
   if (scenario === "tabs") {
     for (let i = 2; i <= 9; i++)
       await writeFile(join(root, "Tab" + i + ".md"), "# Tab " + i);
+  }
+  if (scenario === "bases") {
+    const db = "Lab.base",
+      source =
+        'filters: file.ext == "md"\nviews:\n  - type: table\n    name: List\n    order: [file.name, id]\n  - type: cards\n    name: Board\n';
+    await writeFile(join(root, db), source);
+    await writeFile(join(root, "Another.md"), "---\nid: 22\n---\n# Test\n");
+  }
+  let canvasSource;
+  if (scenario === "canvas") {
+    const board = "Lab.canvas";
+    canvasSource = JSON.stringify({
+      nodes: [
+        {
+          id: "a",
+          type: "text",
+          x: 0,
+          y: 0,
+          width: 220,
+          height: 180,
+          text: "First Lab",
+        },
+        {
+          id: "b",
+          type: "text",
+          x: 380,
+          y: 0,
+          width: 220,
+          height: 180,
+          text: "Second Lab",
+        },
+      ],
+      edges: [{ id: "ab", fromNode: "a", toNode: "b", label: "connect" }],
+    });
+    await writeFile(join(root, board), canvasSource);
   }
   if (scenario === "pdf")
     await writeFile(join(root, "Lab.pdf"), syntheticPdf());
@@ -777,6 +814,128 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       await run("fit", (s) => s.viewport.fit);
       assert.equal(await readFile(join(root, doc), "utf8"), syntheticPdf());
       console.log("PDF navigation, search and text OK");
+    } else if (scenario === "canvas") {
+      const board = "Lab.canvas";
+      await call("desktop_open_document", { path: board });
+      const read = () => call("desktop_canvas", { path: board });
+      let c = await read();
+      for (let i = 0; i < 100 && !c.viewport; i++) {
+        await delay(80);
+        c = await read();
+      }
+      assert.ok(c.viewport, "Missing Canvas viewport");
+      const nav = async (args, fail = false) => {
+        await call(
+          "desktop_canvas_navigate",
+          { path: board, revision: c.revision, ...args },
+          fail,
+        );
+        c = await read();
+      };
+      const find = async (operation, args = {}, fail = false) => {
+        await call(
+          "desktop_canvas_find",
+          {
+            path: board,
+            revision: c.revision,
+            token: c.find.token,
+            operation,
+            ...args,
+          },
+          fail,
+        );
+        for (let i = 0; i < 80; i++) {
+          c = await read();
+          if (!c.find.pending) return;
+          await delay(60);
+        }
+        assert.fail("Canvas search pending");
+      };
+
+      await nav({ node: "a" });
+      assert.equal(c.primaryNodeId, "a");
+      const stale = c.stepToken;
+      await nav({ step: "neighbors", stepToken: stale });
+      assert.equal(c.selectedNodeCount, 2);
+      await nav({ edge: "ab" });
+      assert.equal(c.selectedEdgeId, "ab");
+      await nav({ step: "endpoints", stepToken: stale }, true);
+      await nav({ step: "endpoints", stepToken: c.stepToken });
+      assert.equal(c.selectedNodeCount, 2);
+      await nav({ clearSelection: true });
+      assert.equal(c.selectedNodeCount, 0);
+      await find("set", { query: "Lab" });
+      assert.equal(c.find.matchedNodes, 2);
+      const old = c.find.token;
+      await find("next");
+      assert.equal(c.find.current, 1);
+      await find("previous", { token: old }, true);
+      await find("previous");
+      assert.equal(c.find.current, 0);
+      await find("toggleList");
+      assert.equal(c.find.listOpen, true);
+      await find("selectNodes");
+      assert.equal(c.selectedNodeCount, 2);
+      await find("set", { query: "connect" });
+      assert.equal(c.find.matchedEdges, 1);
+      await find("selectEndpoints");
+      assert.equal(c.selectedNodeCount, 2);
+      assert.equal(c.find.open, false);
+      await find("open");
+      assert.equal(c.find.open, true);
+      await find("close");
+      assert.equal(c.find.open, false);
+      assert.equal(await readFile(join(root, board), "utf8"), canvasSource);
+      console.log("Canvas selection, navigation, search and stale tokens OK");
+    } else if (scenario === "bases") {
+      const db = "Lab.base";
+      const source = await readFile(join(root, db), "utf8");
+      await call("desktop_open_document", { path: db });
+      const read = () => call("desktop_base", { path: db });
+      let b = await read();
+      for (
+        let i = 0;
+        i < 100 && (b.rowsPending || b.checking || !b.tableHeader);
+        i++
+      ) {
+        await delay(80);
+        b = await read();
+      }
+      assert.deepEqual(b.views, ["List", "Board"]);
+      assert.equal(b.viewKind, "table");
+      const nav = async (args, fail = false) => {
+        await call(
+          "desktop_base_navigate",
+          { path: db, token: b.token, ...args },
+          fail,
+        );
+        for (let i = 0; i < 80; i++) {
+          b = await read();
+          if (!b.rowsPending && !b.checking) return;
+          await delay(60);
+        }
+        assert.fail("Bases pending");
+      };
+      const stale = b.token;
+      await nav({ sortColumn: 0, descending: true });
+      assert.deepEqual(b.sort, { column: 0, descending: true });
+      await nav({ restoreOrder: true, token: stale }, true);
+      await nav({ restoreOrder: true });
+      assert.equal(b.sort, null);
+      await nav({ searchAction: "rows", filter: "Another" });
+      assert.equal(b.search.total, 1);
+      assert.equal(b.search.matched, "Another");
+      await nav({ searchAction: "close" });
+      await nav({ viewIndex: 1 });
+      assert.equal(b.viewKind, "cards");
+      await nav({ viewIndex: 0 });
+      assert.equal(b.viewKind, "table");
+      await nav({ sourceVisible: true });
+      assert.equal(b.sourceVisible, true);
+      await nav({ sourceVisible: false });
+      assert.equal(b.sourceVisible, false);
+      assert.equal(await readFile(join(root, db), "utf8"), source);
+      console.log("Bases sorting, views, search, source and stale tokens OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
