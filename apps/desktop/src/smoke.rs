@@ -14,6 +14,7 @@ mod base_rows;
 mod base_windows;
 #[cfg(windows)]
 pub(crate) mod canvas_hits;
+#[cfg(windows)]
 mod card_edit;
 #[cfg(windows)]
 mod clients;
@@ -41,7 +42,9 @@ mod inline_bases;
 pub(super) mod input_bench;
 #[cfg(windows)]
 mod linked_conflicts;
+#[cfg(windows)]
 mod live_bases;
+#[cfg(windows)]
 mod live_tags;
 #[cfg(windows)]
 pub(super) mod module_clicks;
@@ -1187,8 +1190,8 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
             assert!(s.sidebar.history_request.is_some());
             let original = s.v.history("A.md").unwrap()
                 .into_iter()
-                .find(|x| !x.draft)
-                .unwrap();
+                .find(|x| !x.draft && s.v.snapshot_text("A.md", x).unwrap() == BASE)
+                .expect("pre-edit snapshot retained across external changes");
             let preview = s.v.preview_snapshot("A.md", &original).unwrap();
             let copy = std::sync::Arc::make_mut(&mut s.v).restore_preview("A.md", &preview).unwrap();
             s.refresh(cx);
@@ -1459,6 +1462,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                 let mut previous_phase=phase;
                 let mut waiting=0;
                 let mut copy_started=false;
+                #[cfg(windows)]
                 let mut copy_editor=None;
                 let mut copy_window=None;
                 // Include the grid gestures and the final dispatch that closes phase 113.
@@ -6982,12 +6986,14 @@ A[Вход] --> B[Выход]
                                             })
                                             .unwrap();
                                         assert_eq!(screen, w.display(cx).unwrap().id());
-                                        match super::settings::GENERAL_ROWS.get() {
-                                            7 => {
+                                        let rows = super::settings::GENERAL_ROWS.get();
+                                        assert!(waiting < 70, "Settings controls not reachable: {rows:08b}");
+                                        match rows {
+                                            15 => {
                                                 settings.update(cx, |_, other, _| other.resize(gpui::size(gpui::px(570.), gpui::px(520.)))).unwrap();
                                                 return false;
                                             }
-                                            63 => eprintln!("Settings language, Store and MCP fit normal and compact windows OK"),
+                                            255 => eprintln!("Settings language, Store and both MCP modes reachable in normal and compact windows OK"),
                                             _ => return false,
                                         }
                                         let original =
@@ -7050,16 +7056,21 @@ A[Вход] --> B[Выход]
                                         let p=s.picker.as_ref().unwrap();
                                         if p.rows.len()!=1{return false}
                                         assert!(matches!(&p.rows[0].1,Cmd::Open(path) if path=="Обзор.md"));
-                                        w.on_next_frame(move|w,cx|key("ctrl-enter",w,cx));
+                                        w.on_next_frame(move|w,cx|key("ctrl-alt-enter",w,cx));
                                         phase=14;
                                     }
                                     14 => {
                                         assert!(s.picker.is_none());
-                                        assert_eq!(s.tabs[s.active].n.path,"Обзор.md");
+                                        assert_eq!(s.selected_link(false).unwrap().path(s),"Обзор.md");
                                         assert_eq!(s.q.read(cx).value().as_ref(),"task-todo:маяк");
                                         assert_eq!(s.split.as_ref().unwrap().state.selected,"Ёж 43.md");
                                         assert_eq!(s.tabs.len(),2);
                                         s.action(Cmd::MergeGroups,w,cx);
+                                        assert!(s.split.is_none());
+                                        assert_eq!(s.selected_link(false).unwrap().path(s),"Обзор.md");
+                                        s.action(Cmd::Close,w,cx);
+                                        s.open("Обзор.md".into(),w,cx);
+                                        assert!(s.tabs[s.active].pinned);
                                         s.action(Cmd::Palette,w,cx);
                                         let p=s.picker.as_ref().unwrap();
                                         p.input.update(cx,|i,cx|i.set_value("F6",w,cx));
@@ -7067,8 +7078,8 @@ A[Вход] --> B[Выход]
                                     }
                                     15 => {
                                         let p=s.picker.as_ref().unwrap();
-                                        assert_eq!(p.rows.len(),1);
-                                        assert!(matches!(p.rows[0].1,Cmd::Quick));
+                                        assert_eq!(p.rows.iter().filter(|(_, cmd)| matches!(cmd, Cmd::Quick)).count(), 1);
+                                        assert!(matches!(p.rows[0].1,Cmd::Quick), "Exact F6 binding must rank first");
                                         w.on_next_frame(move|w,cx|key("escape",w,cx));
                                         phase=16;
                                     }
@@ -7309,7 +7320,9 @@ A[Вход] --> B[Выход]
                                         assert!(s.sync(w,cx));
                                         let file=lab.path().join("Обзор.md");
                                         let raw=fs::read_to_string(&file).unwrap();
-                                        assert!(raw.contains("custom: \"007\" # сохранить"));
+                                        assert!(raw.contains("custom: \"007\" # сохранить"), "property undo preview={} editorFocus={} searchFocus={} inBuffer={} persisted009={}",s.preview(),s.tabs[s.active].e.read(cx).focus_handle(cx).is_focused(w),s.q.read(cx).focus_handle(cx).is_focused(w),s.tabs[s.active].e.read(cx).value().contains("007"),raw.contains("009"));
+                                        s.check_reader_property_history(w,cx);
+                                        assert_eq!(fs::read_to_string(&file).unwrap(),raw);
                                         let n=&s.tabs[s.active].n;
                                         s.action(Cmd::Property("date".into(),vault::properties::Action::Value(0),n.path.clone(),n.rev.clone()),w,cx);
                                         let input=&s.picker.as_ref().unwrap().input;
@@ -7527,10 +7540,15 @@ A[Вход] --> B[Выход]
                                     }
                                     77 if s.tabs[s.active].popout.is_some()=>{
                                         let handle=s.tabs[s.active].popout.unwrap();
-                                        let t=s.window_tab(handle).unwrap();
+                                        let t=s.window_tabs(handle)[0];
                                         assert_eq!(t.n.path,"Window.md");
-                                        assert_eq!(s.window_tabs(handle)[0].n.path,"Window.md");
                                         let editor=t.e.clone();
+                                        // Returning the last blank selects its immediate left neighbour.
+                                        if (6..=8).contains(&pop_step) {
+                                            assert_eq!(s.window_tab(handle).unwrap().n.path,"LabTemplates/Проба.md");
+                                        } else {
+                                            assert_eq!(s.window_tab(handle).unwrap().e,editor,"restored blank step {pop_step}");
+                                        }
                                         assert!(waiting<55,"restored blank step {pop_step}");
                                         if pop_step==4{
                                             assert_eq!(s.window_blanks[&handle.window_id()],[false,true]);
@@ -7559,6 +7577,11 @@ A[Вход] --> B[Выход]
                                         #[cfg(windows)]
                                         match pop_step {
                                             7=>{
+                                                if let Some(p) = &s.picker {
+                                                    assert!(matches!(p.mode, crate::picker::Mode::Quick));
+                                                    w.on_next_frame(move |w,cx| key("escape",w,cx));
+                                                    return false;
+                                                }
                                                 let Some(from)=TREE_POINTS.with_borrow(|p|p.get(&80201).copied()) else{return false};
                                                 if !s.strips[0].scroll.bounds().contains(&from){return false;}
                                                 let row=&s.window_rows[&handle.window_id()].scroll;
@@ -7605,6 +7628,10 @@ A[Вход] --> B[Выход]
                                             12=>{
                                                 if s.empty_index().is_none(){return false}
                                                 assert_eq!(s.empty_tabs,[true]);
+                                                if let Some(p) = &s.picker {
+                                                    assert!(matches!(p.mode, crate::picker::Mode::Quick));
+                                                    s.dismiss_picker(w,cx);
+                                                }
                                                 assert_eq!(s.empty_slots.tail(s.group_tabs().len()),1);
                                                 assert_eq!(s.window_rows[&handle.window_id()].slots,vault::EmptySlots::default());
                                                 eprintln!("Window blank middle, Ctrl+Tab, local reorder, main row position OK");

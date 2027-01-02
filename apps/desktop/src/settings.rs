@@ -4371,12 +4371,21 @@ impl Render for Preferences {
             }
             #[cfg(test)]
             if page == 0 && q.is_empty() {
+                let scroll = self.body_scroll.clone();
                 row = row.on_children_prepainted(move |children, w, _| {
                     let [label, controls] = children.as_slice() else {
                         panic!("Missing settings controls")
                     };
                     let viewport = w.viewport_size();
                     if compact != (viewport.width < px(700.)) {
+                        return;
+                    }
+                    if controls.bottom() > viewport.height && compact {
+                        scroll.scroll_to_bottom();
+                        w.refresh();
+                        return;
+                    }
+                    if controls.top() < px(0.) {
                         return;
                     }
                     assert!(
@@ -4389,7 +4398,7 @@ impl Render for Preferences {
                     } else {
                         assert!(label.right() <= controls.left());
                     }
-                    GENERAL_ROWS.set(GENERAL_ROWS.get() | (1 << (i + if compact { 3 } else { 0 })));
+                    GENERAL_ROWS.set(GENERAL_ROWS.get() | (1 << (i + if compact { 4 } else { 0 })));
                 });
             }
             if dictionary_row

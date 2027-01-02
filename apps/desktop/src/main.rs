@@ -342,6 +342,7 @@ struct Desk {
     live_task_origin: Option<(EntityId, gpui_component::input::Rope)>,
     history_press: hotkeys::HistoryPress,
     task_trail: reading::TaskTrail,
+    reader_property: Option<(EntityId, u64, bool, bool)>,
     results: Option<vault::Results>,
     partial_results: Option<vault::Results>,
     search_index: vault::SearchIndex,
@@ -2480,7 +2481,11 @@ impl Desk {
                 self.change_task(task, None, w, cx);
             }
             Cmd::TaskHistory(redo) => {
-                if let Some(task) = self
+                if self.view_focus.is_focused(w) && self.reader_property_step(cx) == Some(redo) {
+                    if let Err(message) = self.replay_reader_property(redo, w, cx) {
+                        self.status = message;
+                    }
+                } else if let Some(task) = self
                     .tabs
                     .get(self.active)
                     .and_then(|t| self.task_trail.next(t.e.entity_id(), redo))
@@ -3549,6 +3554,7 @@ impl Desk {
             live_task_origin: None,
             history_press: Default::default(),
             task_trail: Default::default(),
+            reader_property: None,
             results: None,
             partial_results: None,
             search_index: Default::default(),

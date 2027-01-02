@@ -1052,6 +1052,31 @@ impl Session {
 }
 impl Desk {
     #[cfg(test)]
+    pub(crate) fn check_reader_property_history(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let mut client = Client::default();
+        for (name, value) in [("desktop_redo", "009"), ("desktop_undo", "007")] {
+            let state = self
+                .mcp_action("desktop_editor", &json!({}), &mut client, w, cx)
+                .unwrap();
+            assert_eq!(state["readerPropertyAction"], name);
+            let request = json!({"token":state["token"]});
+            let result = self.mcp_action(name, &request, &mut client, w, cx).unwrap();
+            assert_eq!(result["applied"], true);
+            assert!(self.tabs[self.active].n.text.contains(value));
+            let inverse = if name == "desktop_redo" {
+                "desktop_undo"
+            } else {
+                "desktop_redo"
+            };
+            assert!(
+                self.mcp_action(inverse, &request, &mut client, w, cx)
+                    .is_err()
+            );
+        }
+        eprintln!("MCP: reader property redo, undo and stale token rejection OK");
+    }
+
+    #[cfg(test)]
     pub(crate) fn check_mcp_commands(
         &mut self,
         execute: &str,

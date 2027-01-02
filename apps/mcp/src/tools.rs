@@ -1356,13 +1356,13 @@ pub fn catalog(write: bool, desktop: bool) -> Vec<Value> {
             ),
             tool(
                 "desktop_undo",
-                "Undo one committed editor step with a fresh desktop_editor token and undoSteps > 0. May undo user changes and remove a block ID in pairedUndoDestination. Inspect both notes before and after the operation. In all editor windows applied=true confirms the history step. Refresh desktop_editor before another action.",
+                "In the main reader require readerPropertyAction=desktop_undo. Undo one committed editor step with a fresh desktop_editor token and undoSteps > 0. May undo user changes and remove a block ID in pairedUndoDestination. Inspect both notes before and after the operation. In all editor windows applied=true confirms the history step. Refresh desktop_editor before another action.",
                 &["token"],
                 json!({"view":view,"token":token}),
             ),
             tool(
                 "desktop_redo",
-                "Redo one committed editor step with a fresh desktop_editor token and redoSteps > 0. May also restore a block ID in pairedRedoDestination. Inspect both notes before and after the operation. In all editor windows applied=true confirms the history step. Refresh desktop_editor before another action.",
+                "In the main reader require readerPropertyAction=desktop_redo. Redo one committed editor step with a fresh desktop_editor token and redoSteps > 0. May also restore a block ID in pairedRedoDestination. Inspect both notes before and after the operation. In all editor windows applied=true confirms the history step. Refresh desktop_editor before another action.",
                 &["token"],
                 json!({"view":view,"token":token}),
             ),

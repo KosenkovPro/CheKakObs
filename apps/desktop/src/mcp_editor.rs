@@ -438,11 +438,39 @@ impl Desk {
         let tab = self.tabs.get(self.active).ok_or("No active note")?;
         if self.special_view()
             || self.graph.is_some()
-            || self.preview()
             || tab.opening
             || hit.is_some_and(|h| !h.main_editor(tab.e.entity_id()))
         {
             return Err("Focus the requested Markdown editor first");
+        }
+        if self.preview() {
+            let redo = self
+                .reader_property_step(cx)
+                .ok_or("Focus the requested Markdown editor first")?;
+            if name == "desktop_editor" {
+                let mut reply =
+                    self.mcp_buffer(tab, &tab.e, name, args, Some(editor_index), w, cx)?;
+                reply["readerPropertyAction"] =
+                    json!(if redo { "desktop_redo" } else { "desktop_undo" });
+                return Ok(reply);
+            }
+            if name != (if redo { "desktop_redo" } else { "desktop_undo" }) {
+                return Err("Only the current property history step is available in reading mode");
+            }
+            self.mcp_buffer_for(
+                tab,
+                &tab.e,
+                name,
+                args,
+                None,
+                None,
+                BufferView::Current,
+                w,
+                cx,
+            )?;
+            self.replay_reader_property(redo, w, cx)
+                .map_err(|_| "Property replay failed. Refresh the reader and check the note.")?;
+            return Ok(json!({"dispatched":true,"applied":true}));
         }
         if name == "desktop_vim" {
             if tab.popout.is_some() {

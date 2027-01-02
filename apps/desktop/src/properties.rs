@@ -1326,6 +1326,10 @@ impl Desk {
                 self.reload_page(cx);
             }
             saved?;
+            if reading && self.tabs.get(self.active).is_some_and(|t| t.e == e) {
+                self.reader_property =
+                    Some((e.entity_id(), e.read(cx).editor_history().0, false, dirty));
+            }
         }
         self.dismiss_picker(w, cx);
         if changed {
@@ -1334,6 +1338,57 @@ impl Desk {
             } else {
                 self.focus_document(w, cx);
             }
+        }
+        Ok(())
+    }
+
+    // A reader has no focused text input. Only replay the exact form edit
+    // advertised by the status bar, never an unrelated editor transaction.
+    pub(crate) fn reader_property_step(&self, cx: &App) -> Option<bool> {
+        let (id, revision, redo, _) = self.reader_property?;
+        let t = self.tabs.get(self.active)?;
+        let (current, back, forward) = t.e.read(cx).editor_history();
+        (t.reading
+            && t.popout.is_none()
+            && !self.special_view()
+            && self.graph.is_none()
+            && t.e.entity_id() == id
+            && current == revision
+            && (if redo { forward } else { back }) > 0
+            && self.paired_step(t, !redo, cx).is_none())
+        .then_some(redo)
+    }
+
+    pub(crate) fn replay_reader_property(
+        &mut self,
+        redo: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let stale = "Свойство изменилось. Проверьте заметку";
+        let (id, revision, _, dirty) = self.reader_property.ok_or(stale)?;
+        let t = self.tabs.get(self.active).ok_or(stale)?;
+        if self.reader_property_step(cx) != Some(redo)
+            || !self.split_edit_available(t, cx)
+            || cx.has_active_drag()
+            || self.v.changed(&t.n.path, &t.n.rev)
+            || !t
+                .e
+                .update(cx, |e, cx| e.replay_editor_step(revision, !redo, w, cx))
+        {
+            return Err(stale.into());
+        }
+        let current = t.e.read(cx).editor_history().0;
+        self.reader_property = None;
+        let result = self.persist_property(id, dirty, w, cx);
+        self.reload_page(cx);
+        result?;
+        self.reader_property = Some((id, current, !redo, dirty));
+        if !redo {
+            self.status = crate::hotkeys::display_chord(self.appearance.language.text(
+                "Изменение свойства отменено · Ctrl+Y для повтора",
+                "Property change undone · Ctrl+Y to redo",
+            ));
         }
         Ok(())
     }
