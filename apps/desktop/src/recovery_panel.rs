@@ -234,7 +234,9 @@ impl ArchiveTarget {
         preview: &vault::RecoveryPreview,
     ) -> vault::Result<(String, Option<Note>)> {
         let saved = match self {
-            Self::ReviewedDocument(path) => v.recover_structured_copy(preview, path.as_deref(), true),
+            Self::ReviewedDocument(path) => {
+                v.recover_structured_copy(preview, path.as_deref(), true)
+            }
             Self::Numbered => v.recover_preview_copy(preview),
             Self::OriginalAttachment => v.restore_attachment(preview),
             Self::Exact(path) => v.recover_preview_copy_as(preview, &path),

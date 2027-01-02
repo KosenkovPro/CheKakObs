@@ -708,7 +708,13 @@ impl Desk {
                 a.css_snippets = plan.snippets;
                 if let Some((before, after)) = plan.catalog {
                     if a.themes != before {
-                        return Err(a.language.text("Каталог тем изменился. Повторите просмотр.", "Theme list changed. Preview again.").into());
+                        return Err(a
+                            .language
+                            .text(
+                                "Каталог тем изменился. Повторите просмотр.",
+                                "Theme list changed. Preview again.",
+                            )
+                            .into());
                     }
                     a.themes = after;
                 } else if a.theme_base() != self.appearance.theme_base() {
@@ -911,8 +917,18 @@ impl Desk {
             SetWidth(width) => p.line_width = width,
             SetRetention(period) => p.retention = period,
             AutoRetention(period) => {
-                if let Some(period) = period && (!p.recovery_enabled || p.retention != period || period == vault::Retention::Unlimited) {
-                    return Err(a.language.text("Проверьте срок хранения и включите восстановление", "Check the retention period and enable file recovery").into());
+                if let Some(period) = period
+                    && (!p.recovery_enabled
+                        || p.retention != period
+                        || period == vault::Retention::Unlimited)
+                {
+                    return Err(a
+                        .language
+                        .text(
+                            "Проверьте срок хранения и включите восстановление",
+                            "Check the retention period and enable file recovery",
+                        )
+                        .into());
                 }
                 p.auto_retention = period;
             }
@@ -925,7 +941,9 @@ impl Desk {
             InlineTitle => p.inline_title = p.show_title().then_some(false),
             TextWidth(delta) => {
                 p.line_width = (delta != 0).then(|| {
-                    p.effective_line_width(&a).saturating_add_signed(delta).clamp(440, 1440)
+                    p.effective_line_width(&a)
+                        .saturating_add_signed(delta)
+                        .clamp(440, 1440)
                 });
                 p.readable = true;
             }
@@ -976,11 +994,21 @@ impl Desk {
                 return Err("Сначала закройте синхронизацию".into());
             }
             Pair => p.pairing = !p.pairing,
-            Publish if p.publish && self.publish.as_ref().is_some_and(|panel| panel.note.is_none()) => {
-                return Err(self.appearance.language.text(
-                    "Закройте окно публикации перед отключением модуля",
-                    "Close the publishing window before disabling the module",
-                ).into());
+            Publish
+                if p.publish
+                    && self
+                        .publish
+                        .as_ref()
+                        .is_some_and(|panel| panel.note.is_none()) =>
+            {
+                return Err(self
+                    .appearance
+                    .language
+                    .text(
+                        "Закройте окно публикации перед отключением модуля",
+                        "Close the publishing window before disabling the module",
+                    )
+                    .into());
             }
             Publish => p.publish = !p.publish,
             Recorder => p.recorder = !p.recorder,
@@ -4786,10 +4814,22 @@ impl Render for Preferences {
                 7,
                 "формат даты папка шаблон ежедневной заметки автооткрытие при запуске autorun startup daily-notes.json date format new file location template file location open daily note on startup",
             ),
-            (8, "папка шаблонов формат даты времени template folder location date format time format"),
-            (9, "уникальная папка формат имени шаблон zettelkasten unique note folder name format template"),
-            (10, "исключения пути папки случайная random note excluded folders paths"),
-            (12, "шаблон извлечение компоновщик note composer extract template"),
+            (
+                8,
+                "папка шаблонов формат даты времени template folder location date format time format",
+            ),
+            (
+                9,
+                "уникальная папка формат имени шаблон zettelkasten unique note folder name format template",
+            ),
+            (
+                10,
+                "исключения пути папки случайная random note excluded folders paths",
+            ),
+            (
+                12,
+                "шаблон извлечение компоновщик note composer extract template",
+            ),
         ] {
             if vault.is_some()
                 && if q.is_empty() {
@@ -5049,12 +5089,27 @@ impl Preferences {
                     query.as_ref()
                 };
                 let mut options = vec![
-                    (self.language.text("Корень хранилища", "Vault root").to_owned(), "/".to_owned()),
-                    (self.language.text("Рядом с заметкой", "Next to the note").to_owned(), "./".to_owned()),
+                    (
+                        self.language
+                            .text("Корень хранилища", "Vault root")
+                            .to_owned(),
+                        "/".to_owned(),
+                    ),
+                    (
+                        self.language
+                            .text("Рядом с заметкой", "Next to the note")
+                            .to_owned(),
+                        "./".to_owned(),
+                    ),
                 ];
                 if i == 17 {
                     options.push((
-                        self.language.text("Подпапка «Вложения» рядом с заметкой", "Subfolder “Вложения” next to the note").to_owned(),
+                        self.language
+                            .text(
+                                "Подпапка «Вложения» рядом с заметкой",
+                                "Subfolder “Вложения” next to the note",
+                            )
+                            .to_owned(),
                         "./Вложения".to_owned(),
                     ));
                 }
@@ -5081,11 +5136,10 @@ impl Preferences {
                 .rounded_md()
                 .bg(desk.panel());
             if paths.is_empty() {
-                choices = choices.child(
-                    div()
-                        .p_2()
-                        .child(self.language.text("Нет совпадений. Измените путь в поле выше.", "No matches. Change the path above.")),
-                )
+                choices = choices.child(div().p_2().child(self.language.text(
+                    "Нет совпадений. Измените путь в поле выше.",
+                    "No matches. Change the path above.",
+                )))
             }
             let selected = desk.selected();
             for (n, (path, value)) in paths.into_iter().enumerate() {
@@ -5151,7 +5205,10 @@ impl Preferences {
             } else {
                 &rule.folder
             };
-            let template = rule.template.as_deref().unwrap_or(self.language.text("Стандартная вырезка", "Default clip"));
+            let template = rule
+                .template
+                .as_deref()
+                .unwrap_or(self.language.text("Стандартная вырезка", "Default clip"));
             let mut info = div().flex_1().min_w_0().child(site.clone()).child(
                 div()
                     .text_xs()
@@ -5169,7 +5226,10 @@ impl Preferences {
                     div()
                         .id(("forget-clip-rule", i))
                         .role(Role::Button)
-                        .aria_label(format!("{} · {site}", self.language.text("Забыть правило", "Forget rule")))
+                        .aria_label(format!(
+                            "{} · {site}",
+                            self.language.text("Забыть правило", "Forget rule")
+                        ))
                         .px_2()
                         .py_1()
                         .rounded_md()

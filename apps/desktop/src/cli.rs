@@ -249,9 +249,11 @@ impl Args {
             "unique" => ("name content paneType confirm", "open newtab", "text json"),
             "daily" => ("date paneType confirm", "open newtab", "text json"),
             "daily:path" | "daily:read" => ("date", "", "text json"),
-            "daily:append" | "daily:prepend" => {
-                ("date content heading spacing paneType confirm", "stdin inline open newtab", "text json")
-            }
+            "daily:append" | "daily:prepend" => (
+                "date content heading spacing paneType confirm",
+                "stdin inline open newtab",
+                "text json",
+            ),
             "templates" => ("", "total", "text json"),
             "template:read" => ("name path target title", "resolve", "text json"),
             "template:insert" => (
@@ -259,7 +261,11 @@ impl Args {
                 "prepend",
                 "text json",
             ),
-            "create" => ("name path content template paneType confirm", "stdin overwrite open newtab", "text json"),
+            "create" => (
+                "name path content template paneType confirm",
+                "stdin overwrite open newtab",
+                "text json",
+            ),
             "append" | "prepend" => (
                 "file path content heading spacing paneType confirm",
                 "stdin inline open newtab",
@@ -620,7 +626,9 @@ fn execute(a: &Args, r: &mut VaultReader, out: &mut Output<'_>) -> Result<()> {
         "links:policy" => return cli_move::policy(a, r, out),
         "bookmarks" => return cli_bookmarks::run(a, r, out),
         "search" | "search:context" => return scan(a, r, out),
-        "vault" | "read" | "file" | "files" | "folder" | "folders" => return cli_files::run(a, r, out),
+        "vault" | "read" | "file" | "files" | "folder" | "folders" => {
+            return cli_files::run(a, r, out);
+        }
         "bases" | "base:views" | "base:query" => return cli_bases::run(a, r, out),
         "task" | "tasks" => return cli_inventory::tasks(a, r, out),
         "unresolved" => return cli_inventory::unresolved(a, r, out),
@@ -672,7 +680,9 @@ fn execute(a: &Args, r: &mut VaultReader, out: &mut Output<'_>) -> Result<()> {
             }
             return out.finish(count);
         }
-        "properties" | "property:read" | "properties:recovery" => return cli_properties::execute(a, r, out),
+        "properties" | "property:read" | "properties:recovery" => {
+            return cli_properties::execute(a, r, out);
+        }
         "aliases" => {
             let mut count = 0;
             let mut emit = |path: &str, text: &str| -> Result<()> {

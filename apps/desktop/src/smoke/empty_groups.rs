@@ -166,8 +166,8 @@ pub(super) fn advance(step: &mut usize, s: &mut Desk, w: &mut Window, cx: &mut C
 
 pub(super) fn pathless(s: &mut Desk, w: &mut Window, cx: &mut Context<Desk>) {
     let before = s.v.read("Обзор.md").unwrap();
-    s.action(Cmd::NewTab, w, cx);
-    s.action(Cmd::Split(false), w, cx);
+    s.check_mcp_commands("new-tab", w, cx);
+    s.check_mcp_commands("split-right", w, cx);
     assert!(s.tabs.is_empty());
     assert_eq!(s.empty_tabs, [true]);
     let other = s.capture_split(cx).unwrap();

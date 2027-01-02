@@ -884,11 +884,14 @@ impl Preferences {
                             )
                         })
                         .child(div().text_xs().child(format!(
-                            "{} · {}",
-                            l.text("Ширина темы", "Theme width"),
-                            style.file_width(note_font).map(|px| format!("{px} px"))
-                                .or_else(|| style.css("--file-line-width")).unwrap_or_else(|| "760 px".into())
-                        )))
+                                "{} · {}",
+                                l.text("Ширина темы", "Theme width"),
+                                style
+                                    .file_width(note_font)
+                                    .map(|px| format!("{px} px"))
+                                    .or_else(|| style.css("--file-line-width"))
+                                    .unwrap_or_else(|| "760 px".into())
+                            )))
                         .when_some(
                             style.file_margins(note_font),
                             |d, [top, right, bottom, left]| {

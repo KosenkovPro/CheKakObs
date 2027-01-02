@@ -715,7 +715,10 @@ impl Vault {
             };
             check()?;
             self.write_document_guarded(
-                &n.path, &n.rev, None, crate::DocumentKind::Note,
+                &n.path,
+                &n.rev,
+                None,
+                crate::DocumentKind::Note,
                 |old| crate::encode(&n.text, old.starts_with('\u{feff}'), old.contains("\r\n")),
                 |_| check(),
             )?
@@ -944,8 +947,13 @@ impl Vault {
             while let Some((r, _, raw)) = links.next_if(|(r, _, _)| r.start < start + line.len()) {
                 if documents.expand_embeds && source[..r.start].ends_with('!') {
                     let span = r.start - 1..r.end;
-                    let unescaped = source[..span.start].bytes().rev()
-                        .take_while(|&b| b == b'\\').count() % 2 == 0;
+                    let unescaped = source[..span.start]
+                        .bytes()
+                        .rev()
+                        .take_while(|&b| b == b'\\')
+                        .count()
+                        % 2
+                        == 0;
                     if !unescaped || visible.get(span.clone()) != Some(&source[span.clone()]) {
                         continue;
                     }
@@ -954,15 +962,23 @@ impl Vault {
                     let table = tables.peek().filter(|t| t.row == row);
                     if let Some(result) = self.pdf_embed_at(&n.path, embed, &span, table) {
                         let label = graph::inline_label(&source[r.clone()], raw);
-                        tokens.push((span, label, Inline::Link {
-                            from: n.path.clone(),
-                            target: if table.is_some() { references::logical(raw) } else { raw.to_owned() },
-                        }));
+                        tokens.push((
+                            span,
+                            label,
+                            Inline::Link {
+                                from: n.path.clone(),
+                                target: if table.is_some() {
+                                    references::logical(raw)
+                                } else {
+                                    raw.to_owned()
+                                },
+                            },
+                        ));
                         inline_pdfs.push(result);
                         continue;
                     }
-                    if let Some(result) = self
-                            .audio_target(&n.path, raw)
+                    if let Some(result) =
+                        self.audio_target(&n.path, raw)
                             .map(|p| (p, ""))
                             .or_else(|| {
                                 self.video_target(&n.path, raw)
@@ -992,7 +1008,8 @@ impl Vault {
                         ));
                         continue;
                     }
-                    if let Some(Ok(picture)) = self.picture_at(&n.path, embed, &span, table)
+                    if let Some(Ok(picture)) = self
+                        .picture_at(&n.path, embed, &span, table)
                         .or_else(|| self.canvas_picture_at(&n.path, embed, &span, table))
                     {
                         tokens.push((span, "\u{fffc}".into(), Inline::Picture(picture)));

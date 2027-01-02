@@ -146,11 +146,11 @@ impl TreeCopyPlan {
             {
                 return Err(format!("Недопустимый путь Windows · {path}"));
             }
-            if !digest.is_empty()
-                && path.to_ascii_lowercase().ends_with(".md")
-            {
+            if !digest.is_empty() && path.to_ascii_lowercase().ends_with(".md") {
                 for file in [original, path.as_str()] {
-                    if reservations.contains(&crate::pair::path_key(file)) || v.legacy_draft_exists(file)? {
+                    if reservations.contains(&crate::pair::path_key(file))
+                        || v.legacy_draft_exists(file)?
+                    {
                         return Err(format!("Сначала проверьте черновик · {file}"));
                     }
                 }

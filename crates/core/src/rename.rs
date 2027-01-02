@@ -932,7 +932,10 @@ impl Vault {
         let source = self.checked(&plan.from)?;
         self.require_clean_move_note(&plan.from)?;
         if !self.note_reservation_free(&plan.to)? {
-            return Err(format!("Имя занято черновиком или открытой заметкой · {}", plan.to));
+            return Err(format!(
+                "Имя занято черновиком или открытой заметкой · {}",
+                plan.to
+            ));
         }
         access::preflight(&source, &self.destination(&plan.to)?)?;
         for edit in plan.edits.iter().filter(|e| e.path != plan.from) {

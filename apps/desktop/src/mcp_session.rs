@@ -1051,6 +1051,71 @@ impl Session {
     }
 }
 impl Desk {
+    #[cfg(test)]
+    pub(crate) fn check_mcp_commands(
+        &mut self,
+        execute: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut client = Client::default();
+        let mut ids = std::collections::BTreeSet::new();
+        let mut offset = 0;
+        loop {
+            let page = self
+                .mcp_action(
+                    "desktop_commands",
+                    &json!({"offset":offset,"limit":25}),
+                    &mut client,
+                    w,
+                    cx,
+                )
+                .unwrap();
+            for entry in page["commands"].as_array().unwrap() {
+                let id = entry["id"].as_str().unwrap();
+                assert!(ids.insert(id.to_owned()), "Duplicate command {id}");
+                let cmd = resolve_command(self, &json!({"id":id}), self.command_view(), |cmd| {
+                    self.enabled(cmd)
+                })
+                .unwrap();
+                assert_eq!(hotkeys::Command::lookup(&cmd).unwrap().id, id);
+            }
+            let Some(next) = page["nextOffset"].as_u64() else {
+                assert_eq!(ids.len(), page["total"].as_u64().unwrap() as usize);
+                break;
+            };
+            assert!(next > offset);
+            offset = next;
+        }
+        for item in hotkeys::COMMANDS.iter() {
+            let cmd = item.action();
+            let dedicated = matches!(cmd, Cmd::Folder | Cmd::LocalLinkHistory(_))
+                || cmd.pdf_clipboard_format().is_some();
+            assert_eq!(
+                ids.contains(item.id),
+                !dedicated && self.enabled(&cmd),
+                "{}",
+                item.id
+            );
+        }
+        assert!(ids.contains(execute), "Missing {execute}");
+        let result = self
+            .mcp_action(
+                "desktop_execute",
+                &json!({"id":execute}),
+                &mut client,
+                w,
+                cx,
+            )
+            .unwrap();
+        assert_eq!(result["dispatched"], true);
+        eprintln!(
+            "MCP: {} of {} built-ins available, executed {execute}",
+            ids.len(),
+            hotkeys::COMMANDS.len()
+        );
+    }
+
     fn mcp_action(
         &mut self,
         name: &str,
@@ -1426,29 +1491,38 @@ impl Desk {
             "desktop_videos" => self.mcp_videos(args, offset, limit),
             "desktop_picture" | "desktop_picture_control" => self.mcp_picture(name, args, w, cx),
             "desktop_recorder" => {
-                let hit = args.get("view").map(|_| views.resolve(self, args)).transpose()?;
-                let host = hit.as_ref().and_then(|h|h.editor_window());
+                let hit = args
+                    .get("view")
+                    .map(|_| views.resolve(self, args))
+                    .transpose()?;
+                let host = hit.as_ref().and_then(|h| h.editor_window());
                 let tab = self.recording_tab(host);
                 if let Some(hit) = &hit
                     && !tab.is_some_and(|t| {
                         let id = t.e.entity_id();
-                        hit.main_editor(id) || hit.popout_editor().is_some_and(|(_, editor)| editor == id)
+                        hit.main_editor(id)
+                            || hit.popout_editor().is_some_and(|(_, editor)| editor == id)
                     })
                 {
-                    return Err("Select the active recorder note in that window and refresh desktop_views");
+                    return Err(
+                        "Select the active recorder note in that window and refresh desktop_views",
+                    );
                 }
                 let mut state = self.recorder_state();
-                state["target"] = json!(tab.map(|t|&t.n.path));
-                state["targetRevision"] = json!(tab.map(|t|&t.n.rev));
+                state["target"] = json!(tab.map(|t| &t.n.path));
+                state["targetRevision"] = json!(tab.map(|t| &t.n.rev));
                 state["targetEditable"] = json!(tab.is_some_and(|t| {
                     let editor = t.e.read(cx);
-                    t.conflict.is_none() && editor.is_editable() && !editor.is_composing()
-                        && self.move_progress.is_none() && self.review.is_none()
+                    t.conflict.is_none()
+                        && editor.is_editable()
+                        && !editor.is_composing()
+                        && self.move_progress.is_none()
+                        && self.review.is_none()
                 }));
                 Ok(state)
-            },
+            }
             "desktop_recorder_format" => self.mcp_recording_format(args, w, cx),
-            "desktop_recorder_input" => self.mcp_microphone(args,cx),
+            "desktop_recorder_input" => self.mcp_microphone(args, cx),
             "desktop_playback" | "desktop_playback_control" => {
                 session.playback.handle(self, name, args, w, cx)
             }
@@ -1480,7 +1554,9 @@ impl Desk {
                     self.mcp_status(name, args, w, cx)
                 }
             }
-            "desktop_sync_history" | "desktop_sync_history_control" => self.mcp_sync_history(name, args, cx),
+            "desktop_sync_history" | "desktop_sync_history_control" => {
+                self.mcp_sync_history(name, args, cx)
+            }
             "desktop_pair" | "desktop_pair_control" => self.mcp_pair(name, args, w, cx),
             "desktop_publish" | "desktop_publish_control" => self.mcp_publish(name, args, w, cx),
             "desktop_journal_settings" | "desktop_save_journal_settings" => {
@@ -1949,7 +2025,8 @@ impl Desk {
                     token
                 };
                 let blocked = |cmd: &Cmd| {
-                    menu_stale || matches!(cmd, Cmd::Folder | Cmd::Extension(..))
+                    menu_stale
+                        || matches!(cmd, Cmd::Folder | Cmd::Extension(..))
                         || cmd.pdf_clipboard_format().is_some()
                 };
                 let jump_stale = matches!(&p.mode,Mode::GoTo(target)

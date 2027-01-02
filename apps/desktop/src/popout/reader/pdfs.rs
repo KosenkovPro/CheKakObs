@@ -67,7 +67,12 @@ impl Popout {
             generation: Arc::downgrade(&self.readers[&id].sources),
         };
         let reset = self.readers[&id].pdf_pages.contains_key(&i);
-        let items = Action::menu(d.appearance.language, target.page, d.pdf.page_count(target), reset);
+        let items = Action::menu(
+            d.appearance.language,
+            target.page,
+            d.pdf.page_count(target),
+            reset,
+        );
         let buttons = card.clone();
         let owner = cx.weak_entity();
         d.pdf_card_for(target, i, cx, move |p, _, step, w, cx| {

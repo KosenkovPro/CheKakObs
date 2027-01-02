@@ -43,9 +43,7 @@ impl Popout {
             .pt_1()
             .pb_2()
             .when_some(style.margin_bottom_px, |d, margin| d.pb(px(margin)))
-            .when(desk.workspace.readable, |d| {
-                d.max_w(note_width)
-            })
+            .when(desk.workspace.readable, |d| d.max_w(note_width))
             .child(
                 div().min_w_0().flex_1().child(
                     Input::new(field).aria_label(lang.text("Название заметки", "Note title")),

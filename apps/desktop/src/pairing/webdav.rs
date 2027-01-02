@@ -145,7 +145,9 @@ impl Remote {
                 match op {
                     "remoteMark" => {
                         let t = inv.transfer(name).ok_or(STALE)?;
-                        if self.marked.len() >= MAX_BATCH || t.bytes() > MAX_BYTES.saturating_sub(bytes) {
+                        if self.marked.len() >= MAX_BATCH
+                            || t.bytes() > MAX_BYTES.saturating_sub(bytes)
+                        {
                             return Err(QUEUE_LIMIT);
                         }
                         if !self.marked.insert(name.into()) {
@@ -188,6 +190,23 @@ impl Remote {
             div().child(Input::new(&self.password))
         }
     }
+    pub(super) fn form_revision(&self, cx: &App) -> u64 {
+        use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+        static KEY: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+        let mut h = KEY.build_hasher();
+        for field in self.fields() {
+            field.read(cx).value().as_str().hash(&mut h);
+        }
+        self.marked.hash(&mut h);
+        self.move_report().is_some().hash(&mut h);
+        for item in self.selected.iter().flatten() {
+            item.path.hash(&mut h);
+            item.bytes().hash(&mut h);
+            (item.resolution().map(|r| r as u8)).hash(&mut h);
+        }
+        h.finish()
+    }
+
     fn fields(&self) -> impl Iterator<Item = &Entity<InputState>> {
         [&self.address, &self.login, &self.password, &self.sync_key]
             .into_iter()
@@ -244,7 +263,7 @@ impl Panel {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Operation {
+pub(super) enum Operation {
     List,
     Compare,
     PreviewMove,
@@ -825,7 +844,12 @@ impl Desk {
         cx.notify();
     }
 
-    fn scan_webdav(&mut self, operation: Operation, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn scan_webdav(
+        &mut self,
+        operation: Operation,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let compare = operation != Operation::List;
         let confirmed = !matches!(operation, Operation::List | Operation::Compare);
         let preview = operation == Operation::PreviewMove;

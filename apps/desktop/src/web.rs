@@ -1443,9 +1443,11 @@ impl Desk {
 
     pub(super) fn active_web_history(&self, back: bool) -> Option<bool> {
         let i = self.web.active?;
-        Some(self.web.items.get(i).is_some_and(|p| {
-            !p.suspended && p.can_move(if back { Op::Back } else { Op::Forward })
-        }))
+        Some(
+            self.web.items.get(i).is_some_and(|p| {
+                !p.suspended && p.can_move(if back { Op::Back } else { Op::Forward })
+            }),
+        )
     }
 
     pub(super) fn page_op(&mut self, i: usize, op: Op, w: &mut Window, cx: &mut Context<Self>) {

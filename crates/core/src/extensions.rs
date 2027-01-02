@@ -17,9 +17,13 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     }
     // Resolve only the directory. Keep the final component for the
     // no-follow open even if the directory entry changes after inspection.
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let selected = parent.canonicalize().map_err(crate::err)?
+    let selected = parent
+        .canonicalize()
+        .map_err(crate::err)?
         .join(path.file_name().ok_or("Выберите .json")?);
     crate::access::read_stable_bytes(
         &selected,
@@ -412,6 +416,11 @@ fn p3_bom_is_counted_before_decoding_manifest_and_package() {
     bytes.push(b' ');
     assert!(Manifest::inspect_bytes(&bytes).is_err());
     let json = r#"{"api":1,"id":"demo","name":"Demo","author":"Test","version":"1.0.0","commands":[{"id":"show","name":"Show","action":{"type":"outline"}}]}"#;
-    assert_eq!(Package::from_bytes(format!("\u{feff}{json}").as_bytes()).unwrap().id, "demo");
+    assert_eq!(
+        Package::from_bytes(format!("\u{feff}{json}").as_bytes())
+            .unwrap()
+            .id,
+        "demo"
+    );
     assert!(Package::from_bytes(format!("\u{feff}\u{feff}{json}").as_bytes()).is_err());
 }

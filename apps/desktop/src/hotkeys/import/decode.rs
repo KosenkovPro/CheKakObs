@@ -197,7 +197,10 @@ mod tests {
                 assert_eq!(primary, Ok(ctrl));
             }
         }
-        assert_eq!(key(&shortcut("M", &["Mod", "Shift"])).unwrap(), "Ctrl+Shift+M");
+        assert_eq!(
+            key(&shortcut("M", &["Mod", "Shift"])).unwrap(),
+            "Ctrl+Shift+M"
+        );
     }
 
     #[test]

@@ -245,10 +245,7 @@ impl Desk {
                         ),
                         Cmd::RevealTree,
                     ),
-                    (
-                        crate::hotkeys::reveal_title(lang),
-                        Cmd::Reveal,
-                    ),
+                    (crate::hotkeys::reveal_title(lang), Cmd::Reveal),
                     (
                         lang.text("Открыть во внешней программе", "Open in external app"),
                         Cmd::OpenExternal,
@@ -603,10 +600,7 @@ impl Desk {
                     ),
                     Cmd::RevealTree,
                 ),
-                (
-                    crate::hotkeys::reveal_title(lang),
-                    Cmd::Reveal,
-                ),
+                (crate::hotkeys::reveal_title(lang), Cmd::Reveal),
                 (lang.text("Локальный граф", "Local graph"), Cmd::Graph(true)),
                 (
                     lang.text("Локальный граф в новом окне", "Local graph in new window"),

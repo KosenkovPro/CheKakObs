@@ -1590,12 +1590,21 @@ impl Desk {
                 vault::convert_footnote(&src, &ranges, *to_inline)?
             }
             MarkdownEdit::Command(Cmd::InsertFootnote(inline)) => {
-                if tab.opening || !state.is_editable() || state.is_composing()
-                    || cx.has_active_drag() || tab.picture_paste.pending() || tab.html_paste.pending()
+                if tab.opening
+                    || !state.is_editable()
+                    || state.is_composing()
+                    || cx.has_active_drag()
+                    || tab.picture_paste.pending()
+                    || tab.html_paste.pending()
                 {
-                    return Err(self.appearance.language.text(
-                        "Завершите ввод перед вставкой сноски", "Finish editing before inserting a footnote",
-                    ).into());
+                    return Err(self
+                        .appearance
+                        .language
+                        .text(
+                            "Завершите ввод перед вставкой сноски",
+                            "Finish editing before inserting a footnote",
+                        )
+                        .into());
                 }
                 vault::insert_footnote(&src, &ranges, *inline)?
             }

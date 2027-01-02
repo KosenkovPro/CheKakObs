@@ -99,7 +99,8 @@ fn desktop_item_binds_view_and_embedded_source() {
     let mut vault = Vault::open(root).unwrap();
     let ws = vault.workspace().unwrap();
     let body = fs::read_to_string(root.join(host)).unwrap();
-    let vault::bases::Embed::Block { source, .. } = vault::bases::live_bases(&body)[0].bind(host) else {
+    let vault::bases::Embed::Block { source, .. } = vault::bases::live_bases(&body)[0].bind(host)
+    else {
         panic!("Expected inline base");
     };
     let doc = vault.base_source(source.to_string(), 0, || false).unwrap();

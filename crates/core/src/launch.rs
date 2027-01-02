@@ -456,7 +456,9 @@ impl Request {
                         || !(name.to_ascii_lowercase().ends_with(".md")
                             || crate::NoteHistory::is_structured_path(name)))
                 {
-                    return Err("Для архива нужен относительный путь к заметке, холсту или базе".into());
+                    return Err(
+                        "Для архива нужен относительный путь к заметке, холсту или базе".into(),
+                    );
                 }
                 Action::History(path)
             }

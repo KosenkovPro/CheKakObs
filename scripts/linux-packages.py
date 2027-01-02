@@ -11,7 +11,7 @@ import sys
 import tarfile
 import tempfile
 
-VERSION = "1.0.1-rc.1"
+VERSION = "1.0.1"
 ARCH_VERSION = VERSION.replace("-rc.", "rc")
 DEB_VERSION = VERSION.replace("-rc.", "~rc.")
 ARCH_BUILDER = "archlinux:base-devel@sha256:5156130a76cb30d6ac51cf4eddc9973337d5f8cf07eb40cea830850fac016f69"

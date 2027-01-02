@@ -14,13 +14,12 @@ mod merge;
 pub mod type_import;
 pub use links::PropertyLink;
 pub(crate) use merge::merge_header;
-mod located;
 mod leaves;
+mod located;
 pub use leaves::{can_delete_field, panel_fields, values_only};
 pub(crate) use leaves::{located_leaves, replace_leaf_list, sibling_name};
 mod read;
 mod reorder;
-pub use reorder::can_move_field;
 pub use catalog::{Catalog, CatalogKey, group_paths, preview_fields};
 pub use changes::{Action, Format, change, change_staged};
 pub use changes::{fill_blank, removal};
@@ -30,6 +29,7 @@ pub(crate) use read::{
     read_mention_aliases,
 };
 pub use read::{aliases, property_values};
+pub use reorder::can_move_field;
 
 pub(crate) fn body(text: &str) -> &str {
     let mut lines = text.split_inclusive('\n');

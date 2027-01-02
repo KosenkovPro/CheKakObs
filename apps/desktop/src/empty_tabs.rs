@@ -1112,7 +1112,9 @@ impl Desk {
                 .into_iter()
                 .filter(|(_, target)| match target {
                     Views => has_views,
-                    FileMenu => desk.read_with(cx, |d,_| d.workspace.quick_switcher).unwrap_or(false),
+                    FileMenu => desk
+                        .read_with(cx, |d, _| d.workspace.quick_switcher)
+                        .unwrap_or(false),
                     Right | Down => note || split_file,
                     Tab => note,
                     Current | Window => true,

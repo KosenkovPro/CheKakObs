@@ -276,7 +276,8 @@ impl PdfEditor<'_> {
                 .ok()
                 .map(|i| &slots[i])
                 .filter(|slot| {
-                    same_origin && slot.link == *link
+                    same_origin
+                        && slot.link == *link
                         && slot.parent == parent
                         && ropes_are_instances(&slot.source, state.text())
                 });

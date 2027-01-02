@@ -36,10 +36,16 @@ fn storage_pressure() {
     {
         use std::os::unix::fs::MetadataExt;
         let sandbox = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/checks").join(&id).canonicalize().unwrap();
+            .join("../../target/checks")
+            .join(&id)
+            .canonicalize()
+            .unwrap();
         assert_eq!(volume, sandbox.join("volume"));
         assert_eq!(volume.canonicalize().unwrap(), volume);
-        assert_ne!(volume.metadata().unwrap().dev(), sandbox.metadata().unwrap().dev());
+        assert_ne!(
+            volume.metadata().unwrap().dev(),
+            sandbox.metadata().unwrap().dev()
+        );
         let stats = rustix::fs::statvfs(volume).unwrap();
         let size = u128::from(stats.f_blocks) * u128::from(stats.f_frsize);
         assert!((16 * 1024 * 1024..=96 * 1024 * 1024).contains(&size));

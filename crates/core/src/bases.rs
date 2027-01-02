@@ -680,11 +680,15 @@ impl<'a> File<'a> {
     fn note_value(&self, key: &str) -> Option<&Value> {
         // Preserve the meaning of literal dotted keys. Such keys are never
         // accepted by the lossless property editor.
-        if let Some(value) = self.props.get(key) { return Some(value); }
+        if let Some(value) = self.props.get(key) {
+            return Some(value);
+        }
         let mut parts = key.split('.');
         let mut value = self.props.get(parts.next()?)?;
         for part in parts {
-            if part.is_empty() || temporal::kind(value).is_some() { return None; }
+            if part.is_empty() || temporal::kind(value).is_some() {
+                return None;
+            }
             value = value.as_object()?.get(part)?;
         }
         Some(value)

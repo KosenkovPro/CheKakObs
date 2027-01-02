@@ -200,7 +200,7 @@ impl Desk {
                 && line.origin.as_ref()?.path == *origin
                 && player.page.video.as_ref() == Some(&media.path)
                 && player.page.time.same_selection(media.time))
-                .then_some((media, generation))
+            .then_some((media, generation))
         });
         let Some((media, generation)) = current else {
             self.close_window_video(h);

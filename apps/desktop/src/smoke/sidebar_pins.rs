@@ -4,7 +4,7 @@ use gpui::{
     Context, Focusable, MouseButton, MouseMoveEvent, Pixels, PlatformInput, Point, point, px,
 };
 use std::{fs, path::Path, sync::Arc};
-use vault::RightTab::{Outline, Outgoing, Properties};
+use vault::RightTab::{Outgoing, Outline, Properties};
 
 const ROOT: &str = "Панели";
 const A: &str = "А.md";

@@ -2,6 +2,7 @@ use super::*;
 use crate::mcp_session::record_page;
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 fn pending_info(
     m: &vault::pair::Merge,
@@ -91,7 +92,6 @@ impl Panel {
         background: bool,
         sync: Option<vault::pair::SyncState>,
     ) -> String {
-        use sha2::{Digest, Sha256};
         let mut state = Sha256::new();
         state.update(
             json!([
@@ -196,7 +196,7 @@ impl Desk {
         let background = self.pairing.is_none();
         let sync = self.v.sync_state().ok();
         let history_root = p.remote.as_ref().and_then(|r| r.history_root(cx));
-        let token = p.agent_token(
+        let mut token = p.agent_token(
             &raw,
             history_root.as_deref(),
             composing,
@@ -204,6 +204,10 @@ impl Desk {
             background,
             sync,
         );
+        if let Some(remote) = &p.remote {
+            token =
+                crate::mcp_session::digest_hex(&format!("{token}:{}", remote.form_revision(cx)));
+        }
         if (write || a.get("token").is_some() || offset > 0 || a.get("itemOffset").is_some())
             && a["token"] != token
         {
@@ -268,7 +272,6 @@ impl Desk {
             {
                 data["commit"] = json!(commit);
             }
-            data["readOnly"] = json!(true);
             data["marked"] = json!(remote.marked.len());
             let bytes = remote.marked_bytes();
             data["markedBytes"] = json!(bytes);
@@ -276,7 +279,34 @@ impl Desk {
                 "remainingFiles": vault::pair::webdav::MAX_BATCH.saturating_sub(remote.marked.len()),
                 "remainingBytes": vault::pair::webdav::MAX_BYTES.saturating_sub(bytes)
             });
-            data["manualNetworkConfirmation"] = json!(true);
+            data["manualCredentials"] = json!(true);
+            data["readOnly"] = json!(p.busy || composing);
+            if !p.busy && !composing {
+                if let Some(t) = &remote.selected {
+                    let moving = matches!(t.as_slice(), [_, old] if old.resolution()==Some(vault::pair::webdav::Resolution::Remove));
+                    if moving && remote.move_report().is_none() {
+                        actions.push("remotePreviewMove");
+                    } else if sync.is_some_and(|s| !s.paused)
+                        && self.pair_state.is_some_and(|s| !s.paused)
+                    {
+                        actions.push("remoteConfirm");
+                        if moving
+                            && remote
+                                .inventory
+                                .as_ref()
+                                .is_some_and(|inv| inv.link_edit_paths().len() > 0)
+                        {
+                            actions.push("remoteConfirmWithLinks");
+                        }
+                    }
+                } else if let Some(inv) = &remote.inventory {
+                    if inv.compared && remote.marked.is_empty() {
+                        actions.push("remoteCompare");
+                    }
+                } else {
+                    actions.extend(["remoteList", "remoteCompare"]);
+                }
+            }
             if p.busy || remote.inventory.is_some() {
                 data["contentEncrypted"] = json!(remote.key_id.is_some());
             }
@@ -717,6 +747,11 @@ impl Desk {
             return Err("Use an available action and exact displayed path for row actions");
         }
         let required: &[&str] = match op {
+            "remoteList"
+            | "remoteCompare"
+            | "remotePreviewMove"
+            | "remoteConfirm"
+            | "remoteConfirmWithLinks" => &["reviewed"],
             "apply" => &["selected", "deletions"],
             "section" | "blockLocal" | "blockPeer" | "blockLocalThenPeer"
             | "blockPeerThenLocal" | "blockMergeLine" | "resetBlock" => &["block"],
@@ -733,6 +768,7 @@ impl Desk {
             "query",
             "selected",
             "deletions",
+            "reviewed",
             "block",
         ] {
             if a.get(field).is_some() != required.contains(&field) {
@@ -741,6 +777,24 @@ impl Desk {
         }
         let p = self.pairing.as_mut().unwrap();
         match op {
+            "remoteList"
+            | "remoteCompare"
+            | "remotePreviewMove"
+            | "remoteConfirm"
+            | "remoteConfirmWithLinks" => {
+                if a["reviewed"] != true {
+                    return Err("Review the current remote operation first");
+                }
+                use super::webdav::Operation;
+                let operation = match op {
+                    "remoteList" => Operation::List,
+                    "remoteCompare" => Operation::Compare,
+                    "remotePreviewMove" => Operation::PreviewMove,
+                    "remoteConfirmWithLinks" => Operation::ConfirmWithLinks,
+                    _ => Operation::Confirm,
+                };
+                self.scan_webdav(operation, w, cx);
+            }
             "pauseTransfers" | "resumeTransfers" => {
                 let state = sync
                     .filter(|s| s.paused == (op == "resumeTransfers"))

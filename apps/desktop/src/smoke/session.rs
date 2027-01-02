@@ -1,7 +1,7 @@
 //! Repeat the ordinary P1 route without restarting GPUI between vaults.
-use super::{App, Window, scripted_key};
 #[cfg(windows)]
 use super::tree_bench;
+use super::{App, Window, scripted_key};
 use std::time::Instant;
 #[cfg(windows)]
 use windows_sys::Win32::{
@@ -46,7 +46,10 @@ fn resources() -> (u64, u64) {
     };
     let us = |t: libc::timeval| (t.tv_sec as u64) * 1_000_000 + t.tv_usec as u64;
     let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
-    (us(usage.ru_utime) + us(usage.ru_stime), usage.ru_maxrss as u64 * unit)
+    (
+        us(usage.ru_utime) + us(usage.ru_stime),
+        usage.ru_maxrss as u64 * unit,
+    )
 }
 
 #[cfg(windows)]
@@ -95,7 +98,11 @@ impl Session {
         let now = Instant::now();
         if self.start.is_none() {
             self.start = Some(now);
-            println!("p1_identity,{},{}", env!("CARGO_PKG_VERSION"), env!("CK_BUILD_TARGET"));
+            println!(
+                "p1_identity,{},{}",
+                env!("CARGO_PKG_VERSION"),
+                env!("CK_BUILD_TARGET")
+            );
             #[cfg(unix)]
             println!("session_platform,{}", std::env::consts::OS);
             println!(
@@ -132,9 +139,14 @@ impl Session {
             let (cpu, handles) = resources();
             let now = Instant::now();
             #[cfg(unix)]
-            println!("session_unix,{},{},{},{},{}", self.completed,
-                now.duration_since(start).as_micros(), now.duration_since(last).as_micros(),
-                cpu - before, handles);
+            println!(
+                "session_unix,{},{},{},{},{}",
+                self.completed,
+                now.duration_since(start).as_micros(),
+                now.duration_since(last).as_micros(),
+                cpu - before,
+                handles
+            );
             #[cfg(windows)]
             let mem = tree_bench::memory();
             #[cfg(windows)]
@@ -172,7 +184,10 @@ pub(super) fn check_route(
             let item = entry.unwrap();
             let kind = item.file_type().unwrap();
             if kind.is_dir() {
-                assert!(dir.is_empty() && matches!(item.file_name().to_str(), Some("Архив" | "Проекты")));
+                assert!(
+                    dir.is_empty()
+                        && matches!(item.file_name().to_str(), Some("Архив" | "Проекты"))
+                );
             } else {
                 assert!(kind.is_file());
                 count += 1;
@@ -200,9 +215,14 @@ impl Session {
         files: &[&str],
     ) {
         use std::{fs, path::Path};
-        let Ok(id) = std::env::var("CK_P1_RUN") else { return };
+        let Ok(id) = std::env::var("CK_P1_RUN") else {
+            return;
+        };
         assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap();
         let checks = root.join("target/checks");
         fs::create_dir_all(&checks).unwrap();
         assert_eq!(checks.canonicalize().unwrap(), checks);
@@ -210,7 +230,10 @@ impl Session {
         fs::create_dir(&run).unwrap();
         for (name, source) in [
             ("control", originals.to_path_buf()),
-            ("keyboard", lab.join(format!("route-{}", self.completed - 2))),
+            (
+                "keyboard",
+                lab.join(format!("route-{}", self.completed - 2)),
+            ),
             ("click", lab.join(format!("route-{}", self.completed - 1))),
         ] {
             let dest = run.join(name);

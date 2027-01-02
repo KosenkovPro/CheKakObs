@@ -12,10 +12,10 @@ use vault::{Draft, Note, Snapshot, Vault};
 const APP_ID: &str = "pro.kosenkov.chekakobs";
 const STORE_URL: &str = "https://chekak.store/";
 mod autosave;
-mod history_expiry;
 mod backlinks;
 mod bases;
 mod board;
+mod history_expiry;
 mod source_changes;
 use source_changes::SourceChanges;
 mod bookmarks;
@@ -57,9 +57,9 @@ mod main_links;
 mod note_header;
 mod note_path;
 mod recovery_panel;
+mod spelling;
 mod sync_archive;
 mod sync_history;
-mod spelling;
 mod vim;
 use grid::PaneTarget;
 mod groups;
@@ -103,8 +103,8 @@ mod reading;
 mod recorder;
 mod reload;
 mod saved_tabs;
-mod workspace_snapshot;
 mod table_size;
+mod workspace_snapshot;
 use icons::Icon;
 mod accent;
 mod clipper;
@@ -911,9 +911,18 @@ impl Desk {
         ok
     }
     fn guard_main_close(&mut self, w: &Window, cx: &mut Context<Self>) -> bool {
-        if self.picker.as_ref().is_some_and(|p| p.input.read(cx).is_composing()) {
-            self.status = self.appearance.language
-                .text("Завершите ввод в окне выбора", "Finish composing text in the picker")
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.input.read(cx).is_composing())
+        {
+            self.status = self
+                .appearance
+                .language
+                .text(
+                    "Завершите ввод в окне выбора",
+                    "Finish composing text in the picker",
+                )
                 .into();
             cx.notify();
             return false;
@@ -1031,7 +1040,8 @@ impl Desk {
                     t.local_saves.clock = Default::default();
                     self.v.save(&n.path, &n.rev, &text)
                 } else {
-                    self.v.save_periodic(&n.path, &n.rev, &text, &mut t.local_saves.clock)
+                    self.v
+                        .save_periodic(&n.path, &n.rev, &text, &mut t.local_saves.clock)
                 };
                 match result {
                     Ok(rev) => {
@@ -1634,10 +1644,14 @@ impl Desk {
             Cmd::CanvasGroup => self.open_group_jump(w, cx),
             Cmd::CanvasExport => {
                 if let Err(message) = self.canvas_export_action("pngOpen", w, cx) {
-                    self.status = self.appearance.language.text(
-                        "Откройте непустой холст и завершите редактирование",
-                        message,
-                    ).to_owned();
+                    self.status = self
+                        .appearance
+                        .language
+                        .text(
+                            "Откройте непустой холст и завершите редактирование",
+                            message,
+                        )
+                        .to_owned();
                 }
             }
             Cmd::NewCanvas => self.start_picker(picker::Mode::NewCanvas, w, cx),
@@ -3209,20 +3223,23 @@ impl Desk {
                     d.when(!tree, |d| d.hover(move |s| s.bg(hover)))
                 }
             })
-            .when_some(tip.filter(|_| target.is_none() || (tree && self.workspace.preview_ctrl)), |d, text| {
-                let lang=self.appearance.language;
-                let source=Arc::downgrade(&self.v);
-                let preview=target.is_some();
-                d.tooltip(move |w, cx| {
-                    if tree {
-                        if preview && crate::hotkeys::primary(w.modifiers()){
-                            return cx.new(|_|tree_style::EmptyTip).into();
+            .when_some(
+                tip.filter(|_| target.is_none() || (tree && self.workspace.preview_ctrl)),
+                |d, text| {
+                    let lang = self.appearance.language;
+                    let source = Arc::downgrade(&self.v);
+                    let preview = target.is_some();
+                    d.tooltip(move |w, cx| {
+                        if tree {
+                            if preview && crate::hotkeys::primary(w.modifiers()) {
+                                return cx.new(|_| tree_style::EmptyTip).into();
+                            }
+                            return tree_style::entry_tip(&source, &text, lang, w, cx);
                         }
-                        return tree_style::entry_tip(&source,&text,lang,w,cx);
-                    }
-                    gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
-                })
-            })
+                        gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
+                    })
+                },
+            )
             .when_some(target, |d, t| {
                 d.on_mouse_move(cx.listener(move |s, e, _, cx| s.hover_target(t.clone(), e, cx)))
             })
@@ -3272,10 +3289,14 @@ impl Desk {
             })
             .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                 if recording.as_ref().is_some_and(|intent| !intent.current(s)) {
-                    s.status = s.appearance.language.text(
-                        "Изменилась вкладка или состояние диктофона. Повторите команду.",
-                        "The tab or recorder changed. Retry the command.",
-                    ).into();
+                    s.status = s
+                        .appearance
+                        .language
+                        .text(
+                            "Изменилась вкладка или состояние диктофона. Повторите команду.",
+                            "The tab or recorder changed. Retry the command.",
+                        )
+                        .into();
                     cx.notify();
                     return;
                 }
@@ -3979,7 +4000,9 @@ impl Render for Desk {
                     area.child(self.note_header(PaneTarget::Active, &t.n.path, self.preview(), cx));
             }
             let note_width = self.note_width(self.note_metrics, &self.pane_width);
-            let mut content = self.pane_width.measure(note_path::file_body(&self.appearance, show_header), self);
+            let mut content = self
+                .pane_width
+                .measure(note_path::file_body(&self.appearance, show_header), self);
             if note_view && self.workspace.show_title() {
                 let path = note_path::NotePath::group(self, PaneTarget::Active, &t.n.path, cx);
                 content = content.child(path.title(self, Some(cx), note_width));
@@ -3997,9 +4020,7 @@ impl Render for Desk {
                     d.relative()
                         .child(font_wheel::capture(cx.weak_entity(), None))
                 })
-                .when(self.workspace.readable, |s| {
-                    s.max_w(note_width)
-                });
+                .when(self.workspace.readable, |s| s.max_w(note_width));
             content = content.child(if self.preview() {
                 body.id("reader-body")
                     .child(self.reading_view(PaneTarget::Active, cx))
@@ -4723,19 +4744,30 @@ fn run_with(folder: Option<std::path::PathBuf>, request: Option<vault::launch::R
 // opts into exiting after the frame. Never close an ordinary benchmark window.
 fn p1_startup_sample(folder: &std::path::Path) -> bool {
     use std::{env, path::PathBuf};
-    let Ok(id) = env::var("CK_P1_FRAME") else { return false };
-    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+    let Ok(id) = env::var("CK_P1_FRAME") else {
+        return false;
+    };
+    if id.len() != 32
+        || !id.bytes().all(|b| b.is_ascii_hexdigit())
         || env::var("CK_SECOND").as_deref() != Ok("1")
         || env::var("CK_BENCH").as_deref() != Ok("1")
     {
         return false;
     }
-    let Ok(temp) = env::temp_dir().canonicalize() else { return false };
+    let Ok(temp) = env::temp_dir().canonicalize() else {
+        return false;
+    };
     let root = temp.join(format!("ck-p1-{id}"));
-    let Some(profile) = env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return false };
+    let Some(profile) = env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+        return false;
+    };
     folder.canonicalize().is_ok_and(|f| f == root.join("notes"))
-        && profile.canonicalize().is_ok_and(|p| p.starts_with(root.join("profiles")))
-        && env::current_dir().and_then(|p| p.canonicalize()).is_ok_and(|p| p.starts_with(root.join("runs")))
+        && profile
+            .canonicalize()
+            .is_ok_and(|p| p.starts_with(root.join("profiles")))
+        && env::current_dir()
+            .and_then(|p| p.canonicalize())
+            .is_ok_and(|p| p.starts_with(root.join("runs")))
 }
 
 fn run_session(
@@ -4757,7 +4789,9 @@ fn run_session(
         Theme::change(ThemeMode::Dark, None, cx);
         let mut status = "Выберите папку с Markdown".to_string();
         let background = startup.is_some();
-        let startup_sample = !background && session.is_none() && request.is_none()
+        let startup_sample = !background
+            && session.is_none()
+            && request.is_none()
             && folder.as_deref().is_some_and(p1_startup_sample);
         let v = folder
             .as_ref()
@@ -5050,7 +5084,9 @@ fn run_session(
                                     #[cfg(all(test, windows))]
                                     let io_start = std::time::Instant::now();
                                     let ready = s.periodic(full, w, cx);
-                                    if full { s.poll_history_expiry(ready, cx); }
+                                    if full {
+                                        s.poll_history_expiry(ready, cx);
+                                    }
                                     s.pump_external(w.window_handle(), cx);
                                     if full {
                                         // Reading snapshots use the editor even during a conflict.
@@ -5081,12 +5117,16 @@ fn run_session(
             let test = desk.clone();
             w.on_next_frame(move |w, cx| {
                 if startup_sample {
-                    let secondary = w.display(cx).zip(cx.primary_display())
+                    let secondary = w
+                        .display(cx)
+                        .zip(cx.primary_display())
                         .is_some_and(|(display, primary)| display.id() != primary.id());
                     if secondary && test.read(cx).v.search("", 0).len() == 100 {
                         vault::ready();
                     }
-                    if test.update(cx, |s, cx| s.guard_main_close(w, cx) && s.save_session(w, cx)) {
+                    if test.update(cx, |s, cx| {
+                        s.guard_main_close(w, cx) && s.save_session(w, cx)
+                    }) {
                         w.remove_window();
                         cx.quit();
                     }

@@ -92,7 +92,9 @@ pub(super) fn run(a: &Args, reader: &VaultReader, out: &mut Output<'_>) -> Resul
                 _ => "Заменить",
             };
             if entry["sourceBytes"].as_u64().unwrap_or_default() > 0 {
-                summary.push_str("Исходный CSS темы с комментариями сохранится в локальном профиле.\n");
+                summary.push_str(
+                    "Исходный CSS темы с комментариями сохранится в локальном профиле.\n",
+                );
             }
             let version = |key: &str| entry[key].as_str().filter(|v| !v.is_empty()).unwrap_or("—");
             summary.push_str(&format!(

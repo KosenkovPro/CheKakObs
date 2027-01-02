@@ -33,12 +33,66 @@ pub(super) struct Form {
     pub(super) done: Option<bool>,
 }
 impl Form {
+    pub(super) fn mcp_state(
+        &self,
+        cx: &App,
+        edition: &Edition,
+        current: bool,
+        actions: &mut Vec<&'static str>,
+    ) -> serde_json::Value {
+        let address = vault::publish::site_url(&self.address.read(cx).value()).ok();
+        let ready = address.is_some() && !self.password.read(cx).value().is_empty();
+        let review = self.review.as_ref();
+        if self.done == Some(true) {
+            actions.push("copySiteUrl");
+        } else if self.done.is_none() {
+            actions.push("back");
+            if self.deleting {
+                actions.push("cancelRemoval");
+                if ready {
+                    actions.push("confirmRemoval");
+                }
+            } else if let Some(review) = review {
+                if review.page.is_some() {
+                    actions.push("requestRemoval");
+                }
+                if ready && current && edition.files() > 0 {
+                    actions.push(if review.status() == "same" {
+                        "rememberMatch"
+                    } else {
+                        "uploadSite"
+                    });
+                }
+            } else if ready {
+                actions.push("compareSite");
+            }
+        }
+        serde_json::json!({
+            "files":edition.files(),"bytes":edition.bytes(),"htmlBlake3":edition.html_digest(),
+            "serverState":review.map(Review::status),"published":self.done,
+            "siteUrl":address,"credentialsReady":ready,"confirmRemoval":self.deleting,
+            "serverTag":review.and_then(|r| r.page.as_ref()).map(|p| &p.tag),
+            "manualCredentials":true,"matchesSetting":current
+        })
+    }
+
+    pub(super) fn set_removal(&mut self, value: bool) {
+        self.deleting = value;
+    }
+
+    pub(super) fn verified_url(&self) -> Option<String> {
+        self.review
+            .as_ref()
+            .filter(|_| self.done == Some(true))
+            .map(|r| r.url.clone())
+    }
+
     pub(super) fn composing(&self, cx: &App) -> bool {
         self.address.read(cx).is_composing() || self.password.read(cx).is_composing()
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Action {
+pub(super) enum Action {
     Inspect,
     Remember,
     Upload,
@@ -161,7 +215,8 @@ fn execute(
     // Check the reviewed endpoint before even the authenticated comparison.
     match (action, expected.as_ref()) {
         (Action::Inspect, None) => {}
-        (Action::Upload | Action::Remove | Action::Remember, Some(review)) if review.url == url => {}
+        (Action::Upload | Action::Remove | Action::Remember, Some(review)) if review.url == url => {
+        }
         _ => return Err("Адрес изменился. Повторите сравнение".into()),
     }
     let encoded = base64::engine::general_purpose::STANDARD.encode(format!("ckobs:{password}"));
@@ -257,7 +312,7 @@ impl Desk {
         cx.notify();
     }
 
-    fn send_publication(&mut self, action: Action, cx: &mut Context<Self>) {
+    pub(super) fn send_publication(&mut self, action: Action, cx: &mut Context<Self>) {
         let Some(p) = &mut self.publish else { return };
         let (Some(form), Some(plan), Some(edition)) =
             (&mut p.network, p.plan.clone(), p.edition.clone())
@@ -436,8 +491,13 @@ impl Desk {
                             "Recheck the site and replace the last published URL and file list in this profile. The password is not saved.",
                         ));
                         actions = actions.child(
-                            button("pub-remember", lang.text("Сохранить совпадение", "Save verified match"))
-                                .on_click(cx.listener(|s, _, _, cx| s.send_publication(Action::Remember, cx))),
+                            button(
+                                "pub-remember",
+                                lang.text("Сохранить совпадение", "Save verified match"),
+                            )
+                            .on_click(
+                                cx.listener(|s, _, _, cx| s.send_publication(Action::Remember, cx)),
+                            ),
                         );
                     }
                 } else if e.files() > 0 {

@@ -1293,7 +1293,8 @@ impl Desk {
         cx: &Context<Self>,
     ) -> AnyElement {
         let mark = view.preview_mark(&node.id, part.clone());
-        let (text, overlay) = self.reader_range_selected(line, part.clone(), None, mark.clone(), None, true);
+        let (text, overlay) =
+            self.reader_range_selected(line, part.clone(), None, mark.clone(), None, true);
         view.track_preview(&text, mark);
         let visible = &line.spans[line.spans.partition_point(|(r, _)| r.end <= part.start)
             ..line.spans.partition_point(|(r, _)| r.start < part.end)];

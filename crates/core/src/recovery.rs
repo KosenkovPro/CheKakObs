@@ -44,17 +44,23 @@ fn numbered_copy(stem: &str, suffix: &str) -> Result<String> {
     use unicode_segmentation::UnicodeSegmentation;
     let split = stem.rfind('/').map_or(0, |i| i + 1);
     let (parent, leaf) = stem.split_at(split);
-    let room = 255usize.min(4096usize.saturating_sub(parent.len()))
+    let room = 255usize
+        .min(4096usize.saturating_sub(parent.len()))
         .saturating_sub(suffix.len());
     let mut end = leaf.len();
     if end > room {
-        end = leaf.grapheme_indices(true)
+        end = leaf
+            .grapheme_indices(true)
             .map(|(i, cluster)| i + cluster.len())
             .take_while(|&n| n <= room)
             .last()
             .unwrap_or(0);
     }
-    let short = if end == leaf.len() { leaf } else { leaf[..end].trim_end_matches([' ', '.']) };
+    let short = if end == leaf.len() {
+        leaf
+    } else {
+        leaf[..end].trim_end_matches([' ', '.'])
+    };
     if short.is_empty() {
         return Err("Для копии нужно более короткое имя или путь".into());
     }
@@ -1285,7 +1291,8 @@ impl Vault {
         {
             return Err("Подготовленная копия изменилась".into());
         }
-        tmp.persist_noclobber(dest).map_err(|e| copy_error(e.error))?;
+        tmp.persist_noclobber(dest)
+            .map_err(|e| copy_error(e.error))?;
         self.index_folders(path);
         Ok(claim)
     }
@@ -1642,7 +1649,11 @@ mod copy_tests {
     #[test]
     fn generated_copy_names_preserve_folders_and_complete_graphemes() {
         let leaf = "и\u{306}🧭".repeat(31);
-        for suffix in [" — копия 1.md", " (recovered 12).base", " (recovered 10000).canvas"] {
+        for suffix in [
+            " — копия 1.md",
+            " (recovered 12).base",
+            " (recovered 10000).canvas",
+        ] {
             let path = numbered_copy(&format!("Планы/{leaf}"), suffix).unwrap();
             let name = path.strip_prefix("Планы/").unwrap();
             assert!(name.len() <= 255 && name.encode_utf16().count() <= 255);
@@ -1662,7 +1673,10 @@ mod copy_tests {
         let mut v = Vault::open(root.path()).unwrap();
         let copy = v.duplicate_closed_note(name).unwrap();
         assert_ne!(name, copy);
-        assert_eq!(fs::read(root.path().join(&copy)).unwrap(), original.as_bytes());
+        assert_eq!(
+            fs::read(root.path().join(&copy)).unwrap(),
+            original.as_bytes()
+        );
         let plan = crate::TreeTrashPlan::review_closed_note(&v, name, || false).unwrap();
         assert!(!plan.is_folder());
         fs::write(&path, "Изменено").unwrap();

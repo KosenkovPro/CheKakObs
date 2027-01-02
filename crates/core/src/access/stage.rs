@@ -1,6 +1,6 @@
-use crate::access::{Path, Result, fs};
 #[cfg(windows)]
 use crate::access::{self, err};
+use crate::access::{Path, Result, fs};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Purpose {

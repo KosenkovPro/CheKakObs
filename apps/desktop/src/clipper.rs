@@ -481,15 +481,13 @@ impl Desk {
                         lang.text("Новая заметка", "New note"),
                         d.path()
                     ))
-                    .child(
-                        div().text_sm().child(format!(
+                    .child(div().text_sm().child(format!(
                             "{} · {}",
                             lang.text("Шаблон", "Template"),
                             p.template
                                 .as_deref()
                                 .unwrap_or(lang.text("Стандартная вырезка", "Default clip"))
-                        )),
-                    );
+                        )));
                 footer = footer.child(button("clip-edit", lang.text("Назад", "Back")).on_click(
                     cx.listener(|s, _, w, cx| {
                         if let Some(p) = &mut s.clip {

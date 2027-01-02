@@ -909,35 +909,74 @@ mod tab_theme_tests {
         assert_eq!(style.file_header(), (Some(17.5), Some(550.), "flex-start"));
         assert_eq!(style.file_width(16), Some(720));
         assert_eq!(style.file_width(20), Some(900));
-        let width = |value: &str| parse(&format!("body {{ --file-line-width: {value}; }}")).unwrap().colors.tasks(true);
-        assert_eq!(width("70vw").file_width_at(16, Some(1200.), None), Some(840));
-        let in_window = |spec: &str, x, y| width(spec).file_width_in_window(16, Some(x), Some(y), None);
+        let width = |value: &str| {
+            parse(&format!("body {{ --file-line-width: {value}; }}"))
+                .unwrap()
+                .colors
+                .tasks(true)
+        };
+        assert_eq!(
+            width("70vw").file_width_at(16, Some(1200.), None),
+            Some(840)
+        );
+        let in_window =
+            |spec: &str, x, y| width(spec).file_width_in_window(16, Some(x), Some(y), None);
         assert_eq!(in_window("80vh", 1400., 800.), Some(640));
         assert_eq!(in_window("80vmin", 800., 1400.), Some(640));
         assert_eq!(in_window("50vmax", 1400., 800.), Some(700));
         assert_eq!(in_window("50vmax", 1400., 0.), None);
-        assert_eq!(in_window("clamp(35em, 60vw, 900px)", 1400., 800.), Some(840));
+        assert_eq!(
+            in_window("clamp(35em, 60vw, 900px)", 1400., 800.),
+            Some(840)
+        );
         assert_eq!(in_window("min(50rem, 80vh)", 1500., 800.), Some(640));
         assert_eq!(in_window("calc(75vw - 2em)", 1200., 800.), Some(868));
         let combined = width("min(80ch, calc(100% - 2rem))");
-        assert_eq!(combined.file_width_in_pane(16, 1600., 800., Some(10.), 750.), Some(718));
-        assert_eq!(combined.file_width_in_pane(16, 1600., 800., Some(10.), 1200.), Some(800));
+        assert_eq!(
+            combined.file_width_in_pane(16, 1600., 800., Some(10.), 750.),
+            Some(718)
+        );
+        assert_eq!(
+            combined.file_width_in_pane(16, 1600., 800., Some(10.), 1200.),
+            Some(800)
+        );
         assert_eq!(combined, width("min(80ch, 100% - 2rem)"));
         assert_eq!(combined, width(&combined.css("--file-line-width").unwrap()));
         let mixed = width("calc(90% - 2em)");
         assert!(mixed.file_width_needs_pane());
-        assert_eq!(mixed.file_width_in_pane(16, 1600., 800., None, 1000.), Some(868));
-        assert_eq!(mixed.file_width_in_pane(16, 1600., 800., None, 800.), Some(688));
-        assert_eq!(width("min(75%, 60vw)").file_width_in_pane(16, 1600., 800., None, 800.), Some(600));
-        assert_eq!(width("clamp(50ch, 80%, 900px)").file_width_in_pane(16,1600.,800.,Some(10.),1200.),Some(900));
+        assert_eq!(
+            mixed.file_width_in_pane(16, 1600., 800., None, 1000.),
+            Some(868)
+        );
+        assert_eq!(
+            mixed.file_width_in_pane(16, 1600., 800., None, 800.),
+            Some(688)
+        );
+        assert_eq!(
+            width("min(75%, 60vw)").file_width_in_pane(16, 1600., 800., None, 800.),
+            Some(600)
+        );
+        assert_eq!(
+            width("clamp(50ch, 80%, 900px)").file_width_in_pane(16, 1600., 800., Some(10.), 1200.),
+            Some(900)
+        );
         let adaptive = width("max(68ch, 50vw)");
         assert!(adaptive.file_width_uses_zero());
-        assert_eq!(adaptive.file_width_at(16, Some(1000.), Some(10.)), Some(680));
-        assert_eq!(adaptive.css("--file-line-width").as_deref(), Some("max(68ch, 50vw)"));
+        assert_eq!(
+            adaptive.file_width_at(16, Some(1000.), Some(10.)),
+            Some(680)
+        );
+        assert_eq!(
+            adaptive.css("--file-line-width").as_deref(),
+            Some("max(68ch, 50vw)")
+        );
         assert_eq!(width("75%").file_width_fraction(), Some(0.75));
         assert_eq!(width("80ch").file_width_at(16, None, Some(9.5)), Some(760));
         assert_eq!(width("80ch").file_width(16), None);
-        assert_eq!(width("80ch").css("--file-line-width").as_deref(), Some("80ch"));
+        assert_eq!(
+            width("80ch").css("--file-line-width").as_deref(),
+            Some("80ch")
+        );
         let mut a = crate::Appearance {
             theme_colors: import.colors,
             font: 16,
@@ -1073,13 +1112,34 @@ mod tab_theme_tests {
 
     #[test]
     fn paragraph_spacing_roundtrips_with_dark_override() {
-        let import = parse("body { --p-spacing: calc(1em - .25em); } .theme-dark { --p-spacing: 0px; }").unwrap();
+        let import =
+            parse("body { --p-spacing: calc(1em - .25em); } .theme-dark { --p-spacing: 0px; }")
+                .unwrap();
         assert!(import.issues.is_empty());
         let colors = import.colors;
-        assert_eq!(colors.tasks(true).paragraph_spacing.unwrap().pixels(20.,16.,0.), 15.);
-        assert_eq!(colors.tasks(false).paragraph_spacing.unwrap().pixels(20.,16.,0.), 0.);
+        assert_eq!(
+            colors
+                .tasks(true)
+                .paragraph_spacing
+                .unwrap()
+                .pixels(20., 16., 0.),
+            15.
+        );
+        assert_eq!(
+            colors
+                .tasks(false)
+                .paragraph_spacing
+                .unwrap()
+                .pixels(20., 16., 0.),
+            0.
+        );
         assert_eq!(parse(&colors.to_css()).unwrap().colors, colors);
-        assert!(parse("body { --p-spacing: -2px; }").unwrap().colors.is_empty());
+        assert!(
+            parse("body { --p-spacing: -2px; }")
+                .unwrap()
+                .colors
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1087,15 +1147,28 @@ mod tab_theme_tests {
         let import = parse(
             "body { --heading-spacing: calc(.5em + .25em); --list-spacing: 3px; }
              .theme-dark { --heading-spacing: 0px; }",
-        ).unwrap();
+        )
+        .unwrap();
         assert!(import.issues.is_empty());
         let colors = import.colors;
         let light = colors.tasks(true);
         assert_eq!(light.heading_spacing.unwrap().pixels(20., 16., 0.), 15.);
         assert_eq!(light.spacing.unwrap().pixels(20., 16., 0.), 3.);
-        assert_eq!(colors.tasks(false).heading_spacing.unwrap().pixels(20., 16., 0.), 0.);
+        assert_eq!(
+            colors
+                .tasks(false)
+                .heading_spacing
+                .unwrap()
+                .pixels(20., 16., 0.),
+            0.
+        );
         assert_eq!(parse(&colors.to_css()).unwrap().colors, colors);
-        assert!(parse("body { --heading-spacing: -1em; }").unwrap().colors.is_empty());
+        assert!(
+            parse("body { --heading-spacing: -1em; }")
+                .unwrap()
+                .colors
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1156,7 +1229,10 @@ mod tab_theme_tests {
         assert_eq!(light.strong_weight(light.heading_weight(2).unwrap()), 1000.);
         assert_eq!(light.strong_weight(900.), 1000.);
         assert_eq!(result.colors.tasks(false).strong_weight(800.), 720.);
-        assert_eq!(parse(&result.colors.to_css()).unwrap().colors, result.colors);
+        assert_eq!(
+            parse(&result.colors.to_css()).unwrap().colors,
+            result.colors
+        );
     }
 
     #[test]
@@ -1267,7 +1343,9 @@ mod tab_theme_tests {
             let patterned = parse(&rule).unwrap().colors;
             assert_eq!(patterned.tasks(true).missing_pattern().unwrap().css(), name);
             assert_eq!(parse(&patterned.to_css()).unwrap().colors, patterned);
-            let reset = parse("body { --link-unresolved-decoration-style: solid; }").unwrap().colors;
+            let reset = parse("body { --link-unresolved-decoration-style: solid; }")
+                .unwrap()
+                .colors;
             assert_eq!(patterned.overlay(reset).tasks(true).missing_pattern(), None);
         }
         assert_eq!(dark.missing_opacity(), 0.35);
@@ -1293,11 +1371,19 @@ mod tab_theme_tests {
         assert_eq!(style.link_width_for(false, false, 16.), 2.);
         assert_eq!(style.link_width_for(false, true, 20.), 2.);
         assert_eq!(style.link_width_for(true, true, 20.), 4.);
-        assert_eq!(style.link_line(false, false, false).1.unwrap().css(), "dotted");
+        assert_eq!(
+            style.link_line(false, false, false).1.unwrap().css(),
+            "dotted"
+        );
         assert_eq!(style.link_line(false, true, false), (true, None));
-        assert_eq!(style.link_line(true, true, false).1.unwrap().css(), "double");
+        assert_eq!(
+            style.link_line(true, true, false).1.unwrap().css(),
+            "double"
+        );
         assert_eq!(parse(&colors.to_css()).unwrap().colors, colors);
-        let reset = parse("body { --link-decoration: underline; }").unwrap().colors;
+        let reset = parse("body { --link-decoration: underline; }")
+            .unwrap()
+            .colors;
         let next = colors.overlay(reset).tasks(true);
         assert_eq!(next.link_line(false, false, false), (false, None));
         assert_eq!(next.link_line_color(false, false), None);

@@ -714,7 +714,7 @@ pub(super) struct Palette {
     error: String,
 }
 
-fn history_available(cmd: &Cmd, reopen: bool, history: (bool,bool)) -> bool {
+fn history_available(cmd: &Cmd, reopen: bool, history: (bool, bool)) -> bool {
     match cmd {
         Cmd::Reopen => reopen,
         Cmd::GoBack => history.0,
@@ -1731,8 +1731,14 @@ impl Popout {
             else {
                 return false;
             };
-            if self.search.input.read(cx).is_composing() || cx.has_active_drag()
-                || !history_available(&action, self.closed.available(), (self.trail.available(true), self.trail.available(false))) {
+            if self.search.input.read(cx).is_composing()
+                || cx.has_active_drag()
+                || !history_available(
+                    &action,
+                    self.closed.available(),
+                    (self.trail.available(true), self.trail.available(false)),
+                )
+            {
                 return false;
             }
             if from_palette {
@@ -2464,14 +2470,23 @@ impl Popout {
 
 impl Popout {
     pub(crate) fn preview_cli_template(
-        &mut self, id: EntityId, source: &str, w: &mut Window, cx: &mut Context<Self>,
+        &mut self,
+        id: EntityId,
+        source: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
     ) {
         w.activate_window();
-        if self.palette.is_some() || self.picture.is_some() || self.field_sheet.is_some()
-            || self.link_choice.is_some() || self.blank.quick.is_some()
-            || self.readers.contains_key(&id) || cx.has_active_drag()
+        if self.palette.is_some()
+            || self.picture.is_some()
+            || self.field_sheet.is_some()
+            || self.link_choice.is_some()
+            || self.blank.quick.is_some()
+            || self.readers.contains_key(&id)
+            || cx.has_active_drag()
         {
-            self.format_error = Some("Завершите действие и вернитесь к редактированию заметки".into());
+            self.format_error =
+                Some("Завершите действие и вернитесь к редактированию заметки".into());
             cx.notify();
             return;
         }
@@ -2947,7 +2962,11 @@ impl Popout {
         }
         if !matches!(
             name,
-            "desktop_commands" | "desktop_execute" | "desktop_palette" | "desktop_follow_shortcut" | "desktop_extensions"
+            "desktop_commands"
+                | "desktop_execute"
+                | "desktop_palette"
+                | "desktop_follow_shortcut"
+                | "desktop_extensions"
         ) {
             return self.mcp_picker(target, name, args, w, cx);
         }
@@ -2989,13 +3008,20 @@ impl Popout {
                         && (!reading || reader_command(cmd))
                         && target.accepts(desk, handle, cmd, cx, count)
                 };
-                if matches!(name, "desktop_palette" | "desktop_follow_shortcut" | "desktop_extensions") {
+                if matches!(
+                    name,
+                    "desktop_palette" | "desktop_follow_shortcut" | "desktop_extensions"
+                ) {
                     let context = shortcut_context(desk, handle, target)
                         .ok_or("Window target unavailable")?;
                     let allowed = |cmd: &Cmd| match cmd {
-                        Cmd::Extension(..) => history_available(cmd, self.closed.available(),
-                            (self.trail.available(true), self.trail.available(false)))
-                            && target.accepts(desk, handle, cmd, cx, count),
+                        Cmd::Extension(..) => {
+                            history_available(
+                                cmd,
+                                self.closed.available(),
+                                (self.trail.available(true), self.trail.available(false)),
+                            ) && target.accepts(desk, handle, cmd, cx, count)
+                        }
                         _ => available(cmd),
                     };
                     if name == "desktop_extensions" {

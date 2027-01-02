@@ -151,7 +151,10 @@ impl Sources {
             .embeds
             .iter()
             .filter_map(|(row, r, raw)| {
-                let table = tables.binary_search_by_key(row, |t| t.row).ok().map(|i| &tables[i]);
+                let table = tables
+                    .binary_search_by_key(row, |t| t.row)
+                    .ok()
+                    .map(|i| &tables[i]);
                 let raw = self.resolved_embeds.get(&r.start).unwrap_or(raw);
                 Some((*row, r.clone(), v.pdf_embed_at(from, raw, r, table)?))
             })
@@ -600,26 +603,37 @@ impl SpacerProvider for Media {
             slots[start..end].to_vec()
         };
         let bases = self.bases.borrow();
-        let base = player
-            .or_else(|| {
-                bases
-                    .iter()
-                    .find(|(r, _, _)| *r == line)
-                    .and_then(|(_, desk, pane)| {
-                        desk.update(cx, |s, cx| s.live_panel(*pane, line, cx))
-                            .ok()
-                            .flatten()
-                    })
-            });
+        let base = player.or_else(|| {
+            bases
+                .iter()
+                .find(|(r, _, _)| *r == line)
+                .and_then(|(_, desk, pane)| {
+                    desk.update(cx, |s, cx| s.live_panel(*pane, line, cx))
+                        .ok()
+                        .flatten()
+                })
+        });
         let base = if pdfs.is_empty() {
             base
         } else {
-            let mut top = self.pdf_offsets.borrow().get(&line).copied().unwrap_or_default();
+            let mut top = self
+                .pdf_offsets
+                .borrow()
+                .get(&line)
+                .copied()
+                .unwrap_or_default();
             let mut stack = div().relative().size_full().children(base);
             for slot in pdfs {
                 let height = slot.height();
                 if let Some(panel) = slot.panel(cx) {
-                    stack = stack.child(div().absolute().top(px(top)).w_full().h(px(height)).child(panel));
+                    stack = stack.child(
+                        div()
+                            .absolute()
+                            .top(px(top))
+                            .w_full()
+                            .h(px(height))
+                            .child(panel),
+                    );
                 }
                 top += height;
             }

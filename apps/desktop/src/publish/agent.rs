@@ -102,10 +102,12 @@ impl Desk {
                         )
                     })
                     .collect();
-                summary = json!({"files":e.files(),"bytes":e.bytes(),"serverState":form.review.as_ref().map(|r|r.status()),"published":form.done,"manualConfirmation":true});
-                if form.done.is_none() {
-                    actions.push("back");
-                }
+                summary = form.mcp_state(
+                    cx,
+                    e,
+                    e.strict_line_breaks() == self.workspace.strict_line_breaks,
+                    &mut actions,
+                );
             } else if let (Some(proof), Some(e)) = (&p.proof, edition) {
                 let current = e.strict_line_breaks() == self.workspace.strict_line_breaks;
                 summary = json!({"pdf":p.pdf.describe(), "pdfPage":proof.page,
@@ -322,6 +324,13 @@ impl Desk {
         if !actions.contains(&op) || composing {
             return Err("Action unavailable or input unfinished");
         }
+        let sensitive = matches!(
+            op,
+            "compareSite" | "uploadSite" | "rememberMatch" | "confirmRemoval" | "copySiteUrl"
+        );
+        if sensitive && a["reviewed"] != true || !sensitive && a.get("reviewed").is_some() {
+            return Err("Supply reviewed=true only for a reviewed site action");
+        }
         if matches!(op, "select" | "deselect" | "approve" | "cycle" | "home")
             != a.get("path").is_some()
             || matches!(
@@ -377,6 +386,25 @@ impl Desk {
         match op {
             "close" => self.close_publish(w, cx),
             "publishDialog" => self.open_publication_network(w, cx),
+            "compareSite" => self.send_publication(network::Action::Inspect, cx),
+            "uploadSite" => self.send_publication(network::Action::Upload, cx),
+            "rememberMatch" => self.send_publication(network::Action::Remember, cx),
+            "requestRemoval" | "cancelRemoval" => {
+                p.network
+                    .as_mut()
+                    .ok_or("Open network panel")?
+                    .set_removal(op == "requestRemoval");
+                p.review_version += 1;
+            }
+            "confirmRemoval" => self.send_publication(network::Action::Remove, cx),
+            "copySiteUrl" => {
+                let url = p
+                    .network
+                    .as_ref()
+                    .and_then(network::Form::verified_url)
+                    .ok_or("No confirmed site")?;
+                cx.write_to_clipboard(ClipboardItem::new_string(url));
+            }
             "back" if mode == "network" => self.leave_network(w, cx),
             "nextPage" if mode == "network" => p.network.as_mut().unwrap().offset = start + 100,
             "previousPage" if mode == "network" => {

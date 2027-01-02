@@ -6,9 +6,14 @@ pub mod webdav;
 pub use activity::{Batch, Entry, History};
 
 pub fn local_version_time(seconds: u64) -> String {
-    i64::try_from(seconds).ok()
+    i64::try_from(seconds)
+        .ok()
         .and_then(|s| jiff::Timestamp::from_second(s).ok())
-        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M:%S").to_string())
+        .map(|t| {
+            t.to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
         .unwrap_or_else(|| "—".into())
 }
 mod markdown;
@@ -1250,7 +1255,13 @@ mod tests {
         fs::write(local.root.join("B.md"), "B").unwrap();
         let initial = local.sync_state().unwrap();
         let paused = local.set_sync_paused(initial, true).unwrap();
-        assert!(Vault::open(&local.root).unwrap().sync_state().unwrap().paused);
+        assert!(
+            Vault::open(&local.root)
+                .unwrap()
+                .sync_state()
+                .unwrap()
+                .paused
+        );
         assert!(local.set_sync_paused(initial, false).is_err());
         assert!(!Vault::open(&peer).unwrap().sync_state().unwrap().paused);
         let plan = local.pair(&peer).unwrap();
@@ -1268,7 +1279,10 @@ mod tests {
         assert!(result.is_err());
         assert!(progress.status().stopped);
         assert_eq!(progress.status().done, 1);
-        assert_eq!(peer.join("A.md").exists() as u8 + peer.join("B.md").exists() as u8, 1);
+        assert_eq!(
+            peer.join("A.md").exists() as u8 + peer.join("B.md").exists() as u8,
+            1
+        );
         assert!(!local.sync_state().unwrap().paused);
     }
 

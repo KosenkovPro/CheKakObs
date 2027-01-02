@@ -247,7 +247,10 @@ impl Vault {
         }
         let file_path = self.search_attachment(path)?;
         let bytes = access::read_stable_bytes(
-            &file_path, self.open_move_input(&file_path)?, LIMIT, "PDF больше 64 МиБ",
+            &file_path,
+            self.open_move_input(&file_path)?,
+            LIMIT,
+            "PDF больше 64 МиБ",
         )?;
         if bytes.len() as u64 != before.0 || self.pdf_stamp(path) != Some(before) {
             return Err("Документ изменился при чтении".into());

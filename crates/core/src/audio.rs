@@ -557,7 +557,9 @@ mod tests {
         pcm.extend((0..4096).map(|i| if i % 2 == 0 { i16::MIN } else { i16::MAX }));
         pcm.push(-1);
         clip.push(&pcm).unwrap();
-        let prepared = v.prepare_recording_as(&mut clip, RecordingFormat::Flac).unwrap();
+        let prepared = v
+            .prepare_recording_as(&mut clip, RecordingFormat::Flac)
+            .unwrap();
         let name = v.commit_recording(prepared).unwrap();
         assert!(name.ends_with(".flac"));
         assert_eq!(&fs::read(dir.path().join(&name)).unwrap()[..4], b"fLaC");
@@ -577,7 +579,10 @@ mod tests {
         let mut clip = v.start_recording(16000).unwrap();
         clip.preserve_draft();
         clip.push(&[11, 12, 13]).unwrap();
-        drop(v.prepare_recording_as(&mut clip, RecordingFormat::Flac).unwrap());
+        drop(
+            v.prepare_recording_as(&mut clip, RecordingFormat::Flac)
+                .unwrap(),
+        );
         drop(clip);
         let mut retry = v.recover_recording().unwrap();
         let path = v.publish_recording(&mut retry).unwrap();

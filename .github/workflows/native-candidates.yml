@@ -1,4 +1,4 @@
-name: Prepare CheKakObs 1.0.1-rc.1 candidates
+name: Prepare CheKakObs 1.0.1 candidates
 run-name: Native candidates for ${{ github.sha }}
 
 on:
@@ -11,14 +11,14 @@ on:
         default: auto
         required: true
       accepted_set:
-        description: 'Optional accepted run ID and SHA256SUMS.txt digest (ID:hash), for draft or prerelease on main'
+        description: 'Optional accepted run ID and SHA256SUMS.txt digest (ID:hash), for draft or stable on main'
         type: string
         required: false
         default: ''
       delivery:
         description: 'What to do after all packages are ready'
         type: choice
-        options: [artifacts, draft, prerelease]
+        options: [artifacts, draft, stable]
         default: artifacts
         required: true
 
@@ -50,7 +50,7 @@ jobs:
             runner: macos-15
             suffix: tar.gz
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    timeout-minutes: 300
     steps:
       - name: Support long paths on the Windows runner
         if: runner.os == 'Windows'
@@ -62,24 +62,24 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - name: Require desktop 1.0.1-rc.1 before building
+      - name: Require desktop 1.0.1 before building
         shell: python {0}
         run: |
           from pathlib import Path
           import tomllib
           version = tomllib.loads(Path("apps/desktop/Cargo.toml").read_text("utf-8"))["package"]["version"]
-          if version != "1.0.1-rc.1":
-              raise SystemExit(f"Expected 1.0.1-rc.1, found {version}")
+          if version != "1.0.1":
+              raise SystemExit(f"Expected 1.0.1, found {version}")
       - name: Install Rust on Windows
         if: runner.os == 'Windows'
-        run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
+        run: rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
       - name: Prepare Rust dependencies alongside the native toolchain
         if: runner.os != 'Windows'
         shell: bash
         run: |
           (
             set -eo pipefail
-            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+            rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
             host=$(rustc -vV | awk '/^host:/ {print $2}')
             cargo fetch --locked --target "$host"
           ) &
@@ -90,7 +90,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends build-essential cmake clang libclang-dev \
             pkg-config libasound2-dev libfontconfig1-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libvulkan-dev
+            libxcb-xfixes0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libvulkan-dev xvfb xauth mesa-vulkan-drivers fonts-dejavu-core
           elif ! xcrun metal --version; then
             xcodebuild -downloadComponent MetalToolchain
             xcrun metal --version
@@ -128,10 +128,37 @@ jobs:
               print(f'CARGO_BUILD_JOBS={jobs}', file=env)
       - name: Package native desktop, CLI and MCP
         run: python scripts/package-desktop.py --release-target ${{ matrix.target }}
+      - name: Run native regression on the packaged Unix candidate
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          PACKAGE: CheKakObs-v1.0.1-${{ matrix.target }}
+          CK_SECOND: '1'
+        run: |
+          set -euo pipefail
+          archive="$PWD/target/candidates/$PACKAGE.tar.gz"
+          extracted="$RUNNER_TEMP/installed"
+          mkdir "$extracted"
+          tar -xzf "$archive" -C "$extracted"
+          run=(pwsh -NoProfile -File scripts/check.ps1 -NativeRuns 1 -Archive "$archive" -Candidate "$extracted/$PACKAGE")
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a -s '-screen 0 1920x1080x24 -screen 1 1920x1080x24' "${run[@]}"
+          else
+            "${run[@]}"
+          fi
+      - name: Retain native test reports
+        if: always() && runner.os != 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: regression-${{ matrix.target }}
+          path: |
+            target/checks/*/*.log
+            target/checks/*/*.json
+          overwrite: true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-${{ matrix.target }}
-          path: target/candidates/CheKakObs-v1.0.1-rc.1-${{ matrix.target }}.${{ matrix.suffix }}
+          path: target/candidates/CheKakObs-v1.0.1-${{ matrix.target }}.${{ matrix.suffix }}
           if-no-files-found: error
           overwrite: true
           compression-level: 0
@@ -160,7 +187,7 @@ jobs:
           (docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image") &
           pull_pid=$!
           trap 'kill "$pull_pid" 2>/dev/null || true' EXIT
-          python scripts/release_set.py 1.0.1-rc.1 incoming --expected-commit "$GITHUB_SHA"
+          python scripts/release_set.py 1.0.1 incoming --expected-commit "$GITHUB_SHA"
           wait "$pull_pid"
           trap - EXIT
       - name: Provide zstd for reading the final Arch payload
@@ -173,13 +200,13 @@ jobs:
         run: python scripts/linux-packages.py
       - name: Identify this set for acceptance
         run: |
-          python scripts/release_links.py 1.0.1-rc.1 target/release-sets/1.0.1-rc.1
-          hash=$(sha256sum target/release-sets/1.0.1-rc.1/SHA256SUMS.txt | cut -d' ' -f1)
+          python scripts/release_links.py 1.0.1 target/release-sets/1.0.1
+          hash=$(sha256sum target/release-sets/1.0.1/SHA256SUMS.txt | cut -d' ' -f1)
           echo "Acceptance ID $GITHUB_RUN_ID:$hash" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: CheKakObs-1.0.1-rc.1-${{ github.sha }}
-          path: target/release-sets/1.0.1-rc.1/
+          name: CheKakObs-1.0.1-${{ github.sha }}
+          path: target/release-sets/1.0.1/
           if-no-files-found: error
           overwrite: true
           compression-level: 0
@@ -187,6 +214,7 @@ jobs:
   release:
     if: >-
       always() && !cancelled() && github.ref == 'refs/heads/main' && inputs.delivery != 'artifacts' &&
+      (inputs.delivery != 'stable' || inputs.accepted_set != '') &&
       ((inputs.accepted_set == '' && needs.stage.result == 'success') ||
        (inputs.accepted_set != '' && needs.stage.result == 'skipped'))
     needs: stage
@@ -194,7 +222,7 @@ jobs:
     permissions:
       contents: write
       actions: read
-    concurrency: release-v1.0.1-rc.1
+    concurrency: release-v1.0.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -203,7 +231,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         if: inputs.accepted_set == ''
         with:
-          name: CheKakObs-1.0.1-rc.1-${{ github.sha }}
+          name: CheKakObs-1.0.1-${{ github.sha }}
           path: packages
       - name: Retrieve accepted packages from the same commit
         if: inputs.accepted_set != ''
@@ -218,7 +246,7 @@ jobs:
               .head_sha == $sha and .head_branch == "main" and .head_repository.full_name == $repo and
               .path == ".github/workflows/native-candidates.yml" and .event == "workflow_dispatch" and
               .conclusion == "success"'
-          gh run download "$run_id" -n "CheKakObs-1.0.1-rc.1-$GITHUB_SHA" -D packages
+          gh run download "$run_id" -n "CheKakObs-1.0.1-$GITHUB_SHA" -D packages
           echo "${ACCEPTED#*:}  packages/SHA256SUMS.txt" | sha256sum --strict -c -
       - name: Attach complete set before publication
         env:
@@ -231,8 +259,8 @@ jobs:
           diff -u <(find . -type f ! -name SHA256SUMS.txt -printf '%f\n' | sort) <(cut -c67- SHA256SUMS.txt | sort)
           sha256sum --strict -c SHA256SUMS.txt
           test "$(wc -l < SHA256SUMS.txt)" -eq 6
-          python ../scripts/release_links.py 1.0.1-rc.1 .
-          gh release create v1.0.1-rc.1 --draft --prerelease --target "$GITHUB_SHA" --title "CheKakObs 1.0.1-rc.1" --notes-file ../docs/RELEASE-1.0.1-rc.1.md ./*
-          if [ "$DELIVERY" = prerelease ]; then
-            gh release edit v1.0.1-rc.1 --draft=false --prerelease --latest=false
+          python ../scripts/release_links.py 1.0.1 .
+          gh release create v1.0.1 --draft --target "$GITHUB_SHA" --title "CheKakObs 1.0.1" --notes-file ../docs/RELEASE-1.0.1.md ./*
+          if [ "$DELIVERY" = stable ]; then
+            gh release edit v1.0.1 --draft=false --latest
           fi

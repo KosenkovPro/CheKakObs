@@ -33,23 +33,43 @@ pub(crate) enum CardAction {
     Embed,
 }
 impl CardAction {
-    pub(crate) fn menu(lang: vault::UiLanguage, page: u32, count: Option<u32>, reset: bool) -> Vec<(&'static str, Self)> {
+    pub(crate) fn menu(
+        lang: vault::UiLanguage,
+        page: u32,
+        count: Option<u32>,
+        reset: bool,
+    ) -> Vec<(&'static str, Self)> {
         let mut items = vec![
-            (lang.text("Копировать ссылку на страницу", "Copy link to page"), Self::Link),
-            (lang.text("Копировать встраивание страницы", "Copy page embed"), Self::Embed),
+            (
+                lang.text("Копировать ссылку на страницу", "Copy link to page"),
+                Self::Link,
+            ),
+            (
+                lang.text("Копировать встраивание страницы", "Copy page embed"),
+                Self::Embed,
+            ),
         ];
         if page > 1
             && let Ok(step) = i32::try_from(page - 1)
         {
-            items.push((lang.text("Первая страница", "First page"), Self::Step(-step)));
+            items.push((
+                lang.text("Первая страница", "First page"),
+                Self::Step(-step),
+            ));
         }
         if let Some(last) = count.filter(|&n| n > page)
             && let Ok(step) = i32::try_from(last - page)
         {
-            items.push((lang.text("Последняя страница", "Last page"), Self::Step(step)));
+            items.push((
+                lang.text("Последняя страница", "Last page"),
+                Self::Step(step),
+            ));
         }
         if reset {
-            items.push((lang.text("Вернуться к исходной странице", "Return to original page"), Self::Original));
+            items.push((
+                lang.text("Вернуться к исходной странице", "Return to original page"),
+                Self::Original,
+            ));
         }
         items
     }
@@ -2346,7 +2366,12 @@ impl Desk {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let reset = host.original(self).is_some_and(|p| p != t.page);
-        let items = CardAction::menu(self.appearance.language, t.page, self.pdf.page_count(t), reset);
+        let items = CardAction::menu(
+            self.appearance.language,
+            t.page,
+            self.pdf.page_count(t),
+            reset,
+        );
         let buttons = host.clone();
         let target = t.clone();
         let owner = cx.weak_entity();
@@ -2407,7 +2432,12 @@ impl Desk {
                 div()
                     .id(id)
                     .role(Role::Button)
-                    .aria_label(format!("{hint} · {} · {} {}", t.path, lang.text("страница", "page"), t.page))
+                    .aria_label(format!(
+                        "{hint} · {} · {} {}",
+                        t.path,
+                        lang.text("страница", "page"),
+                        t.page
+                    ))
                     .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint).build(w, cx))
                     .rounded_md()
                     .px_2()
@@ -2451,9 +2481,13 @@ impl Desk {
                 div()
                     .id("pdf-embedded-page")
                     .role(Role::Button)
-                    .aria_label(format!("{} · {} · {} {}",
-                        self.appearance.language.text("Открыть PDF", "Open PDF"), t.path,
-                        self.appearance.language.text("страница", "page"), t.page))
+                    .aria_label(format!(
+                        "{} · {} · {} {}",
+                        self.appearance.language.text("Открыть PDF", "Open PDF"),
+                        t.path,
+                        self.appearance.language.text("страница", "page"),
+                        t.page
+                    ))
                     .cursor_pointer()
                     .w_full()
                     .h(px(t.height.unwrap_or(420) as f32))

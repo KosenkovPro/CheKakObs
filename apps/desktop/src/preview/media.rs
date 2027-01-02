@@ -31,11 +31,7 @@ impl Desk {
         }
         let mut body = div().flex().flex_col().gap_2().text_sm();
         if let Some((frame, dims)) = picture {
-            let reserve = if !media.time.is_explicit() {
-                48.
-            } else {
-                76.
-            };
+            let reserve = if !media.time.is_explicit() { 48. } else { 76. };
             if card.height >= px(112. + reserve) {
                 let fit = picture_size(size(width, card.height - px(reserve)), *dims);
                 body = body.child(

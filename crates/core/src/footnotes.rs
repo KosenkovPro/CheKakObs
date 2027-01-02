@@ -204,7 +204,9 @@ fn free_labels(text: &str) -> impl Iterator<Item = String> + use<> {
                 .flatten()
         })
         .collect::<std::collections::BTreeSet<_>>();
-    (1..).filter(move |n| !used.contains(n)).map(|n| format!("[^{n}]"))
+    (1..)
+        .filter(move |n| !used.contains(n))
+        .map(|n| format!("[^{n}]"))
 }
 
 fn fresh_label(text: &str) -> String {
@@ -226,9 +228,7 @@ pub fn insert_footnote(
     let body = properties::body(text);
     if ordered.is_empty()
         || ordered.windows(2).any(|w| {
-            w[0].0.end > w[1].0.start
-                || w[0].0.start == w[1].0.start
-                || w[0].0.end == w[1].0.end
+            w[0].0.end > w[1].0.start || w[0].0.start == w[1].0.start || w[0].0.end == w[1].0.end
         })
     {
         return Err("Выберите непересекающиеся места для сносок".into());
@@ -241,7 +241,9 @@ pub fn insert_footnote(
     let (projected, _) = crate::delimiters::project(text);
     let visible = references::mask_code(&projected);
     let notes = parse(&projected, &visible);
-    let links: Vec<_> = crate::graph::visible_links(text, &visible).map(|(r, _, _)| r).collect();
+    let links: Vec<_> = crate::graph::visible_links(text, &visible)
+        .map(|(r, _, _)| r)
+        .collect();
     let mut labels = (!inline).then(|| free_labels(text));
     let mut candidate = String::new();
     let mut markers = Vec::with_capacity(ordered.len());
@@ -249,7 +251,11 @@ pub fn insert_footnote(
     let mut last = 0;
     for (selection, reversed) in &ordered {
         let selected = text.get(selection.clone()).ok_or("Выделение изменилось")?;
-        let at = if inline { selection.start } else { selection.end };
+        let at = if inline {
+            selection.start
+        } else {
+            selection.end
+        };
         if notes.iter().any(|note| {
             (!note.inline && (note.body.start..=note.body.end).contains(&at))
                 || note.uses.iter().any(|(_, r)| {

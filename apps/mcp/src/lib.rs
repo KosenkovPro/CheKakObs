@@ -194,7 +194,11 @@ fn receive(tx: mpsc::SyncSender<Job>, pending: &Pending) -> io::Result<()> {
             Err(mpsc::TrySendError::Full(job)) => {
                 if let Some(id) = job.request.get("id") {
                     pending.lock().unwrap().remove(&id.to_string());
-                    send(&error(id, -32000, "Request queue full; request not started"))?;
+                    send(&error(
+                        id,
+                        -32000,
+                        "Request queue full; request not started",
+                    ))?;
                 } else if tx.send(job).is_err() {
                     // Preserve the ordering of the initialization handshake.
                     return Ok(());

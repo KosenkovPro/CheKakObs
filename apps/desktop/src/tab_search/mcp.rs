@@ -65,9 +65,7 @@ impl Views {
                     || !a.identity.ptr_eq(&b.identity)
             })
             || self.hits.len() != next.len()
-            || self.hits.iter().zip(&next).any(|(a, b)| {
-                a.changed_since(b)
-            })
+            || self.hits.iter().zip(&next).any(|(a, b)| a.changed_since(b))
         {
             for hit in &next {
                 if let Some(role) = hit.main_group(desk)

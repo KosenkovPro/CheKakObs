@@ -911,16 +911,25 @@ impl Desk {
             offset: 0,
         });
         input.update(cx, |q, cx| q.focus(w, cx));
-        if matches!(self.picker.as_ref().map(|p| &p.mode), Some(Mode::OpenTabs(_))) {
+        if matches!(
+            self.picker.as_ref().map(|p| &p.mode),
+            Some(Mode::OpenTabs(_))
+        ) {
             let id = input.entity_id();
             cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(std::time::Duration::from_millis(350)).await;
-                    if !this.update(cx, |s, cx| s.refresh_open_tabs(id, cx)).unwrap_or(false) {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(350))
+                        .await;
+                    if !this
+                        .update(cx, |s, cx| s.refresh_open_tabs(id, cx))
+                        .unwrap_or(false)
+                    {
                         break;
                     }
                 }
-            }).detach();
+            })
+            .detach();
         }
         if let Some(saved) = resume {
             // Detached tabs use 100 rows, the main switcher uses 200.
@@ -969,8 +978,11 @@ impl Desk {
         let Some(p) = self.picker.as_ref().filter(|p| p.input.entity_id() == id) else {
             return false;
         };
-        let Mode::OpenTabs(recent) = &p.mode else { return false };
-        if cx.has_active_drag() || p.input.read(cx).is_composing()
+        let Mode::OpenTabs(recent) = &p.mode else {
+            return false;
+        };
+        if cx.has_active_drag()
+            || p.input.read(cx).is_composing()
             || p.input.read(cx).value().as_ref() != p.query
         {
             return true;
@@ -984,10 +996,16 @@ impl Desk {
         {
             return true;
         }
-        let index = p.rows.get(p.index).and_then(|(_, selected)| {
-            rows.iter().position(|(_, cmd)| matches!((cmd, selected),
-                (Cmd::TabHit(a), Cmd::TabHit(b)) if a.same(b)))
-        }).unwrap_or_else(|| p.index.min(rows.len().saturating_sub(1)));
+        let index = p
+            .rows
+            .get(p.index)
+            .and_then(|(_, selected)| {
+                rows.iter().position(|(_, cmd)| {
+                    matches!((cmd, selected),
+                (Cmd::TabHit(a), Cmd::TabHit(b)) if a.same(b))
+                })
+            })
+            .unwrap_or_else(|| p.index.min(rows.len().saturating_sub(1)));
         let p = self.picker.as_mut().unwrap();
         p.cancel_enter();
         p.cancel = Arc::default();

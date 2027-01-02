@@ -19,7 +19,12 @@ pub(crate) struct PdfOccurrence {
 impl PdfOccurrence {
     pub fn reveal_live(&self, cx: &mut App) {
         let at = self.slot.as_ref().map_or_else(
-            || self.editor.read(cx).text().line_to_byte_idx(self.row, ropey::LineType::LF),
+            || {
+                self.editor
+                    .read(cx)
+                    .text()
+                    .line_to_byte_idx(self.row, ropey::LineType::LF)
+            },
             |slot| slot.marker,
         );
         live::video::reveal_embed(at, &self.editor, cx);
@@ -238,7 +243,8 @@ impl Desk {
             }
             records.push(item);
             counts.insert((row, marker), count);
-            if a["row"] == row && a["path"] == target.path
+            if a["row"] == row
+                && a["path"] == target.path
                 && (a.get("markerByte").is_none() || marker.is_some_and(|at| a["markerByte"] == at))
             {
                 if selected.is_some() {

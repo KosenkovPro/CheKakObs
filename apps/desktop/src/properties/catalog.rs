@@ -499,7 +499,10 @@ impl Desk {
             return true;
         };
         if e.keystroke.key == "f2" {
-            if !key.is_group() && data.recovery.is_none() && e.keystroke.modifiers == gpui::Modifiers::default() {
+            if !key.is_group()
+                && data.recovery.is_none()
+                && e.keystroke.modifiers == gpui::Modifiers::default()
+            {
                 self.begin_batch(Some(i), None, w, cx)
             }
         } else if e.keystroke.modifiers.control || e.keystroke.modifiers.platform {

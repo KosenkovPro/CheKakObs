@@ -117,7 +117,11 @@ pub(super) fn patch(source: &str, index: usize, keys: &[String], present: bool) 
         "\n"
     };
     let Some(first) = view.order.first() else {
-        let old = if present { serde_json::json!([]) } else { Value::Null };
+        let old = if present {
+            serde_json::json!([])
+        } else {
+            Value::Null
+        };
         return super::patch::patch("order", source, Some(index), &old, &serde_json::json!(keys));
     };
     let start = token(source, first)?.start;

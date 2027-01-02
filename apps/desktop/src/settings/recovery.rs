@@ -161,8 +161,13 @@ impl Preferences {
         let m = k.modifiers;
         let action = match k.key.as_str() {
             "escape" if !m.modified() => Action::Automatic,
-            "enter" if crate::hotkeys::primary(m)
-                && !(m.platform && m.control) && !m.alt && !m.shift && !m.function => {
+            "enter"
+                if crate::hotkeys::primary(m)
+                    && !(m.platform && m.control)
+                    && !m.alt
+                    && !m.shift
+                    && !m.function =>
+            {
                 Action::RestoreAs(field.read(cx).value().to_string())
             }
             _ => return false,
@@ -295,7 +300,8 @@ impl Preferences {
                 Action::Versions(path)
             }
             Action::Fields(_) | Action::ReviewFields => {
-                let Some(fields) = b.preview.as_ref().and_then(|(_, p)| p.structured_fields()) else {
+                let Some(fields) = b.preview.as_ref().and_then(|(_, p)| p.structured_fields())
+                else {
                     return;
                 };
                 let last = fields.len().div_ceil(CHUNK).saturating_sub(1);

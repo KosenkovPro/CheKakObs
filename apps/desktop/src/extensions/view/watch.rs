@@ -32,7 +32,8 @@ fn subscribe(
                 && !item.need_rescan()
                 && matches!(
                     item.kind,
-                    EventKind::Create(_) | EventKind::Remove(_)
+                    EventKind::Create(_)
+                        | EventKind::Remove(_)
                         | EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Metadata(_))
                 )
             {

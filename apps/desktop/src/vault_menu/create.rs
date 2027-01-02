@@ -174,6 +174,13 @@ impl Desk {
             if read {
                 return Ok(json!({"open":false,"openingVault":self.opening_vault.is_some()}));
             }
+            if op == "openFolder"
+                && a.as_object().is_some_and(|o| o.len() == 1)
+                && !cx.has_active_drag()
+            {
+                self.action(Cmd::Folder, w, cx);
+                return Ok(json!({"openingVault":self.opening_vault.is_some()}));
+            }
             if op != "open" || a.as_object().is_none_or(|o| o.len() != 1) || cx.has_active_drag() {
                 return Err("Open the new vault form first");
             }
@@ -194,9 +201,15 @@ impl Desk {
             "language":self.appearance.language.key(),
             "parentSelected":form.parent.is_some(),
             "validDestination":form.parent.as_ref().is_some_and(|p| p.destination(&value).is_ok()),
-            "hasError":!form.error.is_empty(),"localConfirmation":true,
-            "actions":if busy {vec![]} else {vec!["name","examples","focus","cancel"]}
+            "hasError":!form.error.is_empty(),"localFolderSelection":true,
+            "actions":if busy {vec![]} else {vec!["name","examples","focus","cancel","chooseParent"]}
         });
+        if !busy && state["validDestination"] == true && state["name"].is_string() {
+            state["actions"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("create"));
+        }
         let token = digest_hex(&format!(
             "{:?}/{}/{state}/{value}",
             form.name.entity_id(),
@@ -214,6 +227,7 @@ impl Desk {
             match op {
                 "name" => &["name"],
                 "examples" => &["enabled"],
+                "create" => &["reviewed"],
                 _ => &[],
             },
         )?;
@@ -239,7 +253,20 @@ impl Desk {
             }
             "focus" => form.name.clone().update(cx, |input, cx| input.focus(w, cx)),
             "cancel" => self.close_new_vault(w, cx),
-            _ => return Err("Choose the parent folder and confirm creation locally"),
+            "chooseParent" => self.choose_parent(w, cx),
+            "create"
+                if a["reviewed"] == true
+                    && state["validDestination"] == true
+                    && state["name"].is_string() =>
+            {
+                self.create_vault(w, cx);
+                if !self.new_vault.as_ref().is_some_and(|v| v.creating) {
+                    return Err("Finish pending edits and review the vault form again");
+                }
+            }
+            _ => {
+                return Err("Choose an available action and review the destination before creation");
+            }
         }
         cx.notify();
         Ok(json!({"open":self.new_vault.is_some()}))

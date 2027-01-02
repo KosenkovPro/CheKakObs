@@ -150,7 +150,12 @@ impl Entry {
                 );
                 data["automatic"] = json!(automatic);
                 data["reset"] = json!("auto");
-                data["themeWidthCss"] = json!(appearance.theme_colors.tasks(appearance.light).css("--file-line-width"));
+                data["themeWidthCss"] = json!(
+                    appearance
+                        .theme_colors
+                        .tasks(appearance.light)
+                        .css("--file-line-width")
+                );
                 data["themeWidth"] = json!(
                     appearance
                         .theme_colors

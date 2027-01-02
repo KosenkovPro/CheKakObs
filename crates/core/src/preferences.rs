@@ -747,7 +747,8 @@ fn store_limited<T: Default + DeserializeOwned + Serialize + PartialEq>(
         return Err("Ошибка записи настроек".into());
     }
     check()?;
-    tmp.persist(dir.join("settings.json")).map_err(|e| profile_error(e.error))?;
+    tmp.persist(dir.join("settings.json"))
+        .map_err(|e| profile_error(e.error))?;
     Ok(())
 }
 fn select_recent(entries: Vec<(PathBuf, String)>, target: &str) -> Result<PathBuf> {

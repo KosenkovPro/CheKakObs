@@ -27,7 +27,10 @@ impl crate::pair::SyncState {
     /// Only the separate profile setting is changed. No vault scan or transfer.
     pub fn for_reader(reader: &VaultReader, paused: Option<bool>) -> Result<Self> {
         reader.check()?;
-        let vault = Vault { root: reader.root.clone(), ..Vault::default() };
+        let vault = Vault {
+            root: reader.root.clone(),
+            ..Vault::default()
+        };
         let before = vault.sync_state()?;
         reader.check()?;
         match paused {
@@ -142,7 +145,12 @@ impl Vault {
             crate::access::external_input(path)
         }
     }
-    pub(super) fn structured_bytes(&self, path: &str, limit: u64, message: &str) -> Result<Vec<u8>> {
+    pub(super) fn structured_bytes(
+        &self,
+        path: &str,
+        limit: u64,
+        message: &str,
+    ) -> Result<Vec<u8>> {
         let p = self.checked_entry(path)?;
         let file = if self.restricted_inputs {
             verified_input(&p, LIMIT)?
@@ -464,8 +472,9 @@ impl VaultReader {
     }
     fn read_raw(&self, path: &str) -> Result<String> {
         let file = self.file(path)?;
-        let bytes = crate::access::read_stable_bytes(&self.index.checked(path)?, file, LIMIT, UNAVAILABLE)
-            .map_err(|_| UNAVAILABLE.to_owned())?;
+        let bytes =
+            crate::access::read_stable_bytes(&self.index.checked(path)?, file, LIMIT, UNAVAILABLE)
+                .map_err(|_| UNAVAILABLE.to_owned())?;
         self.check()?;
         let text = String::from_utf8(bytes).map_err(|_| UNAVAILABLE.to_owned())?;
         if text.contains('\0') {

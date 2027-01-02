@@ -1504,10 +1504,12 @@ impl Desk {
                         })
                         .child(label)
                         .when(h.context_clipped, |row| {
-                            row.child(div().text_xs().text_color(self.accent()).child(lang.text(
-                                "Часть контекста скрыта",
-                                "Partial context",
-                            )))
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.accent())
+                                    .child(lang.text("Часть контекста скрыта", "Partial context")),
+                            )
                         })
                         .when(h.individual_only(), |row| {
                             row.child(div().text_color(self.accent()).child(lang.text(

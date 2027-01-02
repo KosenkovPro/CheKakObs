@@ -1,7 +1,7 @@
 //! Explicit CLI server, independent of the desktop vault and MCP listener.
 mod dav;
-pub(super) mod named;
 mod db;
+pub(super) mod named;
 pub(crate) use db::SyncHistory;
 mod site;
 

@@ -935,7 +935,10 @@ impl Desk {
         ) && (tab.opening
             || tab.conflict.is_some()
             || state.is_composing()
-            || self.pending_save.as_ref().is_some_and(|p| p.contains(tab.e.entity_id()))
+            || self
+                .pending_save
+                .as_ref()
+                .is_some_and(|p| p.contains(tab.e.entity_id()))
             || self.v.changed(&tab.n.path, &tab.n.rev))
         {
             return Err("Editor busy, conflicted or changed on disk. Refresh desktop_editor");

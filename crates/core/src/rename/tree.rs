@@ -437,7 +437,9 @@ impl Vault {
             let names = reserved.as_ref().unwrap();
             for path in [&original, &dest] {
                 if names.contains(&crate::pair::path_key(path)) || self.legacy_draft_exists(path)? {
-                    return Err(format!("Имя занято черновиком или открытой заметкой · {path}"));
+                    return Err(format!(
+                        "Имя занято черновиком или открытой заметкой · {path}"
+                    ));
                 }
             }
         }

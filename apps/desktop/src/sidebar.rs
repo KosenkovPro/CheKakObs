@@ -71,8 +71,19 @@ impl Desk {
         // A package shortcut must follow the same view rules as its built-in
         // counterpart, including search in a PDF, board or web reader.
         if let Cmd::Extension(id, command) = c
-            && let Some(builtin @ (Cmd::FilesPane | Cmd::FindTabs | Cmd::RecentTabs
-                | Cmd::FindInNote(false) | Cmd::Read | Cmd::GoBack | Cmd::GoForward | Cmd::Cycle(_) | Cmd::NewTab | Cmd::Reopen | Cmd::Unlinked)) = self.package_builtin(id, command)
+            && let Some(
+                builtin @ (Cmd::FilesPane
+                | Cmd::FindTabs
+                | Cmd::RecentTabs
+                | Cmd::FindInNote(false)
+                | Cmd::Read
+                | Cmd::GoBack
+                | Cmd::GoForward
+                | Cmd::Cycle(_)
+                | Cmd::NewTab
+                | Cmd::Reopen
+                | Cmd::Unlinked),
+            ) = self.package_builtin(id, command)
         {
             return self.supports_view_command(&builtin);
         }
@@ -942,8 +953,14 @@ impl Desk {
                 .id(("sidebar-tab", tab as usize))
                 .role(Role::Button)
                 .aria_label(if kind == tab {
-                    format!("{} · {}", label, self.appearance.language.text("выбрано", "selected"))
-                } else { label.to_owned() })
+                    format!(
+                        "{} · {}",
+                        label,
+                        self.appearance.language.text("выбрано", "selected")
+                    )
+                } else {
+                    label.to_owned()
+                })
                 .when(vertical, |item| {
                     item.w(px(32.)).min_h(px(32.)).max_h(px(40.))
                 })

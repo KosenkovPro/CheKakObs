@@ -27,7 +27,7 @@ fn selection(
     let field = fields.get(i).filter(|f| !f.read_only).ok_or(INVALID)?;
     let action = match op {
         "rename" => Op::Rename,
-        "removeProperty" if yaml::can_delete_field(fields,&field.key) => Op::Delete,
+        "removeProperty" if yaml::can_delete_field(fields, &field.key) => Op::Delete,
         "convert" => Op::Convert(field.conversion_target(workspace).ok_or(INVALID)?),
         "append" if field.list || field.values.is_empty() => Op::Append,
         "moveProperty" => {

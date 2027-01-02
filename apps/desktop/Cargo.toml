@@ -2,7 +2,7 @@
 name="chekakobs-desktop"
 default-run="CheKakObs"
 autobins=false
-version="1.0.1-rc.1"
+version="1.0.1"
 edition="2024"
 license="MIT"
 [dependencies]

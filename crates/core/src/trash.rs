@@ -142,7 +142,8 @@ impl Vault {
         write_data(&mut tmp, &payload).map_err(bin_error)?;
         sync_data(tmp.as_file()).map_err(bin_error)?;
         let source = tmp.path().with_extension("json");
-        tmp.persist_noclobber(&source).map_err(|e| bin_error(e.error))?;
+        tmp.persist_noclobber(&source)
+            .map_err(|e| bin_error(e.error))?;
         let copy = access::pinned_copy(&source)?;
         if self.bin()? != dir || !access::matches_bytes(&copy, &payload)? {
             return Err("Не удалось подтвердить копию в корзине".into());

@@ -108,7 +108,8 @@ impl Vault {
                             self.require_clean_move_note(&edit.path)?;
                         }
                         let key = NoteLock::file_key(file)?;
-                        write_data(&mut progress, &record(&run, keys.len(), key)).map_err(failure)?;
+                        write_data(&mut progress, &record(&run, keys.len(), key))
+                            .map_err(failure)?;
                         sync_data(&progress).map_err(failure)?;
                         keys.push(key);
                         #[cfg(test)]

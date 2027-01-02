@@ -19,13 +19,11 @@ mod card_edit;
 mod clients;
 #[cfg(windows)]
 mod core_modules;
-mod module_profile;
 mod document_links;
 #[cfg(windows)]
 mod document_windows;
 mod edit_session;
 mod empty_groups;
-pub(super) mod p0_heading;
 mod expiry;
 #[cfg(windows)]
 mod file_tabs;
@@ -47,7 +45,9 @@ mod live_bases;
 mod live_tags;
 #[cfg(windows)]
 pub(super) mod module_clicks;
+mod module_profile;
 mod outline_filter;
+pub(super) mod p0_heading;
 #[cfg(windows)]
 mod pdf_preview;
 mod property_scroll;

@@ -564,7 +564,9 @@ impl Session {
                 }))
             }
             Data::Properties(fields, _, writable) => {
-                if op == "removeProperty" && !vault::properties::can_delete_field(fields,&fields[i].key) {
+                if op == "removeProperty"
+                    && !vault::properties::can_delete_field(fields, &fields[i].key)
+                {
                     return Err(INVALID);
                 }
                 let f = &fields[i];

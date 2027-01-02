@@ -711,7 +711,14 @@ mod tests {
     #[test]
     fn canvas_media_scope_excludes_unrelated_attachments() {
         let root = tempfile::tempdir().unwrap();
-        for path in ["A.canvas", "view.base", "photo.avif", "B.md", "pic.png", "book.PDF"] {
+        for path in [
+            "A.canvas",
+            "view.base",
+            "photo.avif",
+            "B.md",
+            "pic.png",
+            "book.PDF",
+        ] {
             fs::write(root.path().join(path), "").unwrap();
         }
         let vault = Vault::open(root.path()).unwrap();

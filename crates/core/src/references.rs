@@ -54,9 +54,11 @@ pub(crate) fn wiki_label(link: &str, embedded: bool) -> String {
     let alias = link.split_once('|').map_or("", |(_, s)| s);
     let alias = if embedded && !alias.is_empty() && {
         let name = path_part(link);
-        crate::pictures::is_image(name) || (name.contains('%')
-            && percent_encoding::percent_decode_str(name).decode_utf8()
-                .is_ok_and(|decoded| crate::pictures::is_image(&decoded)))
+        crate::pictures::is_image(name)
+            || (name.contains('%')
+                && percent_encoding::percent_decode_str(name)
+                    .decode_utf8()
+                    .is_ok_and(|decoded| crate::pictures::is_image(&decoded)))
     } {
         crate::pictures::sized_caption(alias).unwrap_or(alias)
     } else {

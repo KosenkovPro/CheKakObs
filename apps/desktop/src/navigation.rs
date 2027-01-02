@@ -1148,9 +1148,11 @@ impl Desk {
     }
     pub(super) fn new_note(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         let origin = self.note_origin();
-        match Arc::make_mut(&mut self.v)
-            .untitled_localized(&self.workspace.new_note_folder, origin.as_deref(), self.appearance.language)
-        {
+        match Arc::make_mut(&mut self.v).untitled_localized(
+            &self.workspace.new_note_folder,
+            origin.as_deref(),
+            self.appearance.language,
+        ) {
             Ok(p) => {
                 for (i, _) in p.match_indices('/') {
                     self.collapsed.remove(&p[..=i]);

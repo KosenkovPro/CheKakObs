@@ -1,8 +1,14 @@
 use std::{fs, path::Path};
 use vault::Vault;
 const ORIGINALS: [&str; 8] = [
-    "Обзор.md", "Архив/А.md", "Проекты/А.md", "Цикл.md",
-    "Ёж 42.md", "Доска.canvas", "образец.svg", "Реестр.base",
+    "Обзор.md",
+    "Архив/А.md",
+    "Проекты/А.md",
+    "Цикл.md",
+    "Ёж 42.md",
+    "Доска.canvas",
+    "образец.svg",
+    "Реестр.base",
 ];
 
 fn originals() -> std::path::PathBuf {
@@ -80,7 +86,10 @@ fn c06_late_destination_draft_blocks_folder_move() {
     assert_eq!(fs::read(source.join("a.md")).unwrap(), b"original");
     assert!(!dir.path().join("new").exists());
     let drafts = other.history("new/a.md").unwrap();
-    assert_eq!(other.snapshot_text("new/a.md", &drafts[0]).unwrap(), "other");
+    assert_eq!(
+        other.snapshot_text("new/a.md", &drafts[0]).unwrap(),
+        "other"
+    );
     slot.unwrap().clear().unwrap();
 }
 
@@ -96,10 +105,17 @@ fn c01_e01_w04_w05() {
     drop(v);
     let src = originals();
     for name in ORIGINALS {
-        assert_eq!(fs::read(d.path().join(name)).unwrap(), fs::read(src.join(name)).unwrap(), "{name}");
+        assert_eq!(
+            fs::read(d.path().join(name)).unwrap(),
+            fs::read(src.join(name)).unwrap(),
+            "{name}"
+        );
     }
-    let entries = walkdir::WalkDir::new(d.path()).into_iter()
-        .map(|e| e.unwrap()).filter(|e| !e.file_type().is_dir()).count();
+    let entries = walkdir::WalkDir::new(d.path())
+        .into_iter()
+        .map(|e| e.unwrap())
+        .filter(|e| !e.file_type().is_dir())
+        .count();
     assert_eq!(entries, ORIGINALS.len());
     let json: serde_json::Value =
         serde_json::from_slice(&fs::read(d.path().join("Доска.canvas")).unwrap()).unwrap();
@@ -829,9 +845,12 @@ fn paragraph_spacing_is_shared_only_by_blank_rows_between_prose() {
     fs::write(d.path().join("A.md"), raw).unwrap();
     let v = Vault::open(d.path()).unwrap();
     let rows = v.reading("A.md").unwrap();
-    let gaps: Vec<_> = rows.iter().filter(|line| line.layout.paragraph_gap_rows != 0)
-        .map(|line| (line.source_row, line.layout.paragraph_gap_rows)).collect();
-    assert_eq!(gaps, [(4,2), (5,2)]);
+    let gaps: Vec<_> = rows
+        .iter()
+        .filter(|line| line.layout.paragraph_gap_rows != 0)
+        .map(|line| (line.source_row, line.layout.paragraph_gap_rows))
+        .collect();
+    assert_eq!(gaps, [(4, 2), (5, 2)]);
 }
 
 #[test]
@@ -1097,7 +1116,9 @@ fn nested_links_follow_renamed_and_reordered_parents() {
     let src = "# Old\n[[#Old#Item#Quoted|caption]]\n## Item\n> ### Quoted\n\n- ### Listed\n\n# New\n## Anchor\n[read](A.md#Old#Item#Listed)\n# Tail";
     fs::write(&file, src).unwrap();
     let v = Vault::open(dir.path()).unwrap();
-    let edit = v.rename_local_heading("A.md", src, &[(0..0, false)], "Renamed").unwrap();
+    let edit = v
+        .rename_local_heading("A.md", src, &[(0..0, false)], "Renamed")
+        .unwrap();
     let mut renamed = src.to_owned();
     renamed.replace_range(edit.range, &edit.text);
     assert_eq!(renamed, src.replace("Old", "Renamed"));
@@ -1105,7 +1126,9 @@ fn nested_links_follow_renamed_and_reordered_parents() {
         update_local_links: true,
         ..Default::default()
     };
-    let plan = v.plan_outline_drop("A.md", &renamed, 2, 8, options).unwrap();
+    let plan = v
+        .plan_outline_drop("A.md", &renamed, 2, 8, options)
+        .unwrap();
     renamed.replace_range(plan.edit.range, &plan.edit.text);
     assert!(renamed.contains("[[#New#Item#Quoted|caption]]"));
     assert!(renamed.contains("[read](A.md#New#Item#Listed)"));
@@ -1969,7 +1992,9 @@ fn separate_block_marker_after_setext_includes_the_whole_title_only() {
     let v = Vault::open(dir.path()).unwrap();
     let page = v.reading_page("B.md", None).unwrap();
     assert_eq!(
-        page.lines.iter().filter(|l| l.depth == 1 && l.heading)
+        page.lines
+            .iter()
+            .filter(|l| l.depth == 1 && l.heading)
             .map(|l| (l.source_row, l.heading_level, l.text.as_str()))
             .collect::<Vec<_>>(),
         [(3, 2, "План"), (4, 2, "работ 🧭")]
@@ -2015,7 +2040,10 @@ fn p2_footnotes_keep_original_offsets_and_skip_unresolved_numbers() {
             }
         }
     }
-    assert!(vault::insert_footnote("a \u{60}code\u{60}", &[(0..1, false), (4..4, false)], false).is_err());
+    assert!(
+        vault::insert_footnote("a \u{60}code\u{60}", &[(0..1, false), (4..4, false)], false)
+            .is_err()
+    );
 }
 
 #[test]
@@ -2026,8 +2054,14 @@ fn p2_pdf_occurrences_in_prose_and_cells_preserve_source() {
     fs::write(dir.path().join("p.pdf"), b"%PDF-1.4\n").unwrap();
     let v = Vault::open(dir.path()).unwrap();
     let rows = v.reading("A.md").unwrap();
-    let pages: Vec<_> = rows.iter().filter_map(|line| line.pdf.as_ref().map(|p| p.page)).collect();
+    let pages: Vec<_> = rows
+        .iter()
+        .filter_map(|line| line.pdf.as_ref().map(|p| p.page))
+        .collect();
     assert_eq!(pages, [2, 3, 4, 1]);
-    assert!(rows.iter().any(|r| r.text.contains("До") && r.text.contains("после")));
+    assert!(
+        rows.iter()
+            .any(|r| r.text.contains("До") && r.text.contains("после"))
+    );
     assert_eq!(fs::read_to_string(dir.path().join("A.md")).unwrap(), raw);
 }

@@ -1030,7 +1030,10 @@ impl Vault {
 }
 #[test]
 fn storage_failures_report_the_affected_location() {
-    for kind in [std::io::ErrorKind::StorageFull, std::io::ErrorKind::QuotaExceeded] {
+    for kind in [
+        std::io::ErrorKind::StorageFull,
+        std::io::ErrorKind::QuotaExceeded,
+    ] {
         for location in [NOTE, HISTORY, DRAFT, "копию в корзине"] {
             let message = storage_error(location, kind.into());
             assert!(message.contains(location) && message.contains("квоту"));
