@@ -187,6 +187,9 @@ const cases = [
   "attachmentCommands",
   "canvasGroupCommands",
   "templateCommands",
+  ...(process.env.CK_NULL_AUDIO === "1" && isolatedClipboard()
+    ? ["recorderCommands"]
+    : []),
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -465,6 +468,12 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     await mkdir(join(root, "Templates"));
     await writeFile(join(root, "Templates", "Body.md"), "## {{title}} / Lab\n");
   }
+  if (scenario === "recorderCommands") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "Head\n\n- first\n- second\n- third\n\n7. first\n9. second\n\nBody text\n\n[[Topic|Caption]]\n\nEnd\n",
+    );
+  }
   let canvasSource;
   if (scenario === "canvas") {
     const board = "Lab.canvas";
@@ -521,6 +530,16 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       XDG_STATE_HOME: profile,
       HOME: profile,
       CK_SECOND: "1",
+      ...(scenario === "recorderCommands"
+        ? {
+            ALSA_CONFIG_PATH: "/tmp/sound/asound.conf",
+            PULSE_SERVER: "unix:/tmp/sound/socket",
+            PULSE_RUNTIME_PATH: "/tmp/sound",
+            ...(process.env.ALSA_PLUGIN_DIR
+              ? { ALSA_PLUGIN_DIR: process.env.ALSA_PLUGIN_DIR }
+              : {}),
+          }
+        : {}),
       ...Object.fromEntries(
         ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY"]
           .filter((k) => process.env[k])
@@ -4065,6 +4084,121 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       await call("desktop_undo", { token: inserted.token });
       assert.equal((await clean()).text, initial);
       console.log("templateCommands OK");
+    } else if (scenario === "recorderCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+
+      assert(
+        isolatedClipboard() &&
+          process.env.PULSE_SERVER === "unix:/tmp/sound/socket" &&
+          !require("node:fs").existsSync("/dev/snd"),
+      );
+      const info = () => call("desktop_recorder");
+      if (!(await info()).enabled)
+        await call("desktop_set_setting", {
+          key: "recorder",
+          expected: "false",
+          value: "true",
+        });
+      await select(0);
+
+      await execute("record-start");
+      await delay(4000);
+      const playing = await info();
+
+      assert.equal(playing.phase, "recording");
+      assert(playing.frames > 0);
+      await execute("record-pause");
+      await delay(650);
+      const paused = await info();
+      assert.equal(paused.phase, "paused");
+      const fs = require("node:fs");
+      function drafts(d) {
+        return fs
+          .readdirSync(d, { withFileTypes: true })
+          .flatMap((f) =>
+            f.isDirectory()
+              ? drafts(join(d, f.name))
+              : f.isFile() && /^draft-.*\.wav$/.test(f.name)
+                ? [join(d, f.name)]
+                : [],
+          );
+      }
+      const files = drafts(profile);
+      assert.equal(files.length, 1);
+      const draft = await readFile(files[0]);
+      await execute("record-resume");
+      await delay(700);
+      assert((await info()).frames > paused.frames);
+      await execute("record-cancel");
+      await delay(300);
+      assert.equal((await info()).phase, "idle");
+      assert(!fs.existsSync(files[0]));
+      assert.equal((await clean()).text, initial);
+      await writeFile(
+        files[0],
+        Buffer.concat([draft, Buffer.from([1, 2, 3])]),
+        { flag: "wx" },
+      );
+      await execute("record-recover");
+      await delay(400);
+      const recovered = await info();
+
+      assert.equal(recovered.phase, "pending");
+      assert.equal(recovered.frames, paused.frames);
+      await execute("record-stop");
+      await delay(800);
+      const end = await clean();
+
+      assert.equal(recovered.recoveredTailBytes, 3);
+      const wav = fs.readdirSync(root).find((f) => f.endsWith(".wav"));
+      assert(wav);
+      assert.equal(end.text, initial + "\n![[" + wav + "]]\n");
+      const bytes = await readFile(join(root, wav));
+      assert.equal(bytes.length, draft.length);
+      assert(bytes.subarray(44).every((b) => b === 0));
+      await call("desktop_open_document", { path: wav });
+      await delay(400);
+      const player = () => call("desktop_playback");
+
+      let active = await player();
+      for (let i = 0; i < 80 && active.state !== "playing"; i++) {
+        await delay(60);
+        active = await player();
+      }
+      assert.equal(active.state, "playing");
+      assert.equal(active.path, wav);
+      assert.equal(active.endFrame, paused.frames);
+      await execute("audio-pause");
+      const frozen = await player();
+      assert(frozen.paused);
+      await execute("audio-copy-time");
+      const ms = Math.floor((frozen.frame * 1000) / frozen.framesPerSecond);
+      const stamp =
+        Math.floor(ms / 1000) + "." + String(ms % 1000).padStart(3, "0");
+      assert(
+        readIsolatedClipboard().startsWith("[[" + wav + "#t=" + stamp + "|"),
+      );
+      await execute("audio-pause");
+      assert.equal((await player()).paused, false);
+      await execute("audio-stop");
+      assert.equal((await player()).state, "idle");
+
+      console.log("recorderCommands OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
