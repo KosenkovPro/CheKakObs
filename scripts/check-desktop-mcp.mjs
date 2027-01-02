@@ -214,6 +214,8 @@ const cases = [
   "unlinkedSuggestion",
   "templateCreationReview",
   "titleAndRename",
+  "spellingReview",
+  "exclusionReview",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -681,6 +683,23 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     );
   }
   if (scenario === "titleAndRename") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n",
+    );
+    await writeFile(join(root, "Target.md"), "# Destination\n\n[[Edit#Child]]");
+  }
+  if (scenario === "spellingReview") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "# Hello\n\nHelo world and wrld. Ошбика текста.\n",
+    );
+  }
+  if (scenario === "exclusionReview") {
     await writeFile(
       join(root, "Edit.md"),
       "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
@@ -6183,6 +6202,154 @@ g.gtk_main()`,
       );
       await assert.rejects(readFile(join(root, "Edit.md")), { code: "ENOENT" });
       console.log("titleAndRename OK");
+    } else if (scenario === "spellingReview") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const dict = () => call("desktop_dictionary"),
+        spell = () => call("desktop_spelling");
+      await execute("toggle-spellcheck");
+      async function ready() {
+        for (let i = 0; i < 100; i++) {
+          const s = await spell();
+          if (s.ready) return s;
+          await delay(100);
+        }
+        assert.fail("no spelling results");
+      }
+      const file = join(root, "Edit.md"),
+        orig = await readFile(file, "utf8");
+      const control = async (operation, word) =>
+        call("desktop_dictionary_control", {
+          operation,
+          word,
+          token: (await dict()).token,
+        });
+      const s = await ready();
+      assert.deepEqual(
+        s.items.map((x) => x.word),
+        ["Helo", "wrld", "Ошбика"],
+      );
+      await call("desktop_spelling_control", {
+        token: s.token,
+        index: 2,
+        operation: "learn",
+      });
+      assert.deepEqual((await dict()).words, ["ошбика"]);
+      assert.deepEqual(
+        (await ready()).items.map((x) => x.word),
+        ["Helo", "wrld"],
+      );
+      await control("remove", "ошбика");
+      await control("add", "wrld");
+      assert.deepEqual(
+        (await ready()).items.map((x) => x.word),
+        ["Helo", "Ошбика"],
+      );
+      await control("remove", "wrld");
+      assert.equal((await dict()).total, 0);
+      const { token } = await ready();
+      const options = await call("desktop_spelling", { token, index: 0 });
+      assert(options.guesses.includes("Hello"));
+      const fix = { token, index: 0, operation: "correct" };
+      await call(
+        "desktop_spelling_control",
+        { ...fix, replacement: "NotOffered" },
+        true,
+      );
+      assert.equal((await call("desktop_editor")).text, orig);
+      await call("desktop_spelling_control", { ...fix, replacement: "Hello" });
+      const expected = orig.replace("Helo", "Hello");
+      for (
+        let i = 0;
+        i < 80 && (await readFile(file, "utf8")) !== expected;
+        i++
+      )
+        await delay(100);
+      assert.equal(await readFile(file, "utf8"), expected);
+      await call(
+        "desktop_spelling_control",
+        { ...fix, replacement: "Halo" },
+        true,
+      );
+      assert.deepEqual(
+        (await ready()).items.map((x) => x.word),
+        ["wrld", "Ошбика"],
+      );
+      await call("desktop_undo", {
+        token: (await call("desktop_editor")).token,
+      });
+      for (let i = 0; i < 80 && (await readFile(file, "utf8")) !== orig; i++)
+        await delay(100);
+      assert.equal(await readFile(file, "utf8"), orig);
+      await execute("toggle-spellcheck");
+      assert.equal((await spell()).enabled, false);
+      console.log("spellingReview OK");
+    } else if (scenario === "exclusionReview") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const search = (opts = {}) => call("desktop_search_exclusions", opts),
+        pair = (opts = {}) => call("desktop_pair_exclusions", opts);
+      const file = join(root, "Edit.md"),
+        orig = await readFile(file);
+      const match = await search({ rules: "Edit.md", path: "Edit.md" });
+      assert(match.changed && match.excluded);
+      assert.equal(match.saved, "");
+      const change = { rules: match.rules, token: match.token, reviewed: true };
+      await call(
+        "desktop_set_search_exclusions",
+        { ...change, rules: "Other.md" },
+        true,
+      );
+      assert.equal((await search()).saved, "");
+      await call("desktop_set_search_exclusions", change);
+      assert((await search({ path: "Edit.md" })).excluded);
+      assert(!(await search({ path: "Other.md" })).excluded);
+      const clear = await search({ rules: "" });
+      await call("desktop_set_search_exclusions", {
+        rules: "",
+        token: clear.token,
+        reviewed: true,
+      });
+      assert(!(await search({ path: "Edit.md" })).excluded);
+      const before = await pair({
+        before: "Edit.md",
+        after: "Other.md",
+        previewFolders: "Hidden",
+        previewFiles: "Edit.md",
+      });
+      assert.equal(before.before.localStatus, "excludedFile");
+      assert.equal(before.after.localStatus, "markdown");
+      const save = {
+        expectedFolders: before.folders,
+        expectedFiles: before.files,
+        ...before.preview,
+      };
+      await call("desktop_set_pair_exclusions", save);
+      await call(
+        "desktop_set_pair_exclusions",
+        { ...save, files: "Other.md" },
+        true,
+      );
+      const current = await pair({
+        before: "Hidden/Entry.md",
+        after: "Edit.md",
+      });
+      assert.equal(current.before.localStatus, "excludedFolder");
+      assert.equal(current.after.localStatus, "excludedFile");
+      await call("desktop_set_pair_exclusions", {
+        expectedFolders: current.folders,
+        expectedFiles: current.files,
+        files: before.files,
+        folders: before.folders,
+      });
+      assert.equal(
+        (await pair({ before: "Edit.md" })).before.localStatus,
+        "markdown",
+      );
+      assert.deepEqual(await readFile(file), orig);
+      console.log("exclusionReview OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
