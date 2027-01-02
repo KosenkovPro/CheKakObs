@@ -217,6 +217,7 @@ const cases = [
   "spellingReview",
   "exclusionReview",
   "settingsImportReview",
+  "uriReviewAndOpen",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -6428,6 +6429,57 @@ g.gtk_main()`,
         assert.deepEqual(await readFile(join(root, path)), original);
       }
       console.log("settingsImportReview OK");
+    } else if (scenario === "uriReviewAndOpen") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const uri =
+        "obsidian://new?file=" +
+        encodeURIComponent("Lab/Заметка") +
+        "&content=" +
+        encodeURIComponent("# Заголовок\n\nТекст.");
+      const check = (uri) => call("desktop_uri", { uri }),
+        dispatch = async (uri) =>
+          call("desktop_open_uri", { uri, token: (await check(uri)).token }),
+        review = () => call("desktop_uri_review");
+      const target = "Lab/Заметка.md",
+        file = join(root, target),
+        expected = "# Заголовок\n\nТекст.";
+      const before = await check(uri);
+      assert.equal(before.operation, "create");
+      assert.equal(before.path, target);
+      assert.deepEqual(before.foldersToCreate, ["Lab"]);
+      assert.equal(before.insert, expected);
+      assert.equal(before.callback, null);
+      await call(
+        "desktop_open_uri",
+        { uri: uri + "X", token: before.token },
+        true,
+      );
+      for (const operation of ["cancel", "confirm"]) {
+        await dispatch(uri);
+        await delay(200);
+        const { token, ...dialog } = await review();
+        const { token: previewToken, ...plan } = before;
+        assert.deepEqual(dialog, plan);
+        await call(
+          "desktop_uri_control",
+          { operation, token, path: "Wrong.md" },
+          true,
+        );
+        await assert.rejects(readFile(file), { code: "ENOENT" });
+        await call("desktop_uri_control", { operation, token, path: target });
+        if (operation === "cancel")
+          await assert.rejects(readFile(file), { code: "ENOENT" });
+      }
+      await delay(350);
+      assert.equal(await readFile(file, "utf8"), expected);
+      await call("desktop_open", { path });
+      await delay(300);
+      await dispatch("chekakobs://open?file=" + encodeURIComponent(target));
+      await delay(350);
+      assert.equal((await call("desktop_status")).note.path, target);
+      assert.equal(await readFile(file, "utf8"), expected);
+      console.log("uriReviewAndOpen OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
