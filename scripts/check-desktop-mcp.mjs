@@ -207,6 +207,8 @@ const cases = [
   "transferAndDrop",
   "commandPickerSettings",
   "quickTagSearch",
+  "propertyReviewConflict",
+  "catalogFollow",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -604,6 +606,28 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     await writeFile(
       join(root, "Edit.md"),
       "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n",
+    );
+    await writeFile(join(root, "Target.md"), "# Destination\n\n[[Edit#Child]]");
+  }
+  if (scenario === "propertyReviewConflict") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n",
+    );
+    await writeFile(join(root, "Target.md"), "# Destination\n\n[[Edit#Child]]");
+  }
+  if (scenario === "catalogFollow") {
+    await writeFile(
+      join(root, "Edit.md"),
+      '\uFEFF---\r\nstatus: active\r\nrelated: "[[Target]]"\r\ntags: [one, two]\r\nsite: "https://example.invalid/test"\r\nunresolved: "[[Absent]]"\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n' +
         String.fromCharCode(96).repeat(3) +
         "js\r\nlet a = 1;\r\n" +
         String.fromCharCode(96).repeat(3) +
@@ -5586,6 +5610,190 @@ g.gtk_main()`,
       await delay(250);
       assert.equal((await call("desktop_status")).note.path, "Edit.md");
       console.log("quickTagSearch OK");
+    } else if (scenario === "propertyReviewConflict") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const props = () => call("desktop_properties");
+      const plan = async (value) => {
+        const { path, token, revision } = await props();
+        return call("desktop_property_plan", {
+          path,
+          token,
+          revision,
+          operation: "set",
+          property: "status",
+          item: 0,
+          value,
+        });
+      };
+      const doc = "Edit.md",
+        file = join(root, doc),
+        original = await readFile(file, "utf8");
+      assert(original.startsWith("\uFEFF---\r\nstatus: active\r\n"));
+      const reviewed = async (value) => {
+        const p = await plan(value);
+        assert.equal(p.nextOffset, null);
+        assert.equal(p.path, doc);
+        const page = await call("desktop_document_review", {
+          path: doc,
+          plan: p.plan,
+          offset: 0,
+        });
+        assert.equal(page.review, p.review);
+        assert.equal(page.reviewedBytes, Buffer.byteLength(p.review));
+        const diff = JSON.parse(page.review);
+        assert.equal(diff.request.property, "status");
+        assert.equal(diff.request.operation, "set");
+        assert.equal(diff.request.path, doc);
+        assert.equal(diff.persistence, "save");
+        assert.equal(diff.before, "status: active");
+        assert.equal(diff.after, "status: " + value);
+        assert.equal(diff.removed, "active");
+        assert.equal(diff.replacement, value);
+        assert.equal(initial.slice(diff.start, diff.end), "active");
+        assert.equal(page.approval, p.approval);
+        return {
+          path: doc,
+          plan: p.plan,
+          approval: p.approval,
+          reviewed: true,
+        };
+      };
+      const canceled = await reviewed("canceled");
+      await call("desktop_document_discard", {
+        path: doc,
+        plan: canceled.plan,
+      });
+      await call("desktop_document_apply", canceled, true);
+      assert.equal(await readFile(file, "utf8"), original);
+      const approved = await reviewed("done");
+      await call("desktop_document_apply", approved);
+      assert.equal(
+        (await clean()).text,
+        initial.replace("status: active", "status: done"),
+      );
+      assert.equal(
+        await readFile(file, "utf8"),
+        original.replace("status: active", "status: done"),
+      );
+      await call("desktop_document_apply", approved, true);
+      await call("desktop_undo", { token: (await editor()).token });
+      assert.equal((await clean()).text, initial);
+      assert.equal(await readFile(file, "utf8"), original);
+      const outdated = await reviewed("stale");
+      const external = original.replace("status: active", "status: external");
+      await writeFile(file, external);
+      await call("desktop_document_apply", outdated, true);
+      await delay(600);
+      assert.equal(await readFile(file, "utf8"), external);
+      console.log("propertyReviewConflict OK");
+    } else if (scenario === "catalogFollow") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const status = async () => (await call("desktop_status")).note;
+      const mode = async (mode) => {
+        await call("desktop_set_mode", {
+          token: (await status()).modeToken,
+          mode,
+        });
+        await delay(200);
+      };
+
+      const catalog = () => call("desktop_property_catalog"),
+        read = () => call("desktop_reading_properties");
+      await call("desktop_panel_control", {
+        operation: "allProperties",
+        side: "right",
+        token: (await call("desktop_panels")).token,
+      });
+      await delay(400);
+      for (let i = 0; i < 80 && (await catalog()).state !== "ready"; i++)
+        await delay(100);
+      assert.equal((await catalog()).state, "ready");
+      const ctl = async (operation, args) =>
+        call("desktop_catalog_control", {
+          operation,
+          token: (await catalog()).token,
+          ...args,
+        });
+      await ctl("filter", { query: "related" });
+      await delay(200);
+      assert.deepEqual(
+        (await catalog()).items.map((x) => x.property),
+        ["related"],
+      );
+      await ctl("expand", { property: "related" });
+      const detail = await call("desktop_property_catalog", {
+        property: "related",
+        token: (await catalog()).token,
+      });
+      assert.deepEqual(
+        detail.items.map((x) => x.path),
+        ["Edit.md"],
+      );
+      const bytes = await readFile(join(root, "Edit.md"));
+      const prop = await call("desktop_properties", { property: "related" }),
+        link = prop.items[0].noteLink;
+      assert.equal(link.path, "Target.md");
+      await call("desktop_follow_property", {
+        kind: "internal",
+        token: prop.token,
+        property: "related",
+        item: 0,
+        target: link.target,
+        resolvedPath: link.path,
+        linkType: "noteLink",
+        destination: "current",
+      });
+      await delay(240);
+      assert.equal((await status()).path, "Target.md");
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(300);
+      await mode("reading");
+      const r = await read();
+      assert.equal(r.header.fields, 5);
+      assert.equal(r.webLinks.length, 1);
+      assert(
+        JSON.stringify(r.webLinks).includes("https://example.invalid/test"),
+      );
+      assert(
+        r.actions.some(
+          (x) => x.key === "unresolved" && x.operation === "prepareNote",
+        ),
+      );
+      await assert.rejects(readFile(join(root, "Absent.md")), {
+        code: "ENOENT",
+      });
+      const { operation, field, item, destination } = r.actions.find(
+        (x) => x.operation === "follow" && x.key === "related",
+      );
+      assert.equal(destination, link.path);
+      await call("desktop_reading_property_control", {
+        path: r.path,
+        token: r.token,
+        operation,
+        field,
+        item,
+        destination,
+      });
+      await delay(240);
+      assert.equal((await status()).path, "Target.md");
+      assert.deepEqual(await readFile(join(root, "Edit.md")), bytes);
+      console.log("catalogFollow OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {

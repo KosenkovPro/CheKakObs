@@ -335,6 +335,9 @@ impl Desk {
         };
         let label =
             self.property_search_hint(format!("{key} · {description}"), key, Some(&value.text));
+        // Themed links install their own hover style. GPUI permits only
+        // one hover refinement per element, including in debug builds.
+        let themed_link = link.map_or(web.is_some(), |link| link.daily.is_none());
         let button = div()
             .id(("prop", id))
             .role(Role::Button)
@@ -345,7 +348,7 @@ impl Desk {
             .py_1()
             .cursor_pointer()
             .rounded_md()
-            .hover(move |d| d.bg(hover))
+            .when(!themed_link, |d| d.hover(move |d| d.bg(hover)))
             .tooltip(move |w, cx| {
                 gpui_component::tooltip::Tooltip::new(label.clone()).build(w, cx)
             });
