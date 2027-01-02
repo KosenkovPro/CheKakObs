@@ -104,6 +104,21 @@ fn capture_on(
 ) -> Option<Placement> {
     let mode = w.window_bounds();
     let b = mode.get_bounds();
+    // AppKit GPUI reports an outer frame, but opens windows with
+    // initWithContentRect and positions the frame by its top-left corner.
+    // Convert only the size, using the restore frame even when maximized.
+    #[cfg(target_os = "macos")]
+    let b = {
+        let window = appkit_window(w, objc2::MainThreadMarker::new()?)?;
+        let mut frame = window.frame();
+        frame.size.width = f64::from(f32::from(b.size.width));
+        frame.size.height = f64::from(f32::from(b.size.height));
+        let client = window.contentRectForFrameRect(frame).size;
+        bounds(
+            b.origin,
+            size(px(client.width as f32), px(client.height as f32)),
+        )
+    };
     let size = [b.size.width, b.size.height].map(|n| f32::from(n).round() as u32);
     if size.iter().any(|v| !(1..=65536).contains(v)) {
         return None;
@@ -348,7 +363,7 @@ impl Screen {
 }
 
 fn fit(work: Bounds<Pixels>, saved: Option<&Placement>, default: [f32; 2]) -> Bounds<Pixels> {
-    // WindowBounds describes the client rectangle. Leave space for the OS frame.
+    // Placement stores the client size. Leave space for the OS frame.
     let axis = |i: usize, span: Pixels, margin: f32, min: f32| {
         let span = f32::from(span).max(1.);
         let margin = margin.min((span - 1.) / 2.);
