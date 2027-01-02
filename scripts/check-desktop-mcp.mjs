@@ -202,6 +202,9 @@ const cases = [
   "readingRoundTrip",
   "outlineAndTasks",
   "embeddedTaskHistory",
+  "tabHistory",
+  "overflowTabs",
+  "transferAndDrop",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -568,6 +571,32 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       join(root, "Nested.md"),
       "\uFEFF# Section\r\n\r\n- [ ] Пример\r\n\r\n[[Edit]]\r\n",
     );
+  }
+  if (scenario === "tabHistory") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n",
+    );
+    await writeFile(join(root, "Target.md"), "# Destination\n\n[[Edit#Child]]");
+  }
+  if (scenario === "overflowTabs") {
+    for (let i = 0; i < 24; i++)
+      await writeFile(join(root, "Tab" + i + ".md"), "# Tab " + i + "\n");
+  }
+  if (scenario === "transferAndDrop") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n",
+    );
+    await writeFile(join(root, "Target.md"), "# Destination\n\n[[Edit#Child]]");
   }
   let canvasSource;
   if (scenario === "canvas") {
@@ -5194,6 +5223,224 @@ g.gtk_main()`,
       await delay(300);
       assert.equal((await call("desktop_status")).note.path, "Nested.md");
       console.log("embeddedTaskHistory OK");
+    } else if (scenario === "tabHistory") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const views = async () => call("desktop_views"),
+        closed = () => call("desktop_closed_tabs"),
+        nav = (direction = "back") => call("desktop_navigation", { direction }),
+        strip = () => call("desktop_tab_strip", { group: 1 });
+      const open = async (path) => {
+        await call("desktop_open", { path });
+        await delay(220);
+      };
+      await open("Edit.md");
+      await open("Target.md");
+      const tabs = async () => (await views()).views;
+      const tab = async (path) => (await tabs()).find((t) => t.path === path);
+      const active = async () => (await call("desktop_status")).note.path;
+      const travel = async (direction, path) =>
+        call("desktop_travel", {
+          direction,
+          path,
+          index: 0,
+          token: (await nav(direction)).token,
+        });
+      const pin = async (path, pinned) =>
+        call("desktop_pin_view", { view: (await tab(path)).view, pinned });
+      const neighbors = async (preview) =>
+        call("desktop_close_neighbors", {
+          view: (await tab("Target.md")).view,
+          side: "others",
+          preview,
+        });
+
+      assert.equal((await nav()).items[0].path, "Edit.md");
+      await travel("back", "Edit.md");
+      assert.equal(await active(), "Edit.md");
+      assert.equal((await nav("forward")).items[0].path, "Target.md");
+      await travel("forward", "Target.md");
+      assert.equal(await active(), "Target.md");
+      const initialTabs = await tabs();
+      const id = (p) => initialTabs.find((t) => t.path === p).view;
+      await call("desktop_move_view", {
+        view: id("Edit.md"),
+        group: 1,
+        after: id("Target.md"),
+      });
+      assert.equal(
+        (await tab("Edit.md")).position,
+        (await tab("Target.md")).position + 1,
+      );
+      await call("desktop_reveal_view", { view: (await tab("Edit.md")).view });
+      await delay(200);
+      const tree = await call("desktop_tree");
+      assert.equal(tree.cursor, "Edit.md");
+      assert(tree.focused);
+      assert.equal(await active(), "Target.md");
+      await pin(path, true);
+      assert((await tab(path)).pinned);
+      const preview = await neighbors(true);
+      assert.equal(preview.count, 1);
+      assert.equal(preview.closed, 0);
+      assert(await tab("Edit.md"));
+      assert.equal((await neighbors(false)).closed, 1);
+      assert.equal(await tab("Edit.md"), undefined);
+      assert((await tab(path)).pinned);
+      const list = await closed();
+      assert.equal(list.items[0].path, "Edit.md");
+      await call("desktop_reopen", { token: list.token, index: 0 });
+      assert.equal(await active(), "Edit.md");
+      assert.equal((await closed()).total, list.total - 1);
+      const view = (await tab("Edit.md")).view;
+      assert(
+        (await call("desktop_view_menu", { view })).linkTargets.includes(
+          "sameWindow",
+        ),
+      );
+      await call("desktop_link_view", { view, target: "sameWindow" });
+      const pair = (await tabs()).filter((t) => t.path === "Edit.md");
+      assert.equal(pair.length, 2);
+      assert.equal(pair[0].saveOwner, pair[1].saveOwner);
+      await call("desktop_close_view", {
+        view: pair.find((t) => t.kind === "linked").view,
+      });
+      assert.equal((await tab("Edit.md")).kind, "note");
+      const recent = await closed();
+      assert.equal(recent.items[0].path, "Edit.md");
+      await call("desktop_forget_closed", { index: 0, token: recent.token });
+      assert.equal((await closed()).total, recent.total - 1);
+      assert(await tab("Edit.md"));
+      await pin(path, false);
+      assert(!(await tab(path)).pinned);
+
+      console.log("tabHistory OK");
+    } else if (scenario === "overflowTabs") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const strip = () => call("desktop_tab_strip", { group: 1 });
+      async function measured() {
+        for (let n = 0; n < 50; n++) {
+          const s = await strip();
+          if (s.ready && !s.busy && s.viewsMapped) return s;
+          await delay(80);
+        }
+        assert.fail("No measured tab strip");
+      }
+      for (let i = 0; i < 24; i++) {
+        await call("desktop_open", { path: "Tab" + i + ".md" });
+        await delay(50);
+      }
+      await delay(200);
+      const full = await measured();
+      assert(full.arrows && full.maxScrollX > 0);
+      const active = (await call("desktop_status")).note.path;
+      assert.equal(active, "Tab23.md");
+      const scroll = async (operation, args = {}) => {
+        const s = await measured();
+        await call("desktop_tab_strip_control", {
+          operation,
+          group: 1,
+          token: s.token,
+          ...args,
+        });
+        await delay(200);
+        assert.equal((await call("desktop_status")).note.path, active);
+        return measured();
+      };
+      const left = await scroll("first");
+      assert(left.canScrollRight && !left.canScrollLeft);
+      const right = await scroll("last");
+      assert(right.canScrollLeft && !right.canScrollRight);
+      assert(right.scrollX > left.scrollX);
+      const firstView = left.visibleHeaders[0].view;
+      const shown = await scroll("showView", { targetView: firstView });
+      assert(
+        shown.visibleHeaders.some(
+          (h) => h.view === firstView && h.fullyVisible,
+        ),
+      );
+      assert((await scroll("showActive")).activeHeader.fullyVisible);
+      console.log("overflowTabs OK");
+    } else if (scenario === "transferAndDrop") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const tx = (operation, opts = {}, fail = false) =>
+        call("desktop_transfer", { operation, ...opts }, fail);
+      const { transfer } = await tx("begin", { format: "text" });
+      const part = (part, chunk, last, fail = false) =>
+        tx("append", { transfer, part, chunk, last, field: "text" }, fail);
+      const drop = async (offset, opts, fail = false) =>
+        call(
+          "desktop_drop_text",
+          { token: (await editor()).token, offset, ...opts },
+          fail,
+        );
+      const { createHash } = await import("node:crypto");
+      const first = "Первая 🌍",
+        second = " часть\nКонец",
+        payload = first + second;
+      await part(1, second, true, true);
+      await part(0, first, false);
+      await part(0, first, false, true);
+      assert.equal((await tx("status", { transfer })).text.nextPart, 1);
+      await part(1, second, true);
+      const uploaded = await tx("status", { transfer });
+      assert.equal(uploaded.state, "ready");
+      assert.equal(uploaded.text.bytes, Buffer.byteLength(payload));
+      assert.equal(
+        uploaded.text.sha256,
+        createHash("sha256").update(payload).digest("hex"),
+      );
+      const offset = initial.indexOf("Sample"),
+        args = { transferToken: uploaded.transferToken };
+      await drop(initial.length + 1, args, true);
+      assert.equal((await editor()).text, initial);
+      assert.equal(
+        (await tx("status", { transfer })).transferToken,
+        args.transferToken,
+      );
+      await drop(offset, args);
+      const inserted =
+        initial.slice(0, offset) + payload + initial.slice(offset);
+      assert.equal((await clean()).text, inserted);
+      await drop(offset, args, true);
+      assert.equal((await editor()).text, inserted);
+      await call("desktop_undo", { token: (await editor()).token });
+      assert.equal((await clean()).text, initial);
+      const discarded = await tx("begin", { format: "html" });
+      await tx("discard", { transfer: discarded.transfer });
+      await tx(
+        "append",
+        {
+          transfer: discarded.transfer,
+          part: 0,
+          chunk: "<b>x</b>",
+          last: true,
+          field: "html",
+        },
+        true,
+      );
+      await drop(offset, { documents: ["Target.md"], embed: true });
+      assert.equal(
+        (await clean()).text,
+        initial.slice(0, offset) + "![[Target]]" + initial.slice(offset),
+      );
+      await call("desktop_undo", { token: (await editor()).token });
+      assert.equal((await clean()).text, initial);
+      console.log("transferAndDrop OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
