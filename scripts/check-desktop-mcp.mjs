@@ -209,6 +209,9 @@ const cases = [
   "quickTagSearch",
   "propertyReviewConflict",
   "catalogFollow",
+  "hoverAndFollow",
+  "referencePanels",
+  "unlinkedSuggestion",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -628,6 +631,39 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     await writeFile(
       join(root, "Edit.md"),
       '\uFEFF---\r\nstatus: active\r\nrelated: "[[Target]]"\r\ntags: [one, two]\r\nsite: "https://example.invalid/test"\r\nunresolved: "[[Absent]]"\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n' +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n",
+    );
+    await writeFile(join(root, "Target.md"), "# Destination\n\n[[Edit#Child]]");
+  }
+  if (scenario === "hoverAndFollow") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n",
+    );
+    await writeFile(join(root, "Target.md"), "# Destination\n\n[[Edit#Child]]");
+  }
+  if (scenario === "referencePanels") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n",
+    );
+    await writeFile(join(root, "Target.md"), "# Destination\n\n[[Edit#Child]]");
+  }
+  if (scenario === "unlinkedSuggestion") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Target sample #todo\r\n\r\n## Child\r\n\r\n[[Target]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
         String.fromCharCode(96).repeat(3) +
         "js\r\nlet a = 1;\r\n" +
         String.fromCharCode(96).repeat(3) +
@@ -5794,6 +5830,195 @@ g.gtk_main()`,
       assert.equal((await status()).path, "Target.md");
       assert.deepEqual(await readFile(join(root, "Edit.md")), bytes);
       console.log("catalogFollow OK");
+    } else if (scenario === "hoverAndFollow") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Target.md" });
+      await delay(400);
+      const links = () => call("desktop_note_links"),
+        hover = () => call("desktop_hover"),
+        status = async () => (await call("desktop_status")).note;
+      const l = await links();
+      const { index, target } = l.items[0];
+      await call("desktop_preview_link", { index, token: l.token });
+      let h = await hover();
+      for (let i = 0; i < 80 && h.pending; i++) {
+        await delay(100);
+        h = await hover();
+      }
+      const hctl = async (operation) =>
+        call("desktop_hover_control", {
+          operation,
+          token: (await hover()).token,
+        });
+      assert.equal(h.path, "Edit.md");
+      assert.equal(h.title.link, "Edit#Child");
+      assert(h.active && h.rendered && !h.pending);
+      await hctl("pin");
+      assert((await hover()).pinned);
+      await hctl("expand");
+      assert((await hover()).expanded);
+      await hctl("restore");
+      assert(!(await hover()).expanded);
+      await hctl("close");
+      assert(!(await hover()).active);
+      assert.equal((await status()).path, "Target.md");
+      await call(
+        "desktop_follow_link",
+        { token: (await links()).token, index, target: "Wrong" },
+        true,
+      );
+      assert.equal((await status()).path, "Target.md");
+      await call("desktop_follow_link", {
+        token: (await links()).token,
+        index,
+        target,
+      });
+      await delay(400);
+      assert.equal((await status()).path, "Edit.md");
+      const e = await call("desktop_editor");
+      const start = e.text.indexOf("## Child");
+      assert(start > 0);
+      assert.deepEqual(e.selections, [{ anchor: start, head: start }]);
+      console.log("hoverAndFollow OK");
+    } else if (scenario === "referencePanels") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      await execute("outgoing");
+      await delay(300);
+      const refs = () => call("desktop_references", { panel: "outgoing" }),
+        ref = async (operation, args) =>
+          call("desktop_reference_control", {
+            panel: "outgoing",
+            path: "Edit.md",
+            token: (await refs()).token,
+            operation,
+            ...args,
+          });
+      await ref("filter", { query: "Target" });
+      assert.deepEqual(
+        (await refs()).items.map((x) => x.target),
+        ["Target"],
+      );
+      await ref("details", { page: 0, index: (await refs()).items[0].index });
+      const row = (await refs()).items[0];
+      assert.equal(row.destination.state, "resolved");
+      assert.equal(row.destination.path, "Target.md");
+      assert.equal(row.uses[0].matched, "[[Target]]");
+      assert.equal(row.uses[0].line, 10);
+      await ref("collapse", { index: row.index });
+      assert.equal((await refs()).items[0].uses, null);
+      await execute("backlinks");
+      await delay(300);
+      const back = () => call("desktop_backlinks"),
+        bc = async (operation, args) => {
+          const { token, path, revision } = await back();
+          await call("desktop_backlink_control", {
+            token,
+            path,
+            revision,
+            operation,
+            ...args,
+          });
+        };
+      const panels = () => call("desktop_linked_panels"),
+        pc = async (operation, args) =>
+          call("desktop_linked_panel_control", {
+            operation,
+            token: (await panels()).token,
+            ...args,
+          });
+      for (let i = 0; i < 60 && (await back()).phase !== "ready"; i++)
+        await delay(100);
+      const b = await back();
+      assert.equal(b.phase, "ready");
+      assert.deepEqual(
+        b.items.map((t) => t.source),
+        ["Target.md"],
+      );
+      for (const enabled of [true, false]) {
+        await bc("foldSource", { source: "Target.md", enabled });
+        assert.equal((await back()).items[0].collapsed, enabled);
+      }
+      const v = (await call("desktop_views")).views.find(
+        (x) => x.path === "Edit.md",
+      );
+      await pc("open", { view: v.view });
+      const pane = (await panels()).items[0];
+      assert(pane.visible);
+      assert.equal(pane.path, "Edit.md");
+      await pc("resize", { panel: pane.panel, size: 320 });
+      assert.equal((await panels()).items[0].size, 320);
+      await pc("reset", { panel: pane.panel });
+      assert.equal((await panels()).items[0].size, null);
+      await pc("close", { panel: pane.panel });
+      assert.equal((await panels()).total, 0);
+      console.log("referencePanels OK");
+    } else if (scenario === "unlinkedSuggestion") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      await execute("outgoing");
+      await delay(300);
+      const suggestions = () => call("desktop_suggestions");
+      const suggest = async (operation, args = {}) => {
+        const { token, path, revision } = await suggestions();
+        return call("desktop_suggestion_control", {
+          operation,
+          token,
+          path,
+          revision,
+          ...args,
+        });
+      };
+      const file = join(root, "Edit.md"),
+        orig = await readFile(file, "utf8");
+      await suggest("search");
+      let s = await suggestions();
+      for (let i = 0; i < 80 && !s.items?.length; i++) {
+        await delay(100);
+        s = await suggestions();
+      }
+      assert.equal(s.items.length, 1);
+      const { index, target, matched, replacement, canLink } = s.items[0];
+      assert.equal(target, "Target.md");
+      assert.equal(matched, "Target");
+      assert.equal(replacement, "[[Target]]");
+      assert(canLink);
+      await suggest("select", { index, target });
+      assert.equal((await suggestions()).selection, index);
+      await suggest("foldSection", { enabled: true });
+      assert((await suggestions()).folded);
+      await suggest("foldSection", { enabled: false });
+      const { token, path: note, revision } = await suggestions();
+      await call(
+        "desktop_suggestion_control",
+        {
+          operation: "link",
+          token,
+          path: note,
+          revision,
+          index,
+          target,
+          replacement: "[[Wrong]]",
+        },
+        true,
+      );
+      assert.equal(await readFile(file, "utf8"), orig);
+      await suggest("link", { index, target, replacement });
+      const expected = orig.replace("Target sample", "[[Target]] sample");
+      for (
+        let i = 0;
+        i < 60 && (await readFile(file, "utf8")) !== expected;
+        i++
+      )
+        await delay(100);
+      assert.equal(await readFile(file, "utf8"), expected);
+
+      console.log("unlinkedSuggestion OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {

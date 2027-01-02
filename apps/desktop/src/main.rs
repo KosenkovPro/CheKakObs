@@ -3086,7 +3086,9 @@ impl Desk {
             )),
             Cmd::Open(path) | Cmd::GroupTab(path) => Some(path.clone()),
             Cmd::Collapse(path) if tree => Some(path.clone()),
-            Cmd::LinkSource(..) => Some(label.clone()),
+            // Guarded outgoing links and suggestions get a source tooltip
+            // from sidebar::link_menu. GPUI accepts only one per button.
+            Cmd::LinkSource(..) if guard.is_none() => Some(label.clone()),
             Cmd::ToWindow(_) => Some(label.clone()),
             Cmd::CloseOtherTab => Some(
                 self.appearance
