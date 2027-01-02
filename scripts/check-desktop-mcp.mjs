@@ -241,6 +241,8 @@ const cases = [
   "windowTransfer",
   "nativeAlias",
   "conflictKeepBoth",
+  "localSyncHistory",
+  "graphDetails",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -413,7 +415,7 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     );
     await writeFile(join(root, "Lab.pdf"), syntheticPdf());
   }
-  if (scenario === "graphCommands") {
+  if (scenario === "graphCommands" || scenario === "graphDetails") {
     await writeFile(join(root, "In.md"), "[[План]]");
     await writeFile(join(root, "More.md"), "[[In]]");
     await writeFile(join(root, "Alone.md"), "No links");
@@ -965,9 +967,79 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     candidate = { file, sha256: hash.digest("hex") };
   }
   assert.deepEqual(await identity(command), candidate.file, "Binary changed");
+  const syncRoot = join(base, "Archive");
+  const syncDb = join(syncRoot, "sync.sqlite3");
+  let archiveBytes;
+  if (scenario === "localSyncHistory") {
+    await mkdir(syncRoot);
+    require("node:child_process").execFileSync(
+      process.platform === "win32" ? "python" : "python3",
+      [
+        "-I",
+        "-c",
+        `import hashlib,sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+db.executescript("""
+PRAGMA application_id=0x434b5331;
+PRAGMA user_version=1;
+CREATE TABLE objects(hash TEXT PRIMARY KEY,body BLOB);
+CREATE TABLE versions(id INTEGER PRIMARY KEY,created INTEGER,path TEXT,kind TEXT,digest TEXT,size INTEGER);
+""")
+for i in range(1,43):
+    data=("Header\\nRevision %s\\n" % i).encode()
+    digest=hashlib.sha256(data).hexdigest()
+    db.execute("INSERT INTO objects VALUES(?,?)",(digest,data))
+    db.execute("INSERT INTO versions VALUES(?,?,?,'file',?,?)",(i,1700000000+i,sys.argv[2],digest,len(data)))
+db.commit()
+db.close()`,
+        syncDb,
+        path,
+      ],
+    );
+    archiveBytes = await readFile(syncDb);
+    for (const args of [
+      ["sync:open", "syncRoot=relative", "path=" + path],
+      ["sync:open", "syncRoot=" + syncRoot, "path=../Outside.md"],
+      ["sync:open", "syncUrl=https://example.invalid", "path=" + path],
+      ["open", "syncRoot=" + syncRoot, "path=" + path],
+    ]) {
+      const result = require("node:child_process").spawnSync(
+        command,
+        ["--mcp-stdio", "--vault", root, ...args],
+        {
+          stdio: "ignore",
+          timeout: 10000,
+          env: {
+            LOCALAPPDATA: profile,
+            APPDATA: profile,
+            HOME: profile,
+            CK_SECOND: "1",
+            ...Object.fromEntries(
+              ["LD_LIBRARY_PATH", "SystemRoot", "SYSTEMROOT"]
+                .filter((k) => process.env[k])
+                .map((k) => [k, process.env[k]]),
+            ),
+          },
+        },
+      );
+      assert.ifError(result.error);
+      assert.equal(
+        result.status,
+        1,
+        "Invalid history options must fail before startup",
+      );
+    }
+  }
   const transport = new StdioClientTransport({
     command,
-    args: ["--mcp-stdio", "--vault", root],
+    args: [
+      "--mcp-stdio",
+      "--vault",
+      root,
+      ...(scenario === "localSyncHistory"
+        ? ["sync:open", "syncRoot=" + syncRoot, "path=" + path]
+        : []),
+    ],
     env: {
       LOCALAPPDATA: profile,
       APPDATA: profile,
@@ -1100,8 +1172,17 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     await client.connect(transport);
     const tools = (await client.listTools()).tools;
     const names = tools.map((t) => t.name).sort();
+    const operations = Object.fromEntries(
+      tools.flatMap(({ name, inputSchema }) => {
+        const choices = ["operation", "searchAction"].flatMap(
+          (key) => inputSchema.properties?.[key]?.enum ?? [],
+        );
+        return choices.length ? [[name, [...new Set(choices)].sort()]] : [];
+      }),
+    );
     if (!candidate.tools) {
       candidate.tools = names;
+      candidate.operations = operations;
       console.log(
         "SDK candidate " +
           JSON.stringify({
@@ -1111,7 +1192,16 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
             tools: names,
           }),
       );
+      console.log(
+        "SDK operations " +
+          JSON.stringify({ sha256: candidate.sha256, operations }),
+      );
     }
+    assert.deepEqual(
+      operations,
+      candidate.operations,
+      "Operation catalog changed",
+    );
     assert.deepEqual(names, candidate.tools, "Tool catalog changed");
     console.log("tools", tools.length);
     assert.equal(new Set(tools.map((t) => t.name)).size, tools.length);
@@ -4539,7 +4629,17 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
         const b = s.views.find((v) => v.path === "B.pdf" && v.visible);
         assert(a && b);
         assert.notEqual(a.group, b.group);
-        const current = await call("desktop_pdf", { path: "B.pdf" });
+        let current;
+        for (let n = 0; n < 100; n++) {
+          current = await call("desktop_pdf", { path: "B.pdf" });
+          if (!current.loading && current.viewport?.size?.every((x) => x > 0))
+            break;
+          await delay(80);
+        }
+        assert(
+          current.viewport?.size && !current.loading,
+          "PDF did not lay out after split " + axis,
+        );
         size[axis] = current.viewport.size;
         await execute("merge-groups");
         await delay(300);
@@ -7129,6 +7229,98 @@ g.gtk_main()`,
           beta.replace("active", "second"),
         ]);
         await apply(paste, true);
+        // Recreate an interruption after both file writes but before journal cleanup.
+        // Revisions come from this synthetic vault, including its BOM and CRLF.
+        const folder = join(profile, "CheKakObs", "base-range");
+        const dirs = await require("node:fs/promises").readdir(folder);
+        assert.equal(dirs.length, 1);
+        assert.match(dirs[0], /^[a-f0-9]{64}$/);
+        const journal = join(folder, dirs[0], "settings.json");
+        assert.equal(JSON.parse(await readFile(journal, "utf8")), null);
+        const entries = [];
+        for (const note of diff.notes) {
+          const { revision: after, text: body } = await call("read_note", {
+            path: note.path,
+          });
+          const { before: old, after: value } = note.changes[0];
+          const start = body.indexOf(value);
+          assert(start > 0);
+          entries.push({
+            path: note.path,
+            before: note.revision,
+            after,
+            undo: [{ key: "status", start, length: value.length, old }],
+          });
+        }
+        // The first note may have been opened at startup. Wait for its
+        // editor to receive the new revision before simulating a crash.
+        async function waitForRows(field) {
+          for (let n = 0; n < 100; n++) {
+            const owners = await call("desktop_save_states");
+            assert.equal(owners.nextOffset, null);
+            if (
+              owners.items.every(({ path, save, externalPending }) => {
+                const row = entries.find((x) => x.path === path);
+                return (
+                  !row ||
+                  (!externalPending &&
+                    !save.dirty &&
+                    save.baseRevision === row[field])
+                );
+              })
+            )
+              return;
+            await delay(100);
+          }
+          assert.fail(
+            "Open row editors did not reload " + field + " revisions",
+          );
+        }
+        await waitForRows("after");
+        await writeFile(
+          journal,
+          JSON.stringify({
+            created: {
+              secs_since_epoch: Math.floor(Date.now() / 1000),
+              nanos_since_epoch: 0,
+            },
+            base: doc,
+            revision: diff.revision,
+            entries,
+          }),
+        );
+        await nav({ refresh: true });
+        const recover = async (action) => {
+          let state = await read();
+          for (let n = 0; n < 80 && !state.interruptedRange; n++) {
+            await delay(80);
+            state = await read();
+          }
+          assert.equal(state.interruptedRange, true);
+          return call("desktop_range_recovery_plan", { path: doc, action });
+        };
+        const keep = review(await recover("keep"));
+        assert.equal(keep.recovery.action, "keep");
+        assert.deepEqual(
+          keep.recovery.states.map((row) => row[1]),
+          ["applied", "applied"],
+        );
+        const restore = await recover("restore");
+        const recovery = review(restore);
+        assert.equal(recovery.recovery.action, "restore");
+        assert.equal(recovery.changeCount, 2);
+        await apply(restore);
+        assert.deepEqual(await content(), [done, beta]);
+        assert.equal(JSON.parse(await readFile(journal, "utf8")), null);
+        await apply(restore, true);
+        await waitForRows("before");
+        await nav({ refresh: true });
+        let final = await read();
+        for (let n = 0; n < 80 && final.interruptedRange; n++) {
+          await delay(80);
+          final = await read();
+        }
+        assert.equal(final.interruptedRange, false);
       }
       assert.equal(await readFile(file, "utf8"), original);
       console.log(scenario + " OK");
@@ -7798,6 +7990,180 @@ g.gtk_main()`,
       );
       assert.equal((await conflicts()).total, 0);
       console.log("conflictKeepBoth OK");
+    } else if (scenario === "localSyncHistory") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const histories = async () =>
+        (await call("desktop_sync_history")).windows;
+      let windows = [];
+      for (let n = 0; n < 100; n++) {
+        windows = await histories();
+        if (windows.length) break;
+        await delay(80);
+      }
+      assert.equal(windows.length, 1);
+      const { historyWindow } = windows[0];
+      const readHistory = async () => {
+        for (let n = 0; n < 100; n++) {
+          const s = await call("desktop_sync_history", { historyWindow });
+          if (!s.loading) {
+            assert.equal(s.failed, false);
+            assert(s.controlsAvailable);
+            return s;
+          }
+          await delay(80);
+        }
+        assert.fail("Sync history loading");
+      };
+      const act = async (operation, args = {}, fail = false) =>
+        call(
+          "desktop_sync_history_control",
+          {
+            historyWindow,
+            token: (await readHistory()).token,
+            operation,
+            ...args,
+          },
+          fail,
+        );
+      const first = await readHistory();
+      assert.equal(first.path, path);
+      assert.equal(first.remote, false);
+      assert.equal(first.shareText, false);
+      assert.equal(first.total, 42);
+      assert.equal(first.pages, 2);
+      assert.equal(first.selected, "42");
+      assert.equal(first.previous, "41");
+      assert(!("text" in first));
+      await call(
+        "desktop_sync_history",
+        { historyWindow, token: first.token, includeText: true },
+        true,
+      );
+      await act("compare");
+      assert.deepEqual((await readHistory()).difference, {
+        added: 1,
+        removed: 1,
+      });
+      await act("text");
+      assert.equal((await readHistory()).difference, null);
+      await act("page", { index: 1 });
+      assert.deepEqual(
+        (await readHistory()).versions.map((x) => x.version),
+        ["2", "1"],
+      );
+      await act("select", { version: "42" }, true);
+      await act("select", { version: "1" });
+      assert.equal((await readHistory()).selected, "1");
+      await act("compare", {}, true);
+      await act("refresh");
+      assert.equal((await readHistory()).selected, "42");
+      await act("close");
+      assert.equal((await histories()).length, 0);
+      await call("desktop_sync_history", { historyWindow }, true);
+      assert.deepEqual(await readFile(syncDb), archiveBytes);
+      console.log("localSyncHistory OK");
+    } else if (scenario === "graphDetails") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await execute("graph");
+      await delay(200);
+      async function read(part = "nodes") {
+        for (let n = 0; n < 100; n++) {
+          const s = await call("desktop_graph", { part });
+          if (s.ready && !s.loading) return s;
+          await delay(80);
+        }
+        assert.fail("graph not ready");
+      }
+      async function doGraph(operation, args = {}, part = "nodes") {
+        const { token } = await read();
+        console.log("graph", operation);
+        await call("desktop_graph_control", { operation, token, ...args });
+        await delay(100);
+        return read(part);
+      }
+      const initial = await read();
+      assert.equal(initial.nodes, 4);
+      for (const key of ["tags", "attachments", "existingOnly", "arrows"]) {
+        assert.equal((await doGraph(key))[key], !initial[key]);
+        assert.equal((await doGraph(key))[key], initial[key]);
+      }
+      for (const mode of ["Incoming", "Outgoing", "Both"]) {
+        assert.equal(
+          (await doGraph("highlight" + mode)).highlightMode,
+          mode.toLowerCase(),
+        );
+      }
+      for (const index of [0, 3]) {
+        const param = initial.parameters[index];
+        const value = param.value === param.max ? param.min : param.max;
+        assert.equal(
+          (await doGraph("parameter", { index, value })).parameters[index]
+            .value,
+          value,
+        );
+        assert.equal(
+          (await doGraph(index === 0 ? "resetDisplay" : "resetForces"))
+            .parameters[index].value,
+          param.value,
+        );
+      }
+      assert.equal(
+        (await doGraph("panel", { visible: true })).panelVisible,
+        true,
+      );
+      for (const index of [0, 1, 2, 3]) {
+        const before = (await read()).sections[index];
+        assert.equal(
+          (await doGraph("section", { index })).sections[index],
+          !before,
+        );
+        assert.equal(
+          (await doGraph("section", { index })).sections[index],
+          before,
+        );
+      }
+      const groups = (operation, args) => doGraph(operation, args, "groups");
+      assert.equal((await groups("addGroup")).groups, 1);
+      assert.equal(
+        (await groups("groupQuery", { index: 0, query: "file:Alone" })).items[0]
+          .query,
+        "file:Alone",
+      );
+      const color = "#dca752";
+      assert.equal(
+        (await groups("groupColor", { index: 0, color })).items[0].color,
+        color,
+      );
+      await groups("addGroup");
+      assert.equal(
+        (await groups("groupDown", { index: 0 })).items[1].color,
+        color,
+      );
+      assert.equal(
+        (await groups("groupUp", { index: 1 })).items[0].color,
+        color,
+      );
+      assert.equal(
+        (await groups("moveGroup", { index: 0, toIndex: 1 })).items[1].color,
+        color,
+      );
+      for (const index of [1, 0])
+        assert.equal((await groups("removeGroup", { index })).groups, index);
+      assert.equal((await doGraph("query", { query: "file:Alone" })).nodes, 1);
+      assert.equal((await doGraph("query", { query: "" })).nodes, 4);
+      const { index } = (await read()).items.find((x) => x.path === "In.md");
+      assert.equal((await doGraph("focus", { index })).focused, index);
+      assert.equal((await doGraph("clearFocus")).focused, null);
+      assert.equal((await doGraph("hover", { index })).hovered, index);
+      assert.equal((await doGraph("clearHover")).hovered, null);
+      assert.equal((await doGraph("pin", { index })).pins, 1);
+      assert.equal((await doGraph("clearPins")).pins, 0);
+      assert.equal((await doGraph("refresh")).nodes, 4);
+      const { token } = await read();
+      await call("desktop_graph_control", { operation: "close", token });
+      console.log("graphDetails OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {

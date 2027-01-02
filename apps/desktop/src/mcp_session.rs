@@ -61,17 +61,40 @@ struct Request {
 }
 pub(super) fn start() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(2).collect();
-    let [flag, path] = args.as_slice() else {
+    let [flag, path, extra @ ..] = args.as_slice() else {
         return ExitCode::FAILURE;
     };
     if flag != "--vault" {
         return ExitCode::FAILURE;
     }
+    // Only the person configuring the process can authorize an archive.
+    // Reuse CLI validation, without enabling the desktop launch relay or
+    // accepting remote URLs, credentials or other commands over stdio.
+    let request = match extra {
+        [] => None,
+        [action, root, note] if action == "sync:open" => {
+            let (Some(root), Some(note)) = (root.to_str(), note.to_str()) else {
+                return ExitCode::FAILURE;
+            };
+            if !root.starts_with("syncRoot=") || !note.starts_with("path=") {
+                return ExitCode::FAILURE;
+            }
+            let Ok(req) = vault::launch::Request::cli(&[
+                "sync:open".into(),
+                root.to_owned(),
+                note.to_owned(),
+            ]) else {
+                return ExitCode::FAILURE;
+            };
+            Some(req)
+        }
+        _ => return ExitCode::FAILURE,
+    };
     let path = PathBuf::from(path);
     let (Ok(reader), Ok(guard)) = (VaultReader::open(&path), VaultReader::open(&path)) else {
         return ExitCode::FAILURE;
     };
-    run_session(Some(path), None, Some(Session { reader, guard }), None);
+    run_session(Some(path), request, Some(Session { reader, guard }), None);
     ExitCode::SUCCESS
 }
 

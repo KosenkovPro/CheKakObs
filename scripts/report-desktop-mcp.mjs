@@ -20,7 +20,7 @@ const scenarios = new Map(),
   commands = new Set(),
   passed = new Set(),
   refused = new Set();
-let candidate;
+let candidate, operations;
 for (const file of files) {
   let header;
   const log = await readFile(file, "utf8");
@@ -32,6 +32,23 @@ for (const file of files) {
       assert.match(header.sha256, /^[a-f0-9]{64}$/);
       assert(header.platform && header.arch && header.tools.length);
       assert.equal(new Set(header.tools).size, header.tools.length);
+      continue;
+    }
+    if (line.startsWith("SDK operations ")) {
+      assert(header && !found, "Unexpected operations in " + file);
+      const catalog = JSON.parse(line.slice("SDK operations ".length));
+      assert.equal(catalog.sha256, header.sha256);
+      for (const [name, choices] of Object.entries(catalog.operations)) {
+        assert(header.tools.includes(name));
+        assert(
+          Array.isArray(choices) &&
+            choices.length &&
+            choices.every((x) => typeof x === "string" && x.length),
+        );
+        assert.equal(choices.length, new Set(choices).size);
+      }
+      operations ??= catalog.operations;
+      assert.deepEqual(catalog.operations, operations, "Mixed SDK operations");
       continue;
     }
     if (!line.startsWith("SDK actions ")) continue;
@@ -56,13 +73,42 @@ for (const file of files) {
 }
 // An operation label is either a tool name or tool.operation. Count the
 // receiving tool once, even when it supports many different operations.
-const names = (labels) => new Set([...labels].map((label) => label.split(".")[0]));
+const names = (labels) =>
+  new Set([...labels].map((label) => label.split(".")[0]));
 const successful = names(passed);
 const onlyRefused = [...names(refused)].filter((name) => !successful.has(name));
 const missing = candidate?.tools.filter((name) => !successful.has(name));
 if (candidate) {
   for (const name of [...successful, ...onlyRefused])
     assert(candidate.tools.includes(name), "Unknown tool " + name);
+}
+// An enum value is a narrower unit than a tool. Never count the default
+// call or a refusal as execution of a named operation.
+function operationCoverage(catalog) {
+  let total = 0,
+    success = 0,
+    refusedOnly = 0;
+  const gaps = {};
+  for (const [name, options] of Object.entries(catalog)) {
+    total += options.length;
+    const missing = [];
+    for (const option of options) {
+      const label = name + "." + option;
+      if (passed.has(label)) success++;
+      else {
+        if (refused.has(label)) refusedOnly++;
+        missing.push(option);
+      }
+    }
+    if (missing.length) gaps[name] = missing;
+  }
+  return {
+    total,
+    success,
+    refusedOnly,
+    untested: total - success - refusedOnly,
+    withoutSuccessfulCall: gaps,
+  };
 }
 const remaining = [...ids].filter((id) => !commands.has(id));
 console.log(
@@ -84,6 +130,7 @@ console.log(
       successfulTools: [...successful].sort(),
       toolsWithOnlyRefusals: onlyRefused.sort(),
       expectedRefusalOperations: refused.size,
+      enumeratedOperations: operations && operationCoverage(operations),
       remaining,
     },
     null,

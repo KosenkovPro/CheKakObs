@@ -18,6 +18,7 @@ struct Probe {
     sort: Option<(usize, bool)>,
 }
 struct Update {
+    interrupted_range: bool,
     unresolved: Option<Arc<embedded::Unresolved>>,
     data: vault::Result<Document>,
     index: usize,
@@ -112,6 +113,9 @@ impl Probe {
             .ok()
             .and_then(|d| d.restore_position(self.position.clone()));
         Some(Update {
+            // Refresh the recovery banner with the same snapshot as the rows.
+            // Treat unreadable journals as pending, just like initial loading.
+            interrupted_range: vault.pending_base_range().unwrap_or(true),
             unresolved,
             data,
             index,
@@ -394,6 +398,7 @@ impl Desk {
             }
             return;
         }
+        v.interrupted_range = update.interrupted_range;
         v.row_writes = Arc::default();
         v.external = None;
         v.resize = None;
