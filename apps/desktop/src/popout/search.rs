@@ -132,6 +132,24 @@ pub(super) struct Panel {
     history: Option<history::Pending>,
     enter: Option<sidebar::Enter<(Target, Option<u64>, search_panel::SearchOpen)>>,
 }
+#[cfg(all(test, windows))]
+impl Popout {
+    pub(crate) fn test_search(h: AnyWindowHandle, cx: &mut App) -> Option<(String, usize)> {
+        h.update(cx, |_, w, cx| {
+            let view = Root::read(w, cx).view().clone().downcast::<Popout>().ok()?;
+            let p = &view.read(cx).search;
+            if !p.visible || p.pending {
+                return None;
+            }
+            Some((
+                p.input.read(cx).value().to_string(),
+                p.results.as_ref()?.files,
+            ))
+        })
+        .ok()
+        .flatten()
+    }
+}
 impl Drop for Panel {
     fn drop(&mut self) {
         self.cancel.cancel();

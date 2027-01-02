@@ -368,7 +368,16 @@ impl Check {
                 49 => {
                     let view = s.board.as_ref().unwrap();
                     let pos = view.bounds.get().origin + view.screen(&view.data.nodes[1]).center();
-                    w.on_next_frame(move |w, cx| live_click(pos, false, w, cx));
+                    w.on_next_frame(move |w, cx| {
+                        super::counted_click(
+                            pos,
+                            gpui::MouseButton::Left,
+                            Default::default(),
+                            2,
+                            w,
+                            cx,
+                        )
+                    });
                 }
                 50 => {
                     assert!(s.board.is_none(), "{}", s.status);
@@ -497,6 +506,17 @@ impl Check {
                 let Some(pt) = TREE_POINTS.with_borrow(|p| p.get(&id).copied()) else {
                     return false;
                 };
+                if source == 3 {
+                    let scroll = &s.grid.branches[0].1.scroll;
+                    if !scroll.bounds().contains(&pt) {
+                        let mut offset = scroll.offset();
+                        offset.y += scroll.bounds().center().y - pt.y;
+                        scroll.set_offset(offset);
+                        TREE_POINTS.with_borrow_mut(|p| p.remove(&id));
+                        cx.notify();
+                        return false;
+                    }
+                }
                 if source == 4 {
                     assert_eq!(s.board.as_ref().unwrap().data.nodes[0].x, 100);
                 } else if source >= 2 {

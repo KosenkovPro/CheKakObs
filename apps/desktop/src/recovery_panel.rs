@@ -983,7 +983,7 @@ impl<T: Entry> List<T> {
             return false;
         }
         let stamp = list.stamp.clone();
-        let target = if T::TRASH { "A.md" } else { "Lost.md" };
+        let target = if T::TRASH { "Recycle.md" } else { "Lost.md" };
         // A background checkpoint may be newer than the missing note.
         let i = list
             .matches

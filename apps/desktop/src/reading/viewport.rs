@@ -281,7 +281,9 @@ impl Viewport {
     pub(crate) fn scroll_to_start(&self) {
         *self.state.borrow_mut() = State::Empty;
         self.reveal_first.set(false);
-        self.handle.scroll_to_top_of_item(0);
+        // The origin is known without layout. A deferred jump could survive
+        // a pane switch and overwrite a subsequently restored reading anchor.
+        self.handle.set_offset(point(self.offset().x, px(0.)));
     }
 
     pub(crate) fn at_body_row(&self) -> Option<usize> {

@@ -12,7 +12,7 @@ import { mkdir, mkdtemp, writeFile, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-const cases = ["commands", "vault", "pair", "publish"];
+const cases = ["commands", "vault", "pair", "publish", "editor"];
 const first = process.argv[2] || cases[0];
 assert(
   cases.includes(first),
@@ -102,7 +102,43 @@ for (const scenario of cases.slice(cases.indexOf(first))) {
         ),
       );
     }
-    if (scenario === "commands") {
+    if (scenario === "editor") {
+      await call("desktop_open", { path });
+      const stable = async (expected) => {
+        for (let i = 0; i < 80; i++) {
+          await delay(150);
+          const editor = await call("desktop_editor");
+          assert.equal(editor.path, path);
+          assert.equal(editor.conflict, false);
+          if (!editor.saving && !editor.dirty && editor.text === expected) {
+            assert.equal(await readFile(join(root, path), "utf8"),
+              "\uFEFF" + expected.replaceAll("\n", "\r\n"));
+            return editor;
+          }
+        }
+        assert.fail("Editor and disk did not converge");
+      };
+      const original = text.slice(1).replaceAll("\r\n", "\n");
+      const next = original.replace("Проверить", "Готово 🧭");
+      const begin = await stable(original);
+      const offset = original.indexOf("Проверить");
+      await call("desktop_select", {
+        token: begin.token, anchor: offset, head: offset + "Проверить".length,
+      });
+      const selected = await call("desktop_editor");
+      const edit = { token: selected.token, offset,
+        before: "Проверить", after: "Готово 🧭" };
+      await call("desktop_edit", edit);
+      let current = await stable(next);
+      await call("desktop_edit", edit, true);
+      await call("desktop_undo", { token: current.token });
+      current = await stable(original);
+      await call("desktop_redo", { token: current.token });
+      current = await stable(next);
+      await call("desktop_undo", { token: current.token });
+      await stable(original);
+      console.log("Selection, edit, stale token, undo, redo and autosave OK");
+    } else if (scenario === "commands") {
       await call("desktop_open", { path });
       await delay(800);
       const ids = await menu();

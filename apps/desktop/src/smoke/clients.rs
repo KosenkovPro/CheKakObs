@@ -297,7 +297,11 @@ fn check_second(
             }
         }
         7 if s.popouts.is_empty() => {
-            assert!(s.v.drafts().unwrap().is_empty());
+            // The conflict copy is already attached, but its verified draft
+            // cleanup runs on the background executor. The outer loop is bounded.
+            if !s.v.drafts().unwrap().is_empty() {
+                return false;
+            }
             assert!(
                 s.tabs
                     .iter()

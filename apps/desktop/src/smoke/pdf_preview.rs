@@ -72,7 +72,11 @@ pub(super) fn step(
         let Some(bounds) = e.range_to_bounds(&(at..at + token.len())) else {
             return false;
         };
-        send(bounds.center(), true, w);
+        if i == 8 || i == 11 {
+            send(bounds.center(), true, w);
+        } else {
+            super::image_preview::send_link(bounds.center(), w);
+        }
         true
     };
     match i {

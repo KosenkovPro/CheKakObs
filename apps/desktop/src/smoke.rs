@@ -1219,7 +1219,11 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
             s.navigate(copy, w, cx);
             assert_eq!(s.tabs[s.active].n.text, BASE);
             assert_eq!(fs::read_to_string(&file).unwrap(), "RELOAD");
-            s.open("A.md".into(), w, cx);
+            // The previous conflict may have reserved A.md with a recovery draft.
+            // Test restoration to the original path on a separate clean note.
+            std::sync::Arc::make_mut(&mut s.v).create("Recycle.md", "RELOAD").unwrap();
+            s.open("Recycle.md".into(), w, cx);
+            let file = file.with_file_name("Recycle.md");
             s.action(Cmd::Delete, w, cx);
             assert!(s.deleting.is_some());
             s.action(Cmd::Cancel, w, cx);
@@ -1240,8 +1244,9 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
             s.action(Cmd::Drafts, w, cx);
         });
         after_recovery(desk.clone(), w, dir.clone(), false, 0, move |s, w, cx| {
+            assert_eq!(s.tabs[0].n.path, "Recycle.md");
             assert_eq!(s.tabs[0].n.text, "UPDATED");
-            assert_eq!(fs::read_to_string(&file).unwrap(), "UPDATED");
+            assert_eq!(fs::read_to_string(dir.join("Recycle.md")).unwrap(), "UPDATED");
             s.action(Cmd::Duplicate, w, cx);
             assert_eq!(s.tabs[s.active].n.text, "UPDATED");
             s.open("A.md".into(), w, cx);
@@ -4335,6 +4340,11 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  543|544=>{
     let p=s.split.as_ref().unwrap();
     if !p.mirror.read(cx).display_map().is_fold_candidate(1){return false}
+    if phase==543 {
+        // A newly split view inherits the current folds. Collapse just the
+        // mirror before verifying independent state across two switches.
+        p.mirror.update(cx, |e,cx| e.set_folded(1,true,cx));
+    }
     assert_eq!(p.mirror.read(cx).display_map().is_buffer_line_hidden(2),phase==543);
     assert_eq!(s.tabs[s.active].e.read(cx).display_map().is_buffer_line_hidden(2),phase==544);
     s.action(Cmd::SwitchGroup,w,cx);
@@ -4376,8 +4386,15 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  }
  532|534=>{
     let t=&s.tabs[s.active];
-    assert_eq!(t.n.path,"D/Цель.md");
-    assert_eq!(t.e.read(cx).selected_range(),"Первая\n\n".len().."Первая\n\n".len());
+    let editor=if phase==534 {
+        let linked=s.selected_link(false).expect("Ctrl-click opens a linked view");
+        assert_eq!(linked.path(s),"D/Цель.md");
+        linked.editor().unwrap()
+    }else{
+        assert_eq!(t.n.path,"D/Цель.md");
+        t.e.clone()
+    };
+    assert_eq!(editor.read(cx).selected_range(),"Первая\n\n".len().."Первая\n\n".len());
     assert!(s.split.as_ref().unwrap().state.second_active);
     if phase==532{
         w.on_next_frame(move|w,cx|key("alt-left",w,cx));
@@ -4494,14 +4511,14 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
     s.action(Cmd::Split(false),w,cx);
  }
  566=>{
-    let end=raw.find("*дома*").unwrap();
+    let end=raw.find("*дома*").unwrap()+"*дома*".len();
     s.tabs[s.active].e.update(cx,|ed,cx|ed.set_selected_range(start..end,cx));
     s.action(Cmd::Cells(Cells::CopyRange),w,cx);
     assert_eq!(read_cells(cx).unwrap(),"42\t[[Цель\\|сюда]]\n1\t*дома*");
  }
  567=>{
     let t=&s.tabs[s.active];
-    assert_eq!(t.live.dimensions(t.e.read(cx)),Some((2,2)));
+    assert_eq!(t.live.dimensions(t.e.read(cx)),Some((2,2)),"selection {:?}, live {}, {}",t.e.read(cx).selected_range(),s.workspace.live,s.status);
     s.action(Cmd::Cells(Cells::ClearContents),w,cx);
     phase=576;cx.notify();return false;
  }
@@ -5226,9 +5243,9 @@ A[Вход] --> B[Выход]
     let path="План.md";
     let moved="Папка/Внутри/Итог.md";
     let raw="# Обзор\n## Раздел\nПервый\n## Раздел\nТочныйЗапрос ^line";
-    let graph_state=||vault::GraphState{groups:Default::default(),panel_open:None,tab_pinned:false,follow_note:false,follow_editor:None,highlight:Default::default(),
+    let graph_state=||vault::GraphState{groups:vec![vault::graph::Group{query:"План".into(),color:0xf5bd6b},vault::graph::Group{query:"Другой".into(),color:0x68dccc}],panel_open:Some(false),tab_pinned:false,follow_note:false,follow_editor:None,highlight:Default::default(),
         active:true,options:vault::graph::Options{query:"План".into(),tags:true,attachments:true,..Default::default()},
-        colors:"План,Другой".into(),sections:[true,true,false,true],zoom:1.75,pan:[-30.,16.],arrows:true,radius:1.25,thickness:2.,fade:1.
+        colors:String::new(),sections:[true,true,false,true],zoom:1.75,pan:[-30.,16.],arrows:true,radius:1.25,thickness:2.,fade:1.
     };
     let graph_mark=||vault::Bookmark::Graph(graph_state().try_into().unwrap());
     let folder=vault::Bookmark::Folder("Папка/Внутри/".into());
@@ -5288,7 +5305,7 @@ A[Вход] --> B[Выход]
         }
         654=>{
             if s.paths.is_empty(){return false}
-            assert_eq!(s.paths.as_slice(),["Другой.md","Папка/","Папка/Внутри/",path]);
+            assert_eq!(s.paths.as_slice(),["Папка/","Папка/Внутри/","Другой.md",path]);
             assert_eq!(s.offset,0);
             assert!(s.term.is_empty() && s.collapsed.is_empty());
             s.action(Cmd::Rename,w,cx);
@@ -5340,7 +5357,7 @@ A[Вход] --> B[Выход]
             s.graph_tab=None;
             s.left=false;s.right=false;
             MARK_GRAPH.with(|p|p.set(None));
-            s.restore_graph(graph_state(),w,cx);
+            s.restore_graph(vault::GraphState{groups:vec![],colors:"План,Другой".into(), panel_open:None, ..graph_state()},w,cx);
         }
         658=>{
             if s.graph.as_ref().unwrap().index.is_none(){return false}
@@ -5349,7 +5366,14 @@ A[Вход] --> B[Выход]
             w.on_next_frame(move|w,cx|live_button(pos,false,gpui::MouseButton::Right,w,cx));
             phase=674;return false
         }
-        674|677=>{w.on_next_frame(move|w,cx|key("down",w,cx));}
+        674=>{w.on_next_frame(move|w,cx|key("down",w,cx));}
+        677=>{
+            // Edit is immediately above Remove, after the pane and clipboard actions.
+            w.on_next_frame(move|w,cx|{
+                key("up",w,cx);
+                w.on_next_frame(move|w,cx|key("up",w,cx));
+            });
+        }
         675|678=>{w.on_next_frame(move|w,cx|key("enter",w,cx));}
         676=>{
             assert!(s.mark_edit.is_some());
@@ -5402,7 +5426,7 @@ A[Вход] --> B[Выход]
             let g=s.graph.as_ref().unwrap();
             if g.index.is_none(){return false}
             assert!(s.graph_tab.is_none() && s.web.active.is_none() && !s.web.items[0].visible());
-            assert_eq!(g.state(true,cx),graph_state());
+            assert_eq!(g.state(true,cx),vault::GraphState{panel_open:Some(s.right),..graph_state()});
             assert!(!g.layout.nodes.is_empty());
             s.action(Cmd::Bookmark,w,cx);
             assert_eq!(s.mark_edit.as_ref().unwrap().key,Some(vault::MarkItem::Target(graph_mark())));
@@ -6580,6 +6604,10 @@ A[Вход] --> B[Выход]
             s.action(Cmd::Close,w,cx);
             s.action(Cmd::Close,w,cx);
             assert!(s.empty_tabs.is_empty());
+            // Closing the last blank selects the adjacent document in strip order.
+            assert!(s.tabs.iter().any(|t|t.n.path==parent));
+            assert!(s.tabs.iter().any(|t|t.n.path==child));
+            s.open(parent.into(),w,cx);
             assert_eq!(s.tabs[s.active].n.path,parent);
             assert_eq!(s.v.read(&s.tabs[s.active].n.path).unwrap().rev,s.tabs[s.active].n.rev);
             eprintln!("Ctrl+T and plus create pathless tabs, switch and close OK");
@@ -6634,7 +6662,13 @@ A[Вход] --> B[Выход]
  assert!(s.split.is_some());
  assert_eq!(s.selected_link(false).unwrap().path(s),parent);
  assert_eq!(s.tabs.iter().filter(|t|t.n.path==parent).count(),1);
+ // Close the linked view first, so reopen targets a document, not a linked view.
  s.action(Cmd::MergeGroups,w,cx);
+ assert_eq!(s.selected_link(false).unwrap().path(s),parent);
+ s.action(Cmd::Close,w,cx);
+ s.open(parent.into(),w,cx);
+ assert!(s.tabs.len()>1);
+ assert_eq!(s.tabs[s.active].n.path,parent);
  s.action(Cmd::CloseOthers,w,cx);
  assert_eq!(s.tabs.len(),1);
  send="ctrl-shift-t";
@@ -8155,7 +8189,7 @@ A[Вход] --> B[Выход]
                             assert!(!file.exists());
                             assert_eq!(
                                 fs::read_to_string(dir.join("Moved.md")).unwrap(),
-                                "UPDATED"
+                                "RELOAD"
                             );
                             s.tabs.clear();
                             s.back.clear();

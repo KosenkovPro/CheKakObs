@@ -150,14 +150,17 @@ pub(super) fn step(
             .unwrap();
         }
         12 => {
-            if s.term != "tag:#Берег" {
-                return false;
-            }
-            let Some(r) = &s.results else { return false };
-            assert_eq!(r.files, 2);
             let h = s.popouts[0];
+            let Some((query, files)) = crate::popout::Popout::test_search(h, cx) else {
+                return false;
+            };
+            assert_eq!(query, "tag:#Берег");
+            assert_eq!(files, 2);
             h.update(cx, |_, other, _| {
-                other.on_next_frame(|w, cx| scripted_key("ctrl-shift-w", w, cx))
+                other.on_next_frame(|w, cx| {
+                    scripted_key("escape", w, cx);
+                    w.on_next_frame(|w, cx| scripted_key("ctrl-shift-w", w, cx));
+                })
             })
             .unwrap();
         }

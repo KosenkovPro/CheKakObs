@@ -133,7 +133,7 @@ pub(super) fn verify_startup(desk: &gpui::Entity<Desk>, w: &mut Window) -> bool 
 }
 
 const MIXED: [&str; 4] = ["/journal/random", "/canvas", "/words", "/graph"];
-pub(super) const TICKS: usize = 200;
+pub(super) const TICKS: usize = 380;
 
 fn key(key: &'static str, w: &mut Window, cx: &mut gpui::App) {
     scripted_key(key, w, cx);
@@ -146,7 +146,12 @@ fn key(key: &'static str, w: &mut Window, cx: &mut gpui::App) {
     );
     super::synthetic_input::SCRIPTED.set(false);
 }
-fn keyboard(step: usize, expected: &mut serde_json::Value, w: &mut Window, cx: &mut gpui::App) {
+fn keyboard(
+    step: usize,
+    expected: &mut serde_json::Value,
+    w: &mut Window,
+    cx: &mut gpui::App,
+) -> bool {
     let target = match step {
         10 => Some(0),
         12..=41 => match step - 11 {
@@ -162,6 +167,15 @@ fn keyboard(step: usize, expected: &mut serde_json::Value, w: &mut Window, cx: &
     };
     if let Some(i) = target {
         let (title, path) = MODULES[i];
+        // Traverse import and command links without activating them.
+        if !LAYOUT.with_borrow(|l| {
+            l.focus
+                .get(title)
+                .is_some_and(|f| f.contains_focused(w, cx))
+        }) {
+            w.on_next_frame(move |w, cx| key(if step == 42 { "shift-tab" } else { "tab" }, w, cx));
+            return false;
+        }
         LAYOUT.with_borrow(|l| {
             let (bounds, checked) = l
                 .rows
@@ -205,6 +219,7 @@ fn keyboard(step: usize, expected: &mut serde_json::Value, w: &mut Window, cx: &
         }
         _ => unreachable!(),
     });
+    true
 }
 
 #[derive(Default)]
@@ -214,6 +229,7 @@ pub(super) struct Check {
     expected: serde_json::Value,
     retries: usize,
     child: Option<std::process::Child>,
+    opened: Option<gpui::AnyWindowHandle>,
 }
 impl Check {
     pub(super) fn step(
@@ -268,9 +284,11 @@ impl Check {
             LAYOUT.with_borrow_mut(|l| *l = Layout::default());
             s.action(Cmd::Settings, w, cx);
         } else {
-            let Some(handle) = s.preferences_window else {
+            // Keep the actual handle for the close check after the desk clears it.
+            let Some(handle) = s.preferences_window.or(self.opened) else {
                 return false;
             };
+            self.opened = Some(handle);
             let screen = w.display(cx).unwrap().id();
             let end = if keys { 51 } else { 3 + MODULES.len() };
             if self.step == end + 1 {
@@ -342,6 +360,7 @@ impl Check {
                     self.expected
                 );
                 eprintln!("Module restart: 29 settings and 12 commands OK enabled={profile}");
+                self.opened = None;
                 self.pass += 1;
                 self.step = 0;
                 self.retries = 0;
@@ -388,8 +407,7 @@ impl Check {
                         return true;
                     }
                     if keys {
-                        keyboard(self.step, &mut self.expected, other, cx);
-                        return true;
+                        return keyboard(self.step, &mut self.expected, other, cx);
                     }
                     let pt = if self.step == 2 {
                         let Some(pt) = LAYOUT.with_borrow(|l| l.nav) else {

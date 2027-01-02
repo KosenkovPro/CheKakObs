@@ -45,6 +45,7 @@ if ((Test-Path Env:CK_HIT_BENCH) -or (Test-Path Env:CK_TREE_BENCH) -or (Test-Pat
 }
 if(($SessionPairs -gt 1 -or $EditCycles -gt 1) -and ($env:CK_SEARCH_BENCH -or $env:CK_TEST_BOARD_STAGE -or $env:CK_BENCH -or $env:CK_TABS)){throw 'Disable unrelated benchmark overrides'}
 $oldP1Run=$env:CK_P1_RUN
+$previousTemp = $env:TMPDIR
 $sessionPython=if ($windowsHost) { 'python' } else { 'python3' }
 $oldPairs=$env:CK_SESSION_PAIRS
 $oldCycles=$env:CK_EDIT_CYCLES
@@ -52,6 +53,15 @@ $previousLocal = $env:LOCALAPPDATA
 $previousDisplay = $env:CK_SECOND
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
+    if ($IsMacOS) {
+        # The default /var/folders path crosses a symlink. Use its physical
+        # directory for isolated vaults without relaxing the vault path checks.
+        $tempRoot = & python3 -c 'import os,tempfile; print(os.path.realpath(tempfile.gettempdir(), strict=True))'
+        if ($LASTEXITCODE -ne 0 -or !$tempRoot -or !(Test-Path -LiteralPath $tempRoot -PathType Container)) {
+            throw 'Cannot resolve the native temporary directory'
+        }
+        $env:TMPDIR = $tempRoot
+    }
     if ($SessionPairs -gt 1) {
         Get-Command $sessionPython -CommandType Application -ErrorAction Stop | Out-Null
     }
@@ -202,6 +212,7 @@ try {
         } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $logs $resultName) -Encoding utf8
     }
 } finally {
+    if ($IsMacOS) { $env:TMPDIR = $previousTemp }
     $env:CK_P1_RUN=$oldP1Run
     $env:CK_EDIT_CYCLES=$oldCycles
     $env:CK_SESSION_PAIRS=$oldPairs

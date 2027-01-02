@@ -1,4 +1,4 @@
-use super::{Cmd, Desk, TREE_POINTS, Window, live_button, live_click};
+use super::{Cmd, Desk, TREE_POINTS, Window, live_click};
 use gpui::{
     Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
 };
@@ -105,7 +105,7 @@ pub(super) fn step(
                         );
                     });
                 } else {
-                    live_button(pt, false, gpui::MouseButton::Right, w, cx)
+                    super::counted_click(pt, gpui::MouseButton::Left, Default::default(), 2, w, cx)
                 }
             })
         }
@@ -200,10 +200,12 @@ pub(super) fn step(
             };
             let end = start + delta * scale;
             DRAG.set(Some(end));
-            let modifiers = gpui::Modifiers {
-                shift: i == 30,
-                ..Default::default()
+            let button = if i == 30 {
+                MouseButton::Middle
+            } else {
+                MouseButton::Left
             };
+            let modifiers = gpui::Modifiers::default();
             w.on_next_frame(move |w, cx| {
                 w.dispatch_event(
                     PlatformInput::MouseMove(MouseMoveEvent {
@@ -216,7 +218,7 @@ pub(super) fn step(
                 w.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
                         position: start,
-                        button: MouseButton::Left,
+                        button,
                         click_count: 1,
                         first_mouse: false,
                         modifiers,
@@ -226,7 +228,7 @@ pub(super) fn step(
                 w.dispatch_event(
                     PlatformInput::MouseMove(MouseMoveEvent {
                         position: end,
-                        pressed_button: Some(MouseButton::Left),
+                        pressed_button: Some(button),
                         modifiers,
                     }),
                     cx,
@@ -262,12 +264,13 @@ pub(super) fn step(
                 w.dispatch_event(
                     PlatformInput::MouseUp(MouseUpEvent {
                         position: end,
-                        button: MouseButton::Left,
-                        click_count: 1,
-                        modifiers: gpui::Modifiers {
-                            shift: i == 31,
-                            ..Default::default()
+                        button: if i == 31 {
+                            MouseButton::Middle
+                        } else {
+                            MouseButton::Left
                         },
+                        click_count: 1,
+                        modifiers: Default::default(),
                     }),
                     cx,
                 );
@@ -326,7 +329,9 @@ pub(super) fn step(
                 s.board.as_mut().unwrap().zoom = 1.25
             }
             if i == 32 {
-                eprintln!("Canvas drag, cancel, resize, camera, shift pan and split bytes OK")
+                eprintln!(
+                    "Canvas drag, cancel, resize, camera, middle-button pan and split bytes OK"
+                )
             }
         }
         33 => s.action(Cmd::Open(GROUP.into()), w, cx),
@@ -360,7 +365,9 @@ pub(super) fn step(
             TREE_POINTS.with_borrow_mut(|p| p.retain(|id, _| !(145020..=145098).contains(id)));
             let view = s.board.as_ref().unwrap();
             let pt = view.bounds.get().origin + view.screen(&view.data.nodes[0]).center();
-            w.on_next_frame(move |w, cx| live_button(pt, false, MouseButton::Right, w, cx))
+            w.on_next_frame(move |w, cx| {
+                super::counted_click(pt, MouseButton::Left, Default::default(), 2, w, cx)
+            })
         }
         40 => {
             let input = s.board.as_ref().unwrap().card_input().unwrap();
@@ -385,7 +392,9 @@ pub(super) fn step(
             let pt = view.bounds.get().origin
                 + (a.center() + b.center()) * 0.5
                 + point(px(0.), px(if i == 50 { 9. } else { 2. }));
-            w.on_next_frame(move |w, cx| live_button(pt, false, MouseButton::Right, w, cx))
+            w.on_next_frame(move |w, cx| {
+                super::counted_click(pt, MouseButton::Left, Default::default(), 2, w, cx)
+            })
         }
         46 | 51 => {
             let input = s.board.as_ref().unwrap().card_input().unwrap();
@@ -702,11 +711,17 @@ pub(super) fn step(
         114 => return click(145064, w),
         115 => {
             let input = s.board.as_ref().unwrap().card_input().unwrap();
-            input.update(cx, |v, cx| v.set_value("Цель.md", w, cx));
+            if input.read(cx).value().as_ref() != "Цель.md" {
+                input.update(cx, |v, cx| v.set_value("Цель.md", w, cx));
+                TREE_POINTS.with_borrow_mut(|p| p.remove(&145021));
+                return false;
+            }
             return click(145021, w);
         }
         116 => {
-            let Some(token) = s.board.as_ref().unwrap().object_preview() else {
+            let view = s.board.as_ref().unwrap();
+            assert_eq!(view.card_error(), None);
+            let Some(token) = view.object_preview() else {
                 return false;
             };
             assert!(token.contains(r#""file":"Цель.md""#));
@@ -720,7 +735,7 @@ pub(super) fn step(
         119 => {
             let v = s.board.as_ref().unwrap();
             let pt = v.bounds.get().origin + v.screen(&v.data.nodes[2]).center();
-            w.on_next_frame(move |w, cx| live_button(pt, false, MouseButton::Right, w, cx))
+            w.on_next_frame(move |w, cx| live_click(pt, false, w, cx))
         }
         123 => {
             assert_eq!(

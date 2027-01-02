@@ -26,6 +26,13 @@ pub(super) fn send(position: Point<Pixels>, ctrl: bool, w: &mut Window) {
         w.dispatch_event(PlatformInput::MouseMove(event(position, ctrl)), cx);
     });
 }
+pub(super) fn send_link(position: Point<Pixels>, w: &mut Window) {
+    // Close an overlapping card and refresh the hit-test tree before hovering.
+    w.on_next_frame(move |w, cx| {
+        super::scripted_key("escape", w, cx);
+        send(position, true, w);
+    });
+}
 fn checked(s: &Desk, path: &str, w: &Window) -> bool {
     let Some(result) = s.hover.as_ref().and_then(|h| h.result.as_ref()) else {
         return false;
@@ -83,7 +90,7 @@ pub(super) fn step(
         let Some(bounds) = e.range_to_bounds(&(at..at + token.len())) else {
             return false;
         };
-        send(bounds.center(), true, w);
+        send_link(bounds.center(), w);
         true
     };
     match i {

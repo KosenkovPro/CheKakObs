@@ -4048,7 +4048,12 @@ impl Render for Preferences {
                     .color(rgb(colors.button))
                     .on_change(cx.listener(move |s, _, _, cx| s.apply(action.clone(), cx)));
                     #[cfg(all(test, windows))]
-                    let focus = self.row_focus[i].0.clone();
+                    let focus = cx.focus_handle();
+                    #[cfg(all(test, windows))]
+                    let toggle = div()
+                        .id(("test-module-toggle", i))
+                        .track_focus(&focus)
+                        .child(toggle);
                     #[cfg(all(test, windows))]
                     let controls = controls.on_children_prepainted(move |children, w, _| {
                         if editor_switch {
