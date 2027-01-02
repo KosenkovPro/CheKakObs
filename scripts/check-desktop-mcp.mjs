@@ -161,6 +161,14 @@ const cases = [
   ...(isolatedClipboard() ? ["clipboardCommands"] : []),
   "tableSelection",
   "tableFill",
+  "renameCommands",
+  "mergeCommands",
+  "extractCommands",
+  "trashRestore",
+  "dayCommands",
+  "groupCommands",
+  "linkCommands",
+  "linkedCommands",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -276,6 +284,42 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
   }
   if (scenario === "tableFill") {
     await writeFile(join(root, "Table.md"), tableText);
+  }
+  const moving = "Source.md",
+    targetFile = "Moved.md",
+    refFile = "Other.md",
+    sourceText = "\uFEFF---\r\nid: 008\r\n---\r\n# Source\r\n",
+    refText =
+      "\uFEFF---\r\nid: 009\r\n---\r\n[[Source|Alias]] and [Title](Source.md)\r\n";
+  if (scenario === "renameCommands") {
+    await writeFile(join(root, moving), sourceText);
+    await writeFile(join(root, refFile), refText);
+  }
+  const from = "From.md",
+    to = "To.md",
+    left = "# Header\r\n\r\nMerge this\r\n",
+    right = "\uFEFF---\r\nid: 008\r\n---\r\n# Target\r\n";
+  if (scenario === "mergeCommands" || scenario === "extractCommands") {
+    await writeFile(join(root, from), left);
+    await writeFile(join(root, to), right);
+  }
+  if (scenario === "dayCommands") {
+    const today = new Date();
+    for (const days of [-2, -1, 1, 2]) {
+      const d = new Date(today);
+      d.setDate(today.getDate() + days);
+      const name =
+        [
+          d.getFullYear(),
+          String(d.getMonth() + 1).padStart(2, "0"),
+          String(d.getDate()).padStart(2, "0"),
+        ].join("-") + ".md";
+      await writeFile(join(root, name), "# " + name + "\n");
+    }
+  }
+  if (scenario === "linkCommands") {
+    await writeFile(join(root, "Links.md"), "See [[Target]] for details.");
+    await writeFile(join(root, "Target.md"), "# Target\n");
   }
   let canvasSource;
   if (scenario === "canvas") {
@@ -2233,6 +2277,420 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       }
 
       console.log("tableFill OK");
+    } else if (scenario === "renameCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: moving });
+      await delay(400);
+      await execute("rename");
+      await delay(160);
+      const state = () => call("desktop_rename");
+      const op = async (operation, args = {}, fail = false) =>
+        call(
+          "desktop_rename_control",
+          { operation, token: (await state()).token, ...args },
+          fail,
+        );
+      const start = await state();
+      console.log(start.value, start.inline, start.phase);
+      await op("set", { destination: "Moved" });
+      await op("plan", { destination: "Moved" });
+      for (let i = 0; i < 80; i++) {
+        if ((await state()).phase === "review") break;
+        await delay(100);
+      }
+      const r = await state();
+      assert.equal(r.phase, "review");
+      assert.equal(r.warningCount, 0);
+      assert.deepEqual(
+        r.items.find((x) => x.kind === "move"),
+        { kind: "move", from: moving, to: targetFile },
+      );
+      assert.equal(r.items.find((x) => x.path === refFile).linkCount, 2);
+      await op("apply", { warningCount: 1, policy: "once" }, true);
+      await op(
+        "apply",
+        { warningCount: 0, policy: "once", token: start.token },
+        true,
+      );
+      assert.equal(await readFile(join(root, moving), "utf8"), sourceText);
+      await op("apply", { warningCount: 0, policy: "once" });
+      async function waitFiles(a, b, expected) {
+        for (let i = 0; i < 100; i++) {
+          const current = await call("desktop_state");
+          if (
+            !current.dialogs.length &&
+            (await readFile(join(root, refFile), "utf8")) === expected
+          )
+            break;
+          await delay(100);
+        }
+        assert.equal(await readFile(join(root, refFile), "utf8"), expected);
+        assert.equal(await readFile(join(root, a), "utf8"), sourceText);
+        await assert.rejects(readFile(join(root, b)), { code: "ENOENT" });
+      }
+      await waitFiles(
+        targetFile,
+        moving,
+        refText.replaceAll("Source", "Moved"),
+      );
+      await execute("move-log");
+      async function journal() {
+        for (let i = 0; i < 80; i++) {
+          const j = await call("desktop_undo_log");
+          if (!j.loading) return j;
+          await delay(80);
+        }
+        assert.fail("Journal timeout");
+      }
+      const log = await journal();
+      assert.equal(log.kind, "rename");
+      assert.equal(log.phase, "complete");
+      assert.equal(log.canUndo, true);
+      assert.equal(log.source, moving);
+      assert.equal(log.destination, targetFile);
+      assert.equal(log.fileCount, 1);
+      assert.equal(log.moveCount, 1);
+      await execute("undo-move");
+      await waitFiles(moving, targetFile, refText);
+      console.log("renameCommands OK");
+    } else if (scenario === "mergeCommands" || scenario === "extractCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: from });
+      await delay(400);
+      const read = async (args = {}) => call("desktop_composition", args);
+      async function wait(phases, args = {}) {
+        let r;
+        for (let i = 0; i < 120; i++) {
+          r = await read(args);
+          if (phases.includes(r.phase)) return r;
+          if (r.error) assert.fail(r.error);
+          await delay(90);
+        }
+        assert.fail("compose phase: " + r.phase);
+      }
+      const op = async (operation, args = {}, fail = false) =>
+        call(
+          "desktop_composition_control",
+          { token: (await read()).token, operation, ...args },
+          fail,
+        );
+      const extract = scenario === "extractCommands";
+      if (extract)
+        await call("desktop_select", {
+          token: (await call("desktop_editor")).token,
+          anchor: 10,
+          head: 20,
+        });
+      await execute(extract ? "extract" : "merge-note");
+      await wait(["input"]);
+      await op("plan", { destination: to, placement: "append" });
+      const r = await wait(["review"]);
+      assert.equal(r.fileCount, 2);
+      assert.equal(r.warningCount, 0);
+      assert.equal(r.trashesSource, !extract);
+      assert.equal(r.extract, extract);
+      assert.equal(r.source, from);
+      assert.equal(r.destination, to);
+      const fields = {
+        source: from,
+        destination: to,
+        fileCount: 2,
+        warningCount: 0,
+      };
+      await op("apply", { ...fields, fileCount: 1 }, true);
+      assert.equal(await readFile(join(root, from), "utf8"), left);
+      assert.equal(await readFile(join(root, to), "utf8"), right);
+      const { resultToken } = await op("apply", fields);
+      assert(resultToken);
+      const done = await wait(["applied", "failed"], { resultToken });
+      assert.equal(done.phase, "applied");
+      assert.equal(
+        await readFile(join(root, to), "utf8"),
+        right + "\r\n" + (extract ? "Merge this" : left),
+      );
+      if (extract)
+        assert.equal(
+          await readFile(join(root, from), "utf8"),
+          left.replace("Merge this", "[[To]]"),
+        );
+      else await assert.rejects(readFile(join(root, from)), { code: "ENOENT" });
+      async function undo() {
+        await execute("composition-log");
+        let log;
+        for (let i = 0; i < 80; i++) {
+          log = await call("desktop_undo_log");
+          if (!log.loading) break;
+          await delay(80);
+        }
+        assert.equal(log.kind, "composition");
+        assert.equal(log.phase, "complete");
+        assert.equal(log.canUndo, true);
+        await execute("undo-composition");
+        for (let i = 0; i < 100; i++) {
+          const data = await readFile(join(root, from), "utf8").catch((e) => {
+            if (e.code !== "ENOENT") throw e;
+            return null;
+          });
+          if (
+            data === left &&
+            (await readFile(join(root, to), "utf8")) === right
+          )
+            return;
+          await delay(80);
+        }
+        assert.fail("Original bytes not restored after undo-composition");
+      }
+      await undo();
+      console.log(scenario, "OK");
+    } else if (scenario === "trashRestore") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await execute("duplicate");
+      const list = () => require("node:fs/promises").readdir(root);
+      let copy;
+      for (let i = 0; i < 80; i++) {
+        copy = (await list()).find(
+          (name) => name !== path && name.endsWith(".md"),
+        );
+        if (copy) break;
+        await delay(80);
+      }
+      assert(copy);
+      assert.equal(await readFile(join(root, copy), "utf8"), text);
+      await delay(350);
+      await execute("delete");
+      const recovery = () => call("desktop_recovery");
+      const act = async (operation, args = {}, fail = false) =>
+        call(
+          "desktop_recovery_control",
+          { token: (await recovery()).token, operation, ...args },
+          fail,
+        );
+      const confirm = await recovery();
+      assert.equal(confirm.path, copy);
+      assert.equal(confirm.canDelete, true);
+      await act("confirmDelete", { path }, true);
+      const deleted = await act("confirmDelete", { path: copy });
+      assert.equal(deleted.revision, confirm.revision);
+      assert.equal(deleted.trashed, true);
+      assert.equal(deleted.pathStillIndexed, false);
+      await assert.rejects(readFile(join(root, copy)), { code: "ENOENT" });
+      await execute("trash");
+      await delay(100);
+      async function waitPhase(phase) {
+        let s;
+        for (let i = 0; i < 100; i++) {
+          s = await recovery();
+          if (s.phase === phase) return s;
+          if (s.error) assert.fail(s.error);
+          await delay(100);
+        }
+        assert.fail("Recovery timeout " + s.phase);
+      }
+      const trash = await waitPhase("list");
+      assert.equal(trash.total, 1);
+      assert.equal(trash.items[0].path, copy);
+      await act("inspect", { index: 0 });
+      const preview = await waitPhase("preview");
+      assert.equal(preview.path, copy);
+      await act("restore", { path: copy });
+      await waitPhase("closed");
+      assert.ok(
+        (await call("desktop_views")).views.some(
+          (x) => x.path === copy && x.selectedInGroup,
+        ),
+      );
+      assert.equal(await readFile(join(root, copy), "utf8"), text);
+      await execute("trash");
+      assert.equal((await waitPhase("list")).total, 0);
+      await act("close");
+      console.log("trashRestore OK");
+    } else if (scenario === "dayCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      async function go(id, check) {
+        console.log(id);
+        await execute(id);
+        let active;
+        for (let i = 0; i < 80; i++) {
+          await delay(80);
+          active = (await call("desktop_views")).views.find(
+            (x) => x.selectedInGroup,
+          )?.path;
+          if (active && check(active)) {
+            await readFile(join(root, active));
+            return active;
+          }
+        }
+        assert.fail(id + " active=" + active);
+      }
+      const daily = /^\d{4}-\d{2}-\d{2}\.md$/;
+      const fresh = await go("new", (x) => x !== path && x.endsWith(".md"));
+      const unique = await go(
+        "unique-note",
+        (x) => x !== fresh && /^\d{12}\.md$/.test(x),
+      );
+      const now = await go("today", (x) => daily.test(x));
+      const previous = await go(
+        "previous-day",
+        (x) => daily.test(x) && x < now,
+      );
+      assert.equal(
+        Date.parse(now.slice(0, 10)) - Date.parse(previous.slice(0, 10)),
+        86400000,
+      );
+      await go("next-day", (x) => x === now);
+      await go("back", (x) => x === previous);
+      await go("forward", (x) => x === now);
+      assert.equal(await readFile(join(root, unique), "utf8"), "");
+      assert.equal(await readFile(join(root, fresh), "utf8"), "");
+
+      console.log("dayCommands OK");
+    } else if (scenario === "groupCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const groups = () => call("desktop_groups");
+      const layout = () => call("desktop_layouts", { current: true });
+      await execute("split-right");
+      await delay(200);
+      assert.equal((await layout()).dividers[0].orientation, "leftRight");
+      await execute("rotate-groups");
+      await delay(150);
+      assert.equal((await layout()).dividers[0].orientation, "topBottom");
+      const group = async () =>
+        (await call("desktop_views")).mainGroups.find((g) => g.active).group;
+      const active = await group();
+      await execute("switch-group");
+      assert.notEqual(await group(), active);
+      const s = await groups();
+
+      const divider = s.dividers[0];
+      const ratio = divider.minRatio;
+      assert.notEqual(ratio, 500);
+      await call("desktop_group_control", {
+        operation: "resize",
+        token: s.token,
+        divider: 1,
+        ratio,
+      });
+      assert.equal((await layout()).dividers[0].ratio, ratio);
+      await execute("balance-groups");
+      assert.equal((await layout()).dividers[0].ratio, 500);
+      const sync = async () =>
+        (await call("desktop_settings")).settings.find(
+          (x) => x.key === "syncScroll",
+        ).value;
+      assert.equal(await sync(), "false");
+      await execute("sync-scroll");
+      assert.equal(await sync(), "true");
+      await execute("sync-scroll");
+      assert.equal(await sync(), "false");
+      console.log("groupCommands OK");
+    } else if (scenario === "linkCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Links.md" });
+      await delay(400);
+      await call("desktop_select", {
+        token: (await call("desktop_editor")).token,
+        anchor: 8,
+        head: 8,
+      });
+      const views = () => call("desktop_views");
+      for (const [id, count, group, axis] of [
+        ["follow-link-beside", 1, 1],
+        ["follow-link-split", 2, 2, "leftRight"],
+        ["follow-link-below", 3, 3, "topBottom"],
+        ["follow-link-window", 4, null],
+        ["follow-link", 4, 1],
+      ]) {
+        console.log(id);
+        await execute(id);
+        let result, hit;
+        for (let i = 0; i < 80; i++) {
+          await delay(100);
+          result = await views();
+          const files = result.views.filter((t) => t.path === "Target.md");
+          hit = files.find((t) => t.selectedInGroup && t.group === group);
+          if (!result.windowPending && files.length === count && hit) break;
+        }
+        assert.equal(
+          result.views.filter((t) => t.path === "Target.md").length,
+          count,
+          id,
+        );
+        assert(hit, id);
+        if (axis) {
+          const layout = await call("desktop_layouts", { current: true });
+          // Dividers address visual positions, not the stable tab group IDs.
+          const origin = layout.panes.find((p) => p.selected === "Links.md");
+          const opened = layout.panes.find((p) => p.group === 1);
+          assert.equal(opened.selected, "Target.md", id);
+          assert(
+            layout.dividers.some(
+              (d) =>
+                d.orientation === axis &&
+                d.first.includes(origin.visualGroup) &&
+                d.second.includes(opened.visualGroup),
+            ),
+            id,
+          );
+          const delta = axis === "leftRight" ? 0 : 1;
+          assert.equal(
+            opened.rect[delta],
+            origin.rect[delta] + origin.rect[delta + 2],
+            id,
+          );
+        }
+        if (group === null) {
+          assert.notEqual(hit.window, "main");
+          const window = result.windowStates[hit.window];
+          assert.equal(window.allowed, true);
+          assert.equal(window.screen, result.windowStates.main.screen);
+        }
+        const source = result.views.find((t) => t.path === "Links.md");
+        await call("desktop_focus_view", { view: source.view });
+        await delay(120);
+      }
+      assert.equal(
+        await readFile(join(root, "Links.md"), "utf8"),
+        "See [[Target]] for details.",
+      );
+      console.log("linkCommands OK");
+    } else if (scenario === "linkedCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const views = () => call("desktop_views");
+      await execute("linked-tab");
+      await delay(200);
+      assert.ok(
+        (await views()).views.some(
+          (t) => t.path === path && t.kind === "linked" && t.selectedInGroup,
+        ),
+      );
+      await execute("linked-popout");
+      let result;
+      for (let i = 0; i < 80; i++) {
+        await delay(80);
+        result = await views();
+        if (
+          !result.windowPending &&
+          Object.keys(result.windowStates).length === 2
+        )
+          break;
+      }
+      const detached = result.views.find(
+        (t) => t.path === path && t.kind === "linked" && t.window !== "main",
+      );
+      assert(detached);
+      assert.equal(
+        result.windowStates[detached.window].screen,
+        result.windowStates.main.screen,
+      );
+      assert.equal(result.windowStates[detached.window].allowed, true);
+      console.log("linkedCommands OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
