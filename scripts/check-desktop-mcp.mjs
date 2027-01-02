@@ -216,6 +216,7 @@ const cases = [
   "titleAndRename",
   "spellingReview",
   "exclusionReview",
+  "settingsImportReview",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -6350,6 +6351,83 @@ g.gtk_main()`,
       );
       assert.deepEqual(await readFile(file), orig);
       console.log("exclusionReview OK");
+    } else if (scenario === "settingsImportReview") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const samples = {
+        editor_settings: { tabSize: 7, foldHeading: false },
+        property_types: { types: { Priority: "number", Done: "checkbox" } },
+        core_plugins: { graph: false },
+        shortcuts: {
+          "outline:open": [{ modifiers: ["Mod", "Shift"], key: "9" }],
+        },
+        appearance: { accentColor: "#9966ee" },
+      };
+      const inspect = (key, args = {}) =>
+        call("desktop_preview_" + key, {
+          source: JSON.stringify(samples[key]),
+          ...args,
+        });
+      const original = await readFile(join(root, path));
+      const expected = {
+        editor_settings: { tabSize: "7" },
+        property_types: { Done: "boolean", Priority: "number" },
+        core_plugins: { graph: "false" },
+        shortcuts: { "outline:open": ["Ctrl+Shift+9"] },
+        appearance: { accentColor: "#9966ee" },
+      };
+      for (const [key, changes] of Object.entries(expected)) {
+        const args = key === "editor_settings" ? { only: ["tabSize"] } : {};
+        const source = JSON.stringify(samples[key]),
+          tool = "desktop_import_" + key;
+        const p = await inspect(key, args);
+        const entries = (rows) =>
+          Object.fromEntries(
+            rows.map((x) => [x.name ?? x.sourceId ?? x.source, x.after]),
+          );
+        assert.deepEqual(entries(p.items.filter((x) => x.selected)), changes);
+        assert.equal(p.nextOffset ?? p.next ?? null, null);
+        assert(p.token);
+        if (key === "shortcuts") {
+          assert.equal(p.conflictCount, 0);
+          assert.equal(p.items[0].command, "outline");
+        }
+        if (key === "appearance") assert.equal(p.scope, "allVaults");
+        const req = { ...args, token: p.token, source, reviewed: true };
+        const bad = {
+          editor_settings: { tabSize: 2 },
+          property_types: { types: { Priority: "text" } },
+          core_plugins: { outline: false },
+          shortcuts: { "outline:open": [] },
+          appearance: { accentColor: "#ffaabb" },
+        };
+        await call(tool, { ...req, source: JSON.stringify(bad[key]) }, true);
+        const fresh = await inspect(key, args);
+        assert.deepEqual(fresh.items, p.items);
+        await call(tool, { ...req, token: fresh.token });
+        const saved = await inspect(key);
+        for (const [name, value] of Object.entries(changes)) {
+          const item = saved.items.find(
+            (x) => (x.name ?? x.sourceId ?? x.source) === name,
+          );
+          assert.deepEqual(item.before, value, key);
+          assert.deepEqual(item.after, value, key);
+          // Without "only", hotkey imports select all supported commands,
+          // including unchanged rows. Only the changes count governs writes.
+          if (key === "shortcuts") {
+            assert(item.selected && item.selectable);
+            assert.equal(item.status, "unchanged");
+          } else assert(!item.selected);
+        }
+        assert.equal(saved.changes, key === "editor_settings" ? 1 : 0);
+        if (key === "editor_settings")
+          assert.equal(
+            saved.items.find((x) => x.source === "foldHeading").before,
+            "true",
+          );
+        assert.deepEqual(await readFile(join(root, path)), original);
+      }
+      console.log("settingsImportReview OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
