@@ -1100,7 +1100,13 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
         assert_eq!(editor.read(cx).selections()[0],(2..BASE.len(),true));
         editor.update(cx,|e,cx|e.set_selected_range(0..BASE.len(),cx));
         desk.update(cx,|s,cx|{
-            assert_eq!(s.commands("Заголовок ").len(),6);
+            let headings = s.commands("Заголовок ");
+            for level in 1..=6 {
+                let id = format!("heading-{level}");
+                assert_eq!(headings.iter().filter(|(_, cmd)| {
+                    crate::hotkeys::Command::lookup(cmd).is_some_and(|command| command.id == id)
+                }).count(), 1, "{id}");
+            }
             s.action(Cmd::Lines(vault::LineStyle::Quote),w,cx);
             assert_eq!(editor.read(cx).value().as_ref(),"> # Полевой дневник · 0\n\n> маяк");
             s.action(Cmd::Lines(vault::LineStyle::Quote),w,cx);

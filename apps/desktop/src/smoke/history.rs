@@ -184,9 +184,29 @@ impl Probe {
                     assert!(entries.iter().all(|item| item.path == "A.md"));
                 }
                 10..=15 => {
-                    let r = s.review.as_ref().unwrap();
-                    assert_eq!(r.page, [0, 0, 1, 2, 0, 1][n - 10]);
-                    assert!(r.notice.is_empty());
+                    assert!(s.review.as_ref().unwrap().notice.is_empty());
+                    // The history cursor is independent of the merge review page.
+                    // Check each actual click through the desktop MCP view.
+                    let state = self.desk.update(cx, |s, cx| {
+                        s.mcp_history_preview(
+                            &mut Default::default(),
+                            "",
+                            &serde_json::json!({}),
+                            w,
+                            cx,
+                        )
+                        .unwrap()
+                    });
+                    assert_eq!(state["phase"], "preview");
+                    assert_eq!(
+                        state["mode"],
+                        if (11..=13).contains(&n) {
+                            "text"
+                        } else {
+                            "diff"
+                        }
+                    );
+                    assert_eq!(state["page"], [0, 0, 1, 2, 0, 1][n - 10]);
                 }
                 17 => {
                     self.desk

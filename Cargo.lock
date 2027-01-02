@@ -7961,6 +7961,8 @@ dependencies = [
 name = "tauri-editor"
 version = "0.1.0"
 dependencies = [
+ "ico",
+ "png",
  "rfd",
  "tauri",
  "tauri-build",
