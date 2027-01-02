@@ -24,7 +24,7 @@ done
 runuser -u tester -- bash -ec '
   cd "$HOME"
   cp -r /lab/. .
-  export XDG_RUNTIME_DIR="$HOME/runtime" CK_SECOND=1 CK_TEST_CANDIDATE=/opt/chekakobs
+  export XDG_RUNTIME_DIR="$HOME/runtime" CK_SECOND=1 CK_SYNTHETIC_CI=1 CK_TEST_CANDIDATE=/opt/chekakobs
   mkdir -m 700 "$XDG_RUNTIME_DIR"
   python3 /opt/chekakobs/linux-desktop.py doctor
   xvfb-run -a -s "-noreset -screen 0 1920x1080x24 -screen 1 1920x1080x24" bash -ec "

@@ -76,6 +76,14 @@ const cases = [
   "panels",
   "ribbon",
   "tree",
+  "bookmarks",
+  "layouts",
+  "shortcuts",
+  "pdfCommands",
+  "pdfSearchCommands",
+  "preferenceCommands",
+  "panelCommands",
+  "propertyCommands",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -150,6 +158,9 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     await writeFile(join(root, "Folder", "Child.md"), "# Child");
     await writeFile(join(root, "B.md"), "# B");
   }
+  if (scenario === "pdfCommands" || scenario === "pdfSearchCommands") {
+    await writeFile(join(root, "Lab.pdf"), syntheticPdf());
+  }
   let canvasSource;
   if (scenario === "canvas") {
     const board = "Lab.canvas";
@@ -214,14 +225,31 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     },
     stderr: "inherit",
   });
+  const passed = new Set(),
+    refused = new Set(),
+    dispatched = new Set();
   const call = async (name, args = {}, fail = false) => {
     const v = await client.callTool({ name, arguments: args });
+    const action = args.operation ?? args.searchAction;
+    const label = action ? name + "." + action : name;
     if (fail) {
       assert.equal(v.isError, true, "expected refusal " + name);
+      refused.add(label);
       return;
     }
     assert(!v.isError, name + " " + JSON.stringify(v.content).slice(0, 320));
     assert.deepEqual(JSON.parse(v.content[0].text), v.structuredContent);
+    passed.add(label);
+    if (name === "desktop_execute")
+      assert.equal(v.structuredContent.dispatched, true, args.id);
+    if (
+      name === "desktop_execute" ||
+      name === "desktop_editor_command" ||
+      (name === "desktop_table_control" && action === "command")
+    ) {
+      assert.equal(typeof args.id, "string");
+      dispatched.add(args.id);
+    }
     return v.structuredContent;
   };
   const execute = (id) => call("desktop_execute", { id });
@@ -1097,6 +1125,424 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       assert.equal((await act("returnFocus")).focused, false);
 
       console.log("tree OK");
+    } else if (scenario === "bookmarks") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const [bookmarks, act] = controller("bookmark");
+      await execute("bookmarks");
+      await delay(140);
+      assert.equal((await bookmarks()).panel, true);
+      await execute("bookmark-group");
+      await delay(120);
+      assert.equal((await bookmarks()).form.mode, "newGroup");
+      assert.equal((await act("set", { title: "Lab" })).form.title, "Lab");
+      await act("apply", {}, true);
+      await act("apply", { reviewed: true });
+      assert.equal((await bookmarks()).total, 1);
+      await execute("bookmark");
+      await delay(130);
+      await act("set", { title: "Read", parent: 0 });
+      await act("apply", { reviewed: true });
+      const mark = (state) => state.items.find((i) => i.target.path === path);
+      assert.equal(mark(await bookmarks()).depth, 1);
+      assert.equal(
+        (await act("fold", { index: 0, folded: true })).visibleCount,
+        1,
+      );
+      assert.equal((await act("foldAll", { folded: false })).visibleCount, 2);
+      await act("edit", { index: 1 });
+      await act("set", { title: "Discard" });
+      await act("cancel");
+      assert.equal(mark(await bookmarks()).title, "Read");
+      await act("edit", { index: 1 });
+      await act("set", { title: "Updated" });
+      assert.equal(
+        mark(await act("apply", { reviewed: true })).title,
+        "Updated",
+      );
+      await act("pickUp", { index: 1 });
+      assert.equal((await act("cancelMove")).moving, null);
+      assert.equal(mark(await act("move", { index: 1 })).depth, 0);
+      assert.equal(
+        mark(await act("move", { index: 1, before: 0, inside: true })).depth,
+        1,
+      );
+      const removal = await act("remove", { index: 0 });
+      assert.equal(removal.form.count, 2);
+      await act("apply", { reviewed: true, count: 1 }, true);
+      assert.equal((await act("apply", { reviewed: true, count: 2 })).total, 0);
+
+      console.log("bookmarks OK");
+    } else if (scenario === "layouts") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const [layouts, act] = controller("layout");
+      await execute("layouts");
+      await delay(120);
+      assert.equal((await layouts()).manager, true);
+      const current = () => call("desktop_layouts", { current: true });
+      await act("set", { value: "Lab" });
+      const { snapshot } = await current();
+      assert.ok(snapshot);
+      await act("apply", { reviewed: true }, true);
+      await act("apply", { reviewed: true, snapshot });
+      assert.equal((await layouts()).savedCount, 1);
+      for (const [operation, name, value] of [
+        ["copy", "Lab", "Copy"],
+        ["rename", "Copy", "Backup"],
+      ]) {
+        await act(operation, { name });
+        await act("set", { value });
+        assert.ok(
+          (await act("apply", { name, reviewed: true })).items.some(
+            (x) => x.name === value,
+          ),
+        );
+      }
+      assert.equal((await act("filter", { query: "Backup" })).items.length, 1);
+      await act("filter", { query: "" });
+      assert.equal(
+        (await act("select", { name: "Backup" })).form.selected,
+        "Backup",
+      );
+      assert.ok((await act("expand", { name: "Backup" })).form.expanded);
+      assert.equal((await act("collapse")).form.expanded, null);
+      await act("delete", { name: "Backup" });
+      await act("cancel");
+      assert.equal((await layouts()).savedCount, 2);
+      await act("delete", { name: "Backup" });
+      assert.equal(
+        (await act("apply", { name: "Backup", reviewed: true })).savedCount,
+        1,
+      );
+      await act("close");
+      await execute("new-tab");
+      await delay(200);
+      assert.equal((await call("desktop_views")).total, 2);
+      await act("show");
+      await act("load", { name: "Lab", reviewed: true });
+      await delay(300);
+      assert.equal((await call("desktop_views")).total, 1);
+      assert.equal((await call("desktop_views")).views[0].path, path);
+
+      console.log("layouts OK");
+    } else if (scenario === "shortcuts") {
+      await call("desktop_open", { path });
+      await delay(400);
+      let offset = 0;
+      const commands = new Map();
+      for (;;) {
+        const page = await call("desktop_shortcuts", { offset, limit: 25 });
+        for (const entry of page.items) {
+          assert.equal(entry.kind, "command");
+          assert(!commands.has(entry.id));
+          commands.set(entry.id, entry);
+        }
+        if (page.nextOffset == null) {
+          assert.equal(commands.size, page.total);
+          break;
+        }
+        assert(page.nextOffset > offset);
+        offset = page.nextOffset;
+      }
+      console.log("Catalog", commands.size);
+      const initial = commands.get("layouts");
+      assert.deepEqual(initial.keys, []);
+      const chord = "Ctrl+Shift+F12";
+      assert(![...commands.values()].some((x) => x.keys.includes(chord)));
+      const change = (operation, token, fail = false) =>
+        call(
+          "desktop_set_shortcut",
+          { operation, token, ...(operation === "reset" ? {} : { chord }) },
+          fail,
+        );
+      const read = async () =>
+        (await call("desktop_shortcuts", { limit: 25 })).items.find(
+          (x) => x.id === "layouts",
+        );
+      await change("add", initial.token);
+      assert.deepEqual((await read()).keys, [chord]);
+      await change("remove", initial.token, true);
+      await change("remove", (await read()).token);
+      assert.deepEqual((await read()).keys, []);
+      await change("add", (await read()).token);
+      await change("reset", (await read()).token);
+      assert.equal((await read()).custom, false);
+
+      console.log("shortcuts OK");
+    } else if (scenario === "pdfCommands" || scenario === "pdfSearchCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const doc = "Lab.pdf";
+      await call("desktop_open_document", { path: doc });
+      const ready = async (check, id) => {
+        let s;
+        for (let i = 0; i < 100; i++) {
+          s = await call("desktop_pdf", { path: doc });
+          assert(!s.error);
+          if (!s.loading && s.viewport && check(s)) return s;
+          await delay(100);
+        }
+        assert.fail("PDF command failed: " + id);
+      };
+      const run = async (op, check) => {
+        const id = "pdf-" + op;
+        console.log("checking", id);
+        await execute(id);
+        return ready(check, id);
+      };
+      const initial = await ready((s) => s.pages === 3, "load");
+      if (scenario === "pdfCommands") {
+        await run("last-page", (s) => s.page === 3);
+        await run("previous-page", (s) => s.page === 2);
+        await run("history-back", (s) => s.page === 3);
+        await run("history-forward", (s) => s.page === 2);
+        await run("first-page", (s) => s.page === 1);
+        await run("next-page", (s) => s.page === 2);
+        await run("first-page", (s) => s.page === 1);
+        const larger = await run("zoom-in", (s) => s.zoomLevel > 0);
+        await run("zoom-out", (s) => s.zoomLevel < larger.zoomLevel);
+        const actual = await run("actual-size", (s) => s.zoomPercent === 100);
+        // Zoom preserves the focal point. Establish the top before measuring a round trip.
+        await call("desktop_pdf_navigate", {
+          path: doc,
+          operation: "scroll",
+          page: actual.page,
+          token: actual.viewport.token,
+          x: 0,
+          y: 0,
+        });
+        await ready((s) => s.viewport.offset[1] === 0, "top");
+        await run("screen-down", (s) => s.viewport.offset[1] > 0);
+        await run("screen-up", (s) => s.viewport.offset[1] === 0);
+        await run("fit-width", (s) => s.fitWidth);
+        await run("fit-height", (s) => s.fitHeight);
+        await run("fit-page", (s) => s.viewport.fit);
+        for (const spread of ["odd", "even", "single"])
+          await run("spread-" + spread, (s) => s.spread === spread);
+        for (const [op, key] of [
+          ["continuous", "continuous"],
+          ["adapt-theme", "adaptToTheme"],
+          ["sidebar", "sidebar"],
+          ["annotations", "annotations"],
+          ["region", "region"],
+        ]) {
+          await run(op, (s) => !!s[key] !== !!initial[key]);
+          await run(op, (s) => !!s[key] === !!initial[key]);
+        }
+        console.log("PDF page commands OK");
+      } else {
+        await call("desktop_pdf_navigate", {
+          path: doc,
+          operation: "search",
+          query: "e",
+        });
+        const search = (predicate) => (s) =>
+          s.search && !s.search.pending && predicate(s.search);
+        await ready(
+          search((f) => f.matches > f.resultsPageSize),
+          "search",
+        );
+        await run(
+          "next-match",
+          search((f) => f.index === 1),
+        );
+        await run(
+          "previous-match",
+          search((f) => f.index === 0),
+        );
+        await run(
+          "show-results",
+          search((f) => f.resultsOpen),
+        );
+        await run(
+          "results-next",
+          search((f) => f.resultsOffset === f.resultsPageSize),
+        );
+        await run(
+          "results-previous",
+          search((f) => f.resultsOffset === 0),
+        );
+        await run(
+          "results-next",
+          search((f) => f.resultsOffset > 0),
+        );
+        await run(
+          "results-current",
+          search((f) => f.resultsOffset === 0 && f.index === 0),
+        );
+        await run(
+          "hide-results",
+          search((f) => !f.resultsOpen),
+        );
+        for (const [op, key] of [
+          ["search-options", "expanded"],
+          ["match-case", "caseSensitive"],
+          ["whole-words", "wholeWords"],
+          ["diacritics", "diacritics"],
+          ["highlight-all", "highlightAll"],
+        ]) {
+          const before = (
+            await ready(
+              search(() => true),
+              op,
+            )
+          ).search[key];
+          await run(
+            op,
+            search((f) => f[key] !== before),
+          );
+        }
+        await run("close-search", (s) => !s.search?.searchOpen);
+
+        console.log("PDF search commands OK");
+      }
+    } else if (scenario === "preferenceCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const settings = async () =>
+        Object.fromEntries(
+          (await call("desktop_settings")).settings.map((x) => [
+            x.key,
+            x.value,
+          ]),
+        );
+      for (const [id, key, value] of [
+        ["toggle-inline-title", "inlineTitle", "false"],
+        ["toggle-note-header", "header", "false"],
+        ["interface-zoom-in", "interfaceZoomPercent", "105"],
+        ["interface-zoom-out", "interfaceZoomPercent", "100"],
+        ["interface-zoom-in", "interfaceZoomPercent", "105"],
+        ["interface-zoom-reset", "interfaceZoomPercent", "100"],
+        ["increase-font-size", "fontSize", "17"],
+        ["decrease-font-size", "fontSize", "16"],
+        ["increase-font-size", "fontSize", "17"],
+        ["reset-font-size", "fontSize", "16"],
+        ["theme-switch", "theme", "light"],
+        ["theme-dark", "theme", "dark"],
+        ["theme-light", "theme", "light"],
+        ["theme-system", "theme", "system"],
+        ["toggle-spellcheck", "spellcheck", "true"],
+        ["toggle-default-view", "defaultView", "read"],
+        ["toggle-readable-width", "readable", "false"],
+      ]) {
+        await execute(id);
+        await delay(150);
+        assert.equal((await settings())[key], value, id);
+      }
+      for (const [id, mode] of [
+        ["toggle-source-mode", "source"],
+        ["default-editor-mode", "live"],
+      ]) {
+        await execute(id);
+        await delay(120);
+        const status = await call("desktop_status");
+
+        assert.equal(status.note.mode, mode, id);
+      }
+
+      console.log("preferenceCommands OK");
+    } else if (scenario === "panelCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const run = async (id) => {
+        console.log(id);
+        await execute(id);
+        await delay(140);
+        return call("desktop_panels");
+      };
+      for (const side of ["left", "right"]) {
+        assert.equal((await run(side))[side].expanded, false);
+        const current = (await run(side))[side];
+        assert.equal(current.expanded, true);
+        assert.equal((await run(side + "-next"))[side].active, current.tabs[1]);
+        assert.equal(
+          (await run(side + "-previous"))[side].active,
+          current.tabs[0],
+        );
+      }
+      for (const [id, tab] of [
+        ["backlinks", "backlinks"],
+        ["outgoing", "outgoing"],
+        ["unlinked", "mentions"],
+        ["tags", "tags"],
+        ["footnotes", "footnotes"],
+        ["outline", "outline"],
+        ["properties", "properties"],
+      ]) {
+        assert.equal((await run(id)).right.active, tab, id);
+      }
+      await run("bookmarks");
+      assert.equal((await run("files-pane")).left.active, "files");
+      assert.equal((await run("all-properties")).right.allProperties, true);
+      assert.equal((await run("search")).left.active, "search");
+
+      console.log("panelCommands OK");
+    } else if (scenario === "propertyCommands") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const view = (await call("desktop_views")).views.find(
+        (x) => x.path === path,
+      ).view;
+      await call("desktop_focus_view", { view });
+      if (process.platform === "linux" && process.env.CK_SYNTHETIC_CI === "1") {
+        require("node:child_process").execFileSync("python3", [
+          "scripts/focus-xvfb.py",
+          String(transport.pid),
+        ]);
+      }
+      for (let i = 0; i < 50; i++) {
+        if ((await call("desktop_views")).windowStates.main.active) break;
+        await delay(100);
+      }
+      assert.ok(
+        (await call("desktop_views")).windowStates.main.active,
+        "Main window did not take focus",
+      );
+      await execute("note-properties");
+      await delay(120);
+      const info = await call("desktop_property_list");
+      assert.equal(info.open, true);
+      assert.equal(info.items[0].name, "id");
+      await call("desktop_property_list_control", {
+        operation: "close",
+        path,
+        revision: info.revision,
+        token: info.token,
+      });
+      assert.equal((await call("desktop_property_list")).open, false);
+      await execute("add-property");
+      await delay(120);
+      const form = await call("desktop_property_form");
+      assert.equal(form.action, "add");
+      async function readForm() {
+        for (let i = 0; i < 80; i++) {
+          const current = await call("desktop_property_form");
+          if (!current.namesPending) return current;
+          await delay(60);
+        }
+        assert.fail("Property inventory pending");
+      }
+      const change = async (operation, args = {}, fail = false) => {
+        const { token, revision } = await readForm();
+        await call(
+          "desktop_property_form_control",
+          { operation, path, token, revision, ...args },
+          fail,
+        );
+      };
+      await change("setName", { text: "Lab" });
+      assert.equal((await readForm()).name, "Lab");
+      await change("setValue", { text: "Alpha" });
+      assert.equal((await readForm()).value, "Alpha");
+      await change("undoInput", { field: "value" });
+      assert.equal((await readForm()).value, "");
+      await change("redoInput", { field: "value" });
+      assert.equal((await readForm()).value, "Alpha");
+      await change("cancel");
+      assert.equal((await call("desktop_property_list")).total, 1);
+
+      console.log("propertyCommands OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
@@ -1145,31 +1591,31 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
           await stable(original);
         }
         console.log("Formatting and undo on disk OK");
-        continue;
+      } else {
+        const begin = await stable(original);
+        await call("desktop_select", {
+          token: begin.token,
+          anchor: offset,
+          head: offset + "Проверить".length,
+        });
+        const selected = await call("desktop_editor");
+        const edit = {
+          token: selected.token,
+          offset,
+          before: "Проверить",
+          after: "Готово 🧭",
+        };
+        await call("desktop_edit", edit);
+        let current = await stable(next);
+        await call("desktop_edit", edit, true);
+        await call("desktop_undo", { token: current.token });
+        current = await stable(original);
+        await call("desktop_redo", { token: current.token });
+        current = await stable(next);
+        await call("desktop_undo", { token: current.token });
+        await stable(original);
+        console.log("Selection, edit, stale token, undo, redo and autosave OK");
       }
-      const begin = await stable(original);
-      await call("desktop_select", {
-        token: begin.token,
-        anchor: offset,
-        head: offset + "Проверить".length,
-      });
-      const selected = await call("desktop_editor");
-      const edit = {
-        token: selected.token,
-        offset,
-        before: "Проверить",
-        after: "Готово 🧭",
-      };
-      await call("desktop_edit", edit);
-      let current = await stable(next);
-      await call("desktop_edit", edit, true);
-      await call("desktop_undo", { token: current.token });
-      current = await stable(original);
-      await call("desktop_redo", { token: current.token });
-      current = await stable(next);
-      await call("desktop_undo", { token: current.token });
-      await stable(original);
-      console.log("Selection, edit, stale token, undo, redo and autosave OK");
     } else if (scenario === "commands") {
       await call("desktop_open", { path });
       await delay(800);
@@ -1336,6 +1782,18 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     }
     assert.equal(await readFile(join(root, path), "utf8"), text);
     console.log("BOM, YAML, CRLF OK");
+    // Only completed scenarios contribute. Never persist tokens, paths or document content.
+    const report = {
+      scenario,
+      passed: [...passed].sort(),
+      refused: [...refused].sort(),
+      commands: [...dispatched].sort(),
+    };
+    await writeFile(
+      join(base, "sdk-actions.json"),
+      JSON.stringify(report, null, 2),
+    );
+    console.log("SDK actions", JSON.stringify(report));
   } finally {
     await client.close();
   }

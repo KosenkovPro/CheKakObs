@@ -75,7 +75,7 @@ jobs:
           set -euo pipefail
           (cd target/packages && sha256sum --strict -c SHA256SUMS.txt)
           mkdir -p target/lab/scripts
-          cp scripts/check-desktop-mcp.mjs scripts/check-linux-install.sh target/lab/scripts/
+          cp scripts/check-desktop-mcp.mjs scripts/focus-xvfb.py scripts/check-linux-install.sh target/lab/scripts/
           npm install --prefix target/lab/target/mcp-sdk --ignore-scripts --no-audit --no-fund @modelcontextprotocol/sdk@1.32.3
           image=ubuntu:24.04
           if [[ "$DISTRO" == arch ]]; then image=$(python3 scripts/linux-packages.py --builder-image); fi
