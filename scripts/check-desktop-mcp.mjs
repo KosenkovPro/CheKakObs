@@ -12,7 +12,7 @@ import { mkdir, mkdtemp, writeFile, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
-const cases = ["commands", "vault", "pair", "publish", "editor"];
+const cases = ["commands", "vault", "pair", "publish", "editor", "format"];
 const first = process.argv[2] || cases[0];
 assert(
   cases.includes(first),
@@ -31,11 +31,12 @@ for (const scenario of cases.slice(cases.indexOf(first))) {
       "\uFEFF---\r\nid: 007\r\n---\r\n# План\r\n- [ ] Проверить #работа/тест";
   await writeFile(join(root, path), text);
   const client = new Client({ name: "desktop-interop", version: "1.0" });
-  const command = resolve(
-    process.platform === "win32"
-      ? "target/release/CheKakObs.exe"
-      : "target/release/CheKakObs",
-  );
+  const installed = process.env.CK_TEST_CANDIDATE;
+  const bin = installed
+    ? resolve(installed, process.platform === "darwin" ? "CheKakObs.app/Contents/MacOS"
+        : process.platform === "win32" ? "." : "bin")
+    : resolve("target/release");
+  const command = join(bin, process.platform === "win32" ? "CheKakObs.exe" : "CheKakObs");
   const transport = new StdioClientTransport({
     command,
     args: ["--mcp-stdio", "--vault", root],
@@ -102,7 +103,7 @@ for (const scenario of cases.slice(cases.indexOf(first))) {
         ),
       );
     }
-    if (scenario === "editor") {
+    if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
         for (let i = 0; i < 80; i++) {
@@ -120,8 +121,33 @@ for (const scenario of cases.slice(cases.indexOf(first))) {
       };
       const original = text.slice(1).replaceAll("\r\n", "\n");
       const next = original.replace("Проверить", "Готово 🧭");
-      const begin = await stable(original);
       const offset = original.indexOf("Проверить");
+      if (scenario === "format") {
+        for (const [id, replacement] of [
+          ["bold", "**Проверить**"],
+          ["italic", "*Проверить*"],
+          ["strike", "~~Проверить~~"],
+          ["highlight", "==Проверить=="],
+          ["inline-code", "`Проверить`"],
+          ["case-upper", "ПРОВЕРИТЬ"],
+          ["case-lower", "проверить"],
+          ["case-invert", "пРОВЕРИТЬ"],
+        ]) {
+          console.log("checking", id);
+          const editor = await stable(original);
+          await call("desktop_select", {
+            token: editor.token, anchor: offset, head: offset + "Проверить".length,
+          });
+          const { token } = await call("desktop_editor");
+          await call("desktop_editor_command", { token, id });
+          const changed = await stable(original.replace("Проверить", replacement));
+          await call("desktop_undo", { token: changed.token });
+          await stable(original);
+        }
+        console.log("Formatting and undo on disk OK");
+        continue;
+      }
+      const begin = await stable(original);
       await call("desktop_select", {
         token: begin.token, anchor: offset, head: offset + "Проверить".length,
       });

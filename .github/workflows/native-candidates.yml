@@ -145,11 +145,30 @@ jobs:
           extracted="$RUNNER_TEMP/installed"
           mkdir "$extracted"
           tar -xzf "$archive" -C "$extracted"
+          npm install --prefix target/mcp-sdk --ignore-scripts --no-audit --no-fund @modelcontextprotocol/sdk@1.32.3
+          export CK_TEST_CANDIDATE="$extracted/$PACKAGE"
           run=(pwsh -NoProfile -File scripts/check.ps1 -NativeRuns 1 -Archive "$archive" -Candidate "$extracted/$PACKAGE")
           if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a -s '-screen 0 1920x1080x24 -screen 1 1920x1080x24' "${run[@]}"
+            display=(xvfb-run -a -s '-screen 0 1920x1080x24 -screen 1 1920x1080x24')
+            "${display[@]}" "${run[@]}"
+            "${display[@]}" node scripts/check-desktop-mcp.mjs
           else
+            xcrun clang -fobjc-arc -framework Foundation -framework CoreGraphics scripts/ci-macos-screen.m -o "$RUNNER_TEMP/screen"
+            ready="$RUNNER_TEMP/second-display-$GITHUB_RUN_ID"
+            "$RUNNER_TEMP/screen" "$ready" &
+            helper=$!
+            trap 'kill "$helper" 2>/dev/null || true' EXIT
+            for i in {1..20}; do
+              [[ -f "$ready" ]] && break
+              kill -0 "$helper" || break
+              sleep 1
+            done
+            if [[ ! -f "$ready" ]]; then
+              echo "::warning::Virtual second screen unavailable. CK_SECOND remains mandatory."
+            fi
             "${run[@]}"
+            test -f "$ready"
+            node scripts/check-desktop-mcp.mjs
           fi
       - name: Retain native test reports
         if: always() && runner.os != 'Windows'

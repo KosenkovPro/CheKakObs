@@ -1003,6 +1003,16 @@ pub(super) fn native_editor() {
     run(Some(dir.path().to_owned()));
     assert!(PASSED.load(Ordering::SeqCst))
 }
+// Count from the end of the context menu, one keyboard event per frame.
+#[cfg(windows)]
+fn menu_from_end(w: &mut Window, steps: usize) {
+    w.on_next_frame(move |w, cx| {
+        scripted_key("up", w, cx);
+        if steps > 1 {
+            menu_from_end(w, steps - 1);
+        }
+    });
+}
 fn scripted_key(key: &'static str, w: &mut Window, cx: &mut App) {
     #[cfg(windows)]
     synthetic_input::SCRIPTED.set(true);
@@ -5367,13 +5377,7 @@ A[Вход] --> B[Выход]
             phase=674;return false
         }
         674=>{w.on_next_frame(move|w,cx|key("down",w,cx));}
-        677=>{
-            // Edit is immediately above Remove, after the pane and clipboard actions.
-            w.on_next_frame(move|w,cx|{
-                key("up",w,cx);
-                w.on_next_frame(move|w,cx|key("up",w,cx));
-            });
-        }
+        677=>menu_from_end(w,2),
         675|678=>{w.on_next_frame(move|w,cx|key("enter",w,cx));}
         676=>{
             assert!(s.mark_edit.is_some());
@@ -5589,7 +5593,7 @@ A[Вход] --> B[Выход]
             let Some(pos)=point(id)else{return false};
             w.on_next_frame(move|w,cx|click_modifiers(pos,button,modifiers,w,cx));
         }
-        685=>w.on_next_frame(move|w,cx|key("down",w,cx)),
+        685=>menu_from_end(w,2+usize::from(s.enabled(&Cmd::MoveTreeFiles))),
         686=>w.on_next_frame(move|w,cx|key("enter",w,cx)),
         687=>{
             assert!(s.v.workspace().unwrap().bookmarks.is_empty());
@@ -5728,7 +5732,7 @@ A[Вход] --> B[Выход]
             w.on_next_frame(move|w,cx|live_button(pos,false,gpui::MouseButton::Right,w,cx));
         }
         701=>{},
-        702=>w.on_next_frame(move|w,cx|key("down",w,cx)),
+        702=>menu_from_end(w,3),
         703=>w.on_next_frame(move|w,cx|key("enter",w,cx)),
         704=>{
             let r=s.rename.as_ref().unwrap_or_else(||panic!("menu {} marks {} left {} paths {:?}",s.status,s.mark_edit.is_some(),s.left,s.paths));
@@ -5902,7 +5906,13 @@ A[Вход] --> B[Выход]
             let Some(pos)=TREE_POINTS.with_borrow(|p|p.get(&(100+i)).copied())else{return false};
             w.on_next_frame(move|w,cx|live_button(pos,false,gpui::MouseButton::Right,w,cx));
         }
-        737|738=>w.on_next_frame(move|w,cx|key("down",w,cx)),
+        737=>{
+            let after=1+usize::from(s.tree_history_available("Z.MD"))
+                +2*usize::from(s.tree_note_write_available("Z.MD"))
+                +1+usize::from(s.workspace.publish)+usize::from(s.workspace.composer);
+            menu_from_end(w,after+1);
+        }
+        738=>{},
         739=>w.on_next_frame(move|w,cx|key("enter",w,cx)),
         740=>{
             let r=s.rename.as_ref().unwrap();
@@ -6033,7 +6043,12 @@ A[Вход] --> B[Выход]
         }
         754=>{
             let Some(from)=point("A.md")else{return false};
-            let to=h.update(cx,|_,child,_|child.bounds().center()).unwrap()-w.bounds().origin;
+            // The editor body accepts dropped links. Drop on the tab strip
+            // to transfer the notes themselves without editing C.md.
+            let to=h.update(cx,|_,child,_|{
+                let bounds=child.bounds();
+                gpui::point(bounds.center().x,bounds.top()+gpui::px(20.))
+            }).unwrap()-w.bounds().origin;
             if super::tabs::destination(w,to,cx).is_none_or(|d|d.window_id()!=h.window_id()){
                 h.update(cx,|_,other,_|other.activate_window()).unwrap();
                 return false
@@ -6068,12 +6083,13 @@ A[Вход] --> B[Выход]
             let Some(pos)=point("D.md")else{return false};
             w.on_next_frame(move|w,cx|live_button(pos,false,gpui::MouseButton::Right,w,cx));
         }
-        757=>w.on_next_frame(move|w,cx|key("down",w,cx)),
+        757=>menu_from_end(w,2),
         758=>w.on_next_frame(move|w,cx|key("enter",w,cx)),
         759=>{
             let r=s.rename.as_ref().unwrap_or_else(||panic!("menu {}",s.status));
             assert_eq!(r.input.read(cx).value().as_ref(),"/");
-            r.input.update(cx,|q,cx|q.set_value("Dest",w,cx));
+            assert_eq!(s.choose_destination("Dest/",w,cx).unwrap(),"Dest/");
+            assert!(s.picker.is_none());
             w.on_next_frame(move|w,cx|key("enter",w,cx));
         }
         760=>{
