@@ -243,6 +243,7 @@ const cases = [
   "conflictKeepBoth",
   "localSyncHistory",
   "graphDetails",
+  "graphNavigation",
   ...(isolatedClipboard() ? ["queryClipboard"] : []),
 ];
 const first = process.argv[2] || cases[0];
@@ -416,7 +417,7 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     );
     await writeFile(join(root, "Lab.pdf"), syntheticPdf());
   }
-  if (scenario === "graphCommands" || scenario === "graphDetails") {
+  if (["graphCommands", "graphDetails", "graphNavigation"].includes(scenario)) {
     await writeFile(join(root, "In.md"), "[[План]]");
     await writeFile(join(root, "More.md"), "[[In]]");
     await writeFile(join(root, "Alone.md"), "No links");
@@ -8071,7 +8072,7 @@ g.gtk_main()`,
       await call("desktop_sync_history", { historyWindow }, true);
       assert.deepEqual(await readFile(syncDb), archiveBytes);
       console.log("localSyncHistory OK");
-    } else if (scenario === "graphDetails") {
+    } else if (scenario === "graphDetails" || scenario === "graphNavigation") {
       await call("desktop_open", { path });
       await delay(400);
       await execute("graph");
@@ -8093,85 +8094,181 @@ g.gtk_main()`,
       }
       const initial = await read();
       assert.equal(initial.nodes, 4);
-      for (const key of ["tags", "attachments", "existingOnly", "arrows"]) {
-        assert.equal((await doGraph(key))[key], !initial[key]);
-        assert.equal((await doGraph(key))[key], initial[key]);
-      }
-      for (const mode of ["Incoming", "Outgoing", "Both"]) {
-        assert.equal(
-          (await doGraph("highlight" + mode)).highlightMode,
-          mode.toLowerCase(),
-        );
-      }
-      for (const index of [0, 3]) {
-        const param = initial.parameters[index];
-        const value = param.value === param.max ? param.min : param.max;
-        assert.equal(
-          (await doGraph("parameter", { index, value })).parameters[index]
-            .value,
-          value,
-        );
-        assert.equal(
-          (await doGraph(index === 0 ? "resetDisplay" : "resetForces"))
-            .parameters[index].value,
-          param.value,
-        );
-      }
-      assert.equal(
-        (await doGraph("panel", { visible: true })).panelVisible,
-        true,
-      );
-      for (const index of [0, 1, 2, 3]) {
-        const before = (await read()).sections[index];
-        assert.equal(
-          (await doGraph("section", { index })).sections[index],
-          !before,
-        );
-        assert.equal(
-          (await doGraph("section", { index })).sections[index],
+      if (scenario === "graphNavigation") {
+        const nodePath = "In.md";
+        const find = async () =>
+          (await read()).items.find((x) => x.path === nodePath).index;
+        assert.equal((await doGraph("focusCanvas")).canvasFocused, true);
+        assert.equal((await doGraph("zoom", { value: 200 })).zoomPercent, 200);
+        const before = (await read()).pan;
+        assert.notDeepEqual(
+          (await doGraph("pan", { dx: 24, dy: -18 })).pan,
           before,
         );
+        await doGraph("centerNode", { nodePath });
+        assert((await doGraph("fit")).zoomPercent > 0);
+        const index = await find();
+        assert.equal((await doGraph("focus", { index })).focused, index);
+        assert.equal((await doGraph("showLinks", { index: 0 })).linkOffset, 0);
+        assert.notEqual(
+          (await doGraph("focusLink", { index: 0 })).focused,
+          index,
+        );
+        assert.equal((await doGraph("hideLinks")).linkOffset, null);
+        await doGraph("clearFocus");
+        await doGraph("moveNode", { index: await find(), dx: 14, dy: 8 });
+        assert.equal((await read("pins")).items[0].path, nodePath);
+        await doGraph("clearPins");
+        if (isolatedClipboard()) {
+          for (const op of [
+            "copyPath",
+            "copyWiki",
+            "copyMarkdown",
+            "copyLink",
+            "copyUri",
+            "copyObsidianUri",
+          ]) {
+            await doGraph(op, { index: await find() });
+            const text = readIsolatedClipboard();
+            if (op === "copyPath") assert.equal(text, nodePath);
+            else if (op.endsWith("Uri")) {
+              const uri = new URL(text);
+              assert.equal(
+                uri.protocol,
+                op === "copyUri" ? "chekakobs:" : "obsidian:",
+              );
+              assert.match(uri.searchParams.get("file"), /^In(\.md)?$/);
+            } else if (op === "copyMarkdown")
+              assert.match(text, /^\[In\]\(In.md\)$/);
+            else assert.equal(text, "[[In]]");
+          }
+        }
+        await doGraph("panel", { visible: true });
+        const groups = async (operation, opts = {}) =>
+          doGraph(operation, { index: 0, ...opts }, "groups");
+        const start = (await doGraph("addGroup", {}, "groups")).items[0].color;
+        for (const choice of ["cancelColor", "applyColor"]) {
+          await groups("beginColor");
+          const state = await groups("previewColor", { color: "#ca8532" });
+          assert.equal(state.colorEditor.color, "#CA8532");
+          assert.equal(
+            (await groups(choice)).items[0].color,
+            choice === "applyColor" ? "#ca8532" : start,
+          );
+        }
+        await groups("removeGroup");
+        for (const i of [0, 1])
+          if (!(await read()).sections[i])
+            await doGraph("section", { index: i });
+        await doGraph("focusFilter");
+        await doGraph("replaceSelection", { query: "file:In" });
+        assert.equal((await read()).query, "file:In");
+        await doGraph("selectText", { start: 5, end: 7 });
+        assert.equal(
+          (await doGraph("replaceSelection", { query: "Alone" })).query,
+          "file:Alone",
+        );
+        assert.equal((await doGraph("undoInput")).query, "file:In");
+        assert.equal((await doGraph("redoInput")).query, "file:Alone");
+        await doGraph("query", { query: "" });
+        const { token } = await read();
+        await call("desktop_graph_control", { operation: "close", token });
+        await execute("local-graph");
+        await delay(240);
+        const local = await read();
+        assert.equal(local.local, path);
+        for (const key of ["incoming", "outgoing", "neighborLinks"]) {
+          assert.equal((await doGraph(key))[key], !local[key]);
+          assert.equal((await doGraph(key))[key], local[key]);
+        }
+        await call("desktop_graph_control", {
+          operation: "close",
+          token: (await read()).token,
+        });
+      } else {
+        for (const key of ["tags", "attachments", "existingOnly", "arrows"]) {
+          assert.equal((await doGraph(key))[key], !initial[key]);
+          assert.equal((await doGraph(key))[key], initial[key]);
+        }
+        for (const mode of ["Incoming", "Outgoing", "Both"]) {
+          assert.equal(
+            (await doGraph("highlight" + mode)).highlightMode,
+            mode.toLowerCase(),
+          );
+        }
+        for (const index of [0, 3]) {
+          const param = initial.parameters[index];
+          const value = param.value === param.max ? param.min : param.max;
+          assert.equal(
+            (await doGraph("parameter", { index, value })).parameters[index]
+              .value,
+            value,
+          );
+          assert.equal(
+            (await doGraph(index === 0 ? "resetDisplay" : "resetForces"))
+              .parameters[index].value,
+            param.value,
+          );
+        }
+        assert.equal(
+          (await doGraph("panel", { visible: true })).panelVisible,
+          true,
+        );
+        for (const index of [0, 1, 2, 3]) {
+          const before = (await read()).sections[index];
+          assert.equal(
+            (await doGraph("section", { index })).sections[index],
+            !before,
+          );
+          assert.equal(
+            (await doGraph("section", { index })).sections[index],
+            before,
+          );
+        }
+        const groups = (operation, args) => doGraph(operation, args, "groups");
+        assert.equal((await groups("addGroup")).groups, 1);
+        assert.equal(
+          (await groups("groupQuery", { index: 0, query: "file:Alone" }))
+            .items[0].query,
+          "file:Alone",
+        );
+        const color = "#dca752";
+        assert.equal(
+          (await groups("groupColor", { index: 0, color })).items[0].color,
+          color,
+        );
+        await groups("addGroup");
+        assert.equal(
+          (await groups("groupDown", { index: 0 })).items[1].color,
+          color,
+        );
+        assert.equal(
+          (await groups("groupUp", { index: 1 })).items[0].color,
+          color,
+        );
+        assert.equal(
+          (await groups("moveGroup", { index: 0, toIndex: 1 })).items[1].color,
+          color,
+        );
+        for (const index of [1, 0])
+          assert.equal((await groups("removeGroup", { index })).groups, index);
+        assert.equal(
+          (await doGraph("query", { query: "file:Alone" })).nodes,
+          1,
+        );
+        assert.equal((await doGraph("query", { query: "" })).nodes, 4);
+        const { index } = (await read()).items.find((x) => x.path === "In.md");
+        assert.equal((await doGraph("focus", { index })).focused, index);
+        assert.equal((await doGraph("clearFocus")).focused, null);
+        assert.equal((await doGraph("hover", { index })).hovered, index);
+        assert.equal((await doGraph("clearHover")).hovered, null);
+        assert.equal((await doGraph("pin", { index })).pins, 1);
+        assert.equal((await doGraph("clearPins")).pins, 0);
+        assert.equal((await doGraph("refresh")).nodes, 4);
+        const { token } = await read();
+        await call("desktop_graph_control", { operation: "close", token });
       }
-      const groups = (operation, args) => doGraph(operation, args, "groups");
-      assert.equal((await groups("addGroup")).groups, 1);
-      assert.equal(
-        (await groups("groupQuery", { index: 0, query: "file:Alone" })).items[0]
-          .query,
-        "file:Alone",
-      );
-      const color = "#dca752";
-      assert.equal(
-        (await groups("groupColor", { index: 0, color })).items[0].color,
-        color,
-      );
-      await groups("addGroup");
-      assert.equal(
-        (await groups("groupDown", { index: 0 })).items[1].color,
-        color,
-      );
-      assert.equal(
-        (await groups("groupUp", { index: 1 })).items[0].color,
-        color,
-      );
-      assert.equal(
-        (await groups("moveGroup", { index: 0, toIndex: 1 })).items[1].color,
-        color,
-      );
-      for (const index of [1, 0])
-        assert.equal((await groups("removeGroup", { index })).groups, index);
-      assert.equal((await doGraph("query", { query: "file:Alone" })).nodes, 1);
-      assert.equal((await doGraph("query", { query: "" })).nodes, 4);
-      const { index } = (await read()).items.find((x) => x.path === "In.md");
-      assert.equal((await doGraph("focus", { index })).focused, index);
-      assert.equal((await doGraph("clearFocus")).focused, null);
-      assert.equal((await doGraph("hover", { index })).hovered, index);
-      assert.equal((await doGraph("clearHover")).hovered, null);
-      assert.equal((await doGraph("pin", { index })).pins, 1);
-      assert.equal((await doGraph("clearPins")).pins, 0);
-      assert.equal((await doGraph("refresh")).nodes, 4);
-      const { token } = await read();
-      await call("desktop_graph_control", { operation: "close", token });
-      console.log("graphDetails OK");
+      console.log(scenario + " OK");
     } else if (scenario === "queryClipboard") {
       await call("desktop_open", { path });
       await delay(400);
