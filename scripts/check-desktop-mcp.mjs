@@ -8,7 +8,9 @@ const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
 const {
   StdioClientTransport,
 } = require("@modelcontextprotocol/sdk/client/stdio.js");
-import { mkdir, mkdtemp, writeFile, readFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { createHash } from "node:crypto";
+import { stat, mkdir, mkdtemp, writeFile, readFile } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
@@ -126,6 +128,11 @@ else:
   );
   return read.toString();
 }
+let candidate;
+async function identity(file) {
+  const { dev, ino, size, mtimeMs, ctimeMs } = await stat(file);
+  return { dev, ino, size, mtimeMs, ctimeMs };
+}
 const cases = [
   "commands",
   "vault",
@@ -227,6 +234,7 @@ const cases = [
   "embeddedBaseViews",
   "pictureDock",
   ...(process.env.CK_FFMPEG ? ["silentVideo"] : []),
+  "queryAndVim",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -870,6 +878,13 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       { windowsHide: true },
     );
   }
+  if (scenario === "queryAndVim") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "Alpha\n\n```query\ncontent:quartz\n```\n",
+    );
+    await writeFile(join(root, "Quartz.md"), "A quartz sample.\n");
+  }
   let canvasSource;
   if (scenario === "canvas") {
     const board = "Lab.canvas";
@@ -931,6 +946,13 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     bin,
     process.platform === "win32" ? "CheKakObs.exe" : "CheKakObs",
   );
+  if (!candidate) {
+    const file = await identity(command);
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(command)) hash.update(chunk);
+    candidate = { file, sha256: hash.digest("hex") };
+  }
+  assert.deepEqual(await identity(command), candidate.file, "Binary changed");
   const transport = new StdioClientTransport({
     command,
     args: ["--mcp-stdio", "--vault", root],
@@ -941,7 +963,9 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       XDG_STATE_HOME: profile,
       HOME: profile,
       CK_SECOND: "1",
-      ...(scenario === "silentVideo" ? { CK_FFMPEG: process.env.CK_FFMPEG } : {}),
+      ...(scenario === "silentVideo"
+        ? { CK_FFMPEG: process.env.CK_FFMPEG }
+        : {}),
       ...(address ? { DBUS_SESSION_BUS_ADDRESS: address } : {}),
       // Keep host launchers and the desktop portal out of the synthetic test.
       ...(scenario === "launcherCommands"
@@ -1063,6 +1087,20 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
   try {
     await client.connect(transport);
     const tools = (await client.listTools()).tools;
+    const names = tools.map((t) => t.name).sort();
+    if (!candidate.tools) {
+      candidate.tools = names;
+      console.log(
+        "SDK candidate " +
+          JSON.stringify({
+            platform: process.platform,
+            arch: process.arch,
+            sha256: candidate.sha256,
+            tools: names,
+          }),
+      );
+    }
+    assert.deepEqual(names, candidate.tools, "Tool catalog changed");
     console.log("tools", tools.length);
     assert.equal(new Set(tools.map((t) => t.name)).size, tools.length);
     for (const name of [
@@ -5661,7 +5699,6 @@ g.gtk_main()`,
           { token: (await editor()).token, offset, ...opts },
           fail,
         );
-      const { createHash } = await import("node:crypto");
       const first = "Первая 🌍",
         second = " часть\nКонец",
         payload = first + second;
@@ -7176,6 +7213,74 @@ g.gtk_main()`,
       assert.equal(docked[0].state.playing, false);
       assert.equal((await move("close")).length, 0);
       console.log("silentVideo OK");
+    } else if (scenario === "queryAndVim") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const select = async (anchor, head = anchor) =>
+        call("desktop_select", { token: (await editor()).token, anchor, head });
+
+      const icons = await call("desktop_callout_icons", { query: "book-open" });
+      assert(
+        icons.items.some(
+          (x) => x.name === "book-open" && x.css === "lucide-book-open",
+        ),
+      );
+      const styles = await call("desktop_css_colors");
+      assert.equal(styles.theme.layer, "effective");
+      assert.equal(styles.import.loadsExternalResources, false);
+      assert(styles.items.some((x) => x.variable.startsWith("--callout-")));
+      const readQuery = () => call("desktop_query_blocks");
+      let q = await readQuery();
+      for (let n = 0; n < 50 && q.blocks[0]?.pending; n++) {
+        await delay(100);
+        q = await readQuery();
+      }
+      assert.equal(q.blocks[0].query, "content:quartz");
+      assert(q.blocks[0].matches >= 1);
+      for (const expected of [true, false]) {
+        await call("desktop_query_control", {
+          operation: "toggleExplain",
+          token: q.token,
+          row: q.blocks[0].row,
+        });
+        q = await readQuery();
+        assert.equal(q.blocks[0].explain, expected);
+      }
+      const key = "vimMode";
+      await call("desktop_set_setting", {
+        key,
+        expected: "false",
+        value: "true",
+      });
+      await select(0);
+      const request = { token: (await editor()).token, command: "x" };
+      const preview = await call("desktop_vim", request);
+      assert.equal(preview.applied, false);
+      assert.equal(preview.before, "A");
+      assert.equal(preview.after, "");
+      assert.equal((await editor()).text, initial);
+      await call("desktop_vim", { ...request, confirm: preview.confirm });
+      assert.equal((await clean()).text, initial.slice(1));
+      await call("desktop_undo", { token: (await editor()).token });
+      assert.equal((await clean()).text, initial);
+      await call("desktop_set_setting", {
+        key,
+        expected: "true",
+        value: "false",
+      });
+      console.log("queryAndVim OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
@@ -7421,7 +7526,9 @@ g.gtk_main()`,
   }
   assert(!critical, "Desktop reported a GTK critical error during " + scenario);
   // Only completed scenarios contribute. Never persist tokens, paths or document content.
+  assert.deepEqual(await identity(command), candidate.file, "Binary changed");
   const report = {
+    sha256: candidate.sha256,
     scenario,
     passed: [...passed].sort(),
     refused: [...refused].sort(),

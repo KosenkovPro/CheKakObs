@@ -20,13 +20,26 @@ const scenarios = new Map(),
   commands = new Set(),
   passed = new Set(),
   refused = new Set();
+let candidate;
 for (const file of files) {
+  let header;
   const log = await readFile(file, "utf8");
   let found = false;
   for (const line of log.split(/\r?\n/)) {
+    if (line.startsWith("SDK candidate ")) {
+      assert(!header && !found, "Unexpected candidate header in " + file);
+      header = JSON.parse(line.slice("SDK candidate ".length));
+      assert.match(header.sha256, /^[a-f0-9]{64}$/);
+      assert(header.platform && header.arch && header.tools.length);
+      assert.equal(new Set(header.tools).size, header.tools.length);
+      continue;
+    }
     if (!line.startsWith("SDK actions ")) continue;
+    if (scenarios.size === 0) candidate = header;
+    assert.deepEqual(header, candidate, "Mixed SDK candidates");
     found = true;
     const record = JSON.parse(line.slice("SDK actions ".length));
+    assert.equal(record.sha256, header?.sha256, "Mismatched SDK binary");
     assert(
       !scenarios.has(record.scenario),
       "Duplicate scenario " + record.scenario,
@@ -46,10 +59,21 @@ for (const file of files) {
 const names = (labels) => new Set([...labels].map((label) => label.split(".")[0]));
 const successful = names(passed);
 const onlyRefused = [...names(refused)].filter((name) => !successful.has(name));
+const missing = candidate?.tools.filter((name) => !successful.has(name));
+if (candidate) {
+  for (const name of [...successful, ...onlyRefused])
+    assert(candidate.tools.includes(name), "Unknown tool " + name);
+}
 const remaining = [...ids].filter((id) => !commands.has(id));
 console.log(
   JSON.stringify(
     {
+      platform: candidate?.platform,
+      arch: candidate?.arch,
+      sha256: candidate?.sha256,
+      catalogToolCount: candidate?.tools.length,
+      withoutSuccessfulCallCount: missing?.length,
+      withoutSuccessfulCall: missing,
       scenarioCount: scenarios.size,
       commandsByScenario: Object.fromEntries(scenarios),
       catalogSize: ids.size,
