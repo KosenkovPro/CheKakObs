@@ -199,6 +199,9 @@ const cases = [
     : []),
   "noteInspection",
   "multipleSelectionHistory",
+  "readingRoundTrip",
+  "outlineAndTasks",
+  "embeddedTaskHistory",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -537,6 +540,35 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       "Head\n\n- first\n- second\n- third\n\n7. first\n9. second\n\nBody text\n\n[[Topic|Caption]]\n\nEnd\n",
     );
   }
+  if (scenario === "readingRoundTrip") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] 🌍 Пример #todo\r\n\r\n## Child\r\n\r\n[[Цель]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n",
+    );
+    await writeFile(join(root, "Цель.md"), "# Destination\n\n[[Edit#Child]]");
+  }
+  if (scenario === "outlineAndTasks") {
+    await writeFile(
+      join(root, "Edit.md"),
+      "\uFEFF---\r\nstatus: active\r\n---\r\n# Home\r\n\r\n- [ ] Пример #todo\r\n\r\n## Child\r\n\r\n[[Цель]] and [[Missing]]. ^lab\r\n\r\n%% remark %%\r\n\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "js\r\nlet a = 1;\r\n" +
+        String.fromCharCode(96).repeat(3) +
+        "\r\n\r\n## Next\r\n\r\nOther text.\r\n",
+    );
+    await writeFile(join(root, "Цель.md"), "# Destination\n\n[[Edit#Child]]");
+  }
+  if (scenario === "embeddedTaskHistory") {
+    await writeFile(join(root, "Edit.md"), "Host\n\n![[Nested]]\n\nEnd\n");
+    await writeFile(
+      join(root, "Nested.md"),
+      "\uFEFF# Section\r\n\r\n- [ ] Пример\r\n\r\n[[Edit]]\r\n",
+    );
+  }
   let canvasSource;
   if (scenario === "canvas") {
     const board = "Lab.canvas";
@@ -653,6 +685,7 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
     const label = action ? name + "." + action : name;
     if (fail) {
       assert.equal(v.isError, true, "expected refusal " + name);
+      if (typeof fail === "string") assert.equal(v.content[0].text, fail);
       refused.add(label);
       return;
     }
@@ -4847,6 +4880,320 @@ g.gtk_main()`,
       await act("undo");
       assert.equal((await clean()).text, initial);
       console.log("multipleSelectionHistory OK");
+    } else if (scenario === "readingRoundTrip") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+      const status = async () => (await call("desktop_status")).note;
+      const mode = async (mode) => {
+        await call("desktop_set_mode", {
+          token: (await status()).modeToken,
+          mode,
+        });
+        await delay(200);
+      };
+      const folds = () => call("desktop_folds"),
+        rf = () => call("desktop_reading_folds"),
+        rs = () => call("desktop_reading_selection");
+
+      const fold = async (action, opts = {}) =>
+        call("desktop_fold_control", {
+          token: (await folds()).token,
+          action,
+          ...opts,
+        });
+      const rdFold = async (opts) =>
+        call("desktop_reading_fold_control", {
+          token: (await rf()).token,
+          ...opts,
+        });
+      const readSelect = async (operation, opts = {}) =>
+        call("desktop_reading_selection_control", {
+          token: (await rs()).token,
+          operation,
+          ...opts,
+        });
+
+      const file = join(root, "Edit.md"),
+        bytes = await readFile(file);
+      assert.equal((await status()).mode, "live");
+      await mode("source");
+      assert.equal((await status()).mode, "source");
+      const stale = (await folds()).token;
+      await fold("set", { line: 4, nested: true, folded: true });
+      assert.deepEqual(
+        (await folds()).folds.map((f) => [f.line, f.folded, f.hidden]),
+        [
+          [4, true, false],
+          [8, true, true],
+          [14, true, true],
+        ],
+      );
+      await call(
+        "desktop_fold_control",
+        { token: stale, action: "unfoldAll" },
+        true,
+      );
+      assert((await folds()).folds.every((f) => f.folded));
+      await fold("unfoldAll");
+      assert((await folds()).folds.every((f) => !f.folded && !f.hidden));
+      await mode("reading");
+      assert.equal((await status()).mode, "reading");
+      await rdFold({ index: 0, kind: "block", folded: true, nested: true });
+      assert.deepEqual(
+        (await rf()).folds.map((f) => [f.label, f.folded, f.hidden]),
+        [
+          ["Home", true, false],
+          ["Child", true, true],
+        ],
+      );
+      assert(!(await rs()).items.some((i) => i.text.includes("Цель")));
+      await rdFold({ index: 0, kind: "block", folded: false, nested: true });
+      const row = (await rs()).items.find(
+        (i) => i.text === "Цель and Missing.",
+      ).row;
+      const end = Buffer.byteLength("Цель"),
+        anchor = Buffer.from(initial).indexOf("Цель"),
+        expected = { anchor, head: anchor + end };
+      assert(anchor > 0);
+      await call(
+        "desktop_reading_selection_control",
+        {
+          operation: "select",
+          token: (await rs()).token,
+          anchorRow: row,
+          headRow: row,
+          anchor: 0,
+          head: 1,
+        },
+        true,
+      );
+      await readSelect("select", {
+        anchorRow: row,
+        headRow: row,
+        anchor: 0,
+        head: end,
+      });
+      const picked = await rs();
+      assert.deepEqual(picked.items.find((i) => i.row === row).selectedRuns, [
+        { start: 0, end },
+      ]);
+      assert.deepEqual(picked.sourceSelection, expected);
+      assert.equal(picked.originSelection.path, "Edit.md");
+      await readSelect("openSelection");
+      // Reading positions use UTF-8 bytes, editor positions use Unicode scalars.
+      const start = Array.from(
+        initial.slice(0, initial.indexOf("Цель")),
+      ).length;
+      assert.deepEqual((await editor()).selections, [
+        { anchor: start, head: start + Array.from("Цель").length },
+      ]);
+      await mode("live");
+      assert.equal((await status()).mode, "live");
+      assert.equal((await clean()).text, initial);
+      assert.deepEqual(await readFile(file), bytes);
+
+      console.log("readingRoundTrip OK");
+    } else if (scenario === "outlineAndTasks") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const editor = () => call("desktop_editor");
+      async function clean() {
+        for (let i = 0; i < 80; i++) {
+          const s = await editor();
+          if (!s.dirty && !s.saving) return s;
+          await delay(100);
+        }
+        assert.fail("autosave");
+      }
+      const initial = (await clean()).text;
+
+      const doc = "Edit.md",
+        outline = () => call("desktop_outline"),
+        tasks = () => call("desktop_note_markers", { kind: "task" });
+      const ctl = async (operation, args = {}) =>
+        call("desktop_outline_control", {
+          path: doc,
+          token: (await outline()).token,
+          operation,
+          ...args,
+        });
+      const task = async (args) =>
+        call("desktop_marker_control", {
+          path: doc,
+          kind: "task",
+          index: 0,
+          token: (await tasks()).token,
+          ...args,
+        });
+      await execute("outline");
+      await delay(400);
+      const undo = async () => {
+        await call("desktop_undo", { token: (await editor()).token });
+        assert.equal((await clean()).text, initial);
+      };
+      const move = async () => {
+        const { path, token, revision } = await outline();
+        await call("desktop_move_section", {
+          path,
+          token,
+          revision,
+          fromLine: 18,
+          ontoLine: 8,
+        });
+      };
+      const status = async () => (await call("desktop_status")).note;
+      const mode = async (mode) => {
+        await call("desktop_set_mode", {
+          token: (await status()).modeToken,
+          mode,
+        });
+        await delay(200);
+      };
+
+      const file = join(root, doc),
+        original = await readFile(file);
+      const titles = async () => (await outline()).items.map((x) => x.title);
+      assert.deepEqual(await titles(), ["Home", "Child", "Next"]);
+      const old = await outline();
+      await task({ done: true });
+      assert.equal((await clean()).text, initial.replace("[ ]", "[x]"));
+      await call(
+        "desktop_move_section",
+        {
+          path: doc,
+          token: old.token,
+          revision: old.revision,
+          fromLine: 18,
+          ontoLine: 8,
+        },
+        true,
+      );
+      await undo();
+      await ctl("foldBranch", { line: 4 });
+      assert.deepEqual(await titles(), ["Home"]);
+      await ctl("unfoldBranch", { line: 4 });
+      await ctl("filter", { query: "Next" });
+      assert.deepEqual(await titles(), ["Next"]);
+      await ctl("filter", { query: "" });
+      await move();
+      const child = initial.indexOf("## Child"),
+        next = initial.indexOf("## Next");
+      assert.equal(
+        (await clean()).text,
+        initial.slice(0, child) +
+          initial.slice(next) +
+          "\n" +
+          initial.slice(child, next - 1),
+      );
+      assert.deepEqual(await titles(), ["Home", "Next", "Child"]);
+      await undo();
+      assert.deepEqual(await readFile(file), original);
+      await mode("reading");
+      for (const [args, done] of [
+        [{ done: true }, true],
+        [{ taskHistory: "undo" }, false],
+        [{ taskHistory: "redo" }, true],
+        [{ taskHistory: "undo" }, false],
+      ]) {
+        await task(args);
+        const expected = done
+          ? original.toString().replace("[ ]", "[x]")
+          : original.toString();
+        for (let i = 0; i < 80; i++) {
+          if ((await readFile(file, "utf8")) === expected) break;
+          await delay(100);
+        }
+        assert.equal(await readFile(file, "utf8"), expected);
+        const [item] = (await tasks()).items;
+        assert.equal(item.done, done);
+        assert.equal(item.canUndo, done);
+        assert.equal(item.canRedo, !done);
+      }
+      await mode("live");
+      assert.equal((await clean()).text, initial);
+      assert.deepEqual(await readFile(file), original);
+      console.log("outlineAndTasks OK");
+    } else if (scenario === "embeddedTaskHistory") {
+      await call("desktop_open", { path });
+      await delay(400);
+      await call("desktop_open", { path: "Edit.md" });
+      await delay(400);
+      const host = join(root, "Edit.md"),
+        nested = join(root, "Nested.md");
+      const hostBytes = await readFile(host),
+        original = await readFile(nested, "utf8");
+      async function ready(action) {
+        for (let i = 0; ; i++) {
+          try {
+            return await action();
+          } catch (error) {
+            if (
+              i >= 40 ||
+              !/Wait for (embedded notes|Live Preview)/.test(error.message)
+            )
+              throw error;
+            await delay(100);
+          }
+        }
+      }
+      const cards = () => ready(() => call("desktop_note_cards"));
+      const control = async (operation, row, args, fail = false) =>
+        ready(async () =>
+          call(
+            "desktop_card_control",
+            { token: (await cards()).token, card: 0, operation, row, ...args },
+            fail,
+          ),
+        );
+      const before = await cards();
+      assert.equal(before.cards, 1);
+      assert.equal(before.items[1].task.path, "Nested.md");
+      assert.equal(before.items[2].links[0].target, "Edit");
+      await control("fold", 0, { collapsed: true });
+      assert.equal((await cards()).items[0].fold.collapsed, true);
+      await control("fold", 0, { collapsed: false });
+      await control(
+        "task",
+        1,
+        { path: "Edit.md", done: true },
+        "Check task row and path",
+      );
+      assert.equal(await readFile(nested, "utf8"), original);
+      for (const [args, done] of [
+        [{ done: true }, true],
+        [{ taskHistory: "undo" }, false],
+        [{ taskHistory: "redo" }, true],
+        [{ taskHistory: "undo" }, false],
+      ]) {
+        await control("task", 1, { path: "Nested.md", ...args });
+        assert.equal(
+          await readFile(nested, "utf8"),
+          done ? original.replace("[ ]", "[x]") : original,
+        );
+        assert.deepEqual(await readFile(host), hostBytes);
+        const task = (await cards()).items[1].task;
+        assert.equal(task.done, done);
+        assert.equal(task.canUndo, done);
+        assert.equal(task.canRedo, !done);
+      }
+      await control("source", 1, { sourceAction: "jump", path: "Nested.md" });
+      await delay(300);
+      assert.equal((await call("desktop_status")).note.path, "Nested.md");
+      console.log("embeddedTaskHistory OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
