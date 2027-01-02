@@ -235,6 +235,9 @@ const cases = [
   "pictureDock",
   ...(process.env.CK_FFMPEG ? ["silentVideo"] : []),
   "queryAndVim",
+  "archiveReview",
+  "localReader",
+  "localMetadata",
 ];
 const first = process.argv[2] || cases[0];
 assert(
@@ -2964,7 +2967,7 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       async function journal() {
         for (let i = 0; i < 80; i++) {
           const j = await call("desktop_undo_log");
-          if (!j.loading) return j;
+          if (j.phase !== "loading") return j;
           await delay(80);
         }
         assert.fail("Journal timeout");
@@ -2977,6 +2980,24 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       assert.equal(log.destination, targetFile);
       assert.equal(log.fileCount, 1);
       assert.equal(log.moveCount, 1);
+      const file = log.items.find(
+        (item) => item.kind === "file" && item.path === refFile,
+      ).file;
+      const inspect = (operation, args = {}) =>
+        call("desktop_undo_control", { operation, token: log.token, ...args });
+      await inspect("show", { file });
+      let changes;
+      for (let n = 0; n < 80; n++) {
+        changes = (await journal()).changes;
+        if (changes && !changes.pending) break;
+        await delay(80);
+      }
+      assert.equal(changes.pending, false);
+      assert.equal(changes.file, file);
+      await inspect("versions", { file });
+      assert.deepEqual((await journal()).comparison, { file, page: 0 });
+      await inspect("show");
+      assert.equal((await journal()).comparison, null);
       await execute("undo-move");
       await waitFiles(moving, targetFile, refText);
       console.log("renameCommands OK");
@@ -3047,7 +3068,7 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
         let log;
         for (let i = 0; i < 80; i++) {
           log = await call("desktop_undo_log");
-          if (!log.loading) break;
+          if (log.phase !== "loading") break;
           await delay(80);
         }
         assert.equal(log.kind, "composition");
@@ -3070,7 +3091,7 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       }
       await undo();
       console.log(scenario, "OK");
-    } else if (scenario === "trashRestore") {
+    } else if (scenario === "trashRestore" || scenario === "archiveReview") {
       await call("desktop_open", { path });
       await delay(400);
       await execute("duplicate");
@@ -3103,36 +3124,113 @@ for (const scenario of process.env.CK_MCP_ONLY === "1"
       assert.equal(deleted.trashed, true);
       assert.equal(deleted.pathStillIndexed, false);
       await assert.rejects(readFile(join(root, copy)), { code: "ENOENT" });
-      await execute("trash");
-      await delay(100);
-      async function waitPhase(phase) {
-        let s;
-        for (let i = 0; i < 100; i++) {
-          s = await recovery();
-          if (s.phase === phase) return s;
-          if (s.error) assert.fail(s.error);
-          await delay(100);
+      if (scenario === "archiveReview") {
+        assert.deepEqual((await call("desktop_sync_history")).windows, []);
+        assert.equal((await call("desktop_clip_rules")).total, 0);
+        assert.equal((await call("desktop_conflicts")).total, 0);
+        const archive = (operation, args = {}) =>
+          call("desktop_archive", { operation, ...args });
+        const paths = await archive("paths");
+        assert.deepEqual(
+          paths.items.map((item) => item.path),
+          [copy],
+        );
+        const versions = await archive("versions", {
+          path: copy,
+          token: paths.token,
+        });
+        assert.equal(versions.total, 1);
+        const index = versions.items[0].index;
+        const preview = await archive("preview", {
+          path: copy,
+          token: versions.token,
+          index,
+        });
+        assert.equal(preview.nextOffset, null);
+        assert(
+          preview.items[0].text.includes(
+            text
+              .replace(/^\uFEFF/, "")
+              .trim()
+              .split("\r\n")
+              .at(-1),
+          ),
+        );
+        const request = {
+          path: copy,
+          index,
+          token: preview.token,
+          operation: "restoreCopyAs",
+          destination: "Recovered.md",
+        };
+        await call("desktop_archive_control", request, true);
+        await assert.rejects(readFile(join(root, request.destination)), {
+          code: "ENOENT",
+        });
+        await call(
+          "desktop_archive_control",
+          { ...request, reviewed: true, destination: path },
+          true,
+        );
+        const { lastWrite } = await call("desktop_archive_control", {
+          ...request,
+          reviewed: true,
+        });
+        assert.equal(lastWrite.state, "writing");
+        let result = lastWrite;
+        for (let n = 0; n < 100 && result.state === "writing"; n++) {
+          await delay(80);
+          result = (await recovery()).lastWrite;
+          assert.equal(result.id, lastWrite.id);
         }
-        assert.fail("Recovery timeout " + s.phase);
+        assert.equal(result.state, "saved");
+        assert.equal(result.path, request.destination);
+        assert.equal(
+          await readFile(join(root, request.destination), "utf8"),
+          text,
+        );
+        await assert.rejects(readFile(join(root, copy)), { code: "ENOENT" });
+        await call(
+          "desktop_archive_control",
+          { ...request, reviewed: true, destination: "Replay.md" },
+          true,
+        );
+        await assert.rejects(readFile(join(root, "Replay.md")), {
+          code: "ENOENT",
+        });
+        console.log("archiveReview OK");
+      } else {
+        await execute("trash");
+        await delay(100);
+        async function waitPhase(phase) {
+          let s;
+          for (let i = 0; i < 100; i++) {
+            s = await recovery();
+            if (s.phase === phase) return s;
+            if (s.error) assert.fail(s.error);
+            await delay(100);
+          }
+          assert.fail("Recovery timeout " + s.phase);
+        }
+        const trash = await waitPhase("list");
+        assert.equal(trash.total, 1);
+        assert.equal(trash.items[0].path, copy);
+        await act("inspect", { index: 0 });
+        const preview = await waitPhase("preview");
+        assert.equal(preview.path, copy);
+        await act("restore", { path: copy });
+        await waitPhase("closed");
+        assert.ok(
+          (await call("desktop_views")).views.some(
+            (x) => x.path === copy && x.selectedInGroup,
+          ),
+        );
+        assert.equal(await readFile(join(root, copy), "utf8"), text);
+        await execute("trash");
+        assert.equal((await waitPhase("list")).total, 0);
+        await act("close");
+        console.log("trashRestore OK");
       }
-      const trash = await waitPhase("list");
-      assert.equal(trash.total, 1);
-      assert.equal(trash.items[0].path, copy);
-      await act("inspect", { index: 0 });
-      const preview = await waitPhase("preview");
-      assert.equal(preview.path, copy);
-      await act("restore", { path: copy });
-      await waitPhase("closed");
-      assert.ok(
-        (await call("desktop_views")).views.some(
-          (x) => x.path === copy && x.selectedInGroup,
-        ),
-      );
-      assert.equal(await readFile(join(root, copy), "utf8"), text);
-      await execute("trash");
-      assert.equal((await waitPhase("list")).total, 0);
-      await act("close");
-      console.log("trashRestore OK");
     } else if (scenario === "dayCommands") {
       await call("desktop_open", { path });
       await delay(400);
@@ -7281,6 +7379,139 @@ g.gtk_main()`,
         value: "false",
       });
       console.log("queryAndVim OK");
+    } else if (scenario === "localReader") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const html =
+        "<html><head><title>Lab Notes</title></head><body><article><h1>Quartz</h1><p>Quartz is a synthetic test keyword. A second quartz occurrence for search.</p></article></body></html>";
+      const server = require("node:http").createServer((req, res) => {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(html);
+      });
+      await new Promise((ok, fail) =>
+        server.once("error", fail).listen(0, "127.0.0.1", ok),
+      );
+      try {
+        const url = "http://127.0.0.1:" + server.address().port + "/lab";
+        const opened = await call("desktop_web_open", {
+          url,
+          reviewed: true,
+          mode: "reader",
+          paneType: "tab",
+        });
+        assert(opened.dispatched && opened.textOnly);
+        await delay(400);
+        const getView = async () =>
+          (await call("desktop_views")).views.find(
+            (x) => x.pagePosition === opened.pagePosition,
+          ).view;
+        const web = async () => call("desktop_web", { view: await getView() });
+        let state;
+        for (let n = 0; n < 100; n++) {
+          state = await web();
+          if (state.failed || (state.loaded && !state.readerPending)) break;
+          await delay(100);
+        }
+        assert.equal(state.failed, false, state.message);
+        assert.equal(state.url, url);
+        assert.match(state.text, /synthetic test keyword/);
+        const session = await call("desktop_page_session", {
+          view: state.view,
+        });
+        assert.equal(session.page.kind, "web");
+        assert.equal(session.page.target, url);
+        assert.equal(session.page.remembered, false);
+        const act = async (operation, args = {}) => {
+          const { view, token } = await web();
+          await call("desktop_web_control", {
+            view,
+            token,
+            operation,
+            ...args,
+          });
+        };
+        await act("openFind");
+        for (const [caseSensitive, count] of [
+          [false, 3],
+          [true, 1],
+        ]) {
+          await act("find", {
+            query: "quartz",
+            wholeWord: true,
+            caseSensitive,
+          });
+          assert.equal((await web()).find.count, count);
+        }
+        await act("closeFind");
+        assert.equal((await web()).find, null);
+        await act("close");
+        assert(
+          !(await call("desktop_views")).views.some(
+            (x) => x.pagePosition === opened.pagePosition,
+          ),
+        );
+      } finally {
+        server.close();
+      }
+      console.log("localReader OK");
+    } else if (scenario === "localMetadata") {
+      await call("desktop_open", { path });
+      await delay(400);
+      const ext = (operation, args = {}) =>
+        call("desktop_extensions", { operation, ...args });
+      const list = await ext("list");
+      assert.equal(list.capabilities.javascript, false);
+      assert.equal(list.total, 0);
+      const id = "lab";
+      for (const operation of ["import", "update", "remove"]) {
+        const source = JSON.stringify({
+          api: 1,
+          id,
+          name: "Lab",
+          author: "Lab",
+          version: operation === "update" ? "1.0.1" : "1.0.0",
+          commands: [{ id: "show", name: "Show", action: { type: "outline" } }],
+        });
+        const args =
+          operation === "remove"
+            ? { id }
+            : operation === "import"
+              ? { source }
+              : { source, id };
+        const plan = await ext(operation, args);
+        const action = {
+          ...args,
+          operation,
+          token: plan.token,
+          reviewed: true,
+        };
+        await call("desktop_extension_control", action);
+        const current = await ext("list");
+        assert.equal(current.total, operation === "remove" ? 0 : 1);
+        if (current.total) {
+          assert.equal(current.items[0].enabled, false);
+          assert.equal(
+            current.items[0].package.version,
+            JSON.parse(source).version,
+          );
+        }
+        await call("desktop_extension_control", action, true);
+      }
+      const status = () => call("desktop_updates");
+      let s = await status();
+      assert.equal(s.phase, "idle");
+      await call("desktop_update_control", {
+        token: s.token,
+        operation: "inspectInstall",
+      });
+      for (let n = 0; n < 200; n++) {
+        s = await status();
+        if (!s.busy) break;
+        await delay(100);
+      }
+      assert.equal(s.phase, "installReport");
+
+      console.log("localMetadata OK");
     } else if (scenario === "editor" || scenario === "format") {
       await call("desktop_open", { path });
       const stable = async (expected) => {
