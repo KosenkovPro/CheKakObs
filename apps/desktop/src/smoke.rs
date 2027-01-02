@@ -7644,7 +7644,7 @@ A[Вход] --> B[Выход]
                                         }
                                         if pop_step==5{
                                             assert_eq!(s.window_blanks[&handle.window_id()],[true]);
-                                            let pos=TREE_POINTS.with_borrow(|p|p[&80212]);
+                                            let Some(pos)=TREE_POINTS.with_borrow(|p|p.get(&80212).copied()) else{return false};
                                             handle.update(cx,|_,other,_|other.on_next_frame(move|other,cx|live_click(pos,false,other,cx))).unwrap();
                                             pop_step+=1;return false
                                         }
@@ -7658,17 +7658,25 @@ A[Вход] --> B[Выход]
                                                 handle.update(cx,|_,other,_|other.activate_window()).unwrap();
                                             }
                                             #[cfg(not(windows))]
-                                            s.action(Cmd::Close,w,cx);
-                                            pop_step+=1;return false
+                                            {
+                                                s.action(Cmd::Close,w,cx);
+                                                // The Windows drag round trip selects the first editor.
+                                                // Restore the same selection with the keyboard on Unix.
+                                                handle.update(cx,|_,other,_|other.on_next_frame(move|other,cx|key("ctrl-shift-tab",other,cx))).unwrap();
+                                                pop_step=9;
+                                            }
+                                            #[cfg(windows)]
+                                            {pop_step+=1;}
+                                            return false
+                                        }
+                                        if let Some(p) = &s.picker {
+                                            assert!(matches!(p.mode, crate::picker::Mode::Quick));
+                                            w.on_next_frame(move |w,cx| key("escape",w,cx));
+                                            return false;
                                         }
                                         #[cfg(windows)]
                                         match pop_step {
                                             7=>{
-                                                if let Some(p) = &s.picker {
-                                                    assert!(matches!(p.mode, crate::picker::Mode::Quick));
-                                                    w.on_next_frame(move |w,cx| key("escape",w,cx));
-                                                    return false;
-                                                }
                                                 let Some(from)=TREE_POINTS.with_borrow(|p|p.get(&80201).copied()) else{return false};
                                                 if !s.strips[0].scroll.bounds().contains(&from){return false;}
                                                 let row=&s.window_rows[&handle.window_id()].scroll;
@@ -7792,7 +7800,10 @@ A[Вход] --> B[Выход]
                                             phase=83;
                                         }
                                         #[cfg(not(windows))]
-                                        {s.action(Cmd::Popout,w,cx); phase=81;}
+                                        {
+                                            handle.update(cx,|_,other,_|other.on_next_frame(move|other,cx|key("ctrl-shift-w",other,cx))).unwrap();
+                                            phase=83;
+                                        }
                                     }
                                     83 if s.tabs.iter().any(|t|t.n.path=="Window.md"&&t.popout.is_some())=>return false,
                                     83=>{

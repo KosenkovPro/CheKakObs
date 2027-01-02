@@ -3743,7 +3743,7 @@ impl Render for Popout {
                         if linked_active { lang.text("К редактору", "Back to editor") }
                         else { lang.text("Вернуть в основное окно", "Return to main window") })
                         .when(blank.is_some(), |d| {
-                            #[cfg(all(test, windows))]
+                            #[cfg(test)]
                             let d = smoke::toolbar_point(d, 80212);
                             d
                         })

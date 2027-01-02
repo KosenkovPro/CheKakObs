@@ -3225,7 +3225,10 @@ impl Desk {
                 if id == 1 && matches!(c, Cmd::Folder) {
                     vault_menu::Profile::resolve(self).name_button(d, hover)
                 } else {
-                    d.when(!tree, |d| d.hover(move |s| s.bg(hover)))
+                    let heading = matches!(c, Cmd::Suggest(suggestions::Op::Fold(_)))
+                        || (matches!(c, Cmd::Suggest(suggestions::Op::Search))
+                            && self.sidebar.suggestions.is_none());
+                    d.when(!tree && !heading, |d| d.hover(move |s| s.bg(hover)))
                 }
             })
             .when_some(
@@ -4830,6 +4833,12 @@ fn run_session(
         // monitors other than the one containing the manager.
         cx.observe_displays(|_, cx| cx.refresh_windows()).detach();
         let Some((display_id, bounds)) = placement::restore(saved, None, [1100., 740.], cx) else {
+            eprintln!("No eligible display for the requested window placement");
+            // Linux starts its event loop only after the launch callback returns.
+            // A stop signal sent before then is lost.
+            #[cfg(target_os = "linux")]
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+            #[cfg(not(target_os = "linux"))]
             cx.quit();
             return;
         };

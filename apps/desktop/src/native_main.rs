@@ -73,6 +73,18 @@ fn main() -> std::process::ExitCode {
         println!("CheKakObs P0 S01 passed on {}", env!("CK_BUILD_TARGET"));
         return ExitCode::SUCCESS;
     }
+    // Bound a stalled display backend and report the child stage even if no frame arrives.
+    let stage = env::var("CK_TEST_BOARD_STAGE").unwrap_or_else(|_| "editor".into());
+    eprintln!("Starting native-ui {stage}");
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(if restart {
+            180
+        } else {
+            3600
+        }));
+        eprintln!("Timed out waiting for native-ui {stage}");
+        std::process::exit(1);
+    });
     smoke::native_editor();
     if !restart {
         println!("CheKakObs native-ui passed on {}", env!("CK_BUILD_TARGET"));
